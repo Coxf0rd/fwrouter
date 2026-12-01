@@ -1314,6 +1314,13 @@
       "required_native": [
         "tests/application_acceptance/test_browser_locale.py"
       ]
+    },
+    {
+      "glob": "docs/ui-next-gap-report.md",
+      "domains": [
+        "ui",
+        "documentation"
+      ]
     }
   ],
   "policies": {
