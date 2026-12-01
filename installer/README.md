@@ -264,3 +264,12 @@ are retained from exact Git blobs. Resume with the retained updater's
 `--dev --acknowledge-stable-replacement` command, which reuses the admitted
 snapshot. Do not select a different source or remove SQLite sidecars to
 force a retry.
+
+The same recovery entrypoint also supports a normal Stable-to-DEV admission
+that stopped during backup verification before application publication. An
+updated local updater must descend from the retained updater and captured
+source, validate the unchanged installed Stable and the saved capsule, and
+preserve that admission. Resume with the retained updater's `--dev` command
+without `--source` to reuse the captured snapshot. A matching managed rollback
+candidate backup is verified and retained as the DEV baseline reference; no
+replacement backup or user-provided backup identifier is required.

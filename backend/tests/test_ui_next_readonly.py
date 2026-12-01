@@ -247,3 +247,18 @@ def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypa
     expired_servers = _client().get("/api/v2/ui-next/api/servers").json()["data"]
     assert expired_servers["activeServerId"] is None
     live_probe_cache.clear_live_probe_cache()
+
+
+def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:
+    from fwrouter_api.adapters import mihomo, xray
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("Read-only UI must not start a runtime check")
+
+    monkeypatch.setattr(mihomo.DEFAULT_MIHOMO_ADAPTER, "health", forbidden)
+    monkeypatch.setattr(xray.DEFAULT_XRAY_ADAPTER, "health", forbidden)
+    client = _client()
+    for resource in ("servers", "inventory", "subscriptions", "modules", "events", "health", "rules", "traffic-monthly"):
+        response = client.get(f"/api/v2/ui-next/api/{resource}")
+        assert response.status_code == 200, (resource, response.text)
+        assert response.json()["ok"] is True

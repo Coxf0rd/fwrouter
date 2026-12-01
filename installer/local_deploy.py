@@ -3295,8 +3295,9 @@ def _verify_incomplete_dev_updater_replacement(paths: Paths, source: Path, commi
     _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
 
 
-def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, identity: dict) -> None:
-    """Allow an obsolete local updater swap only after the installed Stable operation is reconciled."""
+def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, identity: dict,
+                                                     *, pending_admission: dict | None = None) -> None:
+    """Allow an obsolete local updater swap only after Stable is reconciled."""
     last = identity.get("last_verified_install") or {}
     operation = identity.get("operation") or {}
     requested = operation.get("requested_source") or {}
@@ -3311,10 +3312,12 @@ def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, 
             or requested.get("mode") != "STABLE"
             or requested.get("git_sha") != last.get("git_sha")
             or requested.get("qualification") != last.get("qualification")
+            or (identity.get("dev_admission") != pending_admission)
+            or (pending_admission is not None and not isinstance(pending_admission, dict))
             or any(identity.get(key) is not None for key in (
-                "dev_current", "dev_admission", "dev_retired", "dev_baseline_backup",
+                "dev_current", "dev_retired", "dev_baseline_backup",
                 "stable_admission", "rollback_admission"))):
-        raise DeploymentIncomplete("A superseded DEV updater can be replaced only after an idle verified Stable operation with no DEV recovery references.")
+        raise DeploymentIncomplete("A superseded DEV updater can be replaced only after an idle verified Stable operation with no active DEV generation and no DEV recovery references.")
 
     stable_pins = [identity.get(name) for name in ("stable_current", "stable_previous")]
     if not any(isinstance(pin, dict) and _valid_qualification(pin.get("qualification"))
@@ -3329,6 +3332,34 @@ def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, 
         raise DeploymentIncomplete("The installed Stable lifecycle checkpoint is not complete for its recorded operation.")
     if _installed_content_identity(source, paths, lifecycle, ui) != last.get("installed_content"):
         raise DeploymentIncomplete("Installed Stable content differs from its verified deployment identity.")
+
+
+def _verify_prepublication_stable_dev_updater_replacement(
+        paths: Paths, source: Path, commit: str, identity: dict, previous: dict) -> None:
+    """Resume only an admitted, immutable DEV snapshot before application publication."""
+    pending = identity.get("dev_admission")
+    if not isinstance(pending, dict):
+        raise DeploymentIncomplete("No captured DEV source admission is available to resume.")
+    if (pending.get("mode") != "DEV" or pending.get("qualification_status") != "NOT_VERIFIED"
+            or not _hex(pending.get("git_sha"), 40) or not _hex(pending.get("base_git_sha"), 40)
+            or not _hex(pending.get("content_sha256"), 64)
+            or not _hex(pending.get("snapshot_sha256"), 64)
+            or not isinstance(pending.get("snapshot_path"), str)):
+        raise DeploymentIncomplete("The captured DEV admission identity is malformed.")
+    for ancestor in (previous["source_sha"], pending["base_git_sha"]):
+        if _run(["/usr/bin/git", "-C", str(source), "merge-base", "--is-ancestor", ancestor, commit],
+                timeout=30).returncode:
+            raise DeploymentIncomplete("The replacement DEV updater must descend from the retained updater and captured DEV base.")
+
+    # The existing snapshot owner verifies capsule ownership, mode, digest,
+    # content hash, and file count while materializing. Keep the original dirty
+    # bit as provenance; a materialized immutable tree is clean by construction.
+    with _materialize_development_snapshot(paths, pending) as (_captured, captured_commit, _scratch):
+        if captured_commit != pending["git_sha"]:
+            raise DeploymentIncomplete("The saved DEV capsule does not reproduce its admitted source identity.")
+
+    _verify_idle_stable_for_dev_updater_replacement(
+        paths, source, identity, pending_admission=pending)
 
 
 def _install_dev_updater(paths: Paths, source: Path) -> dict:
@@ -3369,8 +3400,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
         directory = paths.state_dir / DEV_UPDATER_DIRECTORY
         can_retire_local_binding = (
             (identity.get("last_verified_install") or {}).get("mode") == "STABLE"
+            and identity.get("dev_admission") is None
             and not any(identity.get(key) is not None for key in (
-                "dev_current", "dev_admission", "dev_retired", "dev_baseline_backup",
+                "dev_current", "dev_retired", "dev_baseline_backup",
                 "stable_admission", "rollback_admission")))
         previous = (_read_dev_updater(paths, require_current_main=not can_retire_local_binding)
                     if os.path.lexists(directory) else None)
@@ -3381,6 +3413,10 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
                 raise DeploymentIncomplete("The admitted DEV operation has no retained updater to replace.")
             if pending_dev_supersession:
                 _verify_incomplete_dev_updater_replacement(paths, source, commit, identity, previous)
+            elif (last.get("mode") == "STABLE"
+                    and operation.get("kind") != "self_upgrade"):
+                _verify_prepublication_stable_dev_updater_replacement(
+                    paths, source, commit, identity, previous)
             else:
                 _verify_pending_dev_updater_replacement(paths, source, commit, identity, previous)
         elif previous is not None:
@@ -4804,11 +4840,18 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
             return
         expected = {"source_sha": stable["source_sha"], "schema": 27,
                     "backend_sha256": stable["installed_content"]["backend_sha256"]}
-        for key in ("database_rollback", "dev_baseline_backup"):
+        for key in ("database_rollback", "dev_baseline_backup", "database_rollback_candidate"):
             pin = record.get(key)
             if (_valid_managed_backup(pin, complete=True)
                     and all(pin.get(field) == value for field, value in expected.items())):
                 _validate_managed_backup(paths, lifecycle, pin)
+                if key == "database_rollback_candidate":
+                    existing = record.get("dev_baseline_backup")
+                    if existing is not None and existing != pin:
+                        raise DeploymentIncomplete("A different DEV baseline backup is already reserved.")
+                    if existing is None:
+                        record["dev_baseline_backup"] = pin
+                        _write_identity(paths, record)
                 result["backup"] = {"status": "REUSED", "detail": "verified SQLite backup for the accepted Stable baseline"}
                 return
         approved = policy.get("recovery")

@@ -1970,6 +1970,95 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
     assert len(created) == 1 and len(writes) == 2
 
 
+def test_dev_baseline_reuses_verified_stable_rollback_candidate_without_copy(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    paths = deploy.replace(paths, test_driver=False)
+    stable_sha, backend_sha = "a" * 40, "b" * 64
+    candidate = {"id": "c" * 32, "source_sha": stable_sha, "backend_sha256": backend_sha,
+                 "schema": 27, "filename": "rollback-" + "c" * 32 + ".bak",
+                 "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    identity = {"stable_current": {"source_sha": stable_sha,
+                                    "installed_content": {"backend_sha256": backend_sha}},
+                "database_rollback_candidate": candidate.copy(), "dev_admission": {"mode": "DEV"}}
+    lifecycle = SimpleNamespace(_manifest_digest=lambda _items: backend_sha,
+                                _backend_manifest=lambda _path: [])
+    verified, writes = [], []
+
+    @contextmanager
+    def lock(_paths):
+        yield
+
+    def validate(_paths, _lifecycle, pin):
+        assert pin == candidate
+        verified.append(pin.copy())
+
+    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
+    monkeypatch.setattr(deploy, "_write_identity", lambda _paths, record: writes.append(dict(record)))
+    monkeypatch.setattr(deploy, "_validate_managed_backup", validate)
+    monkeypatch.setattr(deploy, "_prepare_managed_backup",
+                        lambda *_args, **_kwargs: pytest.fail("verified rollback candidate must be reused"))
+
+    result = {}
+    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
+    assert result["backup"]["status"] == "REUSED"
+    assert identity["dev_baseline_backup"] == candidate
+    assert identity["database_rollback_candidate"] == candidate
+    assert verified == [candidate] and len(writes) == 1
+
+
+@pytest.mark.parametrize("candidate_state", ["mismatched", "corrupt"])
+def test_dev_baseline_never_accepts_mismatched_or_corrupt_rollback_candidate(
+        deployment_fixture, monkeypatch, candidate_state) -> None:
+    deploy, paths, *_ = deployment_fixture
+    paths = deploy.replace(paths, test_driver=False)
+    stable_sha, backend_sha = "a" * 40, "b" * 64
+    candidate = {"id": "c" * 32, "source_sha": stable_sha, "backend_sha256": backend_sha,
+                 "schema": 27, "filename": "rollback-" + "c" * 32 + ".bak",
+                 "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    if candidate_state == "mismatched":
+        candidate["source_sha"] = "f" * 40
+    identity = {"stable_current": {"source_sha": stable_sha,
+                                    "installed_content": {"backend_sha256": backend_sha}},
+                "database_rollback_candidate": candidate.copy(), "dev_admission": {"mode": "DEV"}}
+    lifecycle = SimpleNamespace(_manifest_digest=lambda _items: backend_sha,
+                                _backend_manifest=lambda _path: [])
+
+    @contextmanager
+    def lock(_paths):
+        yield
+
+    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
+    monkeypatch.setattr(deploy, "_retained_backup_owner", lambda _paths: None)
+    if candidate_state == "corrupt":
+        monkeypatch.setattr(deploy, "_validate_managed_backup",
+                            lambda *_args: (_ for _ in ()).throw(deploy.DeploymentError("candidate integrity failed")))
+        monkeypatch.setattr(deploy, "_prepare_managed_backup",
+                            lambda *_args, **_kwargs: pytest.fail("corrupt candidate must fail closed"))
+        with pytest.raises(deploy.DeploymentError, match="candidate integrity failed"):
+            deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, {})
+    else:
+        replacement = {"id": "1" * 32, "source_sha": stable_sha, "backend_sha256": backend_sha,
+                       "schema": 27}
+        monkeypatch.setattr(deploy.uuid, "uuid4", lambda: SimpleNamespace(hex="1" * 32))
+
+        def prepare(_paths, _lifecycle, reservation, **_kwargs):
+            assert reservation == replacement
+            return {**replacement, "filename": "rollback-" + "1" * 32 + ".bak",
+                    "sha256": "2" * 64, "snapshot_sha256": "3" * 64}
+
+        monkeypatch.setattr(deploy, "_write_identity", lambda _paths, record: None)
+        monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
+        monkeypatch.setattr(deploy, "_validate_managed_backup", lambda *_args: None)
+        result = {}
+        deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
+        assert result["backup"]["status"] == "CREATED"
+        assert identity["database_rollback_candidate"] == candidate
+        assert identity["dev_baseline_backup"] != candidate
+
+
 def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_attempt(
         deployment_fixture, monkeypatch) -> None:
     deploy, paths, *_ = deployment_fixture
@@ -2831,6 +2920,17 @@ def _idle_stable_updater_identity(deploy):
     }, installed, operation_id
 
 
+def _captured_dev_admission(deploy, paths, source):
+    dirty_source = pristine_checkout(source.parent / "dirty-admission")
+    (dirty_source / "ui/index.html").write_text("dirty captured UI\n")
+    metadata = deploy._dev_snapshot_capture(dirty_source, paths)
+    with deploy._materialize_development_snapshot(paths, metadata) as (_captured, commit, _scratch):
+        metadata["git_sha"] = commit
+    metadata.pop("_created_by_capture", None)
+    metadata.update(mode="DEV", qualification_status="NOT_VERIFIED")
+    return metadata
+
+
 def test_superseded_local_updater_can_be_replaced_after_idle_stable_verification(
         deployment_fixture, monkeypatch) -> None:
     deploy, paths, _main_source, source, *_ = deployment_fixture
@@ -2878,6 +2978,31 @@ def test_idle_stable_updater_replacement_requires_content_and_matching_checkpoin
         deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
 
 
+def test_prepublication_dev_updater_replacement_rejects_published_dev_generation(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    paths.state_dir.chmod(0o700)
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    admission = _captured_dev_admission(deploy, paths, source)
+    identity["dev_admission"] = admission
+    identity["dev_current"] = {"git_sha": admission["git_sha"]}
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: {
+        "status": "complete", "operation_id": operation_id}})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+    previous = {"source_sha": admission["base_git_sha"]}
+    commit = deploy._source_commit(source, paths.owner_uid)
+    capsule = Path(admission["snapshot_path"])
+    before = capsule.read_bytes()
+
+    with pytest.raises(deploy.DeploymentIncomplete, match="no active DEV generation"):
+        deploy._verify_prepublication_stable_dev_updater_replacement(
+            paths, source, commit, identity, previous)
+    assert capsule.read_bytes() == before
+    assert identity["dev_admission"] == admission
+
+
 def test_stale_local_updater_binding_is_ignored_only_for_integrity_inspection(
         deployment_fixture, monkeypatch) -> None:
     deploy, paths, *_ = deployment_fixture
@@ -2910,6 +3035,16 @@ def test_idle_stable_can_atomically_replace_superseded_dev_updater(deployment_fi
     paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     paths.state_dir.chmod(0o700)
     identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    # The captured app source is dirty, while updater source is an exact clean
+    # checkout at a descendant commit.
+    admission = _captured_dev_admission(deploy, paths, source)
+    base_sha = admission["base_git_sha"]
+    command(["/usr/bin/git", "-C", str(source), "-c", "user.name=FWRouter Test",
+             "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm",
+             "candidate updater after captured DEV admission"])
+    capsule = Path(admission["snapshot_path"])
+    capsule_bytes = capsule.read_bytes()
+    identity["dev_admission"] = admission
     identity["components"] = {"updater": {"qualification_status": "VERIFIED_MAIN_CI"}}
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
     monkeypatch.setattr(deploy, "_verified_main_updater", lambda *_args: "c" * 64)
@@ -2934,8 +3069,8 @@ def test_idle_stable_can_atomically_replace_superseded_dev_updater(deployment_fi
     module.chmod(0o644)
     backup_owner.write_bytes(b"# old local backup owner\n")
     backup_owner.chmod(0o644)
-    receipt = {"source_sha": "1" * 40, "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
-               "main_updater_sha256": "a" * 64, "qualification": "LOCAL_DEV",
+    receipt = {"source_sha": base_sha, "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+               "main_updater_sha256": "c" * 64, "qualification": "LOCAL_DEV",
                "backup_owner_sha256": hashlib.sha256(backup_owner.read_bytes()).hexdigest()}
     receipt_path = directory / "identity.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -2961,3 +3096,5 @@ def test_idle_stable_can_atomically_replace_superseded_dev_updater(deployment_fi
     assert len(retained) == 1
     assert (retained[0] / "local_deploy.py").read_bytes() == b"# old local module\n"
     assert json.loads((retained[0] / "identity.json").read_text()) == receipt
+    assert capsule.read_bytes() == capsule_bytes
+    assert identity["dev_admission"] == admission
