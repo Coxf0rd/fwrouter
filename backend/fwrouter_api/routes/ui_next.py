@@ -23,9 +23,6 @@ from fwrouter_api.services.ordinary_event_read_model import project_recent_event
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.server_state import get_routing_global_state
-from fwrouter_api.services.state_projection import (
-    build_system_state_projection,
-)
 from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
 from fwrouter_api.db.schema_state import summarize_schema_state
@@ -323,24 +320,28 @@ def _events() -> dict[str, Any]:
 
 
 def _health() -> dict[str, Any]:
-    # Existing projection services use their normal cached runtime readbacks;
-    # this endpoint does not invoke diagnostic jobs, probes, or mutations.
-    system = build_system_state_projection()
+    # The general system projection starts adapter/dataplane probes on cache
+    # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
+    xray = _cached_health_projection(peek_live_probe_cache("state_snapshot.xray_health"))
+    key = f"state_projection.adapter_health.{DEFAULT_MIHOMO_ADAPTER.__class__.__module__}.{DEFAULT_MIHOMO_ADAPTER.__class__.__name__}"
+    vpn = _cached_health_projection(peek_live_probe_cache(key))
     values = {
         "database": _database_component(schema),
-        "routing": _health_component("routing", _projection_for(system, "routing")),
-        "vpn": _health_component("vpn", _projection_for(system, "vpn")),
-        "clients": _health_component("clients", _projection_for(system, "xray")),
-        "integrations": _module_health_component(system.get("modules", {})),
-        "vpnWatchdog": _health_component("watchdog", _projection_for(system, "watchdog")),
+        "routing": _health_component("routing", {}),
+        "vpn": _health_component("vpn", vpn),
+        "clients": _health_component("clients", xray),
+        "integrations": _health_component("integrations", {}),
+        "vpnWatchdog": _health_component("watchdog", {}),
     }
     return {"components": values}
 
 
-def _projection_for(value: dict[str, Any], key: str) -> dict[str, Any]:
-    item = value.get(key)
-    return item if isinstance(item, dict) else {}
+def _cached_health_projection(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {"observation": {"state": str(value.get("runtime_state") or "unknown").lower(),
+                            "observed_at": value.get("checked_at")}}
 
 
 def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:
@@ -367,21 +368,6 @@ def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _module_health_component(projection: dict[str, Any]) -> dict[str, Any]:
-    items = projection.get("items") if isinstance(projection.get("items"), list) else []
-    states = [str((item.get("observation") or {}).get("state") or "unknown").lower()
-              for item in items if isinstance(item, dict)]
-    if "failed" in states or "missing" in states or "offline" in states:
-        state = "failed"
-    elif "degraded" in states:
-        state = "degraded"
-    elif states and all(value in {"running", "active", "paused", "stopped", "not_configured", "clean"} for value in states):
-        state = "ok"
-    else:
-        state = "unknown"
-    return {"state": state, "summary": "Module state projection", "issues": []}
-
-
 def _database_component(schema: dict[str, Any]) -> dict[str, Any]:
     ok = schema.get("ok") is True
     return {"state": "ok" if ok else "failed", "summary": "SQLite schema is compatible" if ok else "SQLite schema check failed"}
@@ -391,7 +377,6 @@ def _rules() -> dict[str, Any]:
     state = get_rules_state()
     metadata = list_rules_metadata()
     by_type = {str(item.get("ruleset_type") or ""): item for item in metadata}
-    counts: dict[str, int] = {}
     effective = by_type.get("effective", {})
     effective_meta = effective.get("metadata_json") if isinstance(effective.get("metadata_json"), dict) else {}
     source_counts = effective_meta.get("source_counts") if isinstance(effective_meta.get("source_counts"), dict) else {}

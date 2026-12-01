@@ -161,3 +161,30 @@ def test_failed_read_is_sanitized_and_readonly_database_guard_is_kept(monkeypatc
     assert response.status_code == 503
     assert response.json()["detail"] == "Read-only data is temporarily unavailable"
     assert "UPDATE" not in response.text
+
+
+def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatch) -> None:
+    from fwrouter_api.adapters import mihomo, xray
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("Secondary UI must not initiate runtime probes")
+
+    monkeypatch.setattr(mihomo.DEFAULT_MIHOMO_ADAPTER, "health", forbidden)
+    monkeypatch.setattr(xray.DEFAULT_XRAY_ADAPTER, "health", forbidden)
+    monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
+    monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda _key: None)
+    response = _client().get("/api/v2/ui-next/api/health")
+    assert response.status_code == 200
+    components = response.json()["data"]["components"]
+    assert components["database"]["state"] == "ok"
+    assert all(value["state"] == "unknown" for key, value in components.items() if key != "database")
+    assert all("checkedAt" not in value for value in components.values())
+
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda key: {
+        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"
+    } if key == "state_snapshot.xray_health" else None)
+    components = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
+    assert components["clients"]["state"] == "ok"
+    assert components["clients"]["checkedAt"] == "2026-01-01T00:00:00Z"
+    assert components["vpn"]["state"] == "unknown"
