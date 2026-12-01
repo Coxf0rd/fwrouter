@@ -23,8 +23,11 @@ from fwrouter_api.services.ordinary_event_read_model import project_recent_event
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.server_state import get_routing_global_state
-from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
-from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
+from fwrouter_api.services.live_probe_cache import (
+    peek_live_probe_cache,
+    peek_readonly_mihomo_health,
+)
+from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth
 from fwrouter_api.db.schema_state import summarize_schema_state
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
 from fwrouter_api.services.traffic import get_traffic_accounting_state, list_monthly_traffic
@@ -185,11 +188,9 @@ def _server_inventory() -> dict[str, Any]:
     active_server_id = None
     vpn_state = None
     if mode != "DIRECT":
-        cache_key = f"state_projection.adapter_health.{DEFAULT_MIHOMO_ADAPTER.__class__.__module__}.{DEFAULT_MIHOMO_ADAPTER.__class__.__name__}"
-        runtime_health = peek_live_probe_cache(cache_key)
-        health_state = runtime_health.get("runtime_state") if isinstance(runtime_health, dict) else getattr(runtime_health, "runtime_state", None)
+        runtime_health = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+        health_state, cached_id = _mihomo_health_fields(runtime_health)
         health_state = str(getattr(health_state, "value", health_state) or "").lower()
-        cached_id = runtime_health.get("active_server_id") if isinstance(runtime_health, dict) else getattr(runtime_health, "active_server_id", None)
         if health_state == "running":
             vpn_state = "up"
             if isinstance(cached_id, str):
@@ -324,8 +325,7 @@ def _health() -> dict[str, Any]:
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
     xray = _cached_health_projection(peek_live_probe_cache("state_snapshot.xray_health"))
-    key = f"state_projection.adapter_health.{DEFAULT_MIHOMO_ADAPTER.__class__.__module__}.{DEFAULT_MIHOMO_ADAPTER.__class__.__name__}"
-    vpn = _cached_health_projection(peek_live_probe_cache(key))
+    vpn = _cached_mihomo_health_projection(peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),
@@ -342,6 +342,22 @@ def _cached_health_projection(value: Any) -> dict[str, Any]:
         return {}
     return {"observation": {"state": str(value.get("runtime_state") or "unknown").lower(),
                             "observed_at": value.get("checked_at")}}
+
+
+def _mihomo_health_fields(value: Any) -> tuple[Any, Any]:
+    if isinstance(value, MihomoHealth):
+        return value.runtime_state, value.active_server_id
+    if isinstance(value, dict):
+        return value.get("runtime_state"), value.get("active_server_id")
+    return None, None
+
+
+def _cached_mihomo_health_projection(value: Any) -> dict[str, Any]:
+    runtime_state, _active_server_id = _mihomo_health_fields(value)
+    runtime_state = getattr(runtime_state, "value", runtime_state)
+    if not isinstance(runtime_state, str) or not runtime_state:
+        return {}
+    return {"observation": {"state": runtime_state.lower()}}
 
 
 def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:

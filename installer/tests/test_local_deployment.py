@@ -2806,3 +2806,158 @@ def test_local_updater_can_replace_only_before_pending_dev_publication(deploymen
     assert deploy._read_dev_updater(paths)["main_updater_sha256"] == prior["main_updater_sha256"]
     assert state["dev_admission"] == captured
     assert deploy._install_dev_updater(paths, source)["result"] == "NOOP"
+
+
+def _idle_stable_updater_identity(deploy):
+    stable_sha = "a" * 40
+    operation_id = "850ab2ee-7c17-4d72-bd85-48b86993eae8"
+    qualification = {"source_sha": stable_sha, "run_id": 1, "run_attempt": 1,
+                     "artifact_id": 1, "artifact_digest": "sha256:" + "b" * 64}
+    installed = {"backend_sha256": "c" * 64, "ui_sha256": "d" * 64,
+                 "host_pair_sha256": {row[0]: "e" * 64 for row in deploy.HOST_ROWS}}
+    pin_sha = "f" * 40
+    pin_qualification = {**qualification, "source_sha": pin_sha}
+    return {
+        "last_verified_install": {"mode": "STABLE", "qualification_status": "VERIFIED_MAIN_CI",
+                                  "qualification": qualification, "git_sha": stable_sha,
+                                  "lifecycle_operation_id": operation_id, "installed_content": installed},
+        "operation": {"status": "VERIFIED_CONTENT", "lifecycle_status": "complete",
+                      "pending_units": [], "pending_units_status": "OBSERVED",
+                      "requested_source": {"mode": "STABLE", "git_sha": stable_sha,
+                                          "qualification": qualification}},
+        # The accepted stable_current may be older than the installed, content-verified Main.
+        "stable_current": {"source_sha": pin_sha, "qualification": pin_qualification},
+        "stable_previous": None,
+    }, installed, operation_id
+
+
+def test_superseded_local_updater_can_be_replaced_after_idle_stable_verification(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: {
+        "status": "complete", "operation_id": operation_id}})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+    deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+
+
+def test_idle_stable_updater_replacement_rejects_dev_or_pending_state(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: {
+        "status": "complete", "operation_id": operation_id}})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+    identity["dev_current"] = {"git_sha": "1" * 40}
+    with pytest.raises(deploy.DeploymentIncomplete, match="no DEV recovery references"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+    identity.pop("dev_current")
+    identity["operation"]["status"] = "PENDING"
+    with pytest.raises(deploy.DeploymentIncomplete, match="idle verified Stable"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+
+
+def test_idle_stable_updater_replacement_requires_content_and_matching_checkpoint(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    checkpoint = {"status": "pending", "operation_id": operation_id}
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: checkpoint})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+    with pytest.raises(deploy.DeploymentIncomplete, match="checkpoint is not complete"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+    checkpoint.update(status="complete", operation_id="00000000-0000-0000-0000-000000000000")
+    with pytest.raises(deploy.DeploymentIncomplete, match="checkpoint is not complete"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+    checkpoint["operation_id"] = operation_id
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: {**installed, "ui_sha256": "0" * 64})
+    with pytest.raises(deploy.DeploymentIncomplete, match="Installed Stable content differs"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+
+
+def test_stale_local_updater_binding_is_ignored_only_for_integrity_inspection(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    directory = paths.state_dir / deploy.DEV_UPDATER_DIRECTORY
+    directory.mkdir(mode=0o700, parents=True)
+    module = directory / "local_deploy.py"
+    backup = directory / "database_backup.py"
+    module.write_bytes(b"# prior local updater\n")
+    module.chmod(0o644)
+    backup.write_bytes(b"# prior backup owner\n")
+    backup.chmod(0o644)
+    receipt = {"source_sha": "a" * 40, "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+               "main_updater_sha256": "b" * 64, "qualification": "LOCAL_DEV",
+               "backup_owner_sha256": hashlib.sha256(backup.read_bytes()).hexdigest()}
+    identity = directory / "identity.json"
+    identity.write_text(json.dumps(receipt), encoding="utf-8")
+    identity.chmod(0o600)
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: {"components": {"updater": {}}})
+    monkeypatch.setattr(deploy, "_verified_main_updater", lambda *_args: "c" * 64)
+    with pytest.raises(deploy.DeploymentIncomplete, match="changed after"):
+        deploy._read_dev_updater(paths)
+    assert deploy._read_dev_updater(paths, require_current_main=False) == receipt
+    module.write_bytes(b"tampered\n")
+    with pytest.raises(deploy.DeploymentError, match="content or identity"):
+        deploy._read_dev_updater(paths, require_current_main=False)
+
+
+def test_idle_stable_can_atomically_replace_superseded_dev_updater(deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    paths.state_dir.chmod(0o700)
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    identity["components"] = {"updater": {"qualification_status": "VERIFIED_MAIN_CI"}}
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
+    monkeypatch.setattr(deploy, "_verified_main_updater", lambda *_args: "c" * 64)
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: {
+        "status": "complete", "operation_id": operation_id}})()
+
+    def exchange(left: Path, right: Path) -> None:
+        backup = right.with_name(right.name + ".previous")
+        right.rename(backup)
+        left.rename(right)
+        backup.rename(left)
+
+    ui = type("UI", (), {"_exchange": staticmethod(exchange)})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), ui))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+
+    directory = paths.state_dir / deploy.DEV_UPDATER_DIRECTORY
+    directory.mkdir(mode=0o700)
+    module = directory / "local_deploy.py"
+    backup_owner = directory / "database_backup.py"
+    module.write_bytes(b"# old local module\n")
+    module.chmod(0o644)
+    backup_owner.write_bytes(b"# old local backup owner\n")
+    backup_owner.chmod(0o644)
+    receipt = {"source_sha": "1" * 40, "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+               "main_updater_sha256": "a" * 64, "qualification": "LOCAL_DEV",
+               "backup_owner_sha256": hashlib.sha256(backup_owner.read_bytes()).hexdigest()}
+    receipt_path = directory / "identity.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    receipt_path.chmod(0o600)
+
+    qualified_module = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+    wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    qualified_module.write_bytes(b"# main qualified module\n")
+    wrapper.write_bytes(b"#!/bin/sh\n# main qualified wrapper\n")
+    qualified_module.chmod(0o644)
+    wrapper.chmod(0o755)
+    original_module, original_wrapper = qualified_module.read_bytes(), wrapper.read_bytes()
+
+    result = deploy._install_dev_updater(paths, source)
+    assert result["result"] == "SUCCESS"
+    installed_dev = deploy._read_dev_updater(paths)
+    assert installed_dev["main_updater_sha256"] == "c" * 64
+    assert installed_dev["source_sha"] == deploy._source_commit(source, paths.owner_uid)
+    assert qualified_module.read_bytes() == original_module
+    assert wrapper.read_bytes() == original_wrapper
+    retained = list(paths.state_dir.glob(".dev-updater-*"))
+    assert len(retained) == 1
+    assert (retained[0] / "local_deploy.py").read_bytes() == b"# old local module\n"
+    assert json.loads((retained[0] / "identity.json").read_text()) == receipt

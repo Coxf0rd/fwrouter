@@ -32,17 +32,26 @@ class _UncacheableValue(Exception):
     """The value graph cannot be estimated within the admission budget."""
 
 
-def get_readonly_mihomo_health(adapter: Any, *, loader: Callable[[], Any] | None = None) -> Any:
-    """Return a short-lived, coalesced Mihomo health snapshot for read-only callers."""
-    probe = loader if loader is not None else adapter.health
+def _readonly_mihomo_health_cache_key(adapter: Any) -> str:
     adapter_identity = (
         f"{type(adapter).__module__}.{type(adapter).__qualname__}.{id(adapter):x}"
     )
+    return f"{_READONLY_MIHOMO_HEALTH_CACHE_KEY}.{adapter_identity}"
+
+
+def get_readonly_mihomo_health(adapter: Any, *, loader: Callable[[], Any] | None = None) -> Any:
+    """Return a short-lived, coalesced Mihomo health snapshot for read-only callers."""
+    probe = loader if loader is not None else adapter.health
     return get_live_probe_cache(
-        f"{_READONLY_MIHOMO_HEALTH_CACHE_KEY}.{adapter_identity}",
+        _readonly_mihomo_health_cache_key(adapter),
         ttl_seconds=2.0,
         loader=probe,
     )
+
+
+def peek_readonly_mihomo_health(adapter: Any) -> Any | None:
+    """Return completed Mihomo health evidence without starting or waiting for a probe."""
+    return peek_live_probe_cache(_readonly_mihomo_health_cache_key(adapter))
 
 
 def _value_size_bytes(value: Any) -> int:

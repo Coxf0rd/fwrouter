@@ -188,3 +188,62 @@ def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatc
     assert components["clients"]["state"] == "ok"
     assert components["clients"]["checkedAt"] == "2026-01-01T00:00:00Z"
     assert components["vpn"]["state"] == "unknown"
+
+
+def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypatch, request) -> None:
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.services import live_probe_cache
+
+    adapter = ui_next.DEFAULT_MIHOMO_ADAPTER
+    raw_server_id = "cached-server-id"
+    now = [1000.0]
+    live_probe_cache.clear_live_probe_cache()
+    request.addfinalizer(live_probe_cache.clear_live_probe_cache)
+    monkeypatch.setattr(live_probe_cache, "monotonic", lambda: now[0])
+    monkeypatch.setattr(adapter, "health", lambda: (_ for _ in ()).throw(
+        AssertionError("secondary UI must not initiate Mihomo health probes")
+    ))
+    cached = live_probe_cache.get_readonly_mihomo_health(
+        adapter,
+        loader=lambda: MihomoHealth(
+            runtime_state=MihomoRuntimeState.RUNNING,
+            active_server_id=raw_server_id,
+            message="must not be projected",
+            details={"secret": "must not be projected"},
+        ),
+    )
+    assert live_probe_cache.peek_readonly_mihomo_health(adapter) is cached
+
+    monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{
+        "server_id": raw_server_id,
+        "server_name": "Example VPN",
+        "inventory_state": "active",
+        "selectable": True,
+        "auto_eligible": True,
+        "preferences": {},
+        "ping": {"background": {"status": "unknown"}},
+    }])
+    monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {
+        "desired_mode": "vpn", "server_mode": "auto", "active_auto_server_id": raw_server_id,
+    })
+    monkeypatch.setattr(
+        "fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref",
+        lambda: None,
+    )
+    monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
+    monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
+
+    server_data = _client().get("/api/v2/ui-next/api/servers").json()["data"]
+    assert server_data["activeServerId"] == ui_next._opaque_id("server", raw_server_id)
+    health_data = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
+    assert health_data["vpn"]["state"] == "ok"
+    assert "must not be projected" not in str(health_data)
+    assert "secret" not in str(health_data)
+
+    now[0] += 3.0
+    assert live_probe_cache.peek_readonly_mihomo_health(adapter) is None
+    expired_health = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
+    assert expired_health["vpn"]["state"] == "unknown"
+    expired_servers = _client().get("/api/v2/ui-next/api/servers").json()["data"]
+    assert expired_servers["activeServerId"] is None
+    live_probe_cache.clear_live_probe_cache()
