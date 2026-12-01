@@ -1,0 +1,1255 @@
+<!doctype html>
+<html lang="ru" data-view="admin" data-read-only="true">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#10101a" />
+    <title>FWRouter — Панель управления</title>
+    <link rel="stylesheet" href="./static/css/base.css" />
+    <link rel="stylesheet" href="./static/css/admin.css" />
+    <link rel="stylesheet" href="./static/css/settings.css" />
+    <link rel="stylesheet" href="./static/css/responsive.css" />
+    <link rel="stylesheet" href="./static/css/traffic.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <aside class="sidebar">
+        <a class="brand" href="#admin" aria-label="FWRouter"
+          ><div class="brand-mark">
+            <svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-shield" />
+            </svg>
+          </div>
+          <div><strong>FWRouter</strong><small>VPN ROUTER</small></div></a
+        >
+        <div class="nav-label" data-t="workspace">Рабочая область</div>
+        <nav class="nav-seg" aria-label="Разделы">
+          <button class="nav-btn is-active" type="button" data-view="admin">
+            <svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-dashboard" /></svg
+            ><span data-t="overview">Обзор</span
+            ><svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-right" />
+            </svg></button
+          ><button class="nav-btn" type="button" data-view="settings">
+            <svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-settings" /></svg
+            ><span data-t="settings">Настройки</span
+            ><svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-right" />
+            </svg>
+          </button>
+          <button
+            class="nav-btn"
+            id="trafficToggle"
+            type="button"
+            data-view="statistics"
+            data-title="trafficTitle"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-activity" /></svg
+            ><span data-t="trafficNav">Статистика</span
+            ><svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-right" />
+            </svg>
+          </button>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="side-status">
+            <div class="status-icon">
+              <svg class="icon" aria-hidden="true">
+                <use href="./static/img/icons.svg#i-activity" />
+              </svg>
+            </div>
+            <div>
+              <strong data-t="systemOk">Автономный интерфейс</strong
+              ><small data-t="demoMode">Только чтение</small>
+            </div>
+          </div>
+          <div class="version">
+            <span>FWRouter UI</span><span>VPN ROUTER</span>
+          </div>
+        </div>
+      </aside>
+      <div class="app-frame">
+        <header class="topbar">
+          <div class="crumb">
+            <svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-layers" /></svg
+            ><span data-t="control">Управление</span
+            ><svg class="icon" aria-hidden="true">
+              <use href="./static/img/icons.svg#i-right" /></svg
+            ><strong id="breadcrumb">Обзор</strong>
+          </div>
+          <div class="top-actions">
+            <span class="badge neutral" id="readOnlyBadge" hidden></span>
+            <div class="language-picker" id="languagePicker">
+              <button
+                class="btn locale"
+                id="localeToggle"
+                type="button"
+                aria-expanded="false"
+                aria-controls="languageOptions"
+                data-title="language"
+                title="Язык интерфейса"
+              >
+                <svg class="icon" aria-hidden="true">
+                  <use href="./static/img/icons.svg#i-globe" /></svg
+                ><span id="localeName">Русский</span
+                ><svg class="icon language-chevron" aria-hidden="true">
+                  <use href="./static/img/icons.svg#i-down" />
+                </svg>
+              </button>
+              <div
+                id="languageOptions"
+                class="card language-options"
+                role="group"
+                aria-label="Язык интерфейса"
+                hidden
+              >
+                <div class="language-caption" data-t="language">
+                  Язык интерфейса
+                </div>
+                <button
+                  type="button"
+                  class="language-option"
+                  data-locale="ru"
+                  lang="ru"
+                  aria-pressed="true"
+                >
+                  <strong>Русский</strong><small>RU</small></button
+                ><button
+                  type="button"
+                  class="language-option"
+                  data-locale="en"
+                  lang="en"
+                  aria-pressed="false"
+                >
+                  <strong>English</strong><small>EN</small>
+                </button>
+              </div>
+            </div>
+          </div>
+        </header>
+        <main class="content">
+          <span
+            class="badge warn connection-warning"
+            id="connectionWarning"
+            role="status"
+            hidden
+          ></span>
+          <section id="admin-top" data-scope="admin">
+            <div class="heading">
+              <div>
+                <div class="eyebrow">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-activity" /></svg
+                  ><span data-t="networkPanel">Панель сети</span>
+                </div>
+                <h1 data-t="dashboard">Панель управления</h1>
+                <p data-t="subtitle">
+                  Управление VPN-серверами, трафиком и устройствами сети.
+                </p>
+              </div>
+              <button class="btn" id="refreshAll">
+                <svg class="icon" aria-hidden="true">
+                  <use href="./static/img/icons.svg#i-refresh" /></svg
+                ><span data-t="refreshData">Обновить данные</span>
+              </button>
+            </div>
+            <section class="hero" data-section="global-mode">
+              <img
+                class="hero-art"
+                src="./static/img/routing-hero.svg"
+                alt=""
+              />
+              <div class="hero-inner">
+                <div class="hero-top">
+                  <div class="hero-icon">
+                    <svg class="icon" aria-hidden="true">
+                      <use href="./static/img/icons.svg#i-route" />
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="eyebrow" data-t="global">
+                      Глобальная маршрутизация
+                    </div>
+                    <h2 id="modeTitle">Нет данных</h2>
+                  </div>
+                </div>
+                <div class="hero-server">
+                  <span data-t="activeServer">Активный сервер</span
+                  ><i class="flag de" id="activeFlag" aria-hidden="true"></i
+                  ><strong id="adminServerCurrent">—</strong
+                  ><span id="adminVpnState" class="badge green"
+                    ><i class="dot"></i
+                    ><span data-t="vpnActive">Нет данных</span></span
+                  >
+                </div>
+                <div class="mode-wrap">
+                  <span class="tiny-label" data-t="routeMode"
+                    >Режим трафика</span
+                  >
+                  <div
+                    class="seg mode-seg"
+                    id="adminModeSeg"
+                    role="group"
+                    aria-label="Режим маршрутизации"
+                  >
+                    <button id="adminModeDirectBtn" data-mode="DIRECT">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-arrow" /></svg
+                      ><span data-t="direct">Напрямую</span></button
+                    ><button
+                      id="adminModeSelectiveBtn"
+                      class="is-active"
+                      data-mode="SELECTIVE"
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-route" /></svg
+                      ><span data-t="selective">Выборочно</span></button
+                    ><button id="adminModeTunnelBtn" data-mode="VPN">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-shield" />
+                      </svg>
+                      VPN
+                    </button>
+                  </div>
+                </div>
+                <p class="mode-help" id="modeHelp">
+                  Трафик направляется напрямую или через VPN по правилам.
+                </p>
+              </div>
+              <div class="hero-footer">
+                <label class="hero-field" id="adminSelectiveInline"
+                  ><svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-route" /></svg
+                  ><span data-t="defaultRule">Маршрут по умолчанию</span
+                  ><select id="selectiveDefault">
+                    <option>DIRECT</option>
+                    <option>VPN</option>
+                  </select></label
+                ><i class="hero-divider" id="modeDivider"></i>
+                <div class="hero-field">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-lock" /></svg
+                  ><span data-t="selfTraffic">Трафик FWRouter</span
+                  ><span id="selfMode" class="fixed-mode">DIRECT</span>
+                </div>
+                <div class="hero-source">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-database" /></svg
+                  ><span id="activeServerSource" data-t="sourceAuto"
+                    >Источник: VPN-auto</span
+                  >
+                </div>
+              </div>
+            </section>
+            <section class="egress" aria-labelledby="egressTitle">
+              <div class="egress-head">
+                <div class="card-icon">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-globe" />
+                  </svg>
+                </div>
+                <div>
+                  <h2 id="egressTitle" data-t="egressTitle">
+                    Внешние IP-адреса
+                  </h2>
+                  <span
+                    class="egress-status"
+                    id="egressStatus"
+                    role="status"
+                  ></span>
+                </div>
+              </div>
+              <div class="egress-value">
+                <span class="egress-path"
+                  ><svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-arrow" /></svg
+                ></span>
+                <div class="egress-data">
+                  <small
+                    ><b>DIRECT</b> ·
+                    <span data-t="egressDirect">Напрямую</span></small
+                  ><strong id="egressDirectIp">—</strong>
+                </div>
+              </div>
+              <div class="egress-value vpn">
+                <span class="egress-path"
+                  ><svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-shield" /></svg
+                ></span>
+                <div class="egress-data">
+                  <small
+                    ><b>VPN</b> ·
+                    <span data-t="egressVpn">Через туннель</span></small
+                  ><strong id="egressVpnIp">—</strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="refreshEgress"
+                class="btn icon-btn"
+                data-title="refreshEgress"
+                title="Обновить IP-адреса"
+              >
+                <svg class="icon" aria-hidden="true">
+                  <use href="./static/img/icons.svg#i-refresh" />
+                </svg>
+              </button>
+            </section>
+            <div class="admin-secondary-grid">
+              <section class="card" id="admin-autolist" data-section="autolist">
+                <div class="card-head">
+                  <div class="head-main">
+                    <div class="card-icon">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-server" />
+                      </svg>
+                    </div>
+                    <div>
+                      <h2>VPN-auto</h2>
+                      <p class="card-subtitle" data-t="serverSubtitle">
+                        Серверы для автоматического выбора
+                      </p>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button
+                      type="button"
+                      id="serverAutoReturn"
+                      class="btn server-auto-button"
+                      aria-pressed="false"
+                      disabled
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-activity" /></svg
+                      ><span id="serverAutoText">VPN-auto</span></button
+                    ><button
+                      id="autolistRefresh"
+                      class="btn icon-btn"
+                      data-title="refresh"
+                      title="Обновить"
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" />
+                      </svg></button
+                    ><button
+                      id="autolistPing"
+                      class="btn ping-trigger"
+                      data-title="checkPing"
+                      title="Проверить задержку"
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="server-overview">
+                  <span class="badge neutral" id="serverScope">VPN-AUTO</span
+                  ><span class="mono" id="serverCount"></span>
+                </div>
+                <div class="table-scroll" id="autoServerTable"></div>
+                <div class="server-resume" id="serverResumeRow" hidden>
+                  <button
+                    type="button"
+                    class="btn"
+                    id="serverResume"
+                    data-t="resumeModule"
+                  >
+                    Проверить статус операции</button
+                  ><button
+                    type="button"
+                    class="btn"
+                    id="serverPingResume"
+                    hidden
+                  >
+                    Ping ·
+                    <span data-t="resumeModule">Проверить статус операции</span>
+                  </button>
+                </div>
+                <div
+                  class="inventory-status note"
+                  id="serverFeedback"
+                  role="status"
+                ></div>
+                <details id="demoAutoParams">
+                  <summary class="card-footer">
+                    <span class="summary-title"
+                      ><svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-sliders" /></svg
+                      ><span data-t="autoParams"
+                        >Параметры автовыбора</span
+                      ></span
+                    ><svg class="icon chev" aria-hidden="true">
+                      <use href="./static/img/icons.svg#i-down" />
+                    </svg>
+                  </summary>
+                  <form id="autoForm" class="details-content form-grid">
+                    <label class="field"
+                      ><span data-t="group">Группа</span
+                      ><input
+                        class="input"
+                        id="autoGroup"
+                        value="VPN-auto"
+                        required /></label
+                    ><label class="field"
+                      ><span data-t="checkUrl">URL проверки</span
+                      ><input
+                        class="input"
+                        id="autoUrl"
+                        type="url"
+                        placeholder="https://example.com/health" /></label
+                    ><label class="field"
+                      ><span data-t="timeout">Таймаут (мс)</span
+                      ><input
+                        class="input"
+                        id="autoTimeout"
+                        type="number"
+                        min="1"
+                        value="3000"
+                        required /></label
+                    ><label class="field"
+                      ><span data-t="cooldown">Пауза переключения (с)</span
+                      ><input
+                        class="input"
+                        id="autoCooldown"
+                        type="number"
+                        min="0"
+                        value="30"
+                        required /></label
+                    ><label class="field"
+                      ><span data-t="interval">Мин. интервал (с)</span
+                      ><input
+                        class="input"
+                        id="autoInterval"
+                        type="number"
+                        min="1"
+                        value="60"
+                        required
+                    /></label>
+                    <details class="wide">
+                      <summary class="link" data-t="advanced">
+                        Дополнительно
+                      </summary>
+                      <div class="form-grid mt-small">
+                        <label class="field"
+                          >IP check URL (DIRECT)<input
+                            class="input"
+                            id="autoIpDirectUrl"
+                            type="url" /></label
+                        ><label class="field"
+                          >IP check URL (VPN)<input
+                            class="input"
+                            id="autoIpVpnUrl"
+                            type="url"
+                        /></label>
+                      </div>
+                    </details>
+                    <div class="wide">
+                      <button class="btn primary" data-t="save">
+                        Сохранить
+                      </button>
+                    </div>
+                  </form>
+                </details>
+              </section>
+              <section class="card" id="admin-devices" data-section="devices">
+                <div class="card-head">
+                  <div class="head-main">
+                    <div class="card-icon">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-monitor" />
+                      </svg>
+                    </div>
+                    <div>
+                      <h2 data-t="devices">Устройства</h2>
+                      <p class="card-subtitle" data-t="deviceSubtitle">
+                        Клиенты сети · трафик за последние 7 дней
+                      </p>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button
+                      class="btn"
+                      id="adminDevicesRefresh"
+                      data-title="refresh"
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" /></svg
+                      ><span class="text-refresh" data-t="refresh"
+                        >Обновить</span
+                      >
+                    </button>
+                  </div>
+                </div>
+                <div
+                  class="seg device-tabs"
+                  id="deviceTabs"
+                  role="group"
+                  aria-label="Категории устройств"
+                ></div>
+                <div class="table-scroll" id="adminDevicesWrap"></div>
+                <div class="card-footer">
+                  <span id="deviceCount"></span
+                  ><span class="table-status active"
+                    ><i class="dot"></i
+                    ><span id="adminInventorySource">Нет данных</span></span
+                  >
+                </div>
+              </section>
+            </div>
+          </section>
+          <section id="settings-top" data-scope="settings" hidden>
+            <div class="heading">
+              <div>
+                <div class="eyebrow">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-settings" /></svg
+                  ><span data-t="workspace">Рабочая область</span>
+                </div>
+                <h1 data-t="settingsTitle">Настройки и журнал</h1>
+                <p data-t="settingsSubtitle">
+                  События, правила маршрутизации, подписки и диагностика.
+                </p>
+              </div>
+              <button class="btn" id="refreshSettings">
+                <svg class="icon" aria-hidden="true">
+                  <use href="./static/img/icons.svg#i-refresh" /></svg
+                ><span data-t="refreshData">Обновить данные</span>
+              </button>
+            </div>
+            <div class="settings-stage">
+              <section class="card" id="settings-workspace">
+                <div class="card-head">
+                  <div class="head-main">
+                    <div class="card-icon">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-activity" />
+                      </svg>
+                    </div>
+                    <div>
+                      <h2 id="settingsSectionTitle">Журнал событий</h2>
+                      <p class="card-subtitle" data-t="journalHelp">
+                        События и инструменты FWRouter
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <div
+                  class="seg journal-tabs"
+                  id="settingsSourceTabs"
+                  aria-label="Журнал и инструменты"
+                ></div>
+                <div
+                  class="inventory-status note table-load-status"
+                  id="journalTableStatus"
+                  role="status"
+                ></div>
+                <div
+                  id="adminEventsList"
+                  class="table-scroll"
+                  aria-live="polite"
+                ></div>
+                <section
+                  class="box stack tool-pane"
+                  id="settingsRulesPane"
+                  hidden
+                >
+                  <div class="tool-status">
+                    <div>
+                      <div class="eyebrow">REFILTER / CONFIG</div>
+                      <h3>Re-filter</h3>
+                      <p class="note" id="refilterSummary"></p>
+                    </div>
+                    <button
+                      type="button"
+                      id="updateRefilter"
+                      class="btn primary"
+                    >
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" /></svg
+                      ><span data-t="updateRefilter">Обновить Re-filter</span>
+                    </button>
+                  </div>
+                  <dl id="refilterFacts" class="tool-facts"></dl>
+                  <div
+                    id="refilterProgress"
+                    class="tool-progress note"
+                    role="status"
+                    aria-live="polite"
+                  ></div>
+                  <div class="split tool-heading">
+                    <h3 data-t="currentPolicy">Текущая политика</h3>
+                    <button class="btn" id="refreshPolicy">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" /></svg
+                      ><span data-t="readPolicy">Считать состояние</span>
+                    </button>
+                  </div>
+                  <div id="rulesPolicyView" class="tool-list"></div>
+                  <details class="tool-detail">
+                    <summary class="card-footer">
+                      <span class="summary-title"
+                        ><svg class="icon" aria-hidden="true">
+                          <use href="./static/img/icons.svg#i-sliders" /></svg
+                        ><span data-t="rawRules">Исходные правила</span></span
+                      ><svg class="icon chev" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-down" />
+                      </svg>
+                    </summary>
+                    <div class="details-content stack">
+                      <label class="field"
+                        ><span data-t="manualConfig"
+                          >Ручные правила · сохранённая конфигурация</span
+                        ><textarea
+                          id="rulesText"
+                          spellcheck="false"
+                          readonly
+                        ></textarea>
+                      </label>
+                      <div class="toolbar">
+                        <button
+                          class="btn"
+                          id="rulesRefresh"
+                          hidden
+                          data-t="apply"
+                        >
+                          Применить</button
+                        ><button
+                          class="btn primary"
+                          id="rulesSave"
+                          hidden
+                          data-t="save"
+                        >
+                          Сохранить</button
+                        ><button
+                          type="button"
+                          class="btn"
+                          id="rulesCancel"
+                          data-t="cancel"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                      <div id="ruleFeedback" class="note" role="status"></div>
+                    </div>
+                  </details>
+                </section>
+                <section
+                  class="box stack tool-pane"
+                  id="settingsDiagnosticsPane"
+                  hidden
+                >
+                  <div class="tool-status">
+                    <div>
+                      <div class="eyebrow">FWROUTER / HEALTH</div>
+                      <h3 id="healthTitle"></h3>
+                      <p class="note" id="healthSummary"></p>
+                    </div>
+                    <button id="runDiagnostics" class="btn primary">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-gauge" /></svg
+                      ><span data-t="runTest">Запустить проверку</span>
+                    </button>
+                  </div>
+                  <div
+                    id="healthProgress"
+                    class="note tool-progress"
+                    role="status"
+                    aria-live="polite"
+                  ></div>
+                  <div id="healthComponents" class="tool-list"></div>
+                  <details class="tool-detail">
+                    <summary class="card-footer">
+                      <span class="summary-title"
+                        ><svg class="icon" aria-hidden="true">
+                          <use href="./static/img/icons.svg#i-sliders" /></svg
+                        ><span data-t="technical"
+                          >Техническая информация</span
+                        ></span
+                      ><svg class="icon chev" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-down" />
+                      </svg>
+                    </summary>
+                    <pre
+                      id="healthTechnical"
+                      class="details-content technical note"
+                    ></pre>
+                  </details>
+                </section>
+                <section class="box stack" id="settingsControlsPane" hidden>
+                  <section
+                    class="stack"
+                    id="settingsSubscriptionsPane"
+                    aria-labelledby="subscriptionsTitle"
+                  >
+                    <div class="tool-status">
+                      <div>
+                        <div class="eyebrow">VPN / SOURCES</div>
+                        <h3 id="subscriptionsTitle" data-t="subscription">
+                          VPN-подписки
+                        </h3>
+                        <p class="note" id="subscriptionsSummary"></p>
+                      </div>
+                      <div class="toolbar source-toolbar">
+                        <button
+                          class="btn"
+                          id="subscriptionsRefreshAll"
+                          type="button"
+                          data-t="refreshAllSources"
+                        >
+                          Обновить все</button
+                        ><button
+                          type="button"
+                          class="btn icon-btn"
+                          id="subscriptionsRead"
+                          data-title="refreshSubscriptionsList"
+                        >
+                          <svg
+                            class="icon"
+                            viewBox="0 0 24 24"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M20 7v5h-5M4 17v-5h5M5 10a7 7 0 0 1 12-4l3 4M4 14l3 4a7 7 0 0 0 12-4"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="1.5"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                            /></svg
+                          ><span
+                            class="sr-only"
+                            data-t="refreshSubscriptionsList"
+                            >Обновить список подписок</span
+                          >
+                        </button>
+                      </div>
+                    </div>
+                    <form class="source-form" id="subscriptionForm">
+                      <label class="field"
+                        ><span data-t="sourceUrl">URL подписки</span
+                        ><input
+                          class="input"
+                          id="subscriptionUrl"
+                          type="url"
+                          placeholder="https://example.com/subscription"
+                          required
+                          autocomplete="off"
+                          spellcheck="false" /></label
+                      ><button
+                        class="btn primary"
+                        id="subscriptionAdd"
+                        data-t="addSource"
+                      >
+                        Добавить источник
+                      </button>
+                    </form>
+                    <div id="subscriptionResumeRow" hidden>
+                      <button
+                        type="button"
+                        class="btn"
+                        id="subscriptionResume"
+                        data-t="resumeModule"
+                      >
+                        Проверить статус операции
+                      </button>
+                    </div>
+                    <div
+                      class="note"
+                      id="subscriptionFeedback"
+                      role="status"
+                      aria-live="polite"
+                    ></div>
+                    <div class="source-layout">
+                      <div id="subscriptionsList" class="source-list"></div>
+                      <div id="subscriptionDetail" class="source-detail"></div>
+                    </div>
+                    <div id="subscriptionResults"></div>
+                  </section>
+                  <details>
+                    <summary class="card-footer no-inline-padding">
+                      <span class="summary-title"
+                        ><svg class="icon" aria-hidden="true">
+                          <use href="./static/img/icons.svg#i-server" /></svg
+                        ><span>HTTP / SOCKS5</span></span
+                      ><svg class="icon chev" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-down" />
+                      </svg>
+                    </summary>
+                    <form id="proxyForm" class="form-grid">
+                      <label class="field"
+                        ><span data-t="name">Имя</span
+                        ><input
+                          class="input"
+                          id="settingsProxyName"
+                          required /></label
+                      ><label class="field"
+                        ><span data-t="type">Тип</span
+                        ><select class="input" id="settingsProxyType">
+                          <option>HTTP CONNECT</option>
+                          <option>SOCKS5</option>
+                        </select></label
+                      ><label class="field"
+                        ><span data-t="address">Адрес</span
+                        ><input
+                          class="input"
+                          id="settingsProxyHost"
+                          placeholder="proxy.example.com"
+                          required /></label
+                      ><label class="field"
+                        ><span data-t="port">Порт</span
+                        ><input
+                          class="input"
+                          id="settingsProxyPort"
+                          type="number"
+                          min="1"
+                          max="65535"
+                          placeholder="443"
+                          required
+                      /></label>
+                      <div class="wide">
+                        <button class="btn" data-t="addProxy">
+                          Добавить прокси</button
+                        ><button type="reset" class="btn" data-t="cancel">
+                          Отмена
+                        </button>
+                      </div>
+                    </form>
+                    <div id="settingsProxyList" class="note"></div>
+                  </details>
+                </section>
+              </section>
+              <aside>
+                <section class="card" id="journalFilters">
+                  <div class="card-head">
+                    <h3 data-t="filters">Фильтры журнала</h3>
+                  </div>
+                  <div class="box stack">
+                    <label class="field"
+                      ><span data-t="search">Поиск событий</span
+                      ><input
+                        class="input"
+                        id="adminEventsSearch"
+                        type="search"
+                        placeholder="…" /></label
+                    ><label class="field"
+                      ><span data-t="level">Уровень</span
+                      ><select class="input" id="adminEventsLevel">
+                        <option value="" data-t="allLevels">Все уровни</option>
+                        <option value="info">INFO</option>
+                        <option value="warning">WARN</option>
+                        <option value="error">ERROR</option>
+                      </select></label
+                    ><button class="btn" id="adminLogsRefresh">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-refresh" /></svg
+                      ><span data-t="refresh">Обновить</span></button
+                    ><button
+                      class="btn"
+                      id="journalReset"
+                      type="button"
+                      data-t="resetFilters"
+                    >
+                      Сбросить фильтры
+                    </button>
+                  </div>
+                </section>
+                <section class="card">
+                  <div class="card-head">
+                    <h3 data-t="context">Контекст</h3>
+                  </div>
+                  <div class="box context-body" id="contextBody"></div>
+                </section>
+              </aside>
+            </div>
+            <div class="settings-extra">
+              <section class="card">
+                <div class="card-head">
+                  <div class="head-main">
+                    <div class="card-icon">
+                      <svg class="icon" aria-hidden="true">
+                        <use href="./static/img/icons.svg#i-layers" />
+                      </svg>
+                    </div>
+                    <div>
+                      <h3 data-t="inventory">Инвентарь</h3>
+                      <p class="card-subtitle" data-t="deviceSubtitle">
+                        Клиенты сети · трафик за последние 7 дней
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    class="btn icon-btn"
+                    id="settingsClientsRefresh"
+                    data-title="refresh"
+                  >
+                    <svg class="icon" aria-hidden="true">
+                      <use href="./static/img/icons.svg#i-refresh" />
+                    </svg>
+                  </button>
+                </div>
+                <div
+                  class="seg device-tabs"
+                  id="settingsClientTabs"
+                  role="group"
+                  aria-label="Категории инвентаря"
+                ></div>
+                <div
+                  id="inventoryStatus"
+                  class="inventory-status note"
+                  role="status"
+                ></div>
+                <div class="inventory-actions" id="inventoryActions" hidden>
+                  <button
+                    type="button"
+                    class="btn primary"
+                    id="settingsConnectionsAddHeader"
+                    data-t="addConnection"
+                    hidden
+                  >
+                    Добавить подключение
+                  </button>
+                  <button
+                    type="button"
+                    class="btn primary"
+                    id="moduleAdd"
+                    data-t="addModule"
+                    hidden
+                  >
+                    Добавить модуль
+                  </button>
+                </div>
+                <div id="settingsClientsWrap" class="table-scroll"></div>
+                <div class="box stack" id="inventoryModulePanel" hidden>
+                  <p class="note" id="moduleSummary"></p>
+                  <div
+                    class="note tool-progress"
+                    id="moduleFeedback"
+                    role="status"
+                    aria-live="polite"
+                  ></div>
+                  <div id="moduleResumeRow" hidden>
+                    <button
+                      type="button"
+                      class="btn"
+                      id="moduleResume"
+                      data-t="resumeModule"
+                    >
+                      Проверить статус операции
+                    </button>
+                  </div>
+                  <div
+                    class="source-detail module-detail"
+                    id="moduleDetail"
+                    hidden
+                  ></div>
+                </div>
+              </section>
+            </div>
+          </section>
+          <footer class="footer">
+            <span
+              ><svg class="icon" aria-hidden="true">
+                <use href="./static/img/icons.svg#i-info" /></svg
+              ><span data-t="footerDemo"
+                >Источник данных FWRouter</span
+              ></span
+            ><span class="mono" id="updatedAt"></span>
+          </footer>
+          <section id="statistics-top" data-scope="statistics" hidden>
+            <div class="heading">
+              <div>
+                <div class="eyebrow">NETWORK / I/O</div>
+                <h1 id="trafficTitle" data-t="trafficTitle">
+                  Статистика трафика
+                </h1>
+                <p data-t="trafficIntro">
+                  Трафик и активность сети за выбранный период.
+                </p>
+              </div>
+              <div class="report-controls" id="trafficPeriodControls">
+                <label class="field report-period"
+                  ><span id="trafficPeriodLabel">Период</span
+                  ><select class="input" id="trafficPeriod"></select></label
+                ><span
+                  class="report-spinner"
+                  id="trafficSpinner"
+                  aria-hidden="true"
+                ></span
+                ><button id="trafficRefresh" class="btn icon-btn" type="button">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-refresh" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="report-context">
+              <p class="note" id="trafficRange"></p>
+              <p class="note" id="trafficStatus" role="status"></p>
+            </div>
+            <div class="stack report-body" id="trafficMetrics"></div>
+            <section class="card report-panel monthly-traffic" id="monthlyTrafficPanel" hidden>
+              <div class="split report-panel-head">
+                <h3 data-t="monthlyTrafficTitle">Трафик по календарным месяцам</h3>
+                <button id="monthlyTrafficRefresh" class="btn icon-btn" type="button" data-title="refreshMonthlyTraffic" aria-label="Обновить месячную статистику">
+                  <svg class="icon" aria-hidden="true"><use href="./static/img/icons.svg#i-refresh" /></svg>
+                </button>
+              </div>
+              <p class="note" id="monthlyTrafficStatus" role="status"></p>
+              <div class="table-scroll" id="monthlyTrafficTable"></div>
+            </section>
+          </section>
+        </main>
+        <dialog
+          id="externalConnectionDialog"
+          class="card device-editor module-dialog"
+          aria-labelledby="externalConnectionTitle"
+        >
+          <div class="stack">
+            <div class="split">
+              <h3 id="externalConnectionTitle" data-t="addConnection">
+                Добавить подключение
+              </h3>
+              <button
+                id="externalConnectionClose"
+                class="btn icon-btn"
+                type="button"
+                data-title="close"
+                title="Закрыть"
+              >
+                ×
+              </button>
+            </div>
+            <div id="externalConnectionBody"></div>
+            <p
+              id="externalConnectionStatus"
+              class="note"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <div id="externalConnectionResumeRow" hidden>
+              <button
+                type="button"
+                class="btn"
+                id="externalConnectionResume"
+                data-t="resumeModule"
+              >
+                Проверить статус операции
+              </button>
+            </div>
+          </div>
+        </dialog>
+        <dialog
+          id="moduleDialog"
+          class="card device-editor module-dialog"
+          aria-labelledby="moduleDialogTitle"
+        >
+          <div class="stack">
+            <div class="split">
+              <h3 id="moduleDialogTitle"></h3>
+              <button
+                type="button"
+                class="btn icon-btn"
+                id="moduleDialogClose"
+                data-title="close"
+                title="Закрыть"
+              >
+                ×
+              </button>
+            </div>
+            <div id="moduleDialogBody"></div>
+            <p class="note" id="moduleDialogStatus" role="status"></p>
+            <button
+              type="button"
+              class="btn"
+              id="moduleDialogResume"
+              data-t="resumeModule"
+              hidden
+            >
+              Проверить статус операции
+            </button>
+          </div>
+        </dialog>
+        <dialog
+          class="card client-drawer"
+          id="clientDrawer"
+          aria-labelledby="clientDetailName"
+        >
+          <header class="client-header">
+            <div>
+              <p class="eyebrow" id="clientDetailLabel">Карточка клиента</p>
+              <h2 id="clientDetailName"></h2>
+            </div>
+            <button
+              class="btn icon-btn"
+              type="button"
+              id="clientClose"
+              autofocus
+            >
+              ×
+            </button>
+          </header>
+          <div class="stack client-body">
+            <section class="report-panel">
+              <div class="split">
+                <h3 id="clientOverviewTitle">Устройство</h3>
+                <button
+                  class="btn icon-btn"
+                  type="button"
+                  id="clientProfileRefresh"
+                >
+                  <svg class="icon" aria-hidden="true">
+                    <use href="./static/img/icons.svg#i-refresh" />
+                  </svg>
+                </button>
+              </div>
+              <p class="note" role="status" id="clientProfileStatus"></p>
+              <div id="clientOverview"></div>
+            </section>
+            <section class="report-panel">
+              <div class="split report-panel-head">
+                <h3 id="clientTrafficTitle">Трафик</h3>
+                <div class="report-controls" id="clientPeriodControls">
+                  <label class="field report-period"
+                    ><span id="clientPeriodLabel">Период</span
+                    ><select class="input" id="clientPeriod"></select></label
+                  ><span
+                    class="report-spinner"
+                    id="clientSpinner"
+                    aria-hidden="true"
+                  ></span
+                  ><button
+                    id="clientRefresh"
+                    class="btn icon-btn"
+                    type="button"
+                  >
+                    <svg class="icon" aria-hidden="true">
+                      <use href="./static/img/icons.svg#i-refresh" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <p class="note" id="clientRange"></p>
+              <p class="note" role="status" id="clientTrafficStatus"></p>
+              <div class="stack" id="clientTrafficBody"></div>
+            </section>
+            <section class="report-panel">
+              <h3 id="clientDnsTitle">Частые DNS-запросы</h3>
+              <p class="note" id="clientDnsNote"></p>
+              <div id="clientDnsTools" hidden>
+                <label class="field report-period"
+                  ><span id="clientDnsLimitLabel">Показать</span
+                  ><select class="input" id="clientDnsLimit">
+                    <option value="5">5</option>
+                    <option value="10" selected>10</option>
+                    <option value="20">20</option>
+                    <option value="50">50</option>
+                  </select></label
+                >
+              </div>
+              <div class="table-scroll" id="clientDomainRows"></div>
+            </section>
+            <details id="clientMore" class="report-panel report-details" hidden>
+              <summary id="clientMoreTitle">Дополнительные сведения</summary>
+              <div class="stack" id="clientExtras"></div>
+            </details>
+          </div>
+        </dialog>
+        <dialog
+          id="deviceEditor"
+          class="card device-editor"
+          aria-labelledby="deviceEditorTitle"
+        >
+          <form id="deviceEditorForm" class="stack">
+            <div class="split">
+              <h3 id="deviceEditorTitle" data-t="editDevice">
+                Изменить устройство
+              </h3>
+              <button
+                type="button"
+                class="btn icon-btn"
+                id="deviceEditorClose"
+                data-title="close"
+                title="Закрыть"
+              >
+                ×
+              </button>
+            </div>
+            <label class="field"
+              ><span data-t="name">Имя</span
+              ><input
+                class="input"
+                id="deviceEditorName"
+                maxlength="128"
+                required
+            /></label>
+            <div class="form-grid">
+              <label class="field"
+                ><span data-t="ingressRoute">Маршрут входа</span
+                ><select class="input" id="deviceEditorIngress">
+                  <option value="">—</option>
+                  <option>VPN</option>
+                  <option>DIRECT</option>
+                </select></label
+              ><label class="field"
+                ><span data-t="egressRoute">Маршрут выхода</span
+                ><select class="input" id="deviceEditorEgress">
+                  <option value="">—</option>
+                  <option>VPN</option>
+                  <option>DIRECT</option>
+                </select></label
+              >
+            </div>
+            <p class="note" id="deviceEditorNote" role="status"></p>
+            <div class="toolbar">
+              <button class="btn primary" id="deviceEditorSave" data-t="save">
+                Сохранить</button
+              ><button
+                type="button"
+                class="btn"
+                id="deviceEditorCancel"
+                data-t="cancel"
+              >
+                Отмена
+              </button>
+            </div>
+          </form>
+        </dialog>
+      </div>
+    </div>
+    <div
+      class="toast-viewport"
+      id="toast"
+      popover="manual"
+      aria-live="polite"
+      aria-relevant="additions"
+    ></div>
+    <dialog
+      class="card device-editor ux-confirm"
+      id="actionConfirm"
+      aria-labelledby="actionConfirmTitle"
+      aria-describedby="actionConfirmDescription"
+    >
+      <div class="stack">
+        <h3 id="actionConfirmTitle"></h3>
+        <strong id="actionConfirmObject"></strong>
+        <p class="note" id="actionConfirmDescription"></p>
+        <div class="toolbar">
+          <button type="button" class="btn" id="actionConfirmCancel" autofocus>
+            Отмена</button
+          ><button
+            type="button"
+            class="btn danger"
+            id="actionConfirmRun"
+          ></button>
+        </div>
+      </div>
+    </dialog>
+    <script src="./static/js/fwrouter-adapter.js"></script>
+    <script type="module" src="./static/js/app.js"></script>
+  </body>
+</html>

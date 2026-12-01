@@ -1,0 +1,660 @@
+import {
+  setupClientDetails,
+  openClientDetails,
+  openedClientId,
+  syncClientRow,
+} from "./settings/client-details.js";
+import {
+  watchForm,
+  showPending,
+  showFieldError,
+  discardIfDirty,
+  reportRead,
+} from "./core/interaction.js";
+import { notify, raiseToasts } from "./core/activity.js";
+import {
+  loadModules,
+  moduleInventoryState,
+  moduleInventoryStatus,
+  selectModuleFromInventory,
+  selectedInventoryModuleId,
+} from "./settings/modules.js";
+import { createTable, clipped } from "./core/table.js";
+import { $, icon, esc } from "./core/dom.js";
+import { t, tr as l } from "./core/i18n.js";
+import { state, save } from "./core/state.js";
+import {
+  api,
+  has,
+  isObj,
+  invalid,
+  errorText,
+  requireComplete,
+  readOnly,
+} from "./core/backend.js";
+import { na, formatBytes } from "./core/format.js";
+import { cats, shortCats, clients, demoWeeklyTraffic } from "./demo/data.js";
+
+const demo = clients.map(
+  ([name, address, category, route, symbol, inactive]) => ({
+    id: name,
+    name,
+    address,
+    category,
+    symbol,
+    active: !inactive,
+    ingress: null,
+    egress: ["VPN", "DIRECT"].includes(route) ? route : null,
+    editable: name !== "FWRouter",
+    weeklyTraffic: demoWeeklyTraffic[name],
+  }),
+);
+const deviceReadbacks = new Map();
+let editor,
+  readback = null;
+let rows = null,
+  busy = false,
+  feedback = "",
+  editing = null,
+  editBusy = false,
+  editTrigger,
+  revision = null,
+  readTask = null;
+const categoryChoices = { admin: "lan", settings: "all" };
+const direction = (v) => (v === "VPN" || v === "DIRECT" ? v : null);
+const menu = ["lan", "network", "external", "services", "host", "connections"];
+const modulesKey = "modules";
+const inventoryMenu = [...menu, modulesKey];
+const knownCategory = (k) =>
+  k === "module" ? modulesKey : inventoryMenu.includes(k) ? k : "other";
+function data() {
+  return api
+    ? (rows ?? [])
+    : demo.map((row) => {
+        const saved = state.devices[row.id];
+        return {
+          ...row,
+          name: saved?.name ?? row.name,
+          ingress: direction(saved?.ingress),
+          egress: saved
+            ? direction(saved.egress)
+            : (direction(state.routes[row.id]) ?? row.egress),
+        };
+      });
+}
+const trafficValue = (bytes) => {
+  const value = formatBytes(bytes);
+  return value === "—"
+    ? `<span class="dim" title="${na()}">—</span>`
+    : `<span class="weekly-traffic">${value}</span>`;
+};
+const currentText = () =>
+  !api
+    ? l(
+        "Демо · все устройства, включая неактивные",
+        "Demo · all devices, including inactive ones",
+      )
+    : !has("getInventory")
+      ? l("API инвентаря не подключён", "Inventory API is not connected")
+      : busy
+        ? l("Загрузка инвентаря…", "Loading inventory…")
+        : feedback || (!loaded ? na() : "");
+function deviceEditable(row) {
+  return (
+    !readOnly && row.editable !== false && (!api || (row.id && has("updateInventoryDevice")))
+  );
+}
+function canEdit(row) {
+  return (
+    deviceEditable(row) &&
+    (!api || (!busy && !feedback) || deviceReadbacks.has(row.id))
+  );
+}
+let loaded = false;
+const byteCount = (v) =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+const address = (r) => (r.address === "—" ? null : r.address);
+function combinedInventory() {
+  const base = data(),
+    supplement = moduleInventoryState().items,
+    joined = new Map(supplement.map((m) => [m.id, m]));
+  const seen = new Set();
+  const result = base.flatMap((row) => {
+    if (row.category !== modulesKey) return [row];
+    const moduleId = row.moduleId ?? row.id;
+    if (moduleId && seen.has(moduleId)) return [];
+    const module = joined.get(moduleId);
+    if (moduleId) seen.add(moduleId);
+    return [
+      {
+        ...row,
+        moduleId,
+        editable: false,
+        ...(module
+          ? {
+              name: module.name,
+              moduleType: module.typeName,
+              moduleStatus: module.status,
+              managedModule: true,
+            }
+          : {
+              moduleType: row.typeName,
+              moduleStatus: row.moduleStatus ?? row.status,
+            }),
+      },
+    ];
+  });
+  for (const m of supplement)
+    if (!seen.has(m.id))
+      result.push({
+        id: m.id,
+        moduleId: m.id,
+        category: modulesKey,
+        symbol: "box",
+        name: m.name,
+        address: "—",
+        moduleType: m.typeName,
+        moduleStatus: m.status,
+        editable: false,
+        managedModule: true,
+      });
+  return result;
+}
+const isModule = (r) => r.category === modulesKey;
+const rowModuleStatus = (r) =>
+  moduleInventoryStatus({ status: r.moduleStatus });
+const identityPrefix = (r) => (isModule(r) ? "module:" : "");
+const statusText = (r) =>
+  isModule(r) ? rowModuleStatus(r).label : t(statusKey(r));
+const statusKey = (r) =>
+  r.active === true
+    ? "deviceActive"
+    : r.active === false
+      ? "inactive"
+      : "deviceUnknown";
+const deviceColumns = (settings) => [
+  { key: "device", label: () => t("device"), sort: (r) => r.name },
+  { key: "address", label: () => t("address"), sort: address },
+  {
+    key: "ingress",
+    label: () => t("ingress"),
+    sort: (r) => byteCount(r.weeklyTraffic?.ingressBytes),
+    type: "number",
+    numeric: true,
+  },
+  {
+    key: "egress",
+    label: () => t("egress"),
+    sort: (r) => byteCount(r.weeklyTraffic?.egressBytes),
+    type: "number",
+    numeric: true,
+  },
+  ...(settings
+    ? [
+        {
+          key: "status",
+          label: () => t("status"),
+          sort: (r) =>
+            isModule(r)
+              ? !r.moduleStatus || r.moduleStatus === "unknown"
+                ? null
+                : statusText(r)
+              : r.active == null
+                ? null
+                : statusText(r),
+        },
+        { key: "edit", label: () => t("editing") },
+      ]
+    : []),
+];
+const clientKeys = new WeakMap();
+let nextClientKey = 0;
+function clientKey(row) {
+  if (typeof row.id === "string") return `id:${row.id}`;
+  if (!clientKeys.has(row)) clientKeys.set(row, `anon:${++nextClientKey}`);
+  return clientKeys.get(row);
+}
+function deviceRow(row, settings) {
+  const key = typeof row.id === "string" ? esc(row.id) : null,
+    status = statusKey(row),
+    changing = editBusy && editing?.id === row.id && !isModule(row);
+  const selected =
+    isModule(row) &&
+    row.managedModule &&
+    selectedInventoryModuleId() === row.moduleId;
+  const edit = row.managedModule
+    ? `<button type="button" class="btn icon-btn" data-inventory-module="${esc(row.moduleId)}" data-focus-key="module:${esc(row.moduleId)}" aria-pressed="${selected}" title="${esc(l("Управление модулем", "Manage module"))}" aria-label="${esc(l("Открыть модуль: ", "Open module: ") + row.name)}">${icon("sliders")}</button>`
+    : deviceEditable(row)
+      ? `<button type="button" class="btn icon-btn" data-edit-device="${key}" data-focus-key="edit:${key}" title="${esc(feedback && !deviceReadbacks.has(row.id) ? l("Сначала обновите инвентарь", "Refresh inventory first") : t("editDevice"))}" aria-label="${esc(t("editDevice") + ": " + row.name)}" ${changing || !canEdit(row) ? "disabled" : ""}>${icon(changing ? "refresh" : "sliders")}</button>`
+      : "—";
+  const client =
+    settings && !isModule(row) && row.category !== "connections"
+      ? clientKey(row)
+      : null;
+  const deviceName = `${clipped(row.name)}${row.moduleType ? `<small class="inventory-module-type">${clipped(row.moduleType)}</small>` : ""}`;
+  const name = client
+    ? `<button type="button" class="client-row-name" data-client-open="${esc(client)}" data-focus-key="client:${esc(client)}" aria-label="${esc(l("Карточка клиента: ", "Client details: ") + row.name)}">${deviceName}</button>`
+    : `<strong>${deviceName}</strong>`;
+  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.ingressBytes)}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.egressBytes)}</td>${settings ? `<td>${isModule(row) ? rowModuleStatus(row).html : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`}</td><td>${edit}</td>` : ""}</tr>`;
+}
+const filters = [
+  {
+    key: "status",
+    label: () => l("Все состояния", "All statuses"),
+    options: () => [
+      ["deviceActive", t("deviceActive")],
+      ["inactive", t("inactive")],
+      ["deviceUnknown", t("deviceUnknown")],
+      ...[
+        "active",
+        "disabled",
+        "unavailable",
+        "partial",
+        "unconfigured",
+        "unknown",
+      ].map((status) => [
+        "module:" + status,
+        l("Модуль: ", "Module: ") + moduleInventoryStatus({ status }).label,
+      ]),
+    ],
+    test: (r, v) =>
+      isModule(r)
+        ? v === "module:" + (r.moduleStatus ?? "unknown")
+        : statusKey(r) === v,
+  },
+];
+const deviceTables = Object.fromEntries(
+  [false, true].map((settings) => [
+    settings ? "settings" : "admin",
+    createTable({
+      id: settings ? "settingsClientsWrap" : "adminDevicesWrap",
+      label: () => t(settings ? "inventory" : "devices"),
+      columns: deviceColumns(settings),
+      renderRow: (r) => deviceRow(r, settings),
+      search: (r) => [
+        r.name,
+        r.address,
+        r.id,
+        statusText(r),
+        r.category,
+        r.moduleType,
+      ],
+      filters: settings ? filters : [],
+      minRowsForControls: settings ? 0 : 12,
+      onRender: settings
+        ? undefined
+        : ({ count }) =>
+            ($("deviceCount").textContent = t("shown") + " " + count),
+    }),
+  ]),
+);
+export function renderDevices(settings = false) {
+  const rows = settings
+    ? combinedInventory()
+    : data().filter((row) => !isModule(row) && row.active !== false);
+  const current = categoryChoices[settings ? "settings" : "admin"];
+  const list = rows.filter(
+    (row) => current === "all" || row.category === current,
+  );
+  const tabs = $(settings ? "settingsClientTabs" : "deviceTabs");
+  tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
+    .map(
+      (k) =>
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : l(...shortCats[k])}<span class="seg__count">${rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+    )
+    .join("");
+  const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
+  const modules = moduleInventoryState();
+  if (settings) {
+    $("settingsConnectionsAddHeader").hidden = current !== "connections";
+    $("moduleAdd").hidden = current !== modulesKey;
+    $("inventoryActions").hidden =
+      current !== "connections" && current !== modulesKey;
+    $("inventoryModulePanel").hidden =
+      current !== modulesKey && !(current === "all" && modules.selectedId);
+  }
+  deviceTables[settings ? "settings" : "admin"].update({
+    rows: list,
+    phase:
+      settings && current === modulesKey
+        ? modules.loading
+          ? "loading"
+          : modules.failed
+            ? "error"
+            : !modules.available && !list.length
+              ? "unavailable"
+              : "ready"
+        : busy
+          ? "loading"
+          : feedback
+            ? "error"
+            : api && !has("getInventory")
+              ? "unavailable"
+              : api && !loaded
+                ? "loading"
+                : "ready",
+    stale: !!feedback && !!loaded,
+  });
+  if (settings)
+    $("inventoryStatus").textContent =
+      current === modulesKey ? "" : currentText();
+  else
+    $("adminInventorySource").textContent = api
+      ? currentText() || l("Инвентарь FWRouter", "FWRouter inventory")
+      : t("inventoryDemo");
+  if (!settings)
+    $("adminInventorySource")
+      .closest(".table-status")
+      .classList.toggle("active", !api || (loaded && !busy && !feedback));
+  for (const button of ["adminDevicesRefresh", "settingsClientsRefresh"]) {
+    $(button).disabled =
+      busy ||
+      editBusy ||
+      (!!api &&
+        !has("getInventory") &&
+        !(button === "settingsClientsRefresh" && modules.available));
+    $(button).title =
+      api && !has("getInventory") && !modules.available
+        ? l("API инвентаря не подключён", "Inventory API is not connected")
+        : "";
+    showPending(
+      $(button),
+      busy || (button === "settingsClientsRefresh" && modules.loading),
+    );
+    $(button).classList.toggle(
+      "table-busy-icon",
+      busy || (button === "settingsClientsRefresh" && modules.loading),
+    );
+  }
+  if (settings)
+    table.onclick = (e) => {
+      const moduleButton = e.target.closest("[data-inventory-module]");
+      if (moduleButton) {
+        selectModuleFromInventory(moduleButton.dataset.inventoryModule);
+        return;
+      }
+      const b = e.target.closest("[data-edit-device]");
+      if (b) {
+        const row = list.find((r) => r.id === b.dataset.editDevice);
+        if (row && canEdit(row) && !editBusy) openEditor(row, b);
+        return;
+      }
+      const opener = e.target.closest("[data-client-open]");
+      if (!opener && e.target.closest("button,input,select,a,summary")) return;
+      const tr = e.target.closest("[data-client-row]");
+      if (!tr) return;
+      const row = list.find(
+        (r) => !isModule(r) && clientKey(r) === tr.dataset.clientRow,
+      );
+      if (row)
+        openClientDetails(
+          row,
+          opener ?? tr.querySelector("[data-client-open]"),
+          !!feedback && !!loaded,
+        );
+    };
+}
+function renderBoth() {
+  renderDevices();
+  renderDevices(true);
+  const opened = openedClientId();
+  if (opened !== undefined)
+    syncClientRow(
+      opened === null ? undefined : data().find((row) => row.id === opened),
+      !!feedback && !!loaded,
+    );
+}
+export function loadInventory(internal = false) {
+  if (!has("getInventory") || (editBusy && !internal))
+    return Promise.resolve(false);
+  if (readTask) return readTask;
+  busy = true;
+  feedback = "";
+  renderBoth();
+  readTask = (async () => {
+    try {
+      const result = requireComplete(
+        await api.getInventory({ includeInactive: true }),
+      );
+      if (
+        !Array.isArray(result?.items) ||
+        result.items.some((r) => !isObj(r) || typeof r.name !== "string")
+      )
+        throw invalid();
+      const ids = result.items
+        .map((r) => r.id)
+        .filter((id) => typeof id === "string" && id.trim());
+      if (new Set(ids).size !== ids.length) throw invalid();
+      if (
+        Number.isSafeInteger(result.revision) &&
+        revision !== null &&
+        result.revision < revision
+      )
+        throw new Error(
+          l("Получен более старый снимок.", "An older snapshot was received."),
+        );
+      if (Number.isSafeInteger(result.revision)) revision = result.revision;
+      rows = result.items.map((row) => ({
+        ...row,
+        id: typeof row.id === "string" && row.id.trim() ? row.id : null,
+        category: knownCategory(row.category),
+        symbol: cats[knownCategory(row.category)] ?? "box",
+        address:
+          typeof row.address === "string" && row.address.trim()
+            ? row.address
+            : "—",
+        ingress: direction(row.ingress),
+        egress: direction(
+          Object.hasOwn(row, "egress") ? row.egress : row.route,
+        ),
+      }));
+      loaded = true;
+      reportRead("inventory", null, loadInventory);
+      return true;
+    } catch (e) {
+      reportRead("inventory", e, loadInventory);
+      feedback =
+        l("Не удалось считать устройства: ", "Could not load devices: ") +
+        errorText(e) +
+        (loaded
+          ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+          : "");
+      return false;
+    } finally {
+      busy = false;
+      renderBoth();
+    }
+  })().finally(() => {
+    readTask = null;
+  });
+  return readTask;
+}
+function openEditor(row, trigger) {
+  editing = row;
+  readback = deviceReadbacks.get(row.id) ?? null;
+  showFieldError($("deviceEditorName"), "");
+  editTrigger = trigger;
+  $("deviceEditorName").value = readback?.name ?? row.name;
+  $("deviceEditorIngress").value = (readback ?? row).ingress ?? "";
+  $("deviceEditorEgress").value = (readback ?? row).egress ?? "";
+  $("deviceEditorNote").textContent = !api
+    ? l(
+        "Изменения сохраняются только в демо.",
+        "Changes are saved only in demo mode.",
+      )
+    : l(
+        "Маршруты входа и выхода задаются независимо. «—» сбрасывает переопределение направления.",
+        "Ingress and egress routes are set independently. “—” clears the override for that direction.",
+      );
+  editor.commit();
+  lockEditor(false);
+  $("deviceEditor").showModal();
+  raiseToasts();
+}
+function lockEditor(value) {
+  editBusy = value;
+  showPending($("deviceEditor"), value);
+  for (const id of [
+    "deviceEditorName",
+    "deviceEditorIngress",
+    "deviceEditorEgress",
+    "deviceEditorSave",
+    "deviceEditorClose",
+    "deviceEditorCancel",
+  ])
+    $(id).disabled =
+      value ||
+      (!!readback &&
+        ![
+          "deviceEditorSave",
+          "deviceEditorCancel",
+          "deviceEditorClose",
+        ].includes(id));
+  $("deviceEditorSave").textContent = readback
+    ? l("Проверить статус", "Check status")
+    : t("save");
+  editor.update();
+}
+async function submitDevice(e) {
+  e.preventDefault();
+  if (readOnly || !editing || editBusy) return;
+  if (!editor.dirty() && !readback) return;
+  const id = editing.id,
+    name = $("deviceEditorName").value.trim();
+  if (!name) {
+    showFieldError(
+      $("deviceEditorName"),
+      l("Имя не может быть пустым.", "Name cannot be empty."),
+    );
+    return;
+  }
+  const patch = readback ?? {
+    name,
+    ingress: direction($("deviceEditorIngress").value),
+    egress: direction($("deviceEditorEgress").value),
+  };
+  lockEditor(true);
+  renderBoth();
+  let rejected = "",
+    ok = false;
+  try {
+    if (api) {
+      if (!readback) {
+        if (readTask) await readTask;
+        try {
+          const reply = await api.updateInventoryDevice(id, patch);
+          if (reply?.ok === false || reply?.state === "failed")
+            rejected =
+              reply.publicMessage ??
+              reply.error ??
+              l("Изменение отклонено", "Update rejected");
+        } catch {
+          /* A lost response does not imply a rejection. Re-read first. */
+        }
+      }
+      const loaded = await loadInventory(true),
+        row = rows?.find((r) => r.id === id);
+      ok =
+        !rejected &&
+        loaded &&
+        !!row &&
+        Object.keys(patch).every((k) => patch[k] === row[k]);
+      readback = !ok && !rejected && !loaded ? patch : null;
+      if (readback) deviceReadbacks.set(id, readback);
+      else deviceReadbacks.delete(id);
+    } else {
+      state.devices[id] = patch;
+      save();
+      ok = true;
+    }
+    if (ok) {
+      $("deviceEditor").close();
+      notify(
+        l("Изменения устройства подтверждены", "Device changes confirmed"),
+      );
+    } else if (rejected) notify(rejected, { kind: "error" });
+    else
+      notify(
+        l(
+          "Изменения устройства не подтверждены",
+          "Device changes not confirmed",
+        ),
+        { kind: "notice" },
+      );
+  } finally {
+    lockEditor(false);
+    renderBoth();
+  }
+}
+export function setupInventory() {
+  setupClientDetails();
+  for (const [id, settings] of [
+    ["deviceTabs", false],
+    ["settingsClientTabs", true],
+  ])
+    $(id).onclick = (e) => {
+      const b = e.target.closest("[data-cat]");
+      if (!b) return;
+      const k = b.dataset.cat;
+      categoryChoices[settings ? "settings" : "admin"] = k;
+      deviceTables[settings ? "settings" : "admin"].firstPage();
+      renderDevices(settings);
+      if (settings && (k === modulesKey || k === "all")) loadModules();
+      $(id).querySelector(`[data-cat="${k}"]`)?.focus();
+    };
+  for (const id of ["settingsClientsRefresh", "adminDevicesRefresh"])
+    $(id).addEventListener("click", async () => {
+      if (!api) {
+        renderBoth();
+        notify(t("refreshed"));
+        return;
+      }
+      const calls = [];
+      if (id === "settingsClientsRefresh" && has("getModules"))
+        calls.push(loadModules());
+      if (has("getInventory")) calls.push(loadInventory());
+      const outcome = await Promise.allSettled(calls);
+      const failure = outcome.some(
+        (r) => r.status === "rejected" || r.value === false,
+      );
+      if (failure)
+        notify(
+          l("Не удалось обновить инвентарь", "Could not refresh inventory"),
+          { kind: "error" },
+        );
+      else if (outcome.some((r) => r.value === true))
+        notify(l("Инвентарь обновлён", "Inventory refreshed"));
+    });
+  editor = watchForm($("deviceEditorForm"), {
+    button: $("deviceEditorSave"),
+    read: () => [
+      $("deviceEditorName").value.trim(),
+      $("deviceEditorIngress").value,
+      $("deviceEditorEgress").value,
+    ],
+    blocked: () => editBusy,
+    onChange: () => {
+      if (readback && !editBusy) $("deviceEditorSave").disabled = false;
+    },
+  });
+  const close = () => {
+    if (!editBusy)
+      discardIfDirty({
+        dirty: editor.dirty() && !readback,
+        discard: () => $("deviceEditor").close(),
+      });
+  };
+  $("deviceEditorClose").onclick = $("deviceEditorCancel").onclick = close;
+  $("deviceEditor").oncancel = (e) => {
+    e.preventDefault();
+    close();
+  };
+  $("deviceEditor").onclose = () => {
+    (editTrigger?.isConnected
+      ? editTrigger
+      : $("settingsClientsRefresh")
+    ).focus();
+    editing = null;
+  };
+  $("deviceEditorForm").onsubmit = submitDevice;
+}

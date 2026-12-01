@@ -1,0 +1,476 @@
+import { $, esc } from "../core/dom.js";
+import { tr as l } from "../core/i18n.js";
+import { api, has, invalid, isObj } from "../core/backend.js";
+import { notify, raiseToasts } from "../core/activity.js";
+import { showPending } from "../core/interaction.js";
+import { na, stamp, text } from "../core/format.js";
+import { shortCats } from "../demo/data.js";
+import {
+  drawPeriod,
+  weekOptions,
+  weekLabel,
+  granularity,
+  validateReport,
+  rangeLabel,
+  metrics,
+  chart,
+  empty,
+  count,
+  showCount,
+  byteText,
+  bytes,
+  routes,
+} from "../core/traffic-report.js";
+import { state } from "../core/state.js";
+
+let current = null;
+const dialog = () => $("clientDrawer");
+const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
+const profileAvailable = () => !!current?.row.id && has("getClientDetails");
+const profileVal = (d, r, k) => (Object.hasOwn(d ?? {}, k) ? d[k] : r[k]);
+function facts(entries) {
+  return `<dl class="client-facts">${entries.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
+}
+const caption = {
+  domain: () => l("Домен", "Domain"),
+  queries: () => l("Запросы", "Queries"),
+  lastSeenAt: () => l("Последнее наблюдение", "Last observed"),
+  trafficBytes: () => l("Измеренный трафик", "Measured traffic"),
+};
+function domainRows(report) {
+  const data = report?.dns;
+  const rows = Array.isArray(data?.items)
+    ? data.items.filter(
+        (r) =>
+          typeof r?.domain === "string" &&
+          /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
+          r.domain.length <= 254,
+      )
+    : null;
+  if (!rows) return null;
+  return {
+    rows,
+    hasTraffic:
+      data.trafficAttribution === "measured" &&
+      rows.some((r) => bytes(r.trafficBytes) !== null),
+  };
+}
+function domainView() {
+  const { report, sort, limit, dir } = current;
+  const data = domainRows(report);
+  const toolbar = $("clientDnsTools");
+  toolbar.hidden = !data?.rows.length;
+  $("clientDnsLimitLabel").textContent = l("Показать", "Show");
+  if (!data?.rows.length) {
+    $("clientDomainRows").innerHTML = empty(
+      data
+        ? l(
+            "За этот период DNS-запросы не зафиксированы.",
+            "No DNS queries were recorded for this period.",
+          )
+        : l(
+            "Статистика DNS за этот период недоступна.",
+            "DNS statistics are unavailable for this period.",
+          ),
+    );
+    return;
+  }
+  const { rows, hasTraffic } = data,
+    keys = [
+      "domain",
+      "queries",
+      "lastSeenAt",
+      ...(hasTraffic ? ["trafficBytes"] : []),
+    ];
+  const k = keys.includes(sort) ? sort : "queries";
+  const keyValue = (r) =>
+    k === "domain"
+      ? r.domain
+      : k === "lastSeenAt"
+        ? Number.isFinite(Date.parse(r[k]))
+          ? Date.parse(r[k])
+          : null
+        : k === "queries"
+          ? count(r[k])
+          : bytes(r[k]);
+  const shown = [...rows]
+    .sort((a, b) => {
+      const x = keyValue(a),
+        y = keyValue(b);
+      if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+      return (
+        (typeof x === "number" ? x - y : x.localeCompare(y, state.locale)) * dir
+      );
+    })
+    .slice(0, limit);
+  const host = $("clientDomainRows"),
+    active = host.contains(document.activeElement)
+      ? document.activeElement.dataset.dnsSort
+      : null,
+    scroll = host.scrollLeft;
+  host.innerHTML = `<table class="device-table dns-table" aria-label="${esc(l("DNS-запросы", "DNS queries"))}"><thead><tr>${keys.map((key) => `<th scope="col"${key === k ? ` aria-sort="${dir === 1 ? "ascending" : "descending"}"` : ""}><button type="button" class="sort-header" data-dns-sort="${key}">${caption[key]()} <span aria-hidden="true">${key === k ? (dir === 1 ? "↑" : "↓") : "↕"}</span></button></th>`).join("")}</tr></thead><tbody>${shown.map((r) => `<tr><td>${esc(r.domain)}</td><td>${esc(showCount(r.queries))}</td><td>${esc(stamp(r.lastSeenAt))}</td>${hasTraffic ? `<td>${esc(byteText(r.trafficBytes))}</td>` : ""}</tr>`).join("")}</tbody></table>`;
+  host.scrollLeft = scroll;
+  if (active)
+    host
+      .querySelector(`[data-dns-sort="${active}"]`)
+      ?.focus({ preventScroll: true });
+}
+export function renderClientDetails() {
+  if (!current || !dialog().open) return;
+  const {
+    row,
+    profile,
+    profileBusy,
+    profileError,
+    inventoryStale,
+    weeks,
+    trafficBusy,
+    trafficError,
+    report,
+  } = current;
+  const get = (k) => profileVal(profile, row, k);
+  const getTime = (k) => esc(stamp(get(k)));
+  $("clientDetailName").textContent = get("name") || row.name;
+  $("clientDetailLabel").textContent = l("Карточка клиента", "Client details");
+  $("clientClose").title = l("Закрыть", "Close");
+  $("clientClose").setAttribute("aria-label", $("clientClose").title);
+  $("clientOverviewTitle").textContent = l("Устройство", "Device");
+  $("clientTrafficTitle").textContent = l("Трафик", "Traffic");
+  $("clientDnsTitle").textContent = l(
+    "Частые DNS-запросы",
+    "Frequent DNS queries",
+  );
+  $("clientDnsNote").textContent = l(
+    "DNS-запрос показывает обращение к домену, а не посещение страницы.",
+    "A DNS query records a domain lookup, not a page visit.",
+  );
+  $("clientMoreTitle").textContent = l(
+    "Дополнительные сведения",
+    "More details",
+  );
+  const activity = get("active");
+  const mode =
+    typeof get("routingMode") === "string"
+      ? get("routingMode").toUpperCase()
+      : "";
+  const routing = {
+    GLOBAL: "Global",
+    DIRECT: "Direct",
+    SELECTIVE: "Selective",
+    VPN: "VPN",
+  };
+  const category = Object.hasOwn(shortCats, row.category)
+    ? l(...shortCats[row.category])
+    : na();
+  const normalizedMode = Object.hasOwn(routing, mode) ? routing[mode] : null;
+  $("clientOverview").innerHTML = facts([
+    [l("Тип клиента", "Client type"), text(get("deviceType") ?? category)],
+    [
+      l("IP-адрес", "IP address"),
+      text(get("address") === "—" ? null : get("address")),
+    ],
+    [
+      l("Активность", "Activity"),
+      `<span class="badge ${activity === true ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
+    ],
+    [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
+    [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
+    [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
+    [l("Маршрутизация", "Routing"), text(normalizedMode)],
+    ...(normalizedMode === "Direct"
+      ? []
+      : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
+  ]);
+  $("clientProfileStatus").textContent = profileError
+    ? l(
+        "Не удалось обновить сведения. Показаны последние доступные данные.",
+        "Could not update details. Showing the latest available data.",
+      )
+    : inventoryStale
+      ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
+      : profileBusy && !profile
+        ? l("Загрузка сведений…", "Loading details…")
+        : "";
+  const refresh = $("clientProfileRefresh");
+  refresh.title = l(
+    "Обновить сведения об устройстве",
+    "Refresh device details",
+  );
+  refresh.setAttribute("aria-label", refresh.title);
+  refresh.hidden = !profileAvailable();
+  refresh.disabled = profileBusy;
+  refresh.classList.toggle("table-busy-icon", profileBusy);
+  showPending(refresh, profileBusy);
+  drawPeriod({
+    prefix: "client",
+    weeks,
+    pending: trafficBusy,
+    available: periodAvailable(),
+  });
+  const inventoryTotals =
+    api &&
+    !periodAvailable() &&
+    (bytes(row.weeklyTraffic?.ingressBytes) !== null ||
+      bytes(row.weeklyTraffic?.egressBytes) !== null)
+      ? {
+          rxBytes: row.weeklyTraffic.ingressBytes,
+          txBytes: row.weeklyTraffic.egressBytes,
+        }
+      : null;
+  $("clientRange").textContent = report
+    ? `${weekLabel(weeks)} · ${rangeLabel(report)}`
+    : "";
+  $("clientTrafficStatus").textContent = !periodAvailable()
+    ? inventoryTotals
+      ? l(
+          "Снимок инвентаря за 7 дней · детализация и выбор периода недоступны.",
+          "7-day inventory snapshot · breakdown and period selection unavailable.",
+        )
+      : l(
+          "FWRouter не предоставляет статистику трафика этого клиента.",
+          "FWRouter does not provide traffic statistics for this client.",
+        )
+    : trafficError
+      ? report
+        ? l(
+            "Предыдущий снимок · данные могут быть устаревшими",
+            "Previous snapshot · data may be stale",
+          )
+        : l(
+            "Не удалось загрузить статистику. Повторите обновление.",
+            "Could not load statistics. Try refreshing.",
+          )
+      : !report && trafficBusy
+        ? l("Загрузка статистики…", "Loading statistics…")
+        : "";
+  const traffic = $("clientTrafficBody"),
+    chartOpen = traffic.querySelector("details")?.open;
+  traffic.innerHTML =
+    report?.empty === true
+      ? empty(
+          l(
+            "Нет данных о трафике за этот период.",
+            "No traffic data for this period.",
+          ),
+        )
+      : report
+        ? metrics(report.totals, [
+            [
+              l("Последний трафик", "Last recorded traffic"),
+              stamp(report.lastTrafficAt),
+            ],
+            ...(bytes(report.peak?.bytes) !== null &&
+            count(report.peak?.durationSeconds) > 0
+              ? [
+                  [
+                    l("Пик за интервал", "Peak per interval"),
+                    byteText(report.peak.bytes) +
+                      " / " +
+                      showCount(report.peak.durationSeconds) +
+                      " " +
+                      l("с", "s"),
+                  ],
+                ]
+              : []),
+          ]) + chart(report)
+        : inventoryTotals
+          ? metrics(inventoryTotals)
+          : "";
+  const chartDetails = traffic.querySelector("details");
+  if (chartDetails) chartDetails.open = !!chartOpen;
+  domainView();
+  const identifiers = get("identifiers");
+  const idRows = Array.isArray(identifiers)
+    ? identifiers
+        .filter(
+          (x) => typeof x?.label === "string" && typeof x.value === "string",
+        )
+        .slice(0, 12)
+        .map((x) => [x.label, text(x.value)])
+    : [];
+  const connections = report?.connectionCount;
+  const routePrefs = [
+    ["ingress", l("Маршрут входа", "Ingress route")],
+    ["egress", l("Маршрут выхода", "Egress route")],
+  ]
+    .filter(([k]) => ["DIRECT", "VPN"].includes(get(k)))
+    .map(([k, label]) => [label, text(get(k))]);
+  const extra = [
+    ...idRows,
+    ...routePrefs,
+    ...(count(connections) === null
+      ? []
+      : [
+          [
+            l("Соединения за период", "Connections in this period"),
+            esc(showCount(connections)),
+          ],
+        ]),
+  ];
+  const events = Array.isArray(profile?.events)
+    ? profile.events.filter((e) => typeof e?.message === "string").slice(0, 8)
+    : [];
+  $("clientMore").hidden = !extra.length && !events.length && !report?.routes;
+  $("clientExtras").innerHTML =
+    (extra.length ? facts(extra) : "") +
+    (report?.routes
+      ? `<h4>${l("Трафик по маршрутам за период", "Traffic by route in this period")}</h4><div class="traffic-metrics">${routes(report.routes)}</div>`
+      : "") +
+    (events.length
+      ? `<h4>${l("Последние сетевые события", "Recent network events")}</h4><ul class="client-events">${events.map((e) => `<li><span>${esc(stamp(e.time))}</span> ${esc(e.message)}</li>`).join("")}</ul>`
+      : "");
+}
+async function loadProfile(manual = false) {
+  const entry = current;
+  if (!entry || !profileAvailable() || entry.profileBusy) return;
+  entry.profileBusy = true;
+  renderClientDetails();
+  try {
+    const profile = await api.getClientDetails(entry.row.id);
+    if (
+      !isObj(profile) ||
+      (profile.id !== undefined && profile.id !== entry.row.id)
+    )
+      throw invalid();
+    entry.profile = profile;
+    entry.profileError = false;
+    if (current === entry && manual)
+      notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
+  } catch {
+    entry.profileError = true;
+    if (current === entry && manual)
+      notify(
+        l(
+          "Не удалось обновить сведения о клиенте",
+          "Could not refresh client details",
+        ),
+        { kind: "error" },
+      );
+  } finally {
+    entry.profileBusy = false;
+    if (current === entry) renderClientDetails();
+  }
+}
+async function loadPeriod(weeks, manual = false) {
+  const entry = current;
+  if (
+    !entry ||
+    !periodAvailable() ||
+    !weekOptions.includes(weeks) ||
+    entry.trafficBusy
+  )
+    return;
+  entry.trafficBusy = true;
+  drawPeriod({
+    prefix: "client",
+    weeks: entry.weeks,
+    pending: true,
+    available: true,
+  });
+  if (!entry.report) renderClientDetails();
+  try {
+    const result = validateReport(
+      await api.getClientTraffic(entry.row.id, {
+        weeks,
+        granularity: granularity(weeks),
+      }),
+      weeks,
+    );
+    if (result.clientId !== undefined && result.clientId !== entry.row.id)
+      throw invalid();
+    entry.report = result;
+    entry.weeks = weeks;
+    entry.trafficError = false;
+    if (current === entry && manual)
+      notify(l("Трафик клиента обновлён", "Client traffic refreshed"));
+  } catch {
+    entry.trafficError = true;
+    if (current === entry && manual)
+      notify(
+        l(
+          "Не удалось обновить трафик клиента",
+          "Could not refresh client traffic",
+        ),
+        { kind: "error" },
+      );
+  } finally {
+    entry.trafficBusy = false;
+    if (current === entry) renderClientDetails();
+  }
+}
+export function syncClientRow(row, stale) {
+  if (!current || !dialog().open) return;
+  if (row) current.row = row;
+  current.inventoryStale = !!stale || (!row && !!current.row.id);
+  renderClientDetails();
+}
+export function openClientDetails(row, trigger, stale) {
+  if (dialog().open) return;
+  current = {
+    row,
+    scrollY: window.scrollY,
+    trigger,
+    inventoryStale: stale,
+    weeks: 1,
+    sort: "queries",
+    dir: -1,
+    limit: 10,
+  };
+  $("clientDnsLimit").value = "10";
+  $("clientMore").open = false;
+  $("clientTrafficBody").replaceChildren();
+  dialog().showModal();
+  raiseToasts();
+  dialog().scrollTop = 0;
+  renderClientDetails();
+  loadProfile();
+  loadPeriod(1);
+}
+export function openedClientId() {
+  return current?.row.id;
+}
+export function setupClientDetails() {
+  $("clientClose").onclick = () => dialog().close();
+  dialog().addEventListener("close", () => {
+    const entry = current;
+    if (dialog().open) return;
+    current = null;
+    if (entry && window.scrollY !== entry.scrollY)
+      window.scrollTo({ top: entry.scrollY, behavior: "instant" });
+    if (entry?.trigger?.isConnected)
+      entry.trigger.focus({ preventScroll: true });
+    else {
+      const replacement = [
+        ...$("settingsClientsWrap").querySelectorAll("[data-client-open]"),
+      ].find(
+        (el) => el.dataset.clientOpen === entry?.trigger?.dataset.clientOpen,
+      );
+      (replacement ?? $("settingsClientsRefresh")).focus({
+        preventScroll: true,
+      });
+    }
+  });
+  window.addEventListener("online", () => {
+    if (current && dialog().open) {
+      if (current.profileError) loadProfile();
+      if (current.trafficError) loadPeriod(current.weeks);
+    }
+  });
+  $("clientProfileRefresh").onclick = () => loadProfile(true);
+  $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
+  $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  $("clientDnsLimit").onchange = (e) => {
+    if (current) {
+      current.limit = Number(e.target.value);
+      domainView();
+    }
+  };
+  $("clientDomainRows").onclick = (e) => {
+    const sort = e.target.closest("[data-dns-sort]")?.dataset.dnsSort;
+    if (!sort || !current) return;
+    current.dir =
+      sort === current.sort ? -current.dir : sort === "domain" ? 1 : -1;
+    current.sort = sort;
+    domainView();
+  };
+}

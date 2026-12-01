@@ -1364,5 +1364,41 @@ def _exchange(left: Path, right: Path) -> None:
         self.assertEqual(os.readlink(self.active), "/tmp/foreign-ui")
 
 
+    def test_secondary_ui_is_atomic_hashed_and_excludes_lab(self) -> None:
+        secondary = self.ui.parent / "dev-ui"
+        (secondary / "static").mkdir(parents=True)
+        (secondary / "index.html").write_text("secondary-v1")
+        (secondary / "static" / "adapter.js").write_text("read-only")
+        (secondary / "lab").mkdir()
+        (secondary / "lab" / "test.db").write_text("private fixture")
+        (secondary / "README.md").write_text("source documentation")
+        expected, _ = ui_publication._source_tree(self.ui, owner_uid=os.geteuid())
+        self.publish()
+        self.assertEqual((self.active / "index.html").read_text(), "candidate-v1")
+        self.assertEqual((self.active / "ui-next/index.html").read_text(), "secondary-v1")
+        self.assertFalse((self.active / "ui-next/lab").exists())
+        self.assertFalse((self.active / "ui-next/README.md").exists())
+        self.assertEqual(ui_publication._walk_tree(self.active.resolve(), owner_uid=os.geteuid())[0], expected)
+        self.assertIn("already current", self.publish())
+        first = self.active.resolve()
+        (secondary / "static/adapter.js").write_text("read-only revised")
+        self.publish()
+        self.assertNotEqual(self.active.resolve(), first)
+        self.assertTrue(first.is_dir())
+        self.assertEqual((first / "ui-next/static/adapter.js").read_text(), "read-only")
+
+    def test_secondary_symlink_and_original_path_collision_are_rejected(self) -> None:
+        secondary = self.ui.parent / "dev-ui"
+        secondary.symlink_to(self.ui, target_is_directory=True)
+        with self.assertRaises((ui_publication.PublicationError, OSError)):
+            self.publish()
+        secondary.unlink()
+        secondary.mkdir()
+        (secondary / "index.html").write_text("secondary")
+        (self.ui / "ui-next").mkdir()
+        with self.assertRaisesRegex(ui_publication.PublicationError, "already owns"):
+            self.publish()
+
+
 if __name__ == "__main__":
     unittest.main()

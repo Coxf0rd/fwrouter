@@ -1,0 +1,249 @@
+import { reportRead, showPending } from "../core/interaction.js";
+import { loadSubscriptions } from "./subscriptions.js";
+import { $, esc } from "../core/dom.js";
+import { t, tr as l } from "../core/i18n.js";
+import {
+  api,
+  has,
+  invalid,
+  errorText,
+  requireComplete,
+  readOnly,
+} from "../core/backend.js";
+import { createTable, searchable } from "../core/table.js";
+import { stamp } from "../core/format.js";
+import { subscribeToActivity, notify } from "../core/activity.js";
+import { initialEvents } from "../demo/data.js";
+import { renderContext } from "./context.js";
+import { loadInitialHealth } from "./health.js";
+import { loadInitialPolicy } from "./rules.js";
+
+let journalTab = "all",
+  liveEvents = null,
+  journalBusy = false,
+  journalError = "",
+  revision = null,
+  demoId = initialEvents.length;
+const categories = [
+  "all",
+  "error",
+  "watchdog",
+  "routing",
+  "server",
+  "host",
+  "diagnostic",
+  "rules",
+  "diagnostics",
+  "controls",
+];
+const tools = ["rules", "diagnostics", "controls"];
+function demoEvent(e, index) {
+  const date = new Date();
+  const [h, m, s] = e[0].split(":").map(Number);
+  date.setHours(h, m, s, 0);
+  return {
+    id: `demo-${index}`,
+    time: date.toISOString(),
+    shortTime: e[0],
+    category: e[1],
+    level: e[2],
+    messageRu: e[3],
+    messageEn: e[4],
+  };
+}
+const demo = initialEvents.map(demoEvent);
+const message = (e) => e.message ?? l(e.messageRu, e.messageEn) ?? "—";
+const levels = {
+  info: ["INFO", "green", 0],
+  warning: ["WARN", "warn", 1],
+  error: ["ERROR", "error", 2],
+};
+const levelFor = (e) =>
+  Object.hasOwn(levels, e.level) ? levels[e.level] : ["—", "neutral", null];
+const journalTable = createTable({
+  id: "adminEventsList",
+  label: () => t("journal"),
+  columns: [
+    { key: "time", label: () => t("time"), sort: (e) => e.time, type: "date" },
+    {
+      key: "level",
+      label: () => t("level"),
+      sort: (e) => levelFor(e)[2],
+      type: "number",
+    },
+    {
+      key: "message",
+      label: () => t("message"),
+      sort: (e) => (message(e) === "—" ? null : message(e)),
+    },
+  ],
+  renderRow: (e) =>
+    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—"))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${esc(message(e))}</td></tr>`,
+});
+function renderJournalTable() {
+  const q = $("adminEventsSearch").value,
+    level = $("adminEventsLevel").value;
+  const rows = (api ? (liveEvents ?? []) : demo).filter(
+    (e) =>
+      (journalTab === "all" ||
+        (journalTab === "error"
+          ? e.level === "error"
+          : e.category === journalTab)) &&
+      (!level || e.level === level) &&
+      searchable(
+        [
+          e.id,
+          e.time,
+          e.shortTime,
+          t(e.category ?? ""),
+          levelFor(e)[0],
+          e.level,
+          message(e),
+        ],
+        q,
+      ),
+  );
+  $("journalReset").disabled = !q && !level && journalTab === "all";
+  $("adminLogsRefresh").disabled = journalBusy || (!!api && !has("getEvents"));
+  $("adminLogsRefresh").classList.toggle("table-busy-icon", journalBusy);
+  showPending($("adminLogsRefresh"), journalBusy);
+  $("journalTableStatus").textContent = !api
+    ? l("Демонстрационный журнал", "Demo journal")
+    : !has("getEvents")
+      ? l("API журнала не подключён.", "The journal API is not connected.")
+      : journalBusy
+        ? l("Чтение журнала…", "Loading the journal…")
+        : journalError ||
+          (readOnly
+            ? l(
+                "Последние доступные записи · ограниченная выборка",
+                "Most recent available entries · bounded snapshot",
+              )
+            : "");
+  journalTable.update({
+    rows,
+    phase: journalBusy
+      ? "loading"
+      : journalError
+        ? "error"
+        : !api
+          ? "ready"
+          : !has("getEvents")
+            ? "unavailable"
+            : liveEvents
+              ? "ready"
+              : "loading",
+    stale: !!journalError && !!liveEvents,
+    externalFiltered: !!q.trim() || !!level || journalTab !== "all",
+    className: "device-table wrap-cells",
+  });
+}
+export function renderEvents() {
+  const isTool = tools.includes(journalTab);
+  $("settingsSectionTitle").textContent = t(isTool ? journalTab : "journal");
+  $("settingsSourceTabs").innerHTML = categories
+    .map(
+      (k) =>
+        `<button type="button" class="${k === journalTab ? "is-active" : ""}" aria-pressed="${k === journalTab}" data-event-tab="${k}">${t(k)}</button>`,
+    )
+    .join("");
+  $("adminEventsList").hidden =
+    $("journalFilters").hidden =
+    $("journalTableStatus").hidden =
+      isTool;
+  for (const k of tools)
+    $("settings" + k[0].toUpperCase() + k.slice(1) + "Pane").hidden =
+      k !== journalTab;
+  renderJournalTable();
+  renderContext(journalTab);
+}
+export async function loadJournal() {
+  if (!has("getEvents") || journalBusy) return;
+  journalBusy = true;
+  journalError = "";
+  renderJournalTable();
+  try {
+    const result = requireComplete(await api.getEvents());
+    const rows = result?.items;
+    if (
+      !Array.isArray(rows) ||
+      rows.some((e) => typeof e?.id !== "string" || !e.id.trim()) ||
+      new Set(rows.map((e) => e.id)).size !== rows.length
+    )
+      throw invalid();
+    if (
+      Number.isSafeInteger(result.revision) &&
+      revision !== null &&
+      result.revision < revision
+    )
+      throw new Error(
+        l("Получен более старый снимок.", "An older snapshot was received."),
+      );
+    if (Number.isSafeInteger(result.revision)) revision = result.revision;
+    liveEvents = rows;
+    reportRead("journal", null, loadJournal);
+    return true;
+  } catch (e) {
+    reportRead("journal", e, loadJournal);
+    journalError =
+      l("Не удалось обновить журнал: ", "Could not refresh the journal: ") +
+      errorText(e) +
+      (liveEvents
+        ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+        : "");
+    return false;
+  } finally {
+    journalBusy = false;
+    renderJournalTable();
+  }
+}
+export function loadVisibleJournal() {
+  if (!tools.includes(journalTab) && !liveEvents) return loadJournal();
+}
+export const isHealthTab = () => journalTab === "diagnostics";
+export function setupJournal() {
+  subscribeToActivity((entry) => {
+    if (!api) {
+      demo.unshift(demoEvent(entry, demoId++));
+      renderJournalTable();
+    }
+  });
+  $("settingsSourceTabs").onclick = (e) => {
+    const b = e.target.closest("[data-event-tab]");
+    if (!b) return;
+    journalTab = b.dataset.eventTab;
+    journalTable.firstPage();
+    renderEvents();
+    if (journalTab === "diagnostics") loadInitialHealth();
+    else if (journalTab === "rules") loadInitialPolicy();
+    else if (journalTab === "controls") loadSubscriptions();
+    else loadVisibleJournal();
+    $("settingsSourceTabs")
+      .querySelector(`[data-event-tab="${journalTab}"]`)
+      ?.focus();
+  };
+  $("adminEventsSearch").oninput = $("adminEventsLevel").onchange = () => {
+    journalTable.firstPage();
+    renderJournalTable();
+  };
+  $("journalReset").onclick = () => {
+    $("adminEventsSearch").value = "";
+    $("adminEventsLevel").value = "";
+    journalTab = "all";
+    journalTable.firstPage();
+    renderEvents();
+    $("adminEventsSearch").focus();
+  };
+  $("adminLogsRefresh").onclick = async () => {
+    if (!api) {
+      renderJournalTable();
+      notify(t("refreshed"));
+      return;
+    }
+    const ok = await loadJournal();
+    if (ok !== undefined)
+      notify(ok ? l("Журнал обновлён", "Journal refreshed") : journalError, {
+        kind: ok ? "success" : "error",
+      });
+  };
+}

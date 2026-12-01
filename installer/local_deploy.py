@@ -1302,7 +1302,7 @@ def _write_identity(paths: Paths, value: dict) -> None:
 
 def _source_content_identity(source: Path, lifecycle, ui, paths: Paths) -> dict:
     backend = lifecycle._manifest_digest(lifecycle._backend_manifest(source / "backend"))
-    ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+    ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
     host = {source_rel: _digest(source / source_rel) for source_rel, _, _ in HOST_ROWS}
     return {"backend_sha256": backend, "ui_sha256": ui_digest, "host_pair_sha256": host}
 
@@ -1343,6 +1343,9 @@ def _existing_mount_path(path: Path) -> Path:
 
 def _storage_preflight(paths: Paths, source: Path, changed: list[str], result: dict) -> None:
     source_bytes = _tree_bytes(source / "backend") + _tree_bytes(source / "ui")
+    if (source / "dev-ui").exists():
+        source_bytes += _tree_bytes(source / "dev-ui" / "static")
+        source_bytes += (source / "dev-ui" / "index.html").stat().st_size
     old_bytes = 0
     target_root = paths.target("opt")
     if "Backend" in changed:
@@ -2481,6 +2484,11 @@ DEV_SOURCE_PREFIXES = (b"backend/", b"ui/", b"host/", b"installer/")
 DEV_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 
 
+def _deployable_source_path(name: bytes) -> bool:
+    return (name.startswith(DEV_SOURCE_PREFIXES)
+            or name == b"dev-ui/index.html" or name.startswith(b"dev-ui/static/"))
+
+
 def _dev_source_directory(paths: Paths) -> Path:
     return paths.state_dir / DEV_SOURCE_ROOT
 
@@ -2493,10 +2501,10 @@ def _dev_snapshot_capture(source: Path, paths: Paths) -> dict:
     inventory = _dev_inventory(source)
     sha, base, index, untracked = inventory
     selected_index = {name: value for name, value in index.items()
-                      if name.startswith(DEV_SOURCE_PREFIXES)}
+                      if _deployable_source_path(name)}
     selected_base = {name: value for name, value in base.items()
-                     if name.startswith(DEV_SOURCE_PREFIXES)}
-    selected_untracked = {name for name in untracked if name.startswith(DEV_SOURCE_PREFIXES)}
+                     if _deployable_source_path(name)}
+    selected_untracked = {name for name in untracked if _deployable_source_path(name)}
     entries = sorted(set(selected_index) | selected_untracked)
     with _managed_staging_workspace(paths) as scratch:
         free = shutil.disk_usage(scratch).free
@@ -2656,7 +2664,10 @@ def _materialize_development_snapshot(paths: Paths, metadata: dict):
                     parts = PurePosixPath(member.name).parts
                     if (count > MAX_TREE_ENTRIES * 4 or not parts
                             or any(part in {"", ".", "..", ".git"} for part in parts)
-                            or parts[0] not in {"backend", "ui", "host", "installer"}):
+                            or parts[0] not in {"backend", "ui", "host", "installer", "dev-ui"}
+                            or (parts[0] == "dev-ui" and not (
+                                member.name in {"dev-ui", "dev-ui/static"}
+                                or _deployable_source_path(member.name.encode("utf-8"))))):
                         raise DeploymentError("Development snapshot contains an unsafe path or too many entries")
                     target = source.joinpath(*parts)
                     if member.isdir():
@@ -3202,7 +3213,7 @@ def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool,
         pass
     ui_same = False
     try:
-        source_ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+        source_ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
         target = paths.target("opt/fwrouter-ui")
         active = ui._managed_release(target, paths.target("opt/.fwrouter-ui-releases"), paths.owner_uid)
         active = active or target
@@ -3614,7 +3625,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                 if installed_under_lock != selected_manifest:
                     changed_components.append("backend")
                 try:
-                    source_ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+                    source_ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
                     active_ui = ui._managed_release(paths.target("opt/fwrouter-ui"),
                         paths.target("opt/.fwrouter-ui-releases"), paths.owner_uid) or paths.target("opt/fwrouter-ui")
                     installed_ui_digest, _ = ui._walk_tree(active_ui, owner_uid=paths.owner_uid, require_index=True)

@@ -1330,10 +1330,13 @@ def test_production_check_observes_xray_read_only_and_fails_closed(
     from dataclasses import replace
 
     paths = replace(paths, test_driver=False)
-    # Match the disposable host pair so this exercises the healthy NOOP decision.
+    # Match every installed component, including optional secondary UI assets,
+    # so the test isolates the service-state decision on an actual content NOOP.
+    shutil.copytree(source / "backend", paths.target("opt/fwrouter-api"), dirs_exist_ok=True)
     ui_target = paths.target("opt/fwrouter-ui")
     shutil.rmtree(ui_target)
-    shutil.copytree(source / "ui", ui_target)
+    _lifecycle, _lock, ui_publication = deploy._source_modules(source, paths)
+    ui_publication._source_tree(source / "ui", owner_uid=os.geteuid(), copy_to=ui_target)
     for source_rel, target_rel, mode in deploy.HOST_ROWS:
         target = paths.target(target_rel)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2310,3 +2313,21 @@ def test_legacy_rollback_can_use_its_verified_historical_schema_inspector(
     assert not fallback
     assert deploy._strict_database_preflight(paths, owner, source, legacy_rollback=True) == profile
     assert fallback == [True]
+
+
+def test_dev_snapshot_retains_only_secondary_deployable_assets(deployment_fixture):
+    deploy, paths, _, source, *_ = deployment_fixture
+    secondary = source / 'dev-ui'
+    (secondary / 'static/js').mkdir(parents=True)
+    (secondary / 'index.html').write_text('secondary read-only')
+    (secondary / 'static/js/adapter.js').write_text('GET only')
+    (secondary / 'lab').mkdir()
+    (secondary / 'lab/private.db').write_text('never deployed')
+    (secondary / 'index.html.extra').write_text('not the entry')
+    paths.state_dir.mkdir(mode=0o700, parents=True)
+    snapshot = deploy._dev_snapshot_capture(source, paths)
+    with deploy._materialize_development_snapshot(paths, snapshot) as (captured, *_):
+        assert (captured / 'dev-ui/index.html').read_text() == 'secondary read-only'
+        assert (captured / 'dev-ui/static/js/adapter.js').read_text() == 'GET only'
+        assert not (captured / 'dev-ui/lab').exists()
+        assert not (captured / 'dev-ui/index.html.extra').exists()

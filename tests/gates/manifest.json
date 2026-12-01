@@ -7408,6 +7408,34 @@
       "timeout_seconds": 60,
       "execution_group": "ui-tooling",
       "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "database",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "owned disposable SQLite and ASGI client; secondary UI read-only projections",
+      "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_ui_next_readonly",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_ui_next_readonly.py",
+      "primary_level": "L3",
+      "risk_notes": "secondary facade rejects writes and excludes secrets; no live probes",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 60,
+      "execution_group": "local-integration",
+      "runner": "pytest"
     }
   ],
   "version": "2026.11.05.2",

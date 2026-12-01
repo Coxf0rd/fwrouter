@@ -80,6 +80,7 @@ from fwrouter_api.routes.system_subjects import router as system_subjects_router
 from fwrouter_api.routes.traffic import router as traffic_router
 from fwrouter_api.routes.transfer import router as transfer_router
 from fwrouter_api.routes.ui import router as ui_router
+from fwrouter_api.routes.ui_next import router as ui_next_router
 from fwrouter_api.routes.watchdog import router as watchdog_router
 from fwrouter_api.routes.xray import public_router as public_xray_router
 from fwrouter_api.routes.xray import router as xray_router
@@ -206,6 +207,7 @@ def create_app(
     app.include_router(traffic_router, prefix=API_PREFIX)
     app.include_router(transfer_router, prefix=API_PREFIX)
     app.include_router(ui_router, prefix=API_PREFIX)
+    app.include_router(ui_next_router, prefix=f"{API_PREFIX}/ui-next")
     app.include_router(xray_router, prefix=API_PREFIX)
     app.include_router(public_xray_router)
 

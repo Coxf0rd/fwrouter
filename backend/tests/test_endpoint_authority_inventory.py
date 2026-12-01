@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-REVIEWED_AUTHORITY_SHA256 = "5fa964e4a8cf612bc88ad25b6fb47688e268a9c10a77718f95c0a41edafe220e"
+REVIEWED_AUTHORITY_SHA256 = "f19c2a713e21de2c0164eba6223180affada4f87c42bbca2eef17d71681740d1"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",
@@ -390,7 +390,7 @@ def test_actual_app_routes_match_reviewed_authority_inventory() -> None:
     # evidence.
     if actual_includes:
         assert actual_includes == document["router_includes"], "router include order/prefix/declaration drift"
-    assert len(document["router_includes"]) == 25, "reviewed router include inventory changed"
+    assert len(document["router_includes"]) == 26, "reviewed router include inventory changed"
     assert _schema_operations(app) == _expected_schema_operations(actual_routes), "OpenAPI projection omits or invents operations"
     assert not _route_overlap_pairs(actual_routes), "same-method route shadow or duplicate needs explicit review"
 
@@ -506,6 +506,8 @@ def test_schema_hidden_route_is_still_in_complete_inventory() -> None:
     hidden = [row for row in document["routes"] if not row["include_in_schema"]]
     assert {row["path"] for row in hidden} == {
         "/api/v2/openapi.json", "/api/v2/docs", "/docs/oauth2-redirect", "/api/v2/redoc",
+        "/api/v2/ui-next/",
+        "/api/v2/ui-next/",
     }
 
 
