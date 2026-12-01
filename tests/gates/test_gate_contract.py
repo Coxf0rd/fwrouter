@@ -73,8 +73,8 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(214, len(plan["selected_files"]))
-            self.assertEqual(215, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(216, len(plan["selected_files"]))
+            self.assertEqual(217, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -151,7 +151,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(215, len(self.manifest["test_files"]))
+        self.assertEqual(217, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
@@ -1775,6 +1775,19 @@ class GateContractTests(unittest.TestCase):
                             '</testsuite>', encoding="utf-8")
             with self.assertRaisesRegex(gate.GateError, "exact pytest node ID"):
                 gate.validate_junit_report(path, 4096, 1, expected)
+
+    def test_node_tap_direct_cases_preserve_observed_plan_and_failures(self) -> None:
+        test_path = "dev-ui/tests/adapter.test.mjs"
+        tap = ("TAP version 13\n# Subtest: cached reads\nok 1 - cached reads\n"
+               "# Subtest: rejects writes\nnot ok 2 - rejects writes\n1..2\n")
+        cases, status = gate.node_tap_results(tap, test_path, require_observed=True)
+        self.assertEqual({test_path + "::cached reads": "passed",
+                          test_path + "::rejects writes": "failed"}, cases)
+        self.assertEqual("failed", status)
+        for malformed in (tap.replace("1..2", "1..1"), tap + "1..2\n",
+                          tap.replace("not ok 2", "not ok 1")):
+            with self.subTest(malformed=malformed), self.assertRaises(gate.GateError):
+                gate.node_tap_results(malformed, test_path, require_observed=True)
 
     def test_node_tap_file_wrapper_is_one_test_case_with_file_level_status(self) -> None:
         test_path = "ui/tests/settings-events.test.js"
