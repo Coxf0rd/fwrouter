@@ -590,6 +590,7 @@ jobs:
           fi
           python tests/gates/evidence_bundle.py summary \
             --required "$RUNNER_TEMP/required" --output "$RUNNER_TEMP/ci-summary.md" \
+            --evidence "$RUNNER_TEMP/evidence" \
             --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
             --expected-sha "$EXPECTED_SHA" --event "$EVENT_NAME" --ref "$EVENT_REF" \
             --plan "$plan" --jobs "$RUNNER_TEMP/job-results.json" \

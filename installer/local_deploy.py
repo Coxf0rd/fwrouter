@@ -1340,7 +1340,7 @@ def _write_identity(paths: Paths, value: dict) -> None:
 
 def _source_content_identity(source: Path, lifecycle, ui, paths: Paths) -> dict:
     backend = lifecycle._manifest_digest(lifecycle._backend_manifest(source / "backend"))
-    ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+    ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
     host = {source_rel: _digest(source / source_rel) for source_rel, _, _ in HOST_ROWS}
     return {"backend_sha256": backend, "ui_sha256": ui_digest, "host_pair_sha256": host}
 
@@ -1381,6 +1381,9 @@ def _existing_mount_path(path: Path) -> Path:
 
 def _storage_preflight(paths: Paths, source: Path, changed: list[str], result: dict) -> None:
     source_bytes = _tree_bytes(source / "backend") + _tree_bytes(source / "ui")
+    if (source / "dev-ui").exists():
+        source_bytes += _tree_bytes(source / "dev-ui" / "static")
+        source_bytes += (source / "dev-ui" / "index.html").stat().st_size
     old_bytes = 0
     target_root = paths.target("opt")
     if "Backend" in changed:
@@ -2681,6 +2684,11 @@ DEV_SOURCE_PREFIXES = (b"backend/", b"ui/", b"host/", b"installer/")
 DEV_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 
 
+def _deployable_source_path(name: bytes) -> bool:
+    return (name.startswith(DEV_SOURCE_PREFIXES)
+            or name == b"dev-ui/index.html" or name.startswith(b"dev-ui/static/"))
+
+
 def _dev_source_directory(paths: Paths) -> Path:
     return paths.state_dir / DEV_SOURCE_ROOT
 
@@ -2693,10 +2701,10 @@ def _dev_snapshot_capture(source: Path, paths: Paths) -> dict:
     inventory = _dev_inventory(source)
     sha, base, index, untracked = inventory
     selected_index = {name: value for name, value in index.items()
-                      if name.startswith(DEV_SOURCE_PREFIXES)}
+                      if _deployable_source_path(name)}
     selected_base = {name: value for name, value in base.items()
-                     if name.startswith(DEV_SOURCE_PREFIXES)}
-    selected_untracked = {name for name in untracked if name.startswith(DEV_SOURCE_PREFIXES)}
+                     if _deployable_source_path(name)}
+    selected_untracked = {name for name in untracked if _deployable_source_path(name)}
     entries = sorted(set(selected_index) | selected_untracked)
     with _managed_staging_workspace(paths) as scratch:
         free = shutil.disk_usage(scratch).free
@@ -2856,7 +2864,10 @@ def _materialize_development_snapshot(paths: Paths, metadata: dict):
                     parts = PurePosixPath(member.name).parts
                     if (count > MAX_TREE_ENTRIES * 4 or not parts
                             or any(part in {"", ".", "..", ".git"} for part in parts)
-                            or parts[0] not in {"backend", "ui", "host", "installer"}):
+                            or parts[0] not in {"backend", "ui", "host", "installer", "dev-ui"}
+                            or (parts[0] == "dev-ui" and not (
+                                member.name in {"dev-ui", "dev-ui/static"}
+                                or _deployable_source_path(member.name.encode("utf-8"))))):
                         raise DeploymentError("Development snapshot contains an unsafe path or too many entries")
                     target = source.joinpath(*parts)
                     if member.isdir():
@@ -3201,7 +3212,7 @@ def _verified_main_updater(paths: Paths, identity: dict) -> str:
     return digest
 
 
-def _read_dev_updater(paths: Paths) -> dict:
+def _read_dev_updater(paths: Paths, *, require_current_main: bool = True) -> dict:
     directory = paths.state_dir / DEV_UPDATER_DIRECTORY
     _check_trusted_tree(directory, paths.owner_uid)
     if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
@@ -3227,7 +3238,8 @@ def _read_dev_updater(paths: Paths) -> dict:
                 or hashlib.sha256(_read_stable_source_file(backup_owner, paths.owner_uid)).hexdigest()
                 != identity["backup_owner_sha256"]):
             raise DeploymentError("DEV SQLite backup owner does not match its recorded local source.")
-    if identity["main_updater_sha256"] != _verified_main_updater(paths, _read_identity(paths)):
+    if (require_current_main
+            and identity["main_updater_sha256"] != _verified_main_updater(paths, _read_identity(paths))):
         raise DeploymentIncomplete("The qualified updater changed after the DEV updater was installed.")
     return identity
 
@@ -3283,6 +3295,73 @@ def _verify_incomplete_dev_updater_replacement(paths: Paths, source: Path, commi
     _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
 
 
+def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, identity: dict,
+                                                     *, pending_admission: dict | None = None) -> None:
+    """Allow an obsolete local updater swap only after Stable is reconciled."""
+    last = identity.get("last_verified_install") or {}
+    operation = identity.get("operation") or {}
+    requested = operation.get("requested_source") or {}
+    if (last.get("mode") != "STABLE"
+            or last.get("qualification_status") != "VERIFIED_MAIN_CI"
+            or not _valid_qualification(last.get("qualification"))
+            or last.get("qualification", {}).get("source_sha") != last.get("git_sha")
+            or operation.get("status") != "VERIFIED_CONTENT"
+            or operation.get("lifecycle_status") != "complete"
+            or operation.get("pending_units") != []
+            or operation.get("pending_units_status") != "OBSERVED"
+            or requested.get("mode") != "STABLE"
+            or requested.get("git_sha") != last.get("git_sha")
+            or requested.get("qualification") != last.get("qualification")
+            or (identity.get("dev_admission") != pending_admission)
+            or (pending_admission is not None and not isinstance(pending_admission, dict))
+            or any(identity.get(key) is not None for key in (
+                "dev_current", "dev_retired", "dev_baseline_backup",
+                "stable_admission", "rollback_admission"))):
+        raise DeploymentIncomplete("A superseded DEV updater can be replaced only after an idle verified Stable operation with no active DEV generation and no DEV recovery references.")
+
+    stable_pins = [identity.get(name) for name in ("stable_current", "stable_previous")]
+    if not any(isinstance(pin, dict) and _valid_qualification(pin.get("qualification"))
+               and pin["qualification"].get("source_sha") == pin.get("source_sha")
+               for pin in stable_pins):
+        raise DeploymentIncomplete("A qualified Stable recovery identity is required before replacing the local updater.")
+
+    lifecycle, _lock, ui = _source_modules(source, paths)
+    checkpoint = lifecycle._read_checkpoint(paths.state_dir / "pending.json")
+    if (checkpoint.get("status") != "complete"
+            or checkpoint.get("operation_id") != last.get("lifecycle_operation_id")):
+        raise DeploymentIncomplete("The installed Stable lifecycle checkpoint is not complete for its recorded operation.")
+    if _installed_content_identity(source, paths, lifecycle, ui) != last.get("installed_content"):
+        raise DeploymentIncomplete("Installed Stable content differs from its verified deployment identity.")
+
+
+def _verify_prepublication_stable_dev_updater_replacement(
+        paths: Paths, source: Path, commit: str, identity: dict, previous: dict) -> None:
+    """Resume only an admitted, immutable DEV snapshot before application publication."""
+    pending = identity.get("dev_admission")
+    if not isinstance(pending, dict):
+        raise DeploymentIncomplete("No captured DEV source admission is available to resume.")
+    if (pending.get("mode") != "DEV" or pending.get("qualification_status") != "NOT_VERIFIED"
+            or not _hex(pending.get("git_sha"), 40) or not _hex(pending.get("base_git_sha"), 40)
+            or not _hex(pending.get("content_sha256"), 64)
+            or not _hex(pending.get("snapshot_sha256"), 64)
+            or not isinstance(pending.get("snapshot_path"), str)):
+        raise DeploymentIncomplete("The captured DEV admission identity is malformed.")
+    for ancestor in (previous["source_sha"], pending["base_git_sha"]):
+        if _run(["/usr/bin/git", "-C", str(source), "merge-base", "--is-ancestor", ancestor, commit],
+                timeout=30).returncode:
+            raise DeploymentIncomplete("The replacement DEV updater must descend from the retained updater and captured DEV base.")
+
+    # The existing snapshot owner verifies capsule ownership, mode, digest,
+    # content hash, and file count while materializing. Keep the original dirty
+    # bit as provenance; a materialized immutable tree is clean by construction.
+    with _materialize_development_snapshot(paths, pending) as (_captured, captured_commit, _scratch):
+        if captured_commit != pending["git_sha"]:
+            raise DeploymentIncomplete("The saved DEV capsule does not reproduce its admitted source identity.")
+
+    _verify_idle_stable_for_dev_updater_replacement(
+        paths, source, identity, pending_admission=pending)
+
+
 def _install_dev_updater(paths: Paths, source: Path) -> dict:
     commit = _source_commit(source, paths.owner_uid)
     relative = "installer/local_deploy.py"
@@ -3319,7 +3398,14 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
                    "main_updater_sha256": main_digest, "qualification": "LOCAL_DEV",
                    "backup_owner_sha256": hashlib.sha256(backup_payload).hexdigest()}
         directory = paths.state_dir / DEV_UPDATER_DIRECTORY
-        previous = _read_dev_updater(paths) if os.path.lexists(directory) else None
+        can_retire_local_binding = (
+            (identity.get("last_verified_install") or {}).get("mode") == "STABLE"
+            and identity.get("dev_admission") is None
+            and not any(identity.get(key) is not None for key in (
+                "dev_current", "dev_retired", "dev_baseline_backup",
+                "stable_admission", "rollback_admission")))
+        previous = (_read_dev_updater(paths, require_current_main=not can_retire_local_binding)
+                    if os.path.lexists(directory) else None)
         if previous == receipt:
             return {**receipt, "path": str(directory / "local_deploy.py"), "result": "NOOP"}
         if identity.get("dev_admission"):
@@ -3327,10 +3413,14 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
                 raise DeploymentIncomplete("The admitted DEV operation has no retained updater to replace.")
             if pending_dev_supersession:
                 _verify_incomplete_dev_updater_replacement(paths, source, commit, identity, previous)
+            elif (last.get("mode") == "STABLE"
+                    and operation.get("kind") != "self_upgrade"):
+                _verify_prepublication_stable_dev_updater_replacement(
+                    paths, source, commit, identity, previous)
             else:
                 _verify_pending_dev_updater_replacement(paths, source, commit, identity, previous)
         elif previous is not None:
-            raise DeploymentIncomplete("A different DEV updater is retained for development recovery.")
+            _verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
         with _configuration_component_lock(paths):
             if _read_identity(paths) != identity:
                 raise DeploymentIncomplete("Deployment identity changed during local updater readiness checks.")
@@ -3582,7 +3672,7 @@ def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool,
         pass
     ui_same = False
     try:
-        source_ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+        source_ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
         target = paths.target("opt/fwrouter-ui")
         active = ui._managed_release(target, paths.target("opt/.fwrouter-ui-releases"), paths.owner_uid)
         active = active or target
@@ -3994,7 +4084,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                 if installed_under_lock != selected_manifest:
                     changed_components.append("backend")
                 try:
-                    source_ui_digest, _ = ui._walk_tree(source / "ui", owner_uid=paths.owner_uid, require_index=True)
+                    source_ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
                     active_ui = ui._managed_release(paths.target("opt/fwrouter-ui"),
                         paths.target("opt/.fwrouter-ui-releases"), paths.owner_uid) or paths.target("opt/fwrouter-ui")
                     installed_ui_digest, _ = ui._walk_tree(active_ui, owner_uid=paths.owner_uid, require_index=True)
@@ -4750,11 +4840,18 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
             return
         expected = {"source_sha": stable["source_sha"], "schema": 27,
                     "backend_sha256": stable["installed_content"]["backend_sha256"]}
-        for key in ("database_rollback", "dev_baseline_backup"):
+        for key in ("database_rollback", "dev_baseline_backup", "database_rollback_candidate"):
             pin = record.get(key)
             if (_valid_managed_backup(pin, complete=True)
                     and all(pin.get(field) == value for field, value in expected.items())):
                 _validate_managed_backup(paths, lifecycle, pin)
+                if key == "database_rollback_candidate":
+                    existing = record.get("dev_baseline_backup")
+                    if existing is not None and existing != pin:
+                        raise DeploymentIncomplete("A different DEV baseline backup is already reserved.")
+                    if existing is None:
+                        record["dev_baseline_backup"] = pin
+                        _write_identity(paths, record)
                 result["backup"] = {"status": "REUSED", "detail": "verified SQLite backup for the accepted Stable baseline"}
                 return
         approved = policy.get("recovery")

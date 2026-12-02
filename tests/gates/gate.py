@@ -1838,10 +1838,10 @@ def node_tap_results(output: str, test_path: str, *, require_observed: bool = Fa
             parts = [entry[1] for entry in stack] if closes_subtest else [entry[1] for entry in stack] + [name]
             node = test_path + "::" + " > ".join(parts)
         status = "failed" if outcome == "not ok" else ("skipped" if directive == "SKIP" else "passed")
+        if indent == 0:
+            top_level_numbers.append(ordinal)
         if node == test_path:
             wrapper_status = status
-            if indent == 0:
-                top_level_numbers.append(ordinal)
         else:
             all_nodes.append(node)
             if node in statuses:

@@ -1,0 +1,506 @@
+"""Read-only API facade for the secondary UI.
+
+This router intentionally exposes a small projection allowlist instead of
+proxying the management API. The secondary UI can read this route family only;
+all mutations remain available solely through the existing API contracts.
+"""
+from __future__ import annotations
+
+import re
+import hashlib
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import RedirectResponse
+
+from fwrouter_api.db.connection import readonly_db_session_scope
+from fwrouter_api.services.server_inventory import list_servers
+from fwrouter_api.services.event_contract import sanitize_string
+from fwrouter_api.services.events import list_recent_events
+from fwrouter_api.services.external_connections_registry import list_external_connections
+from fwrouter_api.services.modules import fetch_modules
+from fwrouter_api.services.ordinary_event_read_model import project_recent_event_summary
+from fwrouter_api.services.rules_state_metadata import list_rules_metadata
+from fwrouter_api.services.rules_state_store import get_rules_state
+from fwrouter_api.services.server_state import get_routing_global_state
+from fwrouter_api.services.live_probe_cache import (
+    peek_live_probe_cache,
+    peek_readonly_mihomo_health,
+)
+from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth
+from fwrouter_api.db.schema_state import summarize_schema_state
+from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
+from fwrouter_api.services.traffic import get_traffic_accounting_state, list_monthly_traffic
+from fwrouter_api.services.subscription import (
+    _safe_source_label,
+    _source_id,
+    _subscription_sources,
+    get_subscription_state,
+)
+from fwrouter_api.services.ui_state import list_ui_settings_inventory
+
+
+router = APIRouter()
+
+
+def _safe_name(value: Any, fallback: str = "") -> str:
+    if not isinstance(value, str):
+        return fallback
+    cleaned = sanitize_string(value).strip()
+    if not cleaned or "[REDACTED" in cleaned or len(cleaned) > 160:
+        return fallback
+    cleaned = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s]+", "[link]", cleaned)
+    return cleaned
+
+
+def _opaque_id(kind: str, value: Any) -> str:
+    raw = str(value or "")
+    return f"{kind}:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]}" if raw else ""
+
+
+def _category(item: dict[str, Any]) -> str:
+    role = str(item.get("inventory_role") or item.get("kind") or "").lower()
+    if role in {"lan_client", "client", "lan"}:
+        return "lan"
+    if role in {"router_core", "routing_core", "infrastructure"}:
+        return "network"
+    if role in {"external_client", "external_network_client", "external_ingress"}:
+        return "external"
+    if role in {"service", "service_runtime", "docker_runtime"}:
+        return "services"
+    if role in {"host_runtime", "host", "host_service"}:
+        return "host"
+    if role in {"module", "external_module"}:
+        return "modules"
+    return "network"
+
+
+def _inventory_payload() -> dict[str, Any]:
+    # This is the established UI read model, with live probes disabled. The
+    # enclosing read-only DB scope makes accidental SQL writes fail closed.
+    rows = list_ui_settings_inventory(
+        role="all", limit=1000, include_inactive=True, live_observations=False,
+    )
+    projected: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        subject_id = row.get("subject_id")
+        if not isinstance(subject_id, str) or not subject_id or len(subject_id) > 256:
+            continue
+        name = _safe_name(row.get("display_name") or row.get("alias"), "Unnamed device")
+        item: dict[str, Any] = {
+            "id": _opaque_id("client", subject_id),
+            "name": name,
+            "category": _category(row),
+            "editable": False,
+        }
+        address = row.get("ip_address") or row.get("hostname")
+        if isinstance(address, str) and address and len(address) <= 255 and re.fullmatch(r"[A-Za-z0-9_.:-]+", address):
+            item["address"] = sanitize_string(address)
+        if type(row.get("is_active")) is bool:
+            item["active"] = row["is_active"]
+        route = str(row.get("effective_mode") or row.get("applied_mode") or "").upper()
+        if route in {"VPN", "DIRECT"}:
+            item["egress"] = route
+        # Existing counters are lifetime/monthly aggregates, not a seven-day
+        # interval. Do not map them to weeklyTraffic.
+        projected.append(item)
+
+    for module in fetch_modules():
+        module_id = str(module.get("module_name") or "").strip()
+        if module_id:
+            projected.append({
+                "id": f"module:{module_id}",
+                "name": _safe_name(module_id, "Module"),
+                "category": "modules",
+                "active": True if module.get("runtime_state") == "running" else False if module.get("runtime_state") == "stopped" else None,
+                "editable": False,
+            })
+    for connection in list_external_connections():
+        connection_id = str(connection.get("connection_id") or "").strip()
+        if connection_id:
+            projected.append({
+                "id": _opaque_id("connection", connection_id),
+                "name": _safe_name(connection.get("label") or connection.get("system_id"), "Connection"),
+                "category": "connections",
+                "editable": False,
+            })
+    return {"items": projected, "complete": len(rows) < 1000}
+
+
+def _inventory_items() -> list[dict[str, Any]]:
+    return _inventory_payload()["items"]
+
+
+def _server_inventory() -> dict[str, Any]:
+    servers = list_servers(limit=1000, observe_runtime=False)
+    routing = get_routing_global_state(expire_ttl=False) or {}
+    items: list[dict[str, Any]] = []
+    for server in servers:
+        server_id = server.get("server_id")
+        if not isinstance(server_id, str) or not server_id:
+            continue
+        preferences = server.get("preferences") if isinstance(server.get("preferences"), dict) else {}
+        ping = server.get("ping") if isinstance(server.get("ping"), dict) else {}
+        background = ping.get("background") if isinstance(ping.get("background"), dict) else {}
+        status = str(background.get("status") or "unknown").lower()
+        state = {"success": "available", "failed": "failed", "unknown": "unknown", "skipped": "unknown"}.get(status, "unknown")
+        checked_at = background.get("checked_at")
+        item: dict[str, Any] = {
+            "id": _opaque_id("server", server_id),
+            "name": _safe_name(server.get("server_name"), "VPN server"),
+            "present": str(server.get("inventory_state") or "") == "active",
+            "canSelect": bool(server.get("selectable")),
+            "auto": {
+                "enabled": bool(preferences.get("vpn_auto")),
+                "eligible": bool(server.get("auto_eligible")),
+                "priority": int(preferences.get("vpn_auto_priority") or 0),
+                "editable": False,
+            },
+            "check": {"state": state},
+        }
+        if server.get("country_code"):
+            item["countryCode"] = _safe_name(server.get("country_code"))
+        if server.get("provider_name"):
+            item["providerName"] = _safe_name(server.get("provider_name"))
+        if isinstance(checked_at, str) and checked_at:
+            item["check"]["checkedAt"] = checked_at
+        latency = background.get("latency_ms")
+        if type(latency) is int and latency >= 0:
+            item["check"]["latencyMs"] = latency
+        items.append(item)
+
+    mode = str(routing.get("desired_mode") or "").upper()
+    if mode not in {"DIRECT", "GLOBAL", "SELECTIVE", "VPN"}:
+        mode = "unknown"
+    server_mode = str(routing.get("server_mode") or "auto")
+    raw_target = routing.get("desired_fixed_server_id") if server_mode == "fixed" else routing.get("active_auto_server_id")
+    target = _opaque_id("server", raw_target) if raw_target else None
+    eligible_count = sum(1 for item in items if item["auto"]["eligible"])
+    from fwrouter_api.services.vpn_auto_exclusive import get_vpn_auto_exclusive_source_ref
+    source_ref = get_vpn_auto_exclusive_source_ref()
+    scope: dict[str, Any] = {"kind": "all"}
+    if isinstance(source_ref, str) and source_ref:
+        source = next((item for item in _subscription_sources(get_subscription_state().get("metadata"))
+                       if _source_id(str(item.get("url") or "")) == source_ref), None)
+        scope = {"kind": "subscription", **({"name": _safe_name(_safe_source_label(source), "Subscription")} if source else {})}
+    active_server_id = None
+    vpn_state = None
+    if mode != "DIRECT":
+        runtime_health = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+        health_state, cached_id = _mihomo_health_fields(runtime_health)
+        health_state = str(getattr(health_state, "value", health_state) or "").lower()
+        if health_state == "running":
+            vpn_state = "up"
+            if isinstance(cached_id, str):
+                candidate_id = _opaque_id("server", cached_id)
+                if any(item["id"] == candidate_id for item in items):
+                    active_server_id = candidate_id
+        elif health_state == "failed":
+            vpn_state = "down"
+    result = {
+        "items": items,
+        "activeServerId": active_server_id,
+        "selection": {
+            "mode": "manual" if server_mode == "fixed" else "auto",
+            "targetServerId": target,
+            "autoAvailable": eligible_count > 0,
+            **({"autoReason": "No eligible VPN servers are recorded."} if eligible_count == 0 else {}),
+        },
+        "routing": {
+            "mode": mode,
+            "fallback": str(routing.get("selective_default") or "DIRECT").upper(),
+            **({"vpnState": vpn_state} if vpn_state else {}),
+        },
+        "vpnAuto": {"scope": scope},
+    }
+    if len(items) >= 1000:
+        result["complete"] = False
+    return result
+
+
+def _subscriptions() -> dict[str, Any]:
+    state = get_subscription_state()
+    metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+    sources: list[dict[str, Any]] = []
+    for source in _subscription_sources(metadata):
+        url = str(source.get("url") or "")
+        if not url:
+            continue
+        source_ref = _source_id(url)
+        label = _safe_source_label(source) or "Subscription"
+        sources.append({
+            "id": source_ref,
+            "name": _safe_name(label, "Subscription"),
+            "serverCount": _source_server_count(source_ref),
+            "enabled": bool(source.get("enabled", True)),
+            "editable": False,
+        })
+    result: dict[str, Any] = {"sources": sources}
+    exclusive = state.get("vpn_auto_exclusive")
+    source_ref = exclusive.get("source_ref") if isinstance(exclusive, dict) else None
+    if isinstance(source_ref, str):
+        result["vpnAutoSourceId"] = source_ref
+        selected = next((source for source in sources if source["id"] == source_ref), None)
+        result["vpnAutoScope"] = {"kind": "subscription", **({"name": selected["name"]} if selected else {})}
+    else:
+        result["vpnAutoScope"] = {"kind": "all"}
+    return result
+
+
+def _source_server_count(source_ref: str) -> int:
+    from fwrouter_api.db.connection import db_session
+
+    with db_session() as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM subscription_server_memberships WHERE source_id = ? AND is_active = 1",
+            (source_ref,),
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _modules() -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for module in fetch_modules():
+        module_id = str(module.get("module_name") or "").strip()
+        if not module_id:
+            continue
+        desired = str(module.get("desired_state") or "unknown")
+        runtime = str(module.get("runtime_state") or "unknown")
+        items.append({
+            "id": f"module:{module_id}",
+            "typeId": module_id,
+            "typeName": _safe_name(module_id),
+            "name": _safe_name(module_id, "Module"),
+            "status": "active" if runtime == "running" else "disabled" if runtime == "stopped" else "partial" if runtime == "degraded" else "unknown",
+            "enabled": desired == "enabled" if desired in {"enabled", "disabled"} else None,
+            "connected": runtime == "running" if runtime in {"running", "failed", "degraded"} else None,
+            "configState": str(module.get("apply_state") or "unknown"),
+            "configuredSecrets": [],
+            "actions": {},
+        })
+
+    for connection in list_external_connections():
+        connection_id = str(connection.get("connection_id") or "").strip()
+        if not connection_id:
+            continue
+        items.append({
+            "id": _opaque_id("connection", connection_id),
+            "typeId": _safe_name(connection.get("connection_type"), "external"),
+            "typeName": _safe_name(connection.get("connection_type"), "External connection"),
+            "name": _safe_name(connection.get("label") or connection.get("system_id"), "Connection"),
+            "status": "disabled" if not connection.get("enabled") else "unknown",
+            "enabled": bool(connection.get("enabled")),
+            "connected": None,
+            "configState": "saved",
+            "configuredSecrets": [],
+            "actions": {},
+        })
+    return {"types": [], "items": items, "complete": True}
+
+
+def _events() -> dict[str, Any]:
+    grouped = list_recent_events(limit=100)
+    projected = project_recent_event_summary(grouped)
+    items: list[dict[str, Any]] = []
+    for category in ("audit", "operational", "diagnostic"):
+        for event in projected.get(category, []):
+            timestamp = event.get("timestamp") or event.get("created_at")
+            message = _safe_name(event.get("message"), "Event")
+            level = str(event.get("severity") or event.get("level") or "info").lower()
+            items.append({
+                "id": _opaque_id("event", event.get("event_id") or event.get("event_code") or event.get("event_type") or "event"),
+                "time": timestamp,
+                "category": category,
+                "level": level if level in {"info", "warning", "error"} else "info",
+                "message": message,
+            })
+    items.sort(key=lambda item: str(item.get("time") or ""), reverse=True)
+    return {"items": items, "complete": True}
+
+
+def _health() -> dict[str, Any]:
+    # The general system projection starts adapter/dataplane probes on cache
+    # misses. Consume completed evidence only; unavailable health stays unknown.
+    schema = summarize_schema_state(get_cached_schema_state())
+    xray = _cached_health_projection(peek_live_probe_cache("state_snapshot.xray_health"))
+    vpn = _cached_mihomo_health_projection(peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER))
+    values = {
+        "database": _database_component(schema),
+        "routing": _health_component("routing", {}),
+        "vpn": _health_component("vpn", vpn),
+        "clients": _health_component("clients", xray),
+        "integrations": _health_component("integrations", {}),
+        "vpnWatchdog": _health_component("watchdog", {}),
+    }
+    return {"components": values}
+
+
+def _cached_health_projection(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {"observation": {"state": str(value.get("runtime_state") or "unknown").lower(),
+                            "observed_at": value.get("checked_at")}}
+
+
+def _mihomo_health_fields(value: Any) -> tuple[Any, Any]:
+    if isinstance(value, MihomoHealth):
+        return value.runtime_state, value.active_server_id
+    if isinstance(value, dict):
+        return value.get("runtime_state"), value.get("active_server_id")
+    return None, None
+
+
+def _cached_mihomo_health_projection(value: Any) -> dict[str, Any]:
+    runtime_state, _active_server_id = _mihomo_health_fields(value)
+    runtime_state = getattr(runtime_state, "value", runtime_state)
+    if not isinstance(runtime_state, str) or not runtime_state:
+        return {}
+    return {"observation": {"state": runtime_state.lower()}}
+
+
+def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:
+    observation = projection.get("observation") if isinstance(projection.get("observation"), dict) else {}
+    reconcile = projection.get("reconcile") if isinstance(projection.get("reconcile"), dict) else {}
+    effective = projection.get("effective") if isinstance(projection.get("effective"), dict) else {}
+    raw_state = str(observation.get("state") or projection.get("status") or "unknown").lower()
+    state_map = {"running": "ok", "active": "ok", "healthy": "ok", "ok": "ok", "degraded": "degraded", "failed": "failed", "stale": "stale", "missing": "failed", "offline": "failed"}
+    state = state_map.get(raw_state, "unknown")
+    observed_at = observation.get("observed_at")
+    issues: list[dict[str, str]] = []
+    reason = reconcile.get("reason_code")
+    if reason:
+        issues.append({"name": str(reason), "severity": "warning" if state in {"unknown", "stale"} else "error", "reason": str(reason)})
+    message = projection.get("message")
+    if not isinstance(message, str):
+        message = effective.get("global_mode")
+    safe_summary = _safe_name(message, name) if isinstance(message, str) else name
+    return {
+        "state": state,
+        **({"checkedAt": observed_at} if isinstance(observed_at, str) and observed_at else {}),
+        "summary": safe_summary,
+        "issues": issues,
+    }
+
+
+def _database_component(schema: dict[str, Any]) -> dict[str, Any]:
+    ok = schema.get("ok") is True
+    return {"state": "ok" if ok else "failed", "summary": "SQLite schema is compatible" if ok else "SQLite schema check failed"}
+
+
+def _rules() -> dict[str, Any]:
+    state = get_rules_state()
+    metadata = list_rules_metadata()
+    by_type = {str(item.get("ruleset_type") or ""): item for item in metadata}
+    effective = by_type.get("effective", {})
+    effective_meta = effective.get("metadata_json") if isinstance(effective.get("metadata_json"), dict) else {}
+    source_counts = effective_meta.get("source_counts") if isinstance(effective_meta.get("source_counts"), dict) else {}
+    mapping = {
+        "manual": ("manual", "Manual"),
+        "directList": ("big_direct", "Direct"),
+        "vpnList": ("big_vpn", "VPN"),
+        "staticDirect": ("static_direct", "Static direct"),
+    }
+    groups: dict[str, Any] = {}
+    for key, (ruleset_type, label) in mapping.items():
+        item = by_type.get(ruleset_type, {})
+        metadata_json = item.get("metadata_json") if isinstance(item.get("metadata_json"), dict) else {}
+        count_value = metadata_json.get("count", source_counts.get(ruleset_type))
+        count = count_value if type(count_value) is int and count_value >= 0 else None
+        groups[key] = {
+            "source": label,
+            "count": count,
+            "decision": "DIRECT" if key == "staticDirect" or key == "directList" else "VPN" if key == "vpnList" else "unknown",
+            "configuration": "saved" if item.get("status") in {"active", "success"} else "unknown",
+            "runtime": "unknown",
+        }
+    groups["protected"] = {"source": "Protected defaults", "count": None, "decision": "DIRECT", "configuration": "unknown", "runtime": "unknown"}
+    groups["default"] = {
+        "source": "Routing default",
+        "count": None,
+        "decision": _safe_name(state.get("selective_default"), "unknown").upper(),
+        "configuration": "saved" if state.get("selective_default") else "unknown",
+        "runtime": "unknown",
+    }
+    return {"groups": groups, "refilter": {"configuration": str(state.get("status") or "unknown"), "runtime": "unknown"}}
+
+
+def _traffic_monthly() -> dict[str, Any]:
+    state = get_traffic_accounting_state()
+    rows = list_monthly_traffic(limit=500)
+    items = [
+        {
+            key: row[key]
+            for key in (
+                "subject_id", "period_month", "direct_rx_bytes", "direct_tx_bytes",
+                "vpn_rx_bytes", "vpn_tx_bytes", "blocked_rx_bytes", "blocked_tx_bytes",
+                "total_direct_bytes", "total_vpn_bytes", "total_blocked_bytes", "updated_at",
+            )
+            if key in row
+        }
+        for row in rows
+    ]
+    subject_ids = [str(row.get("subject_id") or "") for row in rows if row.get("subject_id")]
+    if subject_ids:
+        from fwrouter_api.db.connection import db_session
+
+        placeholders = ",".join("?" for _ in subject_ids)
+        with db_session() as connection:
+            names = connection.execute(
+                f"SELECT subject_id, COALESCE(NULLIF(alias, ''), display_name) AS label FROM subjects WHERE subject_id IN ({placeholders})",
+                subject_ids,
+            ).fetchall()
+        labels = {str(row["subject_id"]): _safe_name(row["label"]) for row in names}
+        for item in items:
+            raw_subject_id = str(item["subject_id"])
+            item["subject_id"] = _opaque_id("client", raw_subject_id)
+            if labels.get(raw_subject_id):
+                item["subjectName"] = labels[raw_subject_id]
+    return {
+        "items": items,
+        "complete": len(rows) < 500,
+        "aggregation": "subject-calendar-month",
+        "retentionMonths": int(state.get("retention_months") or 12),
+        "lastCollectedAt": state.get("last_collected_at"),
+        "signalAuthority": state.get("signal_authority"),
+    }
+
+
+@router.get("/", include_in_schema=False)
+def ui_next_entry_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/ui-next/", status_code=307)
+
+
+@router.get("/api/{resource}")
+def ui_next_read_resource(resource: str) -> dict[str, Any]:
+    readers = {
+        "servers": _server_inventory,
+        "inventory": _inventory_payload,
+        "subscriptions": _subscriptions,
+        "modules": _modules,
+        "events": _events,
+        "health": _health,
+        "rules": _rules,
+        "traffic-monthly": _traffic_monthly,
+    }
+    reader = readers.get(resource)
+    if reader is None:
+        raise HTTPException(status_code=404, detail="Read-only resource is unavailable")
+    try:
+        with readonly_db_session_scope():
+            return {"ok": True, "data": reader()}
+    except Exception as exc:
+        # Avoid returning internal paths, SQL, configuration or credentials.
+        raise HTTPException(status_code=503, detail="Read-only data is temporarily unavailable") from exc
+
+
+@router.get("/api/client/{subject_id}")
+def ui_next_client_details(subject_id: str) -> dict[str, Any]:
+    if len(subject_id) > 256:
+        raise HTTPException(status_code=404, detail="Client is unavailable")
+    with readonly_db_session_scope():
+        match = next((item for item in _inventory_items() if item["id"] == subject_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail="Client is unavailable")
+    return {"ok": True, "data": {key: match[key] for key in ("id", "name", "address", "category", "active", "egress") if key in match}}

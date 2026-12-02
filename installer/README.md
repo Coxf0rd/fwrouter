@@ -237,6 +237,17 @@ application rollback for DEV. Use that same retained updater for interrupted
 DEV or its rollback. Historical recovery pins recorded by the local updater
 need an updater that understands their format.
 
+After returning to an installed, content-verified Stable release with a complete
+lifecycle and no active DEV or deployment recovery references, the same
+acknowledged installer can replace an unused retained local updater. It checks
+the old module's integrity even if Main's qualified updater has since changed,
+verifies the installed Stable content and checkpoint, and preserves both the
+Main-qualified entrypoints and the previous local module during atomic exchange.
+An outdated retained updater remains unable to execute against a changed Main
+updater until this supported replacement succeeds. This does not mark historical
+native acceptance as PASS; the following DEV deployment still runs its normal
+SQLite, rollback and runtime gates.
+
 For the exact D1 release `96b6f7b12576`, the lifecycle owner can repair
 the mode of its four stock timer fragments without changing their contents
 or running systemd commands. From a trusted checkout containing the repair,
@@ -253,3 +264,12 @@ are retained from exact Git blobs. Resume with the retained updater's
 `--dev --acknowledge-stable-replacement` command, which reuses the admitted
 snapshot. Do not select a different source or remove SQLite sidecars to
 force a retry.
+
+The same recovery entrypoint also supports a normal Stable-to-DEV admission
+that stopped during backup verification before application publication. An
+updated local updater must descend from the retained updater and captured
+source, validate the unchanged installed Stable and the saved capsule, and
+preserve that admission. Resume with the retained updater's `--dev` command
+without `--source` to reuse the captured snapshot. A matching managed rollback
+candidate backup is verified and retained as the DEV baseline reference; no
+replacement backup or user-provided backup identifier is required.

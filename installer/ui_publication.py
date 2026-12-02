@@ -46,7 +46,8 @@ def _check_mode(path: str, info: os.stat_result, owner_uid: int, kind: str) -> N
         raise PublicationError(f"{kind} is not readable by the static-file server: {path}")
 
 
-def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None, require_index: bool = False):
+def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None,
+               require_index: bool = False, root_entries: set[str] | None = None):
     """Hash through pinned directory/file descriptors; optionally copy those exact bytes."""
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -68,6 +69,8 @@ def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None, requi
         names = sorted(os.listdir(dir_fd))
         out_dir = copy_to / Path(relative.as_posix()) if copy_to is not None and relative.parts else copy_to
         for name in names:
+            if not relative.parts and root_entries is not None and name not in root_entries:
+                continue
             entries_seen += 1
             if entries_seen > MAX_UI_ENTRIES:
                 raise PublicationError(f"UI source exceeds the {MAX_UI_ENTRIES}-entry limit")
@@ -164,6 +167,35 @@ def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None, requi
             )
             os.chmod(base, source_mode)
     encoded = "".join(f"{path}\0{size}\0{mode:o}\0{digest}\n" for path, size, mode, digest in records).encode()
+    return hashlib.sha256(encoded).hexdigest(), records
+
+
+
+def _source_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None,
+                 require_index: bool = True):
+    """Hash the original UI and the optional secondary static entry as one release."""
+    digest, records = _walk_tree(root, owner_uid=owner_uid, copy_to=copy_to,
+                                 require_index=require_index)
+    secondary = root.parent / "dev-ui"
+    if not secondary.exists() and not secondary.is_symlink():
+        return digest, records
+    if any(name == "ui-next" or name.startswith("ui-next/") for name, *_ in records):
+        raise PublicationError("original UI already owns the secondary entry path")
+    _, secondary_records = _walk_tree(
+        secondary, owner_uid=owner_uid,
+        copy_to=copy_to / "ui-next" if copy_to is not None else None,
+        require_index=True, root_entries={"index.html", "static"},
+    )
+    records += [
+        ("ui-next/" if name == "./" else "ui-next/" + name, size, mode, sha)
+        for name, size, mode, sha in secondary_records
+    ]
+    if (len(records) > MAX_UI_ENTRIES
+            or sum(size for _, size, _, _ in records) > MAX_UI_TOTAL_BYTES):
+        raise PublicationError("combined UI source exceeds the publication limits")
+    records.sort()
+    encoded = "".join(f"{name}\0{size}\0{mode:o}\0{sha}\n"
+                      for name, size, mode, sha in records).encode()
     return hashlib.sha256(encoded).hexdigest(), records
 
 
@@ -419,7 +451,7 @@ def _publish_under_component_lock(source: Path, target: Path, backend_source: Pa
     if require_root and source_info.st_uid != 0:
         raise PublicationError("live UI source must be owned by root")
     source_uid = source_info.st_uid
-    source_digest, _ = _walk_tree(source, owner_uid=source_uid, require_index=True)
+    source_digest, _ = _source_tree(source, owner_uid=source_uid, require_index=True)
     if restore_release_sha256 is not None:
         if (len(restore_release_sha256) != 64
                 or any(c not in "0123456789abcdef" for c in restore_release_sha256)):
@@ -499,10 +531,10 @@ def _publish_under_component_lock(source: Path, target: Path, backend_source: Pa
             else:
                 staging = releases / f".staging-{uuid.uuid4().hex}"
                 try:
-                    copied_digest, _ = _walk_tree(source, owner_uid=source_uid, copy_to=staging, require_index=True)
+                    copied_digest, _ = _source_tree(source, owner_uid=source_uid, copy_to=staging, require_index=True)
                     _fsync_tree(staging)
                     prepared_digest, _ = _walk_tree(staging, owner_uid=owner_uid, require_index=True)
-                    after_source_digest, _ = _walk_tree(source, owner_uid=source_uid, require_index=True)
+                    after_source_digest, _ = _source_tree(source, owner_uid=source_uid, require_index=True)
                     if copied_digest != source_digest or prepared_digest != source_digest or after_source_digest != source_digest:
                         raise PublicationError("source or prepared UI changed during release construction")
                     os.rename(staging, release)

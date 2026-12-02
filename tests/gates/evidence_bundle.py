@@ -20,6 +20,7 @@ import stat
 import sys
 import tempfile
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 GATES = ROOT / "tests/gates"
@@ -1050,6 +1051,47 @@ def _safe_summary_text(value: Any, limit: int = 240) -> str:
     return html.escape(redacted[:limit], quote=True).replace('|', '&#124;').replace('`', '&#96;')
 
 
+def _summary_extra_observations_bound(args: argparse.Namespace, plan: dict[str, Any],
+                                     visibility: dict[str, Any], jobs: dict[str, Any], *,
+                                     event: str, ref: str, run_id: str, attempt: str,
+                                     workflow_kind: str) -> bool:
+    """Accept out-of-plan observations only when replayed from sealed current-run evidence."""
+    evidence = getattr(args, 'evidence', None)
+    if not isinstance(evidence, Path) or evidence.is_symlink() or not evidence.is_dir():
+        return False
+    try:
+        with patch.dict(os.environ, {
+                'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': attempt,
+                'FWROUTER_CI_PLAN_DIGEST': plan['plan_digest']}):
+            checked_plan, _ = check_eligibility(
+                evidence, Path(args.required), event=event, ref=ref, run_id=run_id,
+                attempt=attempt, upstream=jobs, require_prepr_scope=workflow_kind == 'prepr')
+            if gate.canonical_digest(checked_plan) != gate.canonical_digest(plan):
+                return False
+            needed = parallel_ci.requirements(plan, main_smoke=main_smoke_for(event, ref))
+            selected = expected_evidence_paths(evidence, plan, needed)
+            for role, relative_paths in selected.items():
+                if not needed.get(role):
+                    continue
+                root = evidence / role
+                parallel_ci.verify_producer(root, role, plan)
+                verify_producer_projection(root, role, plan, run_id=run_id, attempt=attempt,
+                                           include_paths=relative_paths)
+            replay = replay_strict(evidence, plan, main_smoke=main_smoke_for(event, ref))
+            aggregate = _summary_json(Path(args.required) / 'fwrouter-aggregate.json')
+            if (aggregate is None or replay.get('eligible') is not True
+                    or gate.canonical_digest(replay) != gate.canonical_digest(aggregate)):
+                return False
+            import visibility_report
+            projected = visibility_report.collect(evidence, Path(args.required), plan)
+            return (gate.canonical_digest(projected) == gate.canonical_digest(visibility)
+                    and projected.get('qualification_status') == 'passed'
+                    and not projected.get('not_run_selected_files')
+                    and not projected.get('diagnostic_limitations'))
+    except (OSError, TypeError, ValueError, KeyError, gate.GateError):
+        return False
+
+
 def summary(args: argparse.Namespace) -> int:
     """Write compact, fail-closed human visibility for a completed workflow job."""
     outcomes = {"aggregate": getattr(args, 'aggregate_outcome', 'unknown'),
@@ -1188,8 +1230,14 @@ def summary(args: argparse.Namespace) -> int:
                         skip_reasons[node] = reason
             selected_observed_files = selected_files & observed_files
             not_run_files = sorted(selected_files - selected_observed_files)
+            extra_observations_bound = (observed_files <= selected_files or
+                                        (current_jobs_valid and _summary_extra_observations_bound(
+                                            args, plan, visibility, jobs, event=event, ref=ref,
+                                            run_id=run_id, attempt=attempt,
+                                            workflow_kind=workflow_kind)))
             observed_path_binding_valid = (
-                observed_files <= selected_files
+                extra_observations_bound
+                and visibility.get('discovered_suite_file_count') == len(manifest.get('test_files', []))
                 and visibility.get('selected_suite_file_count') == len(selected_files)
                 and visibility.get('observed_selected_suite_file_count') == len(selected_observed_files)
                 and visibility.get('not_run_selected_files') == not_run_files)
@@ -1459,6 +1507,7 @@ def main() -> int:
     handoff_parser.add_argument("--ref", required=True)
     summary_parser = commands.add_parser("summary")
     summary_parser.add_argument("--required", type=Path, required=True)
+    summary_parser.add_argument("--evidence", type=Path)
     summary_parser.add_argument("--plan", type=Path)
     summary_parser.add_argument("--jobs", type=Path)
     summary_parser.add_argument("--output", required=True)
