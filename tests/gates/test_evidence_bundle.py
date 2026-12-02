@@ -802,6 +802,106 @@ class EvidenceBundleTests(unittest.TestCase):
             self.assertIn('Open this run and its job logs', rendered)
             self.assertLess(len(rendered.encode()), 16 * 1024)
 
+    def test_summary_accepts_extra_observed_suites_but_requires_selected_suite_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            args, _jobs, required = self._summary_fixture(Path(temporary), event='pull_request',
+                                                            ref='refs/pull/92/merge')
+            args.evidence = Path(temporary) / 'sealed-evidence'
+            visibility = json.loads((required / 'visibility.json').read_text())
+            extra_node = ('tests/application_acceptance/test_core_provider_mihomo.py::'
+                          'test_provider_disabled_and_unknown_source_do_not_call_provider_or_patch')
+            visibility['executions'].append({'node_id': extra_node, 'status': 'passed'})
+            visibility['statuses']['passed'] += 1
+            visibility['unique_test_coverage'] += 1
+            visibility['total_test_executions'] += 1
+            visibility.pop('visibility_digest')
+            visibility['visibility_digest'] = bundle.gate.canonical_digest(visibility)
+            bundle.gate.atomic_json(required / 'visibility.json', visibility)
+
+            with patch.object(bundle.gate, 'ensure_plan'), patch.object(
+                    bundle, '_summary_extra_observations_bound', return_value=True), patch.object(
+                    bundle.parallel_ci, 'requirements', return_value={role: True for role in bundle.parallel_ci.ROLES}):
+                self.assertEqual(0, bundle.summary(args))
+            self.assertIn('Overall result: **PASS**', args.output.read_text(encoding='utf-8'))
+
+            args, _jobs, required = self._summary_fixture(Path(temporary) / 'selected-missing',
+                                                           event='pull_request', ref='refs/pull/92/merge')
+            visibility = json.loads((required / 'visibility.json').read_text())
+            visibility['selected_suite_file_count'] += 1
+            visibility['not_run_selected_files'] = ['tests/application_acceptance/test_core_provider_mihomo.py']
+            visibility.pop('visibility_digest')
+            visibility['visibility_digest'] = bundle.gate.canonical_digest(visibility)
+            bundle.gate.atomic_json(required / 'visibility.json', visibility)
+            with patch.object(bundle.gate, 'ensure_plan'), patch.object(
+                    bundle.parallel_ci, 'requirements', return_value={role: True for role in bundle.parallel_ci.ROLES}):
+                self.assertEqual(2, bundle.summary(args))
+            self.assertIn('Overall result: **INCOMPLETE**', args.output.read_text(encoding='utf-8'))
+
+    def test_summary_rejects_unbound_extra_observed_nodes(self) -> None:
+        cases = (
+            ('unknown suite', 'tests/not_in_manifest/test_untrusted.py::test_fabricated'),
+            ('fake node in a known suite',
+             'tests/application_acceptance/test_core_provider_mihomo.py::test_fabricated'),
+            ('missing or forged receipt',
+             'tests/application_acceptance/test_core_provider_mihomo.py::test_provider_disabled_and_unknown_source_do_not_call_provider_or_patch'),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for label, node in cases:
+                with self.subTest(label=label):
+                    root = Path(temporary) / label.replace(' ', '-')
+                    args, _jobs, required = self._summary_fixture(root, event='pull_request',
+                                                                   ref='refs/pull/92/merge')
+                    visibility = json.loads((required / 'visibility.json').read_text())
+                    visibility['executions'].append({'node_id': node, 'status': 'passed'})
+                    visibility['statuses']['passed'] += 1
+                    visibility['unique_test_coverage'] += 1
+                    visibility['total_test_executions'] += 1
+                    visibility.pop('visibility_digest')
+                    visibility['visibility_digest'] = bundle.gate.canonical_digest(visibility)
+                    bundle.gate.atomic_json(required / 'visibility.json', visibility)
+                    args.evidence = root / 'missing-or-untrusted-evidence'
+                    with patch.object(bundle.gate, 'ensure_plan'), patch.object(
+                            bundle.parallel_ci, 'requirements',
+                            return_value={role: True for role in bundle.parallel_ci.ROLES}):
+                        self.assertEqual(2, bundle.summary(args))
+                    self.assertIn('Overall result: **INCOMPLETE**', args.output.read_text(encoding='utf-8'))
+
+    def test_extra_observation_binding_reuses_sealed_evidence_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, required = root / 'evidence', root / 'required'
+            evidence.mkdir(); required.mkdir()
+            aggregate = {'eligible': True, 'source_commit': 'a' * 40}
+            bundle.gate.atomic_json(required / 'fwrouter-aggregate.json', aggregate)
+            visibility = {'qualification_status': 'passed', 'not_run_selected_files': [],
+                          'diagnostic_limitations': []}
+            plan = {'source_commit': 'a' * 40, 'plan_digest': 'b' * 64}
+            args = argparse.Namespace(evidence=evidence, required=required)
+            with patch.object(bundle, 'check_eligibility', return_value=(plan, {})) as eligibility, \
+                    patch.object(bundle.parallel_ci, 'requirements', return_value={'plan': True}), \
+                    patch.object(bundle, 'expected_evidence_paths', return_value={'plan': ['plan.json']}), \
+                    patch.object(bundle.parallel_ci, 'verify_producer') as verify_producer, \
+                    patch.object(bundle, 'verify_producer_projection') as verify_projection, \
+                    patch.object(bundle, 'replay_strict', return_value=aggregate) as replay, \
+                    patch('visibility_report.collect', return_value=visibility) as collect:
+                self.assertTrue(bundle._summary_extra_observations_bound(
+                    args, plan, visibility, {'plan': {'result': 'success'}}, event='pull_request',
+                    ref='refs/pull/92/merge', run_id='123', attempt='2', workflow_kind='main'))
+                eligibility.assert_called_once()
+                verify_producer.assert_called_once_with(evidence / 'plan', 'plan', plan)
+                verify_projection.assert_called_once()
+                replay.assert_called_once()
+                collect.assert_called_once_with(evidence, required, plan)
+
+                collect.return_value = {**visibility, 'diagnostic_limitations': ['unbound node']}
+                self.assertFalse(bundle._summary_extra_observations_bound(
+                    args, plan, visibility, {'plan': {'result': 'success'}}, event='pull_request',
+                    ref='refs/pull/92/merge', run_id='123', attempt='2', workflow_kind='main'))
+                verify_producer.side_effect = bundle.gate.GateError('invalid producer seal')
+                self.assertFalse(bundle._summary_extra_observations_bound(
+                    args, plan, visibility, {'plan': {'result': 'success'}}, event='pull_request',
+                    ref='refs/pull/92/merge', run_id='123', attempt='2', workflow_kind='main'))
+
     def test_summary_failure_and_incomplete_are_distinct_and_keep_trusted_context(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
