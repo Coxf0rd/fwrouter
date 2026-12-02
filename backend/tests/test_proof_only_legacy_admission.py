@@ -1007,7 +1007,10 @@ def test_proof_only_admission_promotes_only_after_fresh_proof_and_is_idempotent(
     assert subscription.get_subscription_native_generation_state()["candidate_revision"] == 1
 
 
-def test_verified_legacy_reproof_persists_strict_receipt_and_resumes_fail_closed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("seed_stale_checkpoint", [False, True])
+def test_verified_legacy_reproof_persists_strict_receipt_and_resumes_fail_closed(
+    monkeypatch, tmp_path, seed_stale_checkpoint,
+):
     digest = _seed_legacy_inventory()
     revision = _seed_verified_generation_state(digest)
     adapter = object()
@@ -1031,6 +1034,22 @@ def test_verified_legacy_reproof_persists_strict_receipt_and_resumes_fail_closed
     monkeypatch.setattr(mihomo_reconcile_fingerprint, "mihomo_input_unchanged", lambda _fingerprint: True)
     from fwrouter_api.adapters import xray_common
     monkeypatch.setattr(xray_common, "_default_xray_config_path", lambda: str(tmp_path / "xray.json"))
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+    with db_session() as connection:
+        selection = read_selection_fence(connection)
+    stale_checkpoint_bytes = None
+    if seed_stale_checkpoint:
+        stale_checkpoint = {
+            "schema": 1, "operation_mode": "proof_only_legacy_admission",
+            "operation_id": "d" * 32, "phase": "proof_complete", "require_native_proof": True,
+            "candidate_digest": digest, "candidate_revision": revision,
+            "source_fingerprint": "a" * 64, "selection_revision": selection["revision"],
+            "selection_decision_id": selection["decision_id"], "created_at": 1.0,
+        }
+        stale_checkpoint_bytes = json.dumps(
+            stale_checkpoint, sort_keys=True, separators=(",", ":"),
+        ).encode()
+        xray_subscription_service._atomic_write_private_checkpoint(checkpoint, stale_checkpoint_bytes.decode())
     strict_plan = xray_subscription_service.inspect_legacy_subscription_inventory_admission(
         require_native_proof=True,
     )
@@ -1187,6 +1206,12 @@ def test_verified_legacy_reproof_persists_strict_receipt_and_resumes_fail_closed
     assert resumed["already_admitted"] is True
     assert resumed["revision"] == revision
     assert not checkpoint.exists()
+    archived = list((checkpoint.parent / "checkpoint-archive").glob("generation-checkpoint-*.json"))
+    if seed_stale_checkpoint:
+        assert len(archived) == 1
+        assert archived[0].read_bytes() == stale_checkpoint_bytes
+    else:
+        assert archived == []
     with db_session() as connection:
         marker = json.loads(connection.execute(
             "SELECT value_json FROM settings WHERE key=?",
@@ -2484,6 +2509,112 @@ def test_plan_classifies_fresh_resume_verified_and_blocked_checkpoint_states(mon
     malformed = xray_subscription_service.inspect_legacy_subscription_inventory_admission()
     assert malformed["action"] == "blocked"
     assert malformed["reason"] == "checkpoint_unverifiable"
+
+
+def test_stale_completed_proof_checkpoint_can_reprove_only_exact_verified_generation(monkeypatch, tmp_path):
+    from fwrouter_api.adapters import xray_common
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    config = tmp_path / "xray.json"
+    monkeypatch.setattr(xray_common, "_default_xray_config_path", lambda: str(config))
+    digest = _seed_legacy_inventory()
+    revision = _seed_verified_generation_state(digest)
+    checkpoint = config.parent / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(mode=0o700)
+    with db_session() as connection:
+        selection = read_selection_fence(connection)
+    xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps({
+        "schema": 1, "operation_mode": "proof_only_legacy_admission",
+        "operation_id": "d" * 32, "phase": "proof_complete", "require_native_proof": True,
+        "candidate_digest": digest, "candidate_revision": revision,
+        "source_fingerprint": "a" * 64, "selection_revision": selection["revision"],
+        "selection_decision_id": selection["decision_id"], "created_at": 1.0,
+    }))
+    current_source = ["b" * 64]
+    monkeypatch.setattr(xray_subscription_service, "_legacy_admission_source_fingerprint",
+                        lambda _connection=None: current_source[0])
+
+    plan = xray_subscription_service.inspect_legacy_subscription_inventory_admission(
+        require_native_proof=True,
+    )
+    assert plan["eligible"] is True
+    assert plan["action"] == "reprove_verified"
+
+    # The same drift is still blocked when generation identity or selection changed.
+    payload = json.loads(checkpoint.read_text())
+    payload["candidate_revision"] = revision + 1
+    xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps(payload))
+    stale_revision = xray_subscription_service.inspect_legacy_subscription_inventory_admission(
+        require_native_proof=True,
+    )
+    assert stale_revision["eligible"] is False
+    assert stale_revision["reason"] == "legacy_admission_fence_changed"
+    payload["candidate_revision"] = revision
+    payload["selection_revision"] += 1
+    xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps(payload))
+    stale_selection = xray_subscription_service.inspect_legacy_subscription_inventory_admission(
+        require_native_proof=True,
+    )
+    assert stale_selection["eligible"] is False
+    assert stale_selection["reason"] == "legacy_admission_fence_changed"
+
+
+def test_stale_completed_proof_checkpoint_is_archived_before_fresh_proof(monkeypatch, tmp_path):
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    digest = _seed_legacy_inventory()
+    revision = _seed_verified_generation_state(digest)
+    checkpoint = tmp_path / "generation-checkpoint.json"
+    monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: object())
+    monkeypatch.setattr(xray_subscription_service, "_xray_generation_checkpoint_path", lambda _adapter: checkpoint)
+    current_source = ["b" * 64]
+    monkeypatch.setattr(xray_subscription_service, "_legacy_admission_source_fingerprint",
+                        lambda _connection=None: current_source[0])
+    monkeypatch.setattr(
+        xray_subscription_service, "_collect_legacy_inventory_native_proof",
+        lambda *_args, **_kwargs: {"ok": False, "reason": "fresh_runtime_proof_failed"},
+    )
+    with db_session() as connection:
+        selection = read_selection_fence(connection)
+    old = {
+        "schema": 1, "operation_mode": "proof_only_legacy_admission",
+        "operation_id": "d" * 32, "phase": "proof_complete", "require_native_proof": True,
+        "candidate_digest": digest, "candidate_revision": revision,
+        "source_fingerprint": "a" * 64, "selection_revision": selection["revision"],
+        "selection_decision_id": selection["decision_id"], "created_at": 1.0,
+    }
+    old_bytes = json.dumps(old, sort_keys=True, separators=(",", ":")).encode()
+    xray_subscription_service._atomic_write_private_checkpoint(checkpoint, old_bytes.decode())
+
+    result = xray_subscription_service.admit_legacy_subscription_inventory(
+        expected_digest=digest, operator_confirmation=CONFIRMATION, require_native_proof=True,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "fresh_runtime_proof_failed"
+    archives = list((checkpoint.parent / "checkpoint-archive").glob("generation-checkpoint-*.json"))
+    assert len(archives) == 1
+    assert archives[0].read_bytes() == old_bytes
+    current = json.loads(checkpoint.read_text())
+    assert current["phase"] == "proof_started"
+    assert current["source_fingerprint"] == "b" * 64
+    assert current["candidate_digest"] == digest
+    assert current["candidate_revision"] == revision
+    assert subscription.get_subscription_native_generation_state()["status"] == "verified"
+
+    # A failed fresh attempt remains resumable if the same verified generation
+    # later sees another source-fence change.
+    intermediate_bytes = checkpoint.read_bytes()
+    current_source[0] = "c" * 64
+    second = xray_subscription_service.admit_legacy_subscription_inventory(
+        expected_digest=digest, operator_confirmation=CONFIRMATION, require_native_proof=True,
+    )
+    assert second["ok"] is False
+    assert second["reason"] == "fresh_runtime_proof_failed"
+    archives = list((checkpoint.parent / "checkpoint-archive").glob("generation-checkpoint-*.json"))
+    assert len(archives) == 2
+    assert {path.read_bytes() for path in archives} == {old_bytes, intermediate_bytes}
+    assert json.loads(checkpoint.read_text())["source_fingerprint"] == "c" * 64
 
 
 def test_failed_promotion_resume_requires_same_explicit_operation(monkeypatch, tmp_path):

@@ -1874,14 +1874,18 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
            for name, digest in expected_components.items()):
         raise DeploymentIncomplete("Installed component pins do not match the incomplete DEV generation identity.")
     stable = identity.get("stable_current")
-    backup = next((pin for pin in (identity.get("database_rollback"), identity.get("dev_baseline_backup"))
-                   if _valid_managed_backup(pin, complete=True)), None)
     if (not isinstance(stable, dict) or not _valid_qualification(stable.get("qualification"))
             or stable.get("qualification", {}).get("source_sha") != stable.get("source_sha")
-            or backup is None):
+            or not isinstance(stable.get("installed_content"), dict)):
         raise DeploymentIncomplete("A verified qualified Stable rollback pin and complete SQLite backup are required.")
-    if (backup.get("source_sha") != stable["source_sha"] or backup.get("schema") != 27
-            or backup.get("backend_sha256") != stable.get("installed_content", {}).get("backend_sha256")):
+    backup = next((
+        pin for pin in (identity.get("database_rollback"), identity.get("dev_baseline_backup"))
+        if (_valid_managed_backup(pin, complete=True)
+            and pin.get("source_sha") == stable["source_sha"]
+            and pin.get("schema") == 27
+            and pin.get("backend_sha256") == stable["installed_content"].get("backend_sha256"))
+    ), None)
+    if backup is None:
         raise DeploymentIncomplete("The retained SQLite backup does not protect the qualified Stable baseline.")
     owner_sha = stable.get("lifecycle_owner_sha", stable["source_sha"])
     owner_pin = (identity.get("lifecycle_owners") or {}).get(owner_sha)
@@ -1910,33 +1914,44 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
         images, _detail, _policy = _runtime_image_evidence(paths, policy)
         if images != "PASS":
             raise DeploymentIncomplete("Runtime image identity is not verified; cannot supersede the incomplete DEV generation.")
-        _require_core_ip_receipt_readonly_plan(paths, lifecycle,
-                                               last["installed_content"]["backend_sha256"])
+        _require_fresh_core_native_readback(paths, lifecycle,
+                                            last["installed_content"]["backend_sha256"])
         proof = _native_acceptance(paths, lifecycle, last["installed_content"]["backend_sha256"], policy)
         if proof.get("status") != "NOT_VERIFIED" or proof.get("reason") != "native_generation_receipt_missing_or_invalid":
             raise DeploymentIncomplete("The incomplete DEV generation lacks the one supported supersession condition: its native generation receipt is missing or invalid.")
 
 
-def _require_core_ip_receipt_readonly_plan(paths: Paths, lifecycle, installed_backend_sha256: str) -> dict:
+def _require_fresh_core_native_readback(paths: Paths, lifecycle, installed_backend_sha256: str) -> dict:
+    """Require current Core enforcement evidence without binding to old receipts."""
     if not _hex(installed_backend_sha256, 64):
-        raise DeploymentIncomplete("Installed backend identity is unavailable for the read-only Core receipt plan.")
+        raise DeploymentIncomplete("Installed backend identity is unavailable for Core runtime verification.")
     python = str(lifecycle._verified_backend_interpreter())
-    command = [python, "-I", "-B", "-m", "fwrouter_api.cli", "core", "ip-receipt-reattest", "--plan",
-               "--expected-tool-manifest-sha256", installed_backend_sha256,
-               "--expected-installed-backend-manifest-sha256", installed_backend_sha256]
-    result = _run(command, timeout=120, host_environment=True)
-    plan = _json_object(result.stdout)
-    required_hashes = ("plan_sha256", "tool_manifest_sha256", "installed_backend_manifest_sha256",
-                       "checkpoint_sha256", "generation_digest", "database_fence_sha256", "receipt_sha256",
-                       "old_ip_semantics_sha256", "current_ip_semantics_sha256")
-    if (result.returncode or plan.get("status") != "READY" or plan.get("action") not in {"NOOP", "REATTEST"}
-            or any(not _hex(plan.get(key), 64) for key in required_hashes)
-            or plan.get("tool_manifest_sha256") != installed_backend_sha256
-            or plan.get("installed_backend_manifest_sha256") != installed_backend_sha256
-            or not isinstance(plan.get("operation_id"), str)
-            or type(plan.get("generation_revision")) is not int):
-        raise DeploymentIncomplete("The read-only Core IP receipt plan did not verify the current generation and owner fences.")
-    return plan
+    script = (
+        "import json; "
+        "from fwrouter_api.services.native_proof import backend_manifest_sha256, _backend_root; "
+        "from fwrouter_api.services.xray_generation_observation import collect_core_native_proof; "
+        "p=collect_core_native_proof(); "
+        "print(json.dumps({'backend_manifest_sha256':backend_manifest_sha256(_backend_root()),"
+        "'proof':p},sort_keys=True))"
+    )
+    result = _run([python, "-I", "-B", "-c", script], timeout=120, host_environment=True)
+    observed = _json_object(result.stdout)
+    proof = observed.get("proof")
+    expected_levels = {
+        "direct": "global_direct_enforced",
+        "selective": "global_selective_enforced",
+        "vpn": "global_vpn_enforced",
+    }
+    mode = proof.get("live_global_mode") if isinstance(proof, dict) else None
+    if (result.returncode or observed.get("backend_manifest_sha256") != installed_backend_sha256
+            or not isinstance(proof, dict) or proof.get("ok") is not True
+            or proof.get("traffic_enforcement_guaranteed") is not True
+            or proof.get("active_mode_matches_intent") is not True
+            or mode not in expected_levels or proof.get("enforcement_level") != expected_levels[mode]):
+        raise DeploymentIncomplete("Fresh Core runtime enforcement readback did not verify the installed backend and active policy.")
+    return {key: proof[key] for key in (
+        "apply_id", "manifest_hash", "enforcement_level", "live_global_mode",
+    )}
 
 
 def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,

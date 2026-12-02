@@ -5217,6 +5217,155 @@ def test_subscription_profile_delete_reconcile_failure_does_not_revoke_identity_
     assert history is None
 
 
+def _seed_proof_only_empty_profile_delete(monkeypatch, tmp_path: Path, *, runtime_clients=None,
+                                          loaded_identities=None, runtime_ids=None, stored_state=None):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO subscription_accounts (account_id, slug, enabled) VALUES (160, 'empty-profile', 0)")
+        connection.execute("INSERT INTO subscription_clients (account_id, token, enabled) VALUES (160, 'empty-profile', 0)")
+        if stored_state == "snapshot":
+            connection.execute(
+                "INSERT INTO subscription_profile_snapshots (token, nodes_json) VALUES ('empty-profile', '[]')",
+            )
+        elif stored_state == "credential":
+            from fwrouter_api.services.subscription_node_identity import register_node, retain_credentials
+            identity_id = register_node(connection, "empty-profile-server")
+            retain_credentials(connection, scope="subscription:empty-profile", server_id="empty-profile-server",
+                               client_uuid="00000000-0000-4000-8000-000000000160",
+                               client_email="empty-profile@example.test")
+        elif stored_state == "projection":
+            connection.execute(
+                "INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, "
+                "stable_key, desired_mode, is_active, is_deleted, metadata_json) "
+                "VALUES (?, 'explicit_external_client', 'vless_client', 'xray', ?, 'direct', 0, 0, ?)",
+                ("xray:empty-profile-projection", "empty-profile",
+                 json.dumps({"detail": {"email": "sub-" + hashlib.sha1(b"empty-profile").hexdigest()[:10]
+                                         + "-server@fwrouter.local"}})),
+            )
+
+    checkpoint = tmp_path / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(mode=0o700)
+    checkpoint.parent.chmod(0o700)
+    xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps({
+        "schema": 1, "operation_mode": "proof_only_legacy_admission",
+        "operation_id": "a" * 32, "phase": "proof_complete", "require_native_proof": True,
+        "candidate_digest": "b" * 64, "candidate_revision": 1,
+        "source_fingerprint": "c" * 64, "selection_revision": 0,
+        "selection_decision_id": None, "created_at": 1.0,
+    }))
+
+    class _ReadbackAdapter:
+        _runtime_index = 0
+
+        def list_clients(self):
+            return list(runtime_clients or [])
+
+        def list_loaded_client_identities(self):
+            if loaded_identities is None:
+                raise RuntimeError("synthetic readback unavailable")
+            return list(loaded_identities)
+
+        def get_runtime_incarnation(self):
+            values = list(runtime_ids or ["runtime-1"])
+            value = values[min(self._runtime_index, len(values) - 1)]
+            self._runtime_index += 1
+            return value
+
+    adapter = _ReadbackAdapter()
+    monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: adapter)
+    monkeypatch.setattr(xray_subscription_service, "_xray_generation_checkpoint_path", lambda _adapter: checkpoint)
+    monkeypatch.setattr(xray_subscription_service, "_sync_xray_inventory", lambda *_args, **_kwargs: None)
+    reconcile_calls = []
+
+    def blocked_reconcile(**_kwargs):
+        reconcile_calls.append(True)
+        return {"ok": False, "error_code": "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"}
+
+    monkeypatch.setattr(xray_subscription_service, "reconcile_xray_subscription_profile_nodes", blocked_reconcile)
+    return reconcile_calls
+
+
+def test_proof_only_delete_cleans_never_materialized_profile_after_runtime_readback(monkeypatch, tmp_path):
+    reconcile_calls = _seed_proof_only_empty_profile_delete(
+        monkeypatch, tmp_path, runtime_clients=[], loaded_identities=[],
+    )
+
+    result = xray_subscription_service.delete_xray_subscription_profile(
+        "empty-profile", account_id=160, requested_by="pytest",
+    )
+
+    assert result["ok"] is True
+    assert result["stage"] == "completed"
+    assert result["reconcile"] == {"nodes_count": 0, "created_count": 0, "deleted_count": 0}
+    assert reconcile_calls == []
+    with db_session() as connection:
+        assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is None
+        assert connection.execute("SELECT 1 FROM subscription_profile_snapshots WHERE token='empty-profile'").fetchone() is None
+        assert connection.execute("SELECT 1 FROM subjects WHERE subject_id='xray:empty-profile-projection'").fetchone() is None
+
+
+@pytest.mark.parametrize("stored_state", ["credential", "snapshot"])
+def test_proof_only_delete_keeps_profile_when_durable_state_exists(monkeypatch, tmp_path, stored_state):
+    reconcile_calls = _seed_proof_only_empty_profile_delete(
+        monkeypatch, tmp_path, runtime_clients=[], loaded_identities=[], stored_state=stored_state,
+    )
+
+    result = xray_subscription_service.delete_xray_subscription_profile(
+        "empty-profile", account_id=160, requested_by="pytest",
+    )
+
+    assert result["ok"] is False
+    assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
+    assert reconcile_calls == [True]
+    with db_session() as connection:
+        assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
+
+
+@pytest.mark.parametrize("runtime_clients,loaded_identities,runtime_ids", [
+    ([type("Client", (), {"email": "sub-" + hashlib.sha1(b"empty-profile").hexdigest()[:10] + "-server@fwrouter.local"})()], [] , ["runtime-1", "runtime-1"]),
+    ([], [("uuid", "sub-" + hashlib.sha1(b"empty-profile").hexdigest()[:10] + "-server@fwrouter.local")], ["runtime-1", "runtime-1"]),
+    ([], [], ["runtime-before", "runtime-after"]),
+])
+def test_proof_only_delete_requires_matching_config_and_fresh_runtime_absence(
+    monkeypatch, tmp_path, runtime_clients, loaded_identities, runtime_ids,
+):
+    reconcile_calls = _seed_proof_only_empty_profile_delete(
+        monkeypatch, tmp_path, runtime_clients=runtime_clients,
+        loaded_identities=loaded_identities, runtime_ids=runtime_ids,
+    )
+
+    result = xray_subscription_service.delete_xray_subscription_profile(
+        "empty-profile", account_id=160, requested_by="pytest",
+    )
+
+    assert result["ok"] is False
+    assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
+    assert reconcile_calls == [True]
+    with db_session() as connection:
+        assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
+
+
+def test_proof_only_delete_rejects_deterministic_runtime_uuid_with_unrelated_email(monkeypatch, tmp_path):
+    loaded_identities = []
+    reconcile_calls = _seed_proof_only_empty_profile_delete(
+        monkeypatch, tmp_path, runtime_clients=[], loaded_identities=loaded_identities,
+    )
+    _seed_server("server-1")
+    from fwrouter_api.services.subscription_profiles import _subscription_uuid
+    loaded_identities.append((_subscription_uuid("empty-profile", "server-1"), "unrelated@example.test"))
+
+    result = xray_subscription_service.delete_xray_subscription_profile(
+        "empty-profile", account_id=160, requested_by="pytest",
+    )
+
+    assert result["ok"] is False
+    assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
+    assert reconcile_calls == [True]
+    with db_session() as connection:
+        assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
+
+
 def test_subscription_profile_delete_preserves_database_rows_when_materialize_fails(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

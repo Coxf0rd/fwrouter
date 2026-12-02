@@ -1495,6 +1495,29 @@ def _publish_legacy_admission_mihomo_receipt(proof: dict[str, Any], operation_id
     )
 
 
+def _stale_proof_checkpoint_can_rebase(
+    checkpoint: dict[str, Any], generation: dict[str, Any], *, digest: str,
+    selection: dict[str, Any], require_native_proof: bool,
+) -> bool:
+    """Allow a fresh proof attempt only for the exact already-verified generation."""
+    revision = checkpoint.get("candidate_revision")
+    return bool(
+        require_native_proof
+        and checkpoint.get("operation_mode") == "proof_only_legacy_admission"
+        and checkpoint.get("require_native_proof") is True
+        and checkpoint.get("phase") in {"proof_started", "proof_complete"}
+        and checkpoint.get("candidate_digest") == digest
+        and type(revision) is int
+        and generation.get("status") == "verified"
+        and generation.get("candidate_digest") == digest
+        and generation.get("verified_digest") == digest
+        and generation.get("candidate_revision") == revision
+        and generation.get("verified_revision") == revision
+        and checkpoint.get("selection_revision") == selection.get("revision")
+        and checkpoint.get("selection_decision_id") == selection.get("decision_id")
+    )
+
+
 def admit_legacy_subscription_inventory(
     *, expected_digest: str, operator_confirmation: str, require_native_proof: bool = False,
 ) -> dict[str, Any]:
@@ -1552,7 +1575,31 @@ def admit_legacy_subscription_inventory(
                 if checkpoint.get("candidate_digest") != expected_digest:
                     return {"ok": False, "status": "blocked", "reason": "checkpoint_inventory_mismatch"}
                 if checkpoint.get("source_fingerprint") != source_fingerprint:
-                    return {"ok": False, "status": "blocked", "reason": "legacy_admission_fence_changed"}
+                    if not _stale_proof_checkpoint_can_rebase(
+                        checkpoint, state, digest=expected_digest, selection=selection,
+                        require_native_proof=require_native_proof,
+                    ):
+                        return {"ok": False, "status": "blocked", "reason": "legacy_admission_fence_changed"}
+                    # Preserve the completed attempt as evidence, then let the
+                    # existing proof path capture current source/runtime state.
+                    checkpoint_raw = checkpoint_path.read_bytes()
+                    _archive_checkpoint_exact(checkpoint_path, hashlib.sha256(checkpoint_raw).hexdigest())
+                    checkpoint = {
+                        "schema": 1,
+                        "operation_mode": "proof_only_legacy_admission",
+                        "operation_id": uuid4().hex,
+                        "phase": "proof_started",
+                        "candidate_digest": expected_digest,
+                        "candidate_revision": checkpoint["candidate_revision"],
+                        "source_fingerprint": source_fingerprint,
+                        "selection_revision": selection.get("revision"),
+                        "selection_decision_id": selection.get("decision_id"),
+                        "created_at": time.time(),
+                        "require_native_proof": True,
+                    }
+                    _atomic_write_private_checkpoint(
+                        checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
+                    )
                 if checkpoint.get("selection_revision") != selection.get("revision") or checkpoint.get(
                     "selection_decision_id"
                 ) != selection.get("decision_id"):
@@ -1868,7 +1915,13 @@ def inspect_legacy_subscription_inventory_admission(*, require_native_proof: boo
             elif checkpoint.get("candidate_digest") != digest:
                 reason = "checkpoint_inventory_mismatch"
             elif checkpoint.get("source_fingerprint") != source_fingerprint:
-                reason = "legacy_admission_fence_changed"
+                if _stale_proof_checkpoint_can_rebase(
+                    checkpoint, generation, digest=digest, selection=selection,
+                    require_native_proof=require_native_proof,
+                ):
+                    action = "reprove_verified"
+                else:
+                    reason = "legacy_admission_fence_changed"
             elif (checkpoint.get("selection_revision") != selection.get("revision")
                   or checkpoint.get("selection_decision_id") != selection.get("decision_id")):
                 reason = "selection_fence_changed"
@@ -5196,6 +5249,89 @@ def _subscription_delete_account_supported(account_id: int, slug: str) -> bool:
     return len(rows) == 1 and str(rows[0]["token"] or "").strip().lower() == str(slug or "").strip().lower()
 
 
+def _proof_only_empty_profile_is_absent(token: str, account_id: int, adapter: Any) -> bool:
+    """Prove a disabled empty profile has no durable or currently loaded Xray identity."""
+    try:
+        checkpoint = _legacy_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
+        if not isinstance(checkpoint, dict) or checkpoint.get("operation_mode") != "proof_only_legacy_admission":
+            return False
+        from fwrouter_api.services.subscription_node_identity import origin_server_id_for_server
+        from fwrouter_api.services.subscription_profiles import _subscription_servers, _subscription_uuid
+
+        scope = "subscription:" + token
+        with db_session() as connection:
+            rows = connection.execute(
+                "SELECT sa.slug, sa.enabled AS account_enabled, sc.token, sc.enabled AS client_enabled "
+                "FROM subscription_accounts AS sa "
+                "JOIN subscription_clients AS sc ON sc.account_id=sa.account_id WHERE sa.account_id=?",
+                (int(account_id),),
+            ).fetchall()
+            if (len(rows) != 1 or str(rows[0]["slug"] or "").lower() != token
+                    or str(rows[0]["token"] or "").lower() != token
+                    or bool(rows[0]["account_enabled"]) or bool(rows[0]["client_enabled"])):
+                return False
+            if connection.execute(
+                "SELECT 1 FROM subscription_profile_snapshots WHERE token=? LIMIT 1", (token,),
+            ).fetchone():
+                return False
+            if connection.execute(
+                "SELECT 1 FROM subscription_node_credentials WHERE scope=? LIMIT 1", (scope,),
+            ).fetchone():
+                return False
+            if connection.execute(
+                "SELECT 1 FROM subscription_node_credential_history WHERE scope=? LIMIT 1", (scope,),
+            ).fetchone():
+                return False
+            known_server_ids = {
+                str(row["server_id"] or "").strip()
+                for row in connection.execute("SELECT server_id FROM servers")
+            }
+            known_server_ids.update(
+                str(row["server_id"] or "").strip()
+                for row in connection.execute("SELECT server_id FROM subscription_node_aliases")
+            )
+            known_server_ids.update(
+                str(row["origin_server_id"] or "").strip()
+                for row in connection.execute("SELECT origin_server_id FROM subscription_node_identities")
+            )
+            known_server_ids.update(
+                str(server.get("server_id") or "").strip() for server in _subscription_servers()
+            )
+            candidate_uuids = {
+                _subscription_uuid(token, server_id)
+                for server_id in known_server_ids if server_id
+            }
+            candidate_uuids.update(
+                _subscription_uuid(token, origin_server_id_for_server(connection, server_id))
+                for server_id in known_server_ids if server_id
+            )
+        prefix = "sub-" + _stable_digest(token, length=10) + "-"
+
+        def matches(client_uuid: Any, email: Any) -> bool:
+            if str(client_uuid or "").strip().lower() in candidate_uuids:
+                return True
+            value = str(email or "").strip().lower()
+            return value in {token, token + "@fwrouter.local"} or value.startswith(prefix)
+
+        before = str(adapter.get_runtime_incarnation() or "")
+        configured = adapter.list_clients()
+        loaded = adapter.list_loaded_client_identities()
+        after = str(adapter.get_runtime_incarnation() or "")
+        if not before or before != after or not isinstance(configured, list) or not isinstance(loaded, list):
+            return False
+        if any(matches(getattr(client, "client_uuid", None), getattr(client, "email", None))
+               for client in configured):
+            return False
+        for identity in loaded:
+            if not isinstance(identity, (tuple, list)) or len(identity) != 2:
+                return False
+            if matches(identity[0], identity[1]):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 @xray_writer_guarded
 def delete_xray_subscription_profile(
     token_or_slug: str,
@@ -5225,12 +5361,13 @@ def delete_xray_subscription_profile(
             "result": disabled,
         }
 
+    adapter = _xray_adapter()
     deleted_compat_clients: list[dict[str, Any]] = []
-    for client in list(_xray_adapter().list_clients()):
+    for client in list(adapter.list_clients()):
         email = str(client.email or "").strip().lower()
         if email not in {token, f"{token}@fwrouter.local"}:
             continue
-        result = _xray_adapter().delete_client(client.client_id or client.client_uuid)
+        result = adapter.delete_client(client.client_id or client.client_uuid)
         if not result.ok:
             write_operational_log(
                 event_type="external_client.delete_failed",
@@ -5263,12 +5400,20 @@ def delete_xray_subscription_profile(
     if deleted_compat_clients:
         _sync_xray_inventory(requested_by)
 
-    reconcile = reconcile_xray_subscription_profile_nodes(
-        requested_by=requested_by,
-        materialize=True,
-        token_or_slug=token,
-        cleanup_deleted_projections=False,
-    )
+    disabled_account = disabled.get("account") if isinstance(disabled.get("account"), dict) else {}
+    cleanup_account_id = account_id or int(disabled_account.get("account_id") or 0) or None
+    if cleanup_account_id is not None and _proof_only_empty_profile_is_absent(token, cleanup_account_id, adapter):
+        reconcile = {
+            "ok": True, "status": "skipped", "reason": "empty_profile_never_materialized",
+            "nodes_count": 0, "created_count": 0, "deleted_count": 0,
+        }
+    else:
+        reconcile = reconcile_xray_subscription_profile_nodes(
+            requested_by=requested_by,
+            materialize=True,
+            token_or_slug=token,
+            cleanup_deleted_projections=False,
+        )
     reconcile_cleanup = _merge_projection_cleanups(
         *(item.get("cleanup") for item in (reconcile.get("deleted") or []) if isinstance(item, dict))
     )
