@@ -2188,7 +2188,7 @@ def subscription_inventory_checkpoint_write_gate() -> dict[str, Any]:
     try:
         adapter = _xray_adapter()
         checkpoint_path = _xray_generation_checkpoint_path(adapter)
-        if not checkpoint_path.exists():
+        if not checkpoint_path.exists() and not checkpoint_path.is_symlink():
             return {"ok": True, "status": "clear"}
         return {"ok": False, "status": "pending", "stage": "generation_recovery",
                 "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED",
@@ -5350,6 +5350,38 @@ def delete_xray_subscription_profile(
             return {"ok": False, "status": "failed", "stage": "resolve_account", "error_code": "SUBSCRIPTION_PROFILE_NOT_FOUND", "error_message": "Subscription profile was not found."}
         if not _subscription_delete_account_supported(int(account_id), token):
             return {"ok": False, "status": "failed", "stage": "validate_account_clients", "error_code": "SUBSCRIPTION_PROFILE_CLIENT_SET_UNSUPPORTED", "error_message": "Subscription profile client set is not supported for deletion."}
+    adapter = _xray_adapter()
+    checkpoint_gate = subscription_inventory_checkpoint_write_gate()
+    if checkpoint_gate.get("ok") is not True:
+        proof_only_checkpoint = False
+        if checkpoint_gate.get("error_code") == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED":
+            try:
+                checkpoint = _legacy_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
+                proof_only_checkpoint = (
+                    isinstance(checkpoint, dict)
+                    and checkpoint.get("operation_mode") == "proof_only_legacy_admission"
+                )
+            except Exception:
+                pass
+        allow_proven_empty_profile = (
+            proof_only_checkpoint
+            and account_id is not None
+            and _proof_only_empty_profile_is_absent(token, int(account_id), adapter)
+        )
+        if not allow_proven_empty_profile:
+            error_code = (
+                "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
+                if proof_only_checkpoint
+                else str(checkpoint_gate.get("error_code") or "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED")
+            )
+            return {
+                "ok": False,
+                "status": "blocked",
+                "stage": str(checkpoint_gate.get("stage") or "generation_recovery"),
+                "error_code": error_code,
+                "error_message": "A verified Xray generation recovery is required before deleting subscription profiles.",
+                "last_good_retained": True,
+            }
     disabled = disable_subscription_identity(token_or_slug, account_id=account_id, requested_by=requested_by)
     if not disabled.get("ok"):
         return {
@@ -5360,8 +5392,6 @@ def delete_xray_subscription_profile(
             "error_message": disabled.get("error_message") or "Subscription profile delete failed.",
             "result": disabled,
         }
-
-    adapter = _xray_adapter()
     deleted_compat_clients: list[dict[str, Any]] = []
     for client in list(adapter.list_clients()):
         email = str(client.email or "").strip().lower()

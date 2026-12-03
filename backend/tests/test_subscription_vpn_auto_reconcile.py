@@ -13,6 +13,36 @@ from fwrouter_api.services import xray_runtime_state
 from fwrouter_api.services import xray_subscription_service
 
 
+@pytest.mark.parametrize("provider_target", [None, "provider-target"])
+@pytest.mark.parametrize("code", ["SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE"])
+def test_refresh_reports_selector_automation_deferral_without_runtime_success(
+    monkeypatch, provider_target, code,
+) -> None:
+    monkeypatch.setattr(
+        "fwrouter_api.services.provider_managed.provider_selection_request", lambda: provider_target,
+    )
+    monkeypatch.setattr(subscription_pipeline, "get_routing_global_state", lambda: {"server_mode": "auto"})
+    monkeypatch.setattr(subscription_pipeline, "get_vpn_auto_state", lambda **_kwargs: {
+        "auto_selectable_candidates_count": 1, "active_auto_server_valid": False,
+    })
+    monkeypatch.setattr(subscription_pipeline, "_vpn_auto_health_pending", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(subscription_pipeline, "_vpn_auto_refresh_diagnostic", lambda *_args, **_kwargs: {
+        "failed_predicates": ["selector_ok"],
+    })
+    monkeypatch.setattr(subscription_pipeline, "select_vpn_auto_server", lambda **_kwargs: {
+        "ok": False, "applied": False, "selection_outcome": "deferred",
+        "error_code": code, "error_message": "Automatic selection is unavailable.",
+    })
+
+    result = subscription_pipeline._maybe_select_vpn_auto_after_refresh()
+
+    assert result["ok"] is False
+    assert result["triggered"] is False
+    assert result["status"] == "selection_deferred"
+    assert result["error_code"] == code
+    assert result["selector"]["applied"] is False
+
+
 def test_successful_partial_refresh_runs_vpn_auto_reconcile(monkeypatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(

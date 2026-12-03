@@ -522,6 +522,122 @@ def test_job_projects_partial_noop_and_all_failed_outcomes_without_overclaiming(
     assert failed["last_good_retained"] is False
 
 
+@pytest.mark.parametrize("module_state,skip_reason", [
+    (None, "subscription_module_missing"),
+    (("disabled", "managed"), "subscription_automation_disabled"),
+    (("enabled", "external"), "subscription_module_not_managed"),
+])
+@pytest.mark.parametrize("scheduled_markers", [
+    {"requested_by": "systemd_timer", "input": {}},
+    {"requested_by": "api", "input": {"reason": "periodic_subscription_refresh"}},
+])
+def test_scheduled_refresh_skips_closed_when_subscription_automation_is_unavailable(
+    monkeypatch, tmp_path: Path, module_state: tuple[str, str] | None,
+    skip_reason: str, scheduled_markers: dict[str, object],
+) -> None:
+    from _test_support import configure_test_state_dir_and_clear_live_probe_cache
+    from fwrouter_api.db.connection import db_session, initialize_database
+
+    configure_test_state_dir_and_clear_live_probe_cache(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        if module_state is None:
+            connection.execute("DELETE FROM modules WHERE module_name = 'subscription'")
+        else:
+            connection.execute(
+                "UPDATE modules SET desired_state = ?, lifecycle_mode = ? WHERE module_name = 'subscription'",
+                module_state,
+            )
+
+    monkeypatch.setattr(
+        subscription_refresh_job, "update_job_running_result",
+        lambda *_args, **_kwargs: pytest.fail("a skipped scheduled job must not enter download stage"),
+    )
+    monkeypatch.setattr(
+        subscription_refresh_job, "apply_subscription_refresh",
+        lambda **_kwargs: pytest.fail("a skipped scheduled job must not fetch or apply inventory"),
+    )
+
+    result = subscription_refresh_job.run_subscription_refresh_job({
+        "job_id": "scheduled-skip", **scheduled_markers,
+    })
+
+    assert result["job_status"] == "success"
+    assert result["outcome"] == "skipped"
+    assert result["completion"] == "SKIPPED"
+    assert result["stage"] == "preflight"
+    assert result["skip_reason"] == skip_reason
+    assert result["inventory_synced"] is False
+    assert result["runtime_verified"] is False
+    assert result["applied"] is False
+    assert result["promoted"] is False
+
+
+def test_enabled_scheduled_refresh_runs_normal_pipeline(monkeypatch, tmp_path: Path) -> None:
+    from _test_support import configure_test_state_dir_and_clear_live_probe_cache
+    from fwrouter_api.db.connection import initialize_database
+
+    configure_test_state_dir_and_clear_live_probe_cache(monkeypatch, tmp_path)
+    initialize_database()
+    calls: list[str] = []
+    monkeypatch.setattr(subscription_refresh_job, "update_job_running_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        subscription_refresh_job, "apply_subscription_refresh",
+        lambda: calls.append("refresh") or {
+            "ok": True, "outcome": "success", "inventory_synced": True,
+            "runtime_verified": True, "intent_saved": True, "promoted": True,
+            "applied": True,
+        },
+    )
+
+    result = subscription_refresh_job.run_subscription_refresh_job({
+        "job_id": "scheduled-enabled",
+        "requested_by": "systemd_timer",
+        "input": {"reason": "periodic_subscription_refresh"},
+    })
+
+    assert calls == ["refresh"]
+    assert result["job_status"] == "success"
+    assert result["inventory_synced"] is True
+    assert result["runtime_verified"] is True
+
+
+def test_manual_targeted_refresh_remains_available_when_automation_is_disabled(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from _test_support import configure_test_state_dir_and_clear_live_probe_cache
+    from fwrouter_api.db.connection import db_session, initialize_database
+
+    configure_test_state_dir_and_clear_live_probe_cache(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE modules SET desired_state = 'disabled' WHERE module_name = 'subscription'",
+        )
+
+    source_ref = "src:" + "c" * 64
+    calls: list[str] = []
+    monkeypatch.setattr(subscription_refresh_job, "update_job_running_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        subscription_refresh_job, "apply_subscription_refresh",
+        lambda **kwargs: calls.append(kwargs["source_ref"]) or {
+            "ok": True, "outcome": "success", "inventory_synced": True,
+            "runtime_verified": True, "intent_saved": True, "applied": False,
+            "refresh": {"state": {}, "validation": {}, "refresh": {}},
+        },
+    )
+
+    result = subscription_refresh_job.run_subscription_refresh_job({
+        "job_id": "manual-targeted",
+        "requested_by": "api",
+        "input": {"reason": "manual_refresh", "source_ref": source_ref},
+    })
+
+    assert calls == [source_ref]
+    assert result["job_status"] == "success"
+    assert result["inventory_synced"] is True
+
+
 def test_generation_recovery_reason_survives_pipeline_and_job_persistence(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.core.config import get_settings
     from fwrouter_api.db.connection import initialize_database

@@ -433,7 +433,13 @@ def _probe_dnsmasq_nftset_materialization() -> dict[str, Any]:
         "probes": probes,
         "missing": missing,
         "probe_count": len(probes),
-        "restart_recommended": bool(missing),
+        # A missing A answer can originate upstream or be valid for this name.
+        # Only a resolved address missing from its nft set demonstrates a
+        # materialization problem that a dnsmasq restart can repair.
+        "restart_recommended": any(
+            probe.get("error_code") == "dnsmasq_probe_materialization_missing"
+            for probe in probes
+        ),
         "status": "ok" if not missing else "unhealthy",
     }
 

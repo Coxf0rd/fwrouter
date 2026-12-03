@@ -158,6 +158,19 @@ def test_runtime_summary_exposes_automation_flags(
     assert summary["automation"]["startup_recovery"]["status"] == "disabled_by_config"
     assert summary["automation"]["startup_live_recovery"]["status"] == "disabled_by_config"
     assert summary["automation"]["startup_apply_reconcile"]["status"] == "disabled_by_config"
+    assert summary["automation"]["startup_dnsmasq_reconcile"]["enabled"] is False
+    assert (
+        summary["automation"]["startup_dnsmasq_reconcile"]["status"]
+        == "disabled_by_config"
+    )
+    assert (
+        summary["automation"]["startup_dnsmasq_reconcile"]["phase"]
+        == "disabled_by_config"
+    )
+    assert (
+        "disabled by config"
+        in summary["automation"]["startup_dnsmasq_reconcile"]["message"]
+    )
     assert summary["automation"]["maintenance_scheduler"]["status"] == "disabled_by_config"
     assert summary["automation"]["subject_inventory_scheduler"]["status"] == "disabled_by_config"
     assert summary["automation"]["runtime_convergence_scheduler"]["status"] == "disabled_by_config"
@@ -179,7 +192,13 @@ def test_runtime_summary_marks_temporary_direct_safe_bootstrap_when_not_enforced
     assert summary["automation"]["startup_live_recovery"]["phase"] == "startup_live_recovery_pending"
     assert "temporary direct-safe contour" in summary["automation"]["startup_live_recovery"]["message"]
     assert summary["automation"]["startup_apply_reconcile"]["phase"] == "startup_apply_reconcile_available"
+    assert summary["automation"]["startup_dnsmasq_reconcile"]["enabled"] is True
+    assert summary["automation"]["startup_dnsmasq_reconcile"]["status"] == "enabled"
     assert summary["automation"]["startup_dnsmasq_reconcile"]["phase"] == "startup_dnsmasq_reconcile"
+    assert (
+        "separate runtime convergence step"
+        in summary["automation"]["startup_dnsmasq_reconcile"]["message"]
+    )
     assert summary["automation"]["startup_recovery"]["bootstrap_mode"] == "temporary_direct_safe_bootstrap"
     assert summary["automation"]["startup_recovery"]["phase"] == "startup_live_recovery_pending"
     assert "temporary direct-safe contour" in summary["automation"]["startup_recovery"]["message"]

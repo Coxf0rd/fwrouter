@@ -2412,6 +2412,133 @@ def test_xray_create_subscription_identity_is_not_persisted_in_event_logs(monkey
     assert "secret-link-token-2026" not in persisted
 
 
+@pytest.mark.parametrize(
+    ("checkpoint_state", "email"),
+    [
+        ("ordinary", None),
+        ("ordinary", "profile@example.test"),
+        ("proof_only", None),
+        ("proof_only", "profile@example.test"),
+        ("unavailable", None),
+        ("unavailable", "profile@example.test"),
+    ],
+)
+def test_xray_client_create_is_blocked_before_mutation_when_checkpoint_is_pending(
+    monkeypatch, tmp_path: Path, checkpoint_state: str, email: str | None,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    checkpoint = tmp_path / "xray" / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    if checkpoint_state == "ordinary":
+        checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
+    elif checkpoint_state == "proof_only":
+        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+
+    adapter_create_calls: list[bool] = []
+    inventory_calls: list[bool] = []
+    alias_calls: list[bool] = []
+    identity_calls: list[bool] = []
+    egress_preflight_calls: list[bool] = []
+
+    class _Adapter:
+        def create_client(self, *, alias, email):
+            adapter_create_calls.append(True)
+            return XrayApplyResult(ok=True, message="created", details={"client": {"client_id": "new-client"}})
+
+    monkeypatch.setattr(xray_clients_service, "_xray_managed_runtime_blocked", lambda _operation: None)
+    monkeypatch.setattr(
+        xray_clients_service, "_xray_client_create_preflight",
+        lambda **_kwargs: egress_preflight_calls.append(True) or {"ok": True, "message": "ready", "code": None},
+    )
+    monkeypatch.setattr(xray_clients_service, "_xray_adapter", lambda: _Adapter())
+    monkeypatch.setattr(xray_clients_service, "_sync_xray_inventory", lambda *_args, **_kwargs: inventory_calls.append(True))
+    monkeypatch.setattr(xray_clients_service, "_set_local_alias", lambda *_args, **_kwargs: alias_calls.append(True))
+    monkeypatch.setattr(xray_clients_service, "ensure_subscription_identity", lambda *_args, **_kwargs: identity_calls.append(True))
+
+    if checkpoint_state == "unavailable":
+        monkeypatch.setattr(
+            xray_subscription_service, "_xray_adapter", lambda: (_ for _ in ()).throw(RuntimeError("unavailable")),
+        )
+    else:
+        monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: object())
+        monkeypatch.setattr(xray_subscription_service, "_xray_generation_checkpoint_path", lambda _adapter: checkpoint)
+
+    payload = xray_clients_service.create_xray_client(alias="Blocked", email=email)
+
+    assert payload["ok"] is False
+    assert payload["status"] == "blocked"
+    assert payload["stage"] == "generation_recovery"
+    assert payload["result"]["error_code"] in {
+        "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED",
+        "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE",
+    }
+    assert adapter_create_calls == []
+    assert inventory_calls == []
+    assert alias_calls == []
+    assert identity_calls == []
+    assert egress_preflight_calls == []
+    # The historical failure created a client before discovering this checkpoint.
+    # Admission must retain recovery evidence and report a block, not a failed create.
+    if checkpoint_state != "unavailable":
+        assert checkpoint.read_text(encoding="utf-8") == (
+            '{"operation_mode":"inventory_generation"}'
+            if checkpoint_state == "ordinary"
+            else '{"operation_mode":"proof_only_legacy_admission"}'
+        )
+    with db_session() as connection:
+        events = connection.execute(
+            "SELECT event_type FROM operational_logs WHERE event_type IN "
+            "('xray_client_create_blocked', 'xray_client_create_failed', "
+            "'external_client.create_failed', 'xray_client_created', 'external_client.created')"
+        ).fetchall()
+    assert [row["event_type"] for row in events] == ["xray_client_create_blocked"]
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_state", "expected_ok"),
+    [("absent", True), ("ordinary", False), ("proof_only", False), ("dangling_symlink", False)],
+)
+def test_subscription_inventory_checkpoint_write_gate_is_read_only_and_fails_closed(
+    monkeypatch, tmp_path: Path, checkpoint_state: str, expected_ok: bool,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    checkpoint = tmp_path / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    if checkpoint_state == "ordinary":
+        checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
+    elif checkpoint_state == "proof_only":
+        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+    elif checkpoint_state == "dangling_symlink":
+        checkpoint.symlink_to(checkpoint.parent / "missing-checkpoint-target")
+    monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: object())
+    monkeypatch.setattr(xray_subscription_service, "_xray_generation_checkpoint_path", lambda _adapter: checkpoint)
+
+    with xray_writer_guard():
+        result = xray_subscription_service.subscription_inventory_checkpoint_write_gate()
+
+    assert result["ok"] is expected_ok
+    if expected_ok:
+        assert result["status"] == "clear"
+    else:
+        assert result["status"] == "pending"
+        assert result["error_code"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+
+
+def test_subscription_inventory_checkpoint_write_gate_blocks_when_unavailable(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        xray_subscription_service, "_xray_adapter", lambda: (_ for _ in ()).throw(RuntimeError("unavailable")),
+    )
+
+    with xray_writer_guard():
+        result = xray_subscription_service.subscription_inventory_checkpoint_write_gate()
+
+    assert result["ok"] is False
+    assert result["status"] == "pending"
+    assert result["error_code"] == "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"
+
+
 def test_create_client_preserves_existing_clients(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -5177,6 +5304,40 @@ def test_subscription_profile_delete_rolls_back_projection_cleanup_on_account_mi
     assert history is None
 
 
+def test_subscription_profile_delete_is_blocked_before_disable_when_checkpoint_is_pending(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO subscription_accounts (account_id, slug, enabled) VALUES (98, 'blocked-profile', 1)")
+        connection.execute("INSERT INTO subscription_clients (account_id, token, enabled) VALUES (98, 'blocked-profile', 1)")
+
+    class _Adapter:
+        def list_clients(self):
+            raise AssertionError("runtime inventory must not be read for a non-exempt pending checkpoint")
+
+    monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: _Adapter())
+    monkeypatch.setattr(
+        xray_subscription_service, "subscription_inventory_checkpoint_write_gate",
+        lambda: {"ok": False, "status": "pending", "stage": "generation_recovery",
+                 "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED", "last_good_retained": True},
+    )
+
+    result = xray_subscription_service.delete_xray_subscription_profile(
+        "blocked-profile", account_id=98, requested_by="pytest",
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "blocked"
+    assert result["stage"] == "generation_recovery"
+    with db_session() as connection:
+        account = connection.execute("SELECT enabled FROM subscription_accounts WHERE account_id=98").fetchone()
+        client = connection.execute("SELECT enabled FROM subscription_clients WHERE account_id=98").fetchone()
+    assert account is not None and account["enabled"] == 1
+    assert client is not None and client["enabled"] == 1
+
+
 def test_subscription_profile_delete_reconcile_failure_does_not_revoke_identity_credentials(
     monkeypatch, tmp_path: Path,
 ) -> None:
@@ -5230,7 +5391,7 @@ def _seed_proof_only_empty_profile_delete(monkeypatch, tmp_path: Path, *, runtim
             )
         elif stored_state == "credential":
             from fwrouter_api.services.subscription_node_identity import register_node, retain_credentials
-            identity_id = register_node(connection, "empty-profile-server")
+            register_node(connection, "empty-profile-server")
             retain_credentials(connection, scope="subscription:empty-profile", server_id="empty-profile-server",
                                client_uuid="00000000-0000-4000-8000-000000000160",
                                client_email="empty-profile@example.test")
@@ -5317,7 +5478,7 @@ def test_proof_only_delete_keeps_profile_when_durable_state_exists(monkeypatch, 
 
     assert result["ok"] is False
     assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
-    assert reconcile_calls == [True]
+    assert reconcile_calls == []
     with db_session() as connection:
         assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
 
@@ -5341,7 +5502,7 @@ def test_proof_only_delete_requires_matching_config_and_fresh_runtime_absence(
 
     assert result["ok"] is False
     assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
-    assert reconcile_calls == [True]
+    assert reconcile_calls == []
     with db_session() as connection:
         assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
 
@@ -5361,7 +5522,7 @@ def test_proof_only_delete_rejects_deterministic_runtime_uuid_with_unrelated_ema
 
     assert result["ok"] is False
     assert result["error_code"] == "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"
-    assert reconcile_calls == [True]
+    assert reconcile_calls == []
     with db_session() as connection:
         assert connection.execute("SELECT 1 FROM subscription_accounts WHERE account_id=160").fetchone() is not None
 
@@ -5439,7 +5600,10 @@ def test_subscription_profile_delete_preserves_database_rows_when_materialize_fa
     assert deleted_payload["stage"] == "reconcile_subscription_profile_delete"
     assert deleted_payload["cleanup"]["subjects_deleted"] == 0
     assert deleted_payload["cleanup"]["server_overrides_deleted"] == 0
-    assert deleted_again_payload["cleanup"]["subjects_deleted"] == 0
+    assert deleted_again_payload["ok"] is False
+    assert deleted_again_payload["status"] == "blocked"
+    assert deleted_again_payload["stage"] == "generation_recovery"
+    assert deleted_again_payload["error_code"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
 
     with db_session() as connection:
         remaining_subjects = connection.execute(
@@ -7323,3 +7487,59 @@ def test_xray_staged_structural_change_reports_controlled_restart(
     assert result.details["stage"] == expected_stage
     assert result.details["mounted_config_verified"] is (expected_stage == "applied")
     assert [action for action, _ in runner.calls].count("reload") == 1
+
+
+def test_xray_client_delete_is_blocked_before_adapter_mutation_when_checkpoint_is_pending(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    calls: list[str] = []
+
+    class _Adapter:
+        def delete_client(self, _client_id):
+            calls.append("delete")
+            raise AssertionError("adapter mutation must not run")
+
+    monkeypatch.setattr(xray_clients_service, "_xray_managed_runtime_blocked", lambda _operation: None)
+    monkeypatch.setattr(xray_clients_service, "_xray_adapter", lambda: _Adapter())
+    monkeypatch.setattr(
+        xray_subscription_service, "subscription_inventory_checkpoint_write_gate",
+        lambda: {"ok": False, "status": "pending", "stage": "generation_recovery",
+                 "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED", "last_good_retained": True},
+    )
+
+    result = xray_clients_service.delete_xray_client("client-1")
+
+    assert result["ok"] is False
+    assert result["status"] == "blocked"
+    assert result["stage"] == "generation_recovery"
+    assert result["result"]["error_code"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+    assert calls == []
+
+
+def test_xray_subject_sync_fails_when_runtime_binding_materialization_fails(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    operational: list[dict[str, object]] = []
+    technical: list[dict[str, object]] = []
+    monkeypatch.setattr(xray_clients_service, "_xray_managed_runtime_blocked", lambda _operation: None)
+    monkeypatch.setattr(xray_clients_service, "_sync_xray_inventory", lambda _requested_by: {"ok": True})
+    monkeypatch.setattr(
+        xray_clients_service, "_materialize_xray_runtime_bindings",
+        lambda **_kwargs: {"ok": False, "error_code": "XRAY_TEST_MATERIALIZE_FAILED",
+                           "result": {"message": "binding apply failed"}},
+    )
+    monkeypatch.setattr(xray_clients_service, "write_operational_log", lambda **kwargs: operational.append(kwargs))
+    monkeypatch.setattr(xray_clients_service, "write_technical_log", lambda **kwargs: technical.append(kwargs))
+
+    result = xray_clients_service.sync_xray_subjects(requested_by="pytest")
+
+    assert result["sync"]["ok"] is True
+    assert result["ok"] is False
+    assert result["status"] == "failed"
+    assert result["error_code"] == "XRAY_TEST_MATERIALIZE_FAILED"
+    assert result["error_message"] == "binding apply failed"
+    assert operational[0]["event_type"] == "xray_subjects_sync_failed"
+    assert operational[0]["level"] == "warning"
+    assert technical[0]["event_type"] == "xray_subjects_sync_failed"

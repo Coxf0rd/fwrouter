@@ -15,6 +15,133 @@ from fwrouter_api.services import (
     subject_inventory_scheduler,
     watchdog_scheduler,
 )
+from fwrouter_api.services.jobs import JobLockConflictError
+
+
+class _OneTickStopEvent:
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+        self.stopped = False
+
+    def is_set(self) -> bool:
+        return self.stopped
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        self.stopped = True
+        return False
+
+
+def _job_lock_conflict(lock_key: str = "apply") -> JobLockConflictError:
+    return JobLockConflictError(lock_key, {"job_id": "active-job", "status": "running"})
+
+
+def test_subject_inventory_scheduler_logs_active_job_as_deferred(monkeypatch) -> None:
+    event = _OneTickStopEvent()
+    logs: list[dict[str, object]] = []
+    monkeypatch.setattr(subject_inventory_scheduler._WORKER, "stop_event", event)
+    monkeypatch.setattr(
+        subject_inventory_scheduler,
+        "get_settings",
+        lambda: SimpleNamespace(subject_inventory_startup_delay_seconds=0, subject_inventory_interval_seconds=77),
+    )
+    class _BusyManager:
+        def create(self, *_args, **_kwargs):
+            raise _job_lock_conflict("subject_inventory_sync")
+
+    monkeypatch.setattr(subject_inventory_scheduler, "get_default_job_manager", lambda: _BusyManager())
+    monkeypatch.setattr(subject_inventory_scheduler, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    subject_inventory_scheduler._subject_inventory_scheduler_loop()
+
+    assert event.waits == [77]
+    assert len(logs) == 1
+    assert logs[0]["level"] == "info"
+    assert logs[0]["event_type"] == "subject_inventory_scheduler_deferred"
+    assert logs[0]["details"] == {"lock_key": "subject_inventory_sync"}
+
+
+def test_subject_inventory_scheduler_keeps_unexpected_errors_visible(monkeypatch) -> None:
+    event = _OneTickStopEvent()
+    logs: list[dict[str, object]] = []
+    monkeypatch.setattr(subject_inventory_scheduler._WORKER, "stop_event", event)
+    monkeypatch.setattr(
+        subject_inventory_scheduler,
+        "get_settings",
+        lambda: SimpleNamespace(subject_inventory_startup_delay_seconds=0, subject_inventory_interval_seconds=77),
+    )
+    monkeypatch.setattr(subject_inventory_scheduler, "_run_subject_inventory_job", lambda: (_ for _ in ()).throw(
+        RuntimeError("inventory backend failed")
+    ))
+    monkeypatch.setattr(subject_inventory_scheduler, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    subject_inventory_scheduler._subject_inventory_scheduler_loop()
+
+    assert event.waits == [77]
+    assert len(logs) == 1
+    assert logs[0]["level"] == "warning"
+    assert logs[0]["event_type"] == "subject_inventory_scheduler_failed"
+    assert logs[0]["details"] == {"error": "inventory backend failed"}
+
+
+def test_runtime_convergence_scheduler_logs_active_apply_as_deferred_and_dispatches_pending_reconcile(monkeypatch) -> None:
+    event = _OneTickStopEvent()
+    logs: list[dict[str, object]] = []
+    dispatches: list[bool] = []
+    monkeypatch.setattr(runtime_convergence_scheduler._WORKER, "stop_event", event)
+    monkeypatch.setattr(
+        runtime_convergence_scheduler,
+        "get_settings",
+        lambda: SimpleNamespace(runtime_convergence_interval_seconds=91),
+    )
+    monkeypatch.setattr(runtime_convergence_scheduler, "run_runtime_convergence_check", lambda **_kwargs: (_ for _ in ()).throw(
+        _job_lock_conflict("apply")
+    ))
+    monkeypatch.setattr(
+        runtime_convergence_scheduler,
+        "dispatch_due_xray_vpn_auto_reconcile",
+        lambda: dispatches.append(True),
+    )
+    monkeypatch.setattr(runtime_convergence_scheduler, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    runtime_convergence_scheduler._runtime_convergence_scheduler_loop()
+
+    assert dispatches == [True]
+    assert event.waits == [91]
+    assert len(logs) == 1
+    assert logs[0]["level"] == "info"
+    assert logs[0]["event_type"] == "runtime_convergence_scheduler_deferred"
+    assert logs[0]["details"] == {"lock_key": "apply"}
+
+
+def test_runtime_convergence_scheduler_keeps_unexpected_errors_visible_and_dispatches(monkeypatch) -> None:
+    event = _OneTickStopEvent()
+    logs: list[dict[str, object]] = []
+    dispatches: list[bool] = []
+    monkeypatch.setattr(runtime_convergence_scheduler._WORKER, "stop_event", event)
+    monkeypatch.setattr(
+        runtime_convergence_scheduler,
+        "get_settings",
+        lambda: SimpleNamespace(runtime_convergence_interval_seconds=91),
+    )
+    monkeypatch.setattr(runtime_convergence_scheduler, "run_runtime_convergence_check", lambda **_kwargs: (_ for _ in ()).throw(
+        RuntimeError("convergence failed")
+    ))
+    monkeypatch.setattr(
+        runtime_convergence_scheduler,
+        "dispatch_due_xray_vpn_auto_reconcile",
+        lambda: dispatches.append(True),
+    )
+    monkeypatch.setattr(runtime_convergence_scheduler, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    runtime_convergence_scheduler._runtime_convergence_scheduler_loop()
+
+    assert dispatches == [True]
+    assert event.waits == [91]
+    assert len(logs) == 1
+    assert logs[0]["level"] == "warning"
+    assert logs[0]["event_type"] == "runtime_convergence_scheduler_failed"
+    assert logs[0]["details"] == {"error": "convergence failed"}
 
 
 def _start_watchdog() -> bool:

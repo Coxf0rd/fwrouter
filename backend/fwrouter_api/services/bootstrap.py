@@ -681,7 +681,8 @@ def _run_startup_apply_reconcile_steps(*, enabled: bool) -> dict[str, Any]:
     - re-apply persisted non-direct routing intent via apply orchestrator
     - reconcile dnsmasq runtime state
 
-    The env flag remains unchanged; this split only makes the boundary explicit.
+    The recovery flag gates these apply/reconcile actions, including dnsmasq.
+    Safe bootstrap foundation work remains independent of this flag.
     """
 
     intended_routing = (
@@ -699,7 +700,11 @@ def _run_startup_apply_reconcile_steps(*, enabled: bool) -> dict[str, Any]:
         if enabled
         else _startup_recovery_skipped_result()
     )
-    dnsmasq_reconcile = _run_startup_dnsmasq_reconcile_step()
+    dnsmasq_reconcile = (
+        _run_startup_dnsmasq_reconcile_step()
+        if enabled
+        else _startup_recovery_skipped_result()
+    )
 
     return {
         "scope": "startup_apply_reconcile",
@@ -924,10 +929,9 @@ def bootstrap_backend() -> dict[str, Any]:
     - clean stale jobs
     - normalize basic persistent subject state
 
-    Separate startup phases:
-    - bounded live recovery, gated by `FWROUTER_STARTUP_RECOVERY_ENABLED`
-    - startup apply/reconcile steps, kept explicit so bootstrap does not read
-      like a hidden "apply everything" entrypoint
+    Separate startup phases, both gated by `FWROUTER_STARTUP_RECOVERY_ENABLED`:
+    - bounded live recovery
+    - persisted-intent apply/reconcile, including dnsmasq reconciliation
     """
 
     directories = ensure_bootstrap_directories()

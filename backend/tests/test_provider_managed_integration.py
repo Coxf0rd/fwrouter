@@ -159,6 +159,95 @@ def test_automatic_provider_switch_does_not_mark_selected_root_recovery(monkeypa
     assert callback["allow_unhealthy_selected_root_recovery"] is False
 
 
+def test_selector_automation_disabled_during_provider_candidate_check_skips_patch(monkeypatch) -> None:
+    from fwrouter_api.services import selector as selector_service
+
+    conn, binding, fake = _operation_setup(monkeypatch)
+    recorded_outcomes = []
+    fake.record_operation_outcome = recorded_outcomes.append
+    conn.execute("CREATE TABLE modules (module_name TEXT PRIMARY KEY, desired_state TEXT NOT NULL)")
+    conn.execute("INSERT INTO modules VALUES ('selector', 'enabled')")
+
+    @contextmanager
+    def selector_session():
+        yield conn
+
+    monkeypatch.setattr(selector_service, "db_session", selector_session)
+
+    def candidates_after_disable(*_args, **_kwargs):
+        conn.execute("UPDATE modules SET desired_state='disabled' WHERE module_name='selector'")
+        return [{"member_id": "902"}]
+
+    monkeypatch.setattr(provider_managed, "provider_candidates", candidates_after_disable)
+
+    result = provider_managed.execute_provider_operation(
+        "source-a", "switch", member_id="902",
+        expected_revision=binding["binding_revision"],
+        automatic_switch=True,
+        require_selector_automation=True,
+        _adapter=fake,
+    )
+
+    assert result["ok"] is False
+    assert result["outcome"] == "deferred"
+    assert result["error_code"] == "SELECTOR_MODULE_DISABLED"
+    assert result["switch_attempted"] is False
+    assert result["last_good_retained"] is True
+    assert fake.calls == []
+    assert recorded_outcomes == ["deferred"]
+    assert store.get_binding(conn, "source-a")["current_member_id"] == "900"
+
+
+def test_selector_module_gate_does_not_block_independent_provider_recovery(monkeypatch) -> None:
+    from fwrouter_api.services import selector as selector_service
+
+    _conn, binding, fake = _operation_setup(monkeypatch)
+    monkeypatch.setattr(provider_managed, "provider_candidates", lambda *_args, **_kwargs: [
+        {"member_id": "902"},
+    ])
+    monkeypatch.setattr(
+        selector_service, "_selector_automation_state",
+        lambda: pytest.fail("provider recovery must not depend on selector module state"),
+    )
+    monkeypatch.setattr(provider_managed, "_refresh_with_material", lambda *_args, **_kwargs: {
+        "ok": True, "runtime_verified": True, "last_good_retained": False, "outcome": "verified",
+    })
+
+    result = provider_managed.execute_provider_operation(
+        "source-a", "switch", member_id="902",
+        expected_revision=binding["binding_revision"],
+        automatic_switch=True,
+        _adapter=fake,
+    )
+
+    assert result["outcome"] == "verified", result
+    assert [call[0] for call in fake.calls] == ["switch"]
+
+
+def test_automatic_provider_policy_is_rechecked_when_selector_gate_is_not_required(monkeypatch) -> None:
+    _conn, binding, fake = _operation_setup(monkeypatch)
+    policy_checks = iter((True, False))
+    monkeypatch.setattr(
+        provider_managed, "automatic_member_switch_allowed", lambda _source: next(policy_checks),
+    )
+    monkeypatch.setattr(provider_managed, "provider_candidates", lambda *_args, **_kwargs: [
+        {"member_id": "902"},
+    ])
+
+    result = provider_managed.execute_provider_operation(
+        "source-a", "switch", member_id="902",
+        expected_revision=binding["binding_revision"],
+        automatic_switch=True,
+        _adapter=fake,
+    )
+
+    assert result["ok"] is True
+    assert result["outcome"] == "policy_disabled"
+    assert result["error_code"] == "provider_auto_switch_disabled"
+    assert result["switch_attempted"] is False
+    assert fake.calls == []
+
+
 def test_explicit_provider_protocol_change_marks_selected_root_recovery(monkeypatch) -> None:
     from types import SimpleNamespace
 

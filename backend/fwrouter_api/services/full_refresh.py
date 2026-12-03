@@ -87,8 +87,8 @@ def run_full_refresh(*, requested_by: str = "api") -> dict[str, Any]:
             "stage": "xray_sync_subjects",
             "steps": steps,
             "error": {
-                "code": error.get("code") or "XRAY_SYNC_FAILED",
-                "message": error.get("message") or "Xray subject sync failed.",
+                "code": error.get("code") or xray_result.get("error_code") or "XRAY_SYNC_FAILED",
+                "message": error.get("message") or xray_result.get("error_message") or "Xray subject sync failed.",
             },
         }
 

@@ -171,10 +171,18 @@ def _build_startup_automation_status(
         ),
     }
     dnsmasq_reconcile = {
-        "enabled": True,
-        "status": "enabled",
-        "phase": "startup_dnsmasq_reconcile",
-        "message": "Startup keeps dnsmasq reconcile as a separate runtime convergence step.",
+        "enabled": startup_recovery_enabled,
+        "status": recovery_status,
+        "phase": (
+            "startup_dnsmasq_reconcile"
+            if startup_recovery_enabled
+            else "disabled_by_config"
+        ),
+        "message": (
+            "Startup keeps dnsmasq reconcile as a separate runtime convergence step."
+            if startup_recovery_enabled
+            else "Startup dnsmasq reconcile is disabled by config."
+        ),
     }
 
     return {

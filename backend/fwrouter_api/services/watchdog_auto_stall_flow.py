@@ -646,7 +646,7 @@ def handle_stalled_traffic_auto_flow(
             "traffic_attempts_observed": True, "allow_switch": False,
             "active_server_id": active_server_id, "active_check": active_check,
             "selector": selector, "action": "deferred", "path_state": "selection_deferred",
-            "message": "Watchdog selection was deferred because its evidence is stale or the Core writer is busy.",
+            "message": "Watchdog deferred automatic VPN selection; see selector diagnostics.",
             "traffic_signal": traffic_signal, "traffic_failure_confirmation": confirmation,
             "runtime_failover": failover, "runtime_recovery": recovery,
             "runtime_health_refresh": full_refresh, "routing": routing,

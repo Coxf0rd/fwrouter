@@ -201,3 +201,62 @@ def test_external_mihomo_service_blocks_before_validation(monkeypatch, tmp_path:
 
     assert result["ok"] is False
     assert result["error_code"] == "MIHOMO_MANAGED_RUNTIME_REQUIRED"
+
+
+def test_logical_automation_toggles_settle_without_runtime_jobs(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import modules as modules_service
+    from fwrouter_api.services.modules import set_module_desired_state
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(
+        modules_service, "get_default_job_manager",
+        lambda: (_ for _ in ()).throw(AssertionError("automation toggles must not create jobs")),
+    )
+
+    for module_name in ("selector", "subscription"):
+        enabled = set_module_desired_state(module_name, "enabled", requested_by="pytest", run_now=False)
+        assert enabled["job"] is None
+        assert enabled["module"]["apply_state"] == "clean"
+        assert enabled["module"]["runtime_state"] == "paused"
+        assert "manual operations remain available" in enabled["module"]["status_text"]
+
+        disabled = set_module_desired_state(module_name, "disabled", requested_by="pytest", run_now=False)
+        assert disabled["job"] is None
+        assert disabled["module"]["apply_state"] == "clean"
+        assert disabled["module"]["runtime_state"] == "stopped"
+        assert "manual operations remain available" in disabled["module"]["status_text"]
+
+
+def test_vpn_enable_still_queues_refresh_when_subscription_automation_disabled(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from fwrouter_api.services import modules as modules_service
+    from fwrouter_api.services.modules import set_module_desired_state
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE modules SET desired_state = 'disabled' WHERE module_name = 'subscription'",
+        )
+
+    class JobManagerFixture:
+        created: list[dict[str, object]] = []
+
+        def create(self, job_type: str, **kwargs):
+            job = {"job_type": job_type, "status": "queued", **kwargs}
+            self.created.append(job)
+            return job
+
+        def register_handler(self, *_args, **_kwargs):
+            return None
+
+    manager = JobManagerFixture()
+    monkeypatch.setattr(modules_service, "get_default_job_manager", lambda: manager)
+
+    result = set_module_desired_state("vpn", "enabled", requested_by="pytest", run_now=False)
+
+    assert result["job"]["job_type"] == "subscription_refresh"
+    assert result["job"]["input_data"]["reason"] == "vpn_module_enable"
+    assert len(manager.created) == 1
