@@ -12,8 +12,11 @@ from _test_support import configure_test_state_dir as _configure_env
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session, initialize_database
 from fwrouter_api.db.connection import get_db_path
+from fwrouter_api.services import bootstrap
 from fwrouter_api.services.bootstrap import (
     _has_completed_staged_xray_publication,
+    _run_startup_apply_reconcile_steps,
+    _run_startup_live_recovery_steps,
     bootstrap_backend,
     recover_startup_live_routing_from_persisted_mode,
     recover_startup_mihomo_selector,
@@ -62,6 +65,74 @@ def _stub_bootstrap_recovery(monkeypatch) -> None:
         "fwrouter_api.services.bootstrap.recover_startup_scoped_subject_routing",
         lambda: {"reapply_required": False, "reapplied": False},
     )
+
+
+def test_startup_apply_reconcile_skips_all_steps_when_disabled(monkeypatch) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("disabled startup recovery must not invoke apply or reconcile actions")
+
+    monkeypatch.setattr(bootstrap, "recover_startup_intended_routing", unexpected)
+    monkeypatch.setattr(bootstrap, "recover_startup_scoped_subject_routing", unexpected)
+    monkeypatch.setattr(bootstrap, "recover_startup_xray_subscription_profiles", unexpected)
+    monkeypatch.setattr(bootstrap, "recover_startup_live_routing_from_persisted_mode", unexpected)
+    monkeypatch.setattr(bootstrap, "recover_startup_mihomo_selector", unexpected)
+    monkeypatch.setattr(bootstrap, "_run_startup_dnsmasq_reconcile_step", unexpected)
+
+    live_result = _run_startup_live_recovery_steps(enabled=False)
+    result = _run_startup_apply_reconcile_steps(enabled=False)
+
+    skipped = {"skipped": True, "reason": "startup_recovery_disabled"}
+    assert live_result == {
+        "scope": "bounded_startup_live_recovery",
+        "live_routing": skipped,
+        "selector": skipped,
+    }
+    assert result == {
+        "scope": "startup_apply_reconcile",
+        "intended_routing": skipped,
+        "scoped_subject_routing": skipped,
+        "xray_subscription_profiles": skipped,
+        "dnsmasq_reconcile": skipped,
+    }
+
+
+def test_startup_apply_reconcile_preserves_enabled_step_results(monkeypatch) -> None:
+    calls: list[str] = []
+    expected = {
+        "intended_routing": {"reapplied": True},
+        "scoped_subject_routing": {"reapplied": False},
+        "xray_subscription_profiles": {"ok": True, "status": "success"},
+        "dnsmasq_reconcile": {"ok": False, "error_code": "DNS_TEST_FAILURE"},
+    }
+
+    def action(name: str):
+        def run():
+            calls.append(name)
+            return expected[name]
+
+        return run
+
+    monkeypatch.setattr(
+        bootstrap, "recover_startup_intended_routing", action("intended_routing")
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "recover_startup_scoped_subject_routing",
+        action("scoped_subject_routing"),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "recover_startup_xray_subscription_profiles",
+        action("xray_subscription_profiles"),
+    )
+    monkeypatch.setattr(
+        bootstrap, "_run_startup_dnsmasq_reconcile_step", action("dnsmasq_reconcile")
+    )
+
+    result = _run_startup_apply_reconcile_steps(enabled=True)
+
+    assert calls == list(expected)
+    assert result == {"scope": "startup_apply_reconcile", **expected}
 
 
 def test_bootstrap_normalizes_legacy_tailscale_subjects(monkeypatch, tmp_path: Path) -> None:
@@ -313,6 +384,7 @@ def test_bootstrap_does_not_mutate_or_run_recovery_for_integrity_invalid_databas
     monkeypatch.setattr("fwrouter_api.services.bootstrap.ensure_builtin_system_subjects", unexpected)
     monkeypatch.setattr("fwrouter_api.services.bootstrap._run_startup_live_recovery_steps", unexpected)
     monkeypatch.setattr("fwrouter_api.services.bootstrap._run_startup_apply_reconcile_steps", unexpected)
+    monkeypatch.setattr("fwrouter_api.services.bootstrap._run_startup_dnsmasq_reconcile_step", unexpected)
 
     result = bootstrap_backend()
 

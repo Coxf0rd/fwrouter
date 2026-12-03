@@ -565,6 +565,7 @@ def execute_provider_operation(source_ref: str, action: str, *, member_id: str |
                                expected_selection_pool_signature: str | None = None,
                                expected_runtime_incarnation: str | None = None,
                                automatic_switch: bool = False,
+                               require_selector_automation: bool = False,
                                _adapter: Any = None, _budget: RequestBudget | None = None, _select_logical: bool = False) -> dict[str, Any]:
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.subscription import _subscription_url_for_source_ref
@@ -809,6 +810,28 @@ def execute_provider_operation(source_ref: str, action: str, *, member_id: str |
                     _check_mutation_fences(binding, selection_revision=selection_revision,
                                            expected_pool_signature=operation_pool_signature,
                                            expected_runtime_incarnation=expected_runtime_incarnation)
+                    if require_selector_automation:
+                        from fwrouter_api.services.selector import _selector_automation_state
+
+                        selector_enabled, selector_state_error = _selector_automation_state()
+                        if not selector_enabled:
+                            error_code = selector_state_error or "SELECTOR_MODULE_STATE_UNAVAILABLE"
+                            disabled = error_code == "SELECTOR_MODULE_DISABLED"
+                            outcome = "deferred"
+                            return {
+                                "ok": False,
+                                "outcome": outcome,
+                                "runtime_verified": False,
+                                "error_code": error_code,
+                                "error_message": (
+                                    "Automatic VPN selection is disabled; provider member switching was deferred."
+                                    if disabled
+                                    else "Selector module state could not be verified; provider member switching was deferred."
+                                ),
+                                "retryable": not disabled,
+                                "switch_attempted": False,
+                                "last_good_retained": True,
+                            }
                     if automatic_switch and not automatic_member_switch_allowed(source_ref):
                         return {"ok": True, "outcome": "policy_disabled",
                                 "error_code": "provider_auto_switch_disabled",

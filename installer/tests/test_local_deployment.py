@@ -2311,11 +2311,26 @@ def test_dev_incomplete_supersession_requires_exact_identity_recovery_health_and
                                                               "Mihomo": {"status": "PASS"}})
     monkeypatch.setattr(deploy, "_strict_database_preflight", lambda *_: "already_current")
     monkeypatch.setattr(deploy, "_runtime_image_evidence", lambda *_: ("PASS", "verified", {}))
-    monkeypatch.setattr(deploy, "_require_core_ip_receipt_readonly_plan", lambda *_: {"status": "READY"})
+    monkeypatch.setattr(deploy, "_require_fresh_core_native_readback", lambda *_: {"ok": True})
     monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
         "status": "NOT_VERIFIED", "reason": "native_generation_receipt_missing_or_invalid"})
 
     deploy._verify_incomplete_dev_supersession(paths, identity, source, {})
+
+    # A previous Stable backup may be listed before the current Stable
+    # baseline. Select the backup by its source and installed backend identity,
+    # rather than accepting the first structurally valid pin.
+    with_two_backups = json.loads(json.dumps(identity))
+    previous_backup = dict(with_two_backups["database_rollback"])
+    previous_backup.update(source_sha="f" * 40, backend_sha256="9" * 64)
+    with_two_backups["database_rollback"] = previous_backup
+    with_two_backups["dev_baseline_backup"] = dict(identity["database_rollback"])
+    deploy._verify_incomplete_dev_supersession(paths, with_two_backups, source, {})
+
+    no_matching_backup = json.loads(json.dumps(with_two_backups))
+    no_matching_backup["dev_baseline_backup"].update(source_sha="e" * 40)
+    with pytest.raises(deploy.DeploymentIncomplete, match="backup does not protect the qualified Stable baseline"):
+        deploy._verify_incomplete_dev_supersession(paths, no_matching_backup, source, {})
 
     for failure, mutate in (
             ("component", lambda row: row["components"]["backend"].update(source_sha="0" * 40)),
@@ -2389,16 +2404,16 @@ def test_dev_incomplete_supersession_preserves_not_verified_evidence_atomically(
     assert saved["last_verified_install"] == current
 
 
-def test_dev_supersession_requires_successful_read_only_core_receipt_plan(deployment_fixture, monkeypatch) -> None:
+def test_incomplete_dev_supersession_uses_fresh_core_enforcement_not_historical_receipt_plan(
+        deployment_fixture, monkeypatch) -> None:
     deploy, paths, *_ = deployment_fixture
     lifecycle = SimpleNamespace(_verified_backend_interpreter=lambda: Path(sys.executable))
     pins = "a" * 64
-    output = {"status": "READY", "action": "REATTEST", "plan_sha256": "b" * 64,
-              "tool_manifest_sha256": pins, "installed_backend_manifest_sha256": pins,
-              "checkpoint_sha256": "c" * 64, "generation_digest": "d" * 64,
-              "generation_revision": 210, "operation_id": str(uuid.uuid4()),
-              "database_fence_sha256": "e" * 64, "receipt_sha256": "f" * 64,
-              "old_ip_semantics_sha256": "1" * 64, "current_ip_semantics_sha256": "2" * 64}
+    proof = {"ok": True, "traffic_enforcement_guaranteed": True,
+             "active_mode_matches_intent": True, "live_global_mode": "selective",
+             "enforcement_level": "global_selective_enforced", "apply_id": str(uuid.uuid4()),
+             "manifest_hash": "b" * 64}
+    output = {"backend_manifest_sha256": pins, "proof": proof}
     calls = []
 
     def run(argv, **kwargs):
@@ -2406,17 +2421,19 @@ def test_dev_supersession_requires_successful_read_only_core_receipt_plan(deploy
         return subprocess.CompletedProcess(argv, 0, json.dumps(output), "")
 
     monkeypatch.setattr(deploy, "_run", run)
-    assert deploy._require_core_ip_receipt_readonly_plan(paths, lifecycle, pins) == output
+    assert deploy._require_fresh_core_native_readback(paths, lifecycle, pins)["live_global_mode"] == "selective"
     argv, kwargs = calls[-1]
-    assert "--plan" in argv and "--apply" not in argv
-    assert argv[argv.index("--expected-tool-manifest-sha256") + 1] == pins
-    assert argv[argv.index("--expected-installed-backend-manifest-sha256") + 1] == pins
+    assert argv[1:3] == ["-I", "-B"]
+    assert "collect_core_native_proof" in argv[4]
     assert kwargs["host_environment"] is True
 
-    output["status"] = "BLOCKED"
-    output["reason"] = "CORE_IP_RECEIPT_REATTEST_PROOF_CHECKPOINT_REQUIRED"
-    with pytest.raises(deploy.DeploymentIncomplete, match="read-only Core IP receipt plan"):
-        deploy._require_core_ip_receipt_readonly_plan(paths, lifecycle, pins)
+    output["backend_manifest_sha256"] = "c" * 64
+    with pytest.raises(deploy.DeploymentIncomplete, match="Fresh Core runtime enforcement readback"):
+        deploy._require_fresh_core_native_readback(paths, lifecycle, pins)
+    output["backend_manifest_sha256"] = pins
+    output["proof"] = {**proof, "ok": False, "reason": "core_applied_generation_unowned"}
+    with pytest.raises(deploy.DeploymentIncomplete, match="Fresh Core runtime enforcement readback"):
+        deploy._require_fresh_core_native_readback(paths, lifecycle, pins)
 
 
 def test_dev_source_noop_ignores_only_incomplete_history_metadata(deployment_fixture) -> None:

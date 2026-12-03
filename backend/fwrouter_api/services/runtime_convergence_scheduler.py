@@ -3,6 +3,7 @@ from __future__ import annotations
 from threading import Thread
 
 from fwrouter_api.core.config import get_settings
+from fwrouter_api.services.jobs import JobLockConflictError
 from fwrouter_api.services.logs import write_technical_log
 from fwrouter_api.services.runtime_convergence import run_runtime_convergence_check
 from fwrouter_api.services.xray_vpn_auto_pending import dispatch_due_xray_vpn_auto_reconcile
@@ -21,6 +22,14 @@ def _runtime_convergence_scheduler_loop() -> None:
             run_runtime_convergence_check(
                 requested_by="runtime_convergence_scheduler",
                 log_events=True,
+            )
+        except JobLockConflictError as exc:
+            write_technical_log(
+                component="runtime-convergence-scheduler",
+                level="info",
+                event_type="runtime_convergence_scheduler_deferred",
+                message="Runtime convergence scheduler deferred because its job is already active.",
+                details={"lock_key": exc.lock_key},
             )
         except Exception as exc:
             write_technical_log(

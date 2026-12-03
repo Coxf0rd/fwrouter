@@ -2343,6 +2343,38 @@ def test_watchdog_auto_check_persists_failover_cooldown(monkeypatch, tmp_path: P
     assert len(selector_calls) == 1
 
 
+@pytest.mark.parametrize("code", ["SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE"])
+def test_watchdog_selector_automation_deferral_preserves_selection_and_does_not_fail_open(
+    monkeypatch, tmp_path: Path, code: str,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _set_global_vpn_auto("srv-watchdog-disabled-selector")
+    set_module_desired_state("watchdog", "enabled", run_now=False)
+    _configure_confirmed_watchdog_stall(monkeypatch, active_server_id="srv-watchdog-disabled-selector")
+    _mock_successful_full_health_refresh(monkeypatch)
+    calls = []
+
+    def deferred_select(**kwargs):
+        calls.append(kwargs)
+        return {"ok": False, "applied": False, "selection_outcome": "deferred",
+                "error_code": code, "retryable": code != "SELECTOR_MODULE_DISABLED"}
+
+    monkeypatch.setattr("fwrouter_api.services.vpn_runtime_control.select_vpn_auto_server", deferred_select)
+    result = run_vpn_watchdog_auto_check(allow_switch=True, traffic_window_seconds=300)
+
+    assert len(calls) == 1
+    assert result["status"] == "selection_deferred"
+    assert result["action"] == "deferred"
+    assert result["selector"]["error_code"] == code
+    assert result.get("cooldown_active") is not True
+    with db_session() as connection:
+        from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+        fence = read_selection_fence(connection)
+    assert fence["revision"] == 0
+    assert fence["active_server_id"] == "srv-watchdog-disabled-selector"
+
+
 def test_watchdog_stale_evidence_after_auto_selection_aba_is_deferred(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -3892,6 +3924,47 @@ def test_runtime_convergence_skips_dnsmasq_reconcile_for_single_probe_resolve_fa
     assert result["repaired"] is False
     assert result["dnsmasq"]["preflight_action"] == "skip_reconcile_nftset_probe_transient"
     assert calls == {"dnsmasq": 0, "dataplane": 1}
+
+
+@pytest.mark.parametrize("resolve_failure_action", ["DIRECT", "VPN"])
+def test_runtime_convergence_does_not_skip_mixed_dns_probe_failures(
+    monkeypatch, resolve_failure_action: str,
+) -> None:
+    from fwrouter_api.services import dnsmasq, runtime_convergence
+
+    rules = [
+        {"action": action, "kind": "domain", "value": f"{action.lower()}.example.test"}
+        for action in ("DIRECT", "VPN", "DIRECT")
+    ]
+    monkeypatch.setattr(dnsmasq, "read_effective_rules_artifact", lambda **_kwargs: {"rules": rules})
+    monkeypatch.setattr(
+        dnsmasq, "_resolve_ipv4_via_local_dnsmasq",
+        lambda domain: [] if domain.startswith(resolve_failure_action.lower() + ".") else ["203.0.113.10"],
+    )
+    monkeypatch.setattr(dnsmasq, "_nft_set_contains_ipv4", lambda *_args: False)
+    probes = dnsmasq._probe_dnsmasq_nftset_materialization()
+    assert probes["probe_count"] == 2
+    assert probes["ok"] is False
+    assert probes["restart_recommended"] is True
+    assert {probe["error_code"] for probe in probes["probes"]} == {
+        "dnsmasq_probe_resolve_failed", "dnsmasq_probe_materialization_missing",
+    }
+    status = {"ok": False, "missing": probes["missing"], "nftset_probe_status": probes}
+    monkeypatch.setattr(runtime_convergence, "inspect_dnsmasq_selective_status", lambda: status)
+    reconciliations = []
+
+    def failed_reconcile():
+        reconciliations.append(True)
+        return {"ok": False, "error_code": "DNSMASQ_SELECTIVE_CONTRACT_INCOMPLETE"}
+
+    monkeypatch.setattr(runtime_convergence, "reconcile_dnsmasq_rules", failed_reconcile)
+
+    result = runtime_convergence._converge_dnsmasq_selective_contract()
+
+    assert reconciliations == [True]
+    assert result["preflight_action"] == "reconcile_after_status_unhealthy"
+    assert result["ok"] is False
+    assert result["error_code"] == "DNSMASQ_SELECTIVE_CONTRACT_INCOMPLETE"
 
 
 def test_runtime_convergence_reconciles_dnsmasq_when_all_probe_resolves_fail(

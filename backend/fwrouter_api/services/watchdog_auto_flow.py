@@ -210,7 +210,7 @@ def run_vpn_watchdog_auto_check(
                     "traffic_attempts_observed": False, "allow_switch": False,
                     "active_server_id": active_server_id, "active_check": None,
                     "selector": selector, "action": "deferred",
-                    "message": "Watchdog initial selection was deferred because the Core selection snapshot is stale or busy.",
+                    "message": "Watchdog deferred automatic VPN selection; see selector diagnostics.",
                     "routing": routing, "vpn_runtime": runtime_state,
                     "vpn_auto_state": vpn_auto_state,
                 }

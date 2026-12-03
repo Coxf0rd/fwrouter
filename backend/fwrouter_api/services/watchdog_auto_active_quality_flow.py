@@ -509,7 +509,7 @@ def handle_response_traffic_auto_flow(
                 "traffic_attempts_observed": not idle_probe, "allow_switch": False,
                 "active_server_id": active_server_id, "active_check": active_check,
                 "selector": selector, "action": "deferred",
-                "message": "Watchdog selection was deferred because its evidence is stale or the Core writer is busy.",
+                "message": "Watchdog deferred automatic VPN selection; see selector diagnostics.",
                 "traffic_signal": traffic_signal, "active_quality_confirmation": confirmation,
                 "runtime_failover": failover, "routing": routing,
                 "runtime_convergence": runtime_convergence, "vpn_adapter": vpn_adapter,

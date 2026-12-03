@@ -209,8 +209,15 @@ def _maybe_select_vpn_auto_after_refresh(
             candidate_server_id=requested_logical, operation_id=operation_id,
             expected_selection_revision=expected_selection_revision)
         verified = bool(selector.get("ok") and selector.get("selection_outcome") in {"selected", "noop"})
-        return {"ok": verified, "triggered": True, "status": "provider_target_verified" if verified else "provider_target_unconfirmed", "selector": selector,
-                "operation_id": operation_id, "selection_revision": selector.get("selection_revision", expected_selection_revision)}
+        module_deferred = selector.get("error_code") in {
+            "SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE",
+        } and selector.get("selection_outcome") == "deferred"
+        return {"ok": verified, "triggered": not module_deferred,
+                "status": "selection_deferred" if module_deferred else ("provider_target_verified" if verified else "provider_target_unconfirmed"),
+                "selector": selector, "operation_id": operation_id,
+                "selection_revision": selector.get("selection_revision", expected_selection_revision),
+                **({"error_code": selector["error_code"], "error_message": selector.get("error_message")}
+                   if module_deferred else {})}
     routing = get_routing_global_state() or {}
     mode = str(routing.get("server_mode") or "auto").strip().lower()
     if mode == "fixed":
@@ -295,13 +302,16 @@ def _maybe_select_vpn_auto_after_refresh(
     )
     state_after = get_vpn_auto_state()
     diagnostic = _vpn_auto_refresh_diagnostic(selector, state_after, expected_revision=expected_selection_revision)
-    ready = not diagnostic["failed_predicates"]
+    module_deferred = selector.get("error_code") in {
+        "SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE",
+    } and selector.get("selection_outcome") == "deferred"
+    ready = not module_deferred and not diagnostic["failed_predicates"]
     return {
         "ok": ready,
-        "triggered": True,
-        "status": "auto_selected" if ready else "pending_auto_select",
-        "error_code": None if ready else "VPN_AUTO_SELECTED_TARGET_NOT_APPLIED",
-        "error_message": None if ready else "VPN Auto selection did not pass eligibility, readback and health verification.",
+        "triggered": not module_deferred,
+        "status": "selection_deferred" if module_deferred else ("auto_selected" if ready else "pending_auto_select"),
+        "error_code": selector["error_code"] if module_deferred else (None if ready else "VPN_AUTO_SELECTED_TARGET_NOT_APPLIED"),
+        "error_message": selector.get("error_message") if module_deferred else (None if ready else "VPN Auto selection did not pass eligibility, readback and health verification."),
         "selector": selector,
         "operation_id": operation_id,
         "selection_revision": selector.get("selection_revision", expected_selection_revision),

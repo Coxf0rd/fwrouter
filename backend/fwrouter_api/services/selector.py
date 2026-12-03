@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -539,6 +540,40 @@ def _watchdog_enabled() -> bool:
             """
         ).fetchone()
     return row is not None and str(row["desired_state"] or "").strip().lower() == "enabled"
+
+
+def _selector_automation_state() -> tuple[bool, str | None]:
+    """Return whether automatic VPN selection is enabled, failing closed."""
+    try:
+        with db_session() as connection:
+            row = connection.execute(
+                "SELECT desired_state FROM modules WHERE module_name = 'selector'"
+            ).fetchone()
+    except (OSError, sqlite3.Error):
+        return False, "SELECTOR_MODULE_STATE_UNAVAILABLE"
+    if row is None or str(row["desired_state"] or "").strip().lower() != "enabled":
+        return False, "SELECTOR_MODULE_DISABLED"
+    return True, None
+
+
+def _automatic_selection_deferred(
+    *, reason: Any, origin: Any, apply: bool, operation_id: str, error_code: str,
+) -> dict[str, Any]:
+    disabled = error_code == "SELECTOR_MODULE_DISABLED"
+    return {
+        "ok": False,
+        "reason": reason,
+        "apply": apply,
+        "applied": False,
+        "error_code": error_code,
+        "error_message": (
+            "Automatic VPN selection is disabled. Enable the selector module to resume it."
+            if disabled else "Selector module state could not be verified; automatic selection was deferred."
+        ),
+        "retryable": not disabled,
+        "operation_id": operation_id,
+        **_deferred_selector_outcome(reason=reason, origin=origin, apply=apply),
+    }
 
 
 def _traffic_collector_installed() -> bool:
@@ -1636,6 +1671,17 @@ def select_vpn_auto_server(
     )
     attribution_error = build_incomplete_attribution_error(attribution)
     selection_operation_id = str(operation_id or uuid4())
+    automatic_origin = str(origin or "").strip().lower() in {"watchdog", "subscription"}
+    if automatic_origin:
+        selector_enabled, selector_state_error = _selector_automation_state()
+        if not selector_enabled:
+            return _automatic_selection_deferred(
+                reason=reason,
+                origin=origin,
+                apply=apply,
+                operation_id=selection_operation_id,
+                error_code=selector_state_error or "SELECTOR_MODULE_STATE_UNAVAILABLE",
+            )
     if apply and attribution_error is not None:
         return {
             "ok": False,
@@ -2049,10 +2095,37 @@ def select_vpn_auto_server(
         execution = execute_provider_operation(
             selected["source_ref"], "switch", member_id=selected["member_id"], _select_logical=True,
             automatic_switch=True,
+            require_selector_automation=automatic_origin,
             expected_selection_revision=int(selection_fence["revision"]),
             expected_selection_pool_signature=candidate_pool_signature,
             expected_runtime_incarnation=provider_runtime_incarnation,
         )
+        if (str(execution.get("outcome") or "").strip().lower() == "deferred"
+                and execution.get("error_code") in {
+                    "SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE",
+                }):
+            deferred = _deferred_selector_outcome(reason=reason, origin=origin, apply=True)
+            transition = dict(deferred["auto_transition"])
+            transition.update({
+                "active_before_id": active_before,
+                "active_before_runtime_target": active_runtime_target,
+                "selected_server_id": selected["server_id"],
+                "selected_server_name": safe_human_label(selected.get("server_name"), entity_id=selected.get("server_id")),
+                "selected_runtime_target": selected["server_id"],
+                "active_after_id": active_before,
+                "active_after_runtime_target": active_runtime_target,
+            })
+            return {
+                **base,
+                **deferred,
+                "ok": False,
+                "applied": False,
+                "error_code": execution.get("error_code") or "VPN_AUTO_SELECTION_DEFERRED",
+                "error_message": execution.get("error_message"),
+                "retryable": bool(execution.get("retryable")),
+                "provider_operation": execution,
+                "auto_transition": transition,
+            }
         changed = bool(execution.get("runtime_verified") and (execution.get("changed") or active_before != selected["server_id"]))
         return {**base, "ok": bool(execution.get("ok")), "applied": changed,
                 "selected_member_id": execution.get("actual_member_id") or selected["member_id"],
@@ -2169,6 +2242,16 @@ def select_vpn_auto_server(
         if apply:
             try:
                 with xray_writer_guard(timeout_seconds=5.0):
+                    if automatic_origin:
+                        selector_enabled, selector_state_error = _selector_automation_state()
+                        if not selector_enabled:
+                            return _automatic_selection_deferred(
+                                reason=reason,
+                                origin=origin,
+                                apply=True,
+                                operation_id=selection_operation_id,
+                                error_code=selector_state_error or "SELECTOR_MODULE_STATE_UNAVAILABLE",
+                            )
                     stale_reason = _selection_fence_error(
                         expected_fence=selection_fence,
                         candidate_fingerprint=candidate_fingerprint,
@@ -2267,6 +2350,16 @@ def select_vpn_auto_server(
     if apply:
         try:
             with xray_writer_guard(timeout_seconds=5.0):
+                if automatic_origin:
+                    selector_enabled, selector_state_error = _selector_automation_state()
+                    if not selector_enabled:
+                        return _automatic_selection_deferred(
+                            reason=reason,
+                            origin=origin,
+                            apply=True,
+                            operation_id=selection_operation_id,
+                            error_code=selector_state_error or "SELECTOR_MODULE_STATE_UNAVAILABLE",
+                        )
                 stale_reason = _selection_fence_error(
                     expected_fence=selection_fence,
                     candidate_fingerprint=candidate_fingerprint,

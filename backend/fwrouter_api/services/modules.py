@@ -434,13 +434,33 @@ def set_module_desired_state(
     if current is None:
         raise ModuleNotFoundError(f"Module not found: {module_name}")
 
-    status_text = f"Module {module_name} desired state set to {desired_state}."
+    automation_status: tuple[str, str] | None = None
+    if module_name in {"selector", "subscription"}:
+        if desired_state == "enabled":
+            automation_status = (
+                "paused",
+                f"{module_name.capitalize()} automation enabled; manual operations remain available.",
+            )
+        else:
+            automation_status = (
+                "stopped",
+                f"{module_name.capitalize()} automation disabled; manual operations remain available.",
+            )
+
+        runtime_state, status_text = automation_status
+    else:
+        status_text = f"Module {module_name} desired state set to {desired_state}."
+
     job: dict[str, Any] | None = None
 
     module = _update_module_state(
         module_name,
         desired_state=desired_state,
-        apply_state="pending" if desired_state == "enabled" else "clean",
+        runtime_state=automation_status[0] if automation_status else None,
+        apply_state=(
+            "clean" if automation_status else
+            ("pending" if desired_state == "enabled" else "clean")
+        ),
         status_text=status_text,
         audit_requested_by=requested_by,
     )

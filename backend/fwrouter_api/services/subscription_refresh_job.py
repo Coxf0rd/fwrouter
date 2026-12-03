@@ -4,6 +4,7 @@ import hashlib
 import re
 from typing import Any
 
+from fwrouter_api.db.connection import db_session
 from fwrouter_api.jobs.manager import JobManager
 from fwrouter_api.services.jobs import update_job_running_result
 from fwrouter_api.services.subscription import (
@@ -197,10 +198,64 @@ def _subscription_refresh_failure(
     })
 
 
+def _is_scheduled_subscription_refresh(job: dict[str, Any]) -> bool:
+    input_data = job.get("input") if isinstance(job.get("input"), dict) else {}
+    return (
+        str(job.get("requested_by") or "") == "systemd_timer"
+        or str(input_data.get("reason") or "") == "periodic_subscription_refresh"
+    )
+
+
+def _scheduled_refresh_module_state() -> tuple[bool, str]:
+    """Read only the persisted automation flag; do not enrich or probe modules."""
+
+    with db_session() as connection:
+        row = connection.execute(
+            "SELECT desired_state, lifecycle_mode FROM modules WHERE module_name = ?",
+            ("subscription",),
+        ).fetchone()
+
+    if row is None:
+        return False, "subscription_module_missing"
+    if str(row["lifecycle_mode"] or "") != "managed":
+        return False, "subscription_module_not_managed"
+    if str(row["desired_state"] or "") != "enabled":
+        return False, "subscription_automation_disabled"
+    return True, "enabled"
+
+
+def _scheduled_refresh_skipped(*, job_id: str, reason: str) -> dict[str, Any]:
+    return {
+        "job_status": "success",
+        "outcome": "skipped",
+        "completion": "SKIPPED",
+        "job_id": job_id,
+        "operation": SUBSCRIPTION_REFRESH_OPERATION,
+        "stages": SUBSCRIPTION_REFRESH_STAGES,
+        "stage": "preflight",
+        "message": "Automatic subscription refresh was skipped by module state.",
+        "skip_reason": reason,
+        "runtime_outcome": "skipped",
+        "inventory_synced": False,
+        "runtime_verified": False,
+        "intent_saved": False,
+        "last_good_retained": False,
+        "reconcile_pending": False,
+        "promoted": False,
+        "applied": False,
+        "container_restarted": False,
+    }
+
+
 def run_subscription_refresh_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run full job-backed subscription refresh through runtime verification."""
 
     job_id = str(job["job_id"])
+    if _is_scheduled_subscription_refresh(job):
+        enabled, reason = _scheduled_refresh_module_state()
+        if not enabled:
+            return _scheduled_refresh_skipped(job_id=job_id, reason=reason)
+
     update_job_running_result(
         job_id,
         result={

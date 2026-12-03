@@ -4,6 +4,7 @@ from threading import Thread
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.jobs.manager import get_default_job_manager
+from fwrouter_api.services.jobs import JobLockConflictError
 from fwrouter_api.services.logs import write_technical_log
 from fwrouter_api.services.worker_lifecycle import WorkerLifecycle
 
@@ -38,6 +39,14 @@ def _subject_inventory_scheduler_loop() -> None:
     while not _WORKER.stop_event.is_set():
         try:
             _run_subject_inventory_job()
+        except JobLockConflictError as exc:
+            write_technical_log(
+                component="subject-inventory-scheduler",
+                level="info",
+                event_type="subject_inventory_scheduler_deferred",
+                message="Subject inventory scheduler deferred because its job is already active.",
+                details={"lock_key": exc.lock_key},
+            )
         except Exception as exc:
             write_technical_log(
                 component="subject-inventory-scheduler",

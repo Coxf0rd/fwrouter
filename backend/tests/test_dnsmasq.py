@@ -4,9 +4,72 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services import dnsmasq as dnsmasq_service
 from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+
+
+@pytest.mark.parametrize(
+    ("vpn_addresses", "materialized", "expected_ok", "restart_recommended"),
+    [([], True, False, False), (["203.0.113.10"], True, True, False),
+     (["203.0.113.10"], False, False, True)],
+)
+def test_nftset_probe_distinguishes_resolution_from_materialization_failure(
+    monkeypatch, vpn_addresses, materialized, expected_ok, restart_recommended,
+) -> None:
+    monkeypatch.setattr(
+        dnsmasq_service, "read_effective_rules_artifact",
+        lambda **_kwargs: {"rules": [{"action": "VPN", "kind": "domain", "value": "example.test"}]},
+    )
+    monkeypatch.setattr(dnsmasq_service, "_resolve_ipv4_via_local_dnsmasq", lambda _domain: vpn_addresses)
+    monkeypatch.setattr(dnsmasq_service, "_nft_set_contains_ipv4", lambda *_args: materialized)
+
+    result = dnsmasq_service._probe_dnsmasq_nftset_materialization()
+
+    assert result["ok"] is expected_ok
+    assert result["restart_recommended"] is restart_recommended
+    if not vpn_addresses:
+        assert result["probes"][0]["error_code"] == "dnsmasq_probe_resolve_failed"
+        assert result["missing"]
+    elif not materialized:
+        assert result["probes"][0]["error_code"] == "dnsmasq_probe_materialization_missing"
+
+
+def test_reconcile_resolution_failure_remains_failed_without_dnsmasq_restart(monkeypatch) -> None:
+    monkeypatch.setattr(
+        dnsmasq_service, "read_effective_rules_artifact",
+        lambda **_kwargs: {"rules": [{"action": "VPN", "kind": "domain_suffix", "value": "example.test"}]},
+    )
+    monkeypatch.setattr(dnsmasq_service, "_resolve_ipv4_via_local_dnsmasq", lambda _domain: [])
+    monkeypatch.setattr(dnsmasq_service, "_write_text_if_changed", lambda *_args: False)
+    monkeypatch.setattr(dnsmasq_service, "_discover_router_dns_bindings", lambda: [])
+    monkeypatch.setattr(dnsmasq_service, "ensure_dns_capture_rules", lambda: {"ok": True})
+    monkeypatch.setattr(
+        dnsmasq_service, "inspect_dnsmasq_selective_status",
+        lambda: {"ok": False, "nftset_probe_status": dnsmasq_service._probe_dnsmasq_nftset_materialization()},
+    )
+    actions = []
+
+    def fake_run(argv, **_kwargs):
+        actions.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(dnsmasq_service.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        dnsmasq_service, "_wait_for_dnsmasq_selective_status_after_restart",
+        lambda: {"ok": False},
+    )
+
+    result = dnsmasq_service.reconcile_dnsmasq_rules()
+
+    assert result["ok"] is False
+    assert result["error_code"] == "DNSMASQ_SELECTIVE_CONTRACT_INCOMPLETE"
+    assert result["restart_required"] is False
+    assert result["restart_reason"] is None
+    assert result["selective_status"]["nftset_probe_status"]["probes"][0]["error_code"] == "dnsmasq_probe_resolve_failed"
+    assert actions == []
 
 
 def test_inspect_dnsmasq_selective_status_requires_dns_capture(monkeypatch, tmp_path: Path) -> None:

@@ -147,12 +147,30 @@ def create_xray_client(
     if blocked is not None:
         return blocked
 
-    preflight = _xray_client_create_preflight(allow_blocked_egress=allow_blocked_egress)
+    from fwrouter_api.services.xray_subscription_service import subscription_inventory_checkpoint_write_gate
+
+    checkpoint_gate = subscription_inventory_checkpoint_write_gate()
+    if checkpoint_gate.get("ok") is not True:
+        code = str(
+            checkpoint_gate.get("error_code")
+            or "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+        )
+        message = "A verified Xray generation recovery is required before creating clients."
+        preflight = {
+            "ok": False,
+            "code": code,
+            "message": message,
+            "stage": str(checkpoint_gate.get("stage") or "generation_recovery"),
+            "last_good_retained": checkpoint_gate.get("last_good_retained") is True,
+            "checkpoint": checkpoint_gate,
+        }
+    else:
+        preflight = _xray_client_create_preflight(allow_blocked_egress=allow_blocked_egress)
     if not preflight["ok"]:
         payload = {
             "ok": False,
             "status": "blocked",
-            "stage": "preflight",
+            "stage": str(preflight.get("stage") or "preflight"),
             "client": None,
             "subscription_uri": None,
             "preflight": preflight,
@@ -480,6 +498,23 @@ def delete_xray_client(client_id: str, *, requested_by: str = "api") -> dict[str
     if blocked is not None:
         return {**blocked, "client_id": client_id}
 
+    from fwrouter_api.services.xray_subscription_service import subscription_inventory_checkpoint_write_gate
+
+    checkpoint_gate = subscription_inventory_checkpoint_write_gate()
+    if checkpoint_gate.get("ok") is not True:
+        code = str(checkpoint_gate.get("error_code") or "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED")
+        return {
+            "ok": False,
+            "status": "blocked",
+            "stage": str(checkpoint_gate.get("stage") or "generation_recovery"),
+            "client_id": client_id,
+            "result": {
+                "message": "A verified Xray generation recovery is required before deleting clients.",
+                "error_code": code,
+                "details": {"checkpoint": checkpoint_gate},
+            },
+        }
+
     local_cleanup: dict[str, Any] | None = None
     try:
         result = _xray_adapter().delete_client(client_id)
@@ -800,29 +835,46 @@ def sync_xray_subjects(*, requested_by: str = "api") -> dict[str, Any]:
         materialized = _materialize_xray_runtime_bindings(requested_by=requested_by)
     else:
         materialized = None
+    materialize_ok = materialized is None or materialized.get("ok") is True
+    ok = result["ok"] is True and materialize_ok
     payload = {
-        "ok": result["ok"],
-        "status": "success" if result["ok"] else "failed",
+        "ok": ok,
+        "status": "success" if ok else "failed",
         "sync": result,
     }
     if materialized is not None:
         payload["materialize"] = materialized
+    if result.get("ok") is not True:
+        payload["error_code"] = result.get("error_code") or "XRAY_INVENTORY_SYNC_FAILED"
+        payload["error_message"] = result.get("error_message") or "Xray subject inventory sync failed."
+    elif not materialize_ok:
+        materialize_result = materialized.get("result") if isinstance(materialized.get("result"), dict) else {}
+        payload["error_code"] = (
+            materialized.get("error_code")
+            or materialize_result.get("error_code")
+            or "XRAY_BINDINGS_MATERIALIZE_FAILED"
+        )
+        payload["error_message"] = (
+            materialized.get("error_message")
+            or materialize_result.get("message")
+            or "Xray inventory synced, but runtime bindings did not converge."
+        )
     event_id = str(uuid4())
     workflow_id = current_event_context().get("workflow_id") or str(uuid4())
     causation_id = current_event_context().get("request_id") or workflow_id
     paired_details = {**payload, "requested_by": requested_by, "workflow_id": workflow_id, "causation_id": causation_id}
     write_operational_log(
-        event_type="xray_subjects_synced" if result["ok"] else "xray_subjects_sync_failed",
-        level="info" if result["ok"] else "warning",
-        message="Xray subject inventory synced." if result["ok"] else "Xray subject inventory sync failed.",
+        event_type="xray_subjects_synced" if ok else "xray_subjects_sync_failed",
+        level="info" if ok else "warning",
+        message="Xray subject sync completed." if ok else "Xray subject sync failed.",
         details=paired_details,
         event_id=event_id,
     )
     write_technical_log(
         component="xray",
-        event_type="xray_subjects_synced" if result["ok"] else "xray_subjects_sync_failed",
-        level="info" if result["ok"] else "warning",
-        message="Xray subject sync completed." if result["ok"] else "Xray subject sync failed.",
+        event_type="xray_subjects_synced" if ok else "xray_subjects_sync_failed",
+        level="info" if ok else "warning",
+        message="Xray subject sync completed." if ok else "Xray subject sync failed.",
         details=paired_details,
         event_id=event_id,
         workflow_id=workflow_id,

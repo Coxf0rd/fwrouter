@@ -119,6 +119,242 @@ def _seed_global_auto_state(active_auto_server_id: str | None = None) -> None:
         )
 
 
+def _set_selector_module_enabled(enabled: bool) -> None:
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE modules SET desired_state = ? WHERE module_name = 'selector'",
+            ("enabled" if enabled else "disabled",),
+        )
+
+
+def _install_fake_selector_runtime(monkeypatch, *, active_target: str = "srv-1") -> list[str]:
+    applied: list[str] = []
+    targets = ["srv-1", "srv-2"]
+    operations = SimpleNamespace(
+        health=lambda: SimpleNamespace(
+            runtime_state="running",
+            active_server_id=active_target,
+            details={"selectors": {"vpn_auto_now": active_target, "vpn_auto_targets": targets}},
+        ),
+        list_servers=lambda: [SimpleNamespace(server_id=value) for value in targets],
+        apply_server=lambda target: (
+            applied.append(target)
+            or SimpleNamespace(
+                ok=True,
+                details={"selector_after": target},
+                to_dict=lambda: {"ok": True, "selector_after": target},
+            )
+        ),
+    )
+    adapter = {
+        "adapter_id": "selector-toggle-test",
+        "capabilities": ["health", "list_servers", "apply_server"],
+    }
+    monkeypatch.setattr(selector_service, "_active_selector_runtime", lambda: (adapter, operations))
+    return applied
+
+
+@pytest.mark.parametrize("module_row", ["disabled", "missing"])
+def test_disabled_selector_defers_automatic_work_before_runtime_or_probes(
+    monkeypatch, tmp_path: Path, module_row: str,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_global_auto_state("srv-1")
+    if module_row == "disabled":
+        _set_selector_module_enabled(False)
+    else:
+        with db_session() as connection:
+            connection.execute("DELETE FROM modules WHERE module_name = 'selector'")
+
+    runtime_calls: list[str] = []
+    monkeypatch.setattr(
+        selector_service, "_active_selector_runtime",
+        lambda: runtime_calls.append("runtime") or pytest.fail("disabled automation reached runtime"),
+    )
+    monkeypatch.setattr(
+        selector_service, "check_server_delays",
+        lambda *_args, **_kwargs: pytest.fail("disabled automation started probes"),
+    )
+
+    result = select_vpn_auto_server(
+        apply=True,
+        check_on_demand=True,
+        origin="subscription",
+        reason="automatic_inventory_reselection",
+    )
+
+    assert result["ok"] is False
+    assert result["applied"] is False
+    assert result["selection_outcome"] == "deferred"
+    assert result["auto_transition"]["outcome"] == "deferred"
+    assert result["error_code"] == "SELECTOR_MODULE_DISABLED"
+    assert runtime_calls == []
+    assert get_routing_global_state()["active_auto_server_id"] == "srv-1"
+    with db_session() as connection:
+        provenance = connection.execute(
+            "SELECT value_json FROM settings WHERE key='routing.auto_selection_provenance'"
+        ).fetchone()
+        ping_count = connection.execute("SELECT COUNT(*) FROM server_ping_state").fetchone()[0]
+    assert provenance is None
+    assert ping_count == 0
+
+
+@pytest.mark.parametrize("origin,exclude_active,expected_target", [
+    ("api", True, "srv-2"),
+    ("watchdog", True, "srv-2"),
+])
+def test_selector_manual_work_remains_available_and_enabled_automation_applies(
+    monkeypatch, tmp_path: Path, origin: str, exclude_active: bool, expected_target: str,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-1")
+    applied = _install_fake_selector_runtime(monkeypatch)
+    monkeypatch.setattr(
+        selector_service,
+        "check_server_delays",
+        lambda server_ids, **_kwargs: [
+            {"status": "success", "last_ping_ms": 10 if server_id == "srv-2" else 30,
+             "error_code": None, "error_message": None, "latency_label": "ok",
+             "updated_state": False, "checked_at": "2026-12-02T00:00:00+00:00"}
+            for server_id in server_ids
+        ],
+    )
+    if origin == "api":
+        _set_selector_module_enabled(False)
+
+    result = select_vpn_auto_server(
+        apply=True,
+        check_on_demand=True,
+        exclude_active=exclude_active,
+        post_check=False,
+        origin=origin,
+    )
+
+    assert result["ok"] is True
+    assert result["selection_outcome"] == "selected"
+    assert result["selected_server_id"] == expected_target
+    assert applied == [expected_target]
+
+
+@pytest.mark.parametrize(
+    "origin,selector_enabled,execution,expected_outcome,expected_selector_gate",
+    [
+        ("api", False, {"ok": True, "runtime_verified": True, "changed": True, "actual_member_id": "901"}, "selected", False),
+        ("subscription", True, {"ok": False, "outcome": "deferred", "error_code": "SELECTOR_MODULE_DISABLED",
+                                 "error_message": "Automatic VPN selection is disabled.", "retryable": False}, "deferred", True),
+    ],
+)
+def test_provider_selector_result_preserves_manual_access_and_deferred_outcome(
+    monkeypatch, tmp_path: Path, origin: str, selector_enabled: bool,
+    execution: dict[str, object], expected_outcome: str, expected_selector_gate: bool,
+) -> None:
+    from fwrouter_api.services import provider_managed
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_global_auto_state()
+    if not selector_enabled:
+        _set_selector_module_enabled(False)
+
+    operations = SimpleNamespace(
+        health=lambda: SimpleNamespace(
+            runtime_state="running", active_server_id=None,
+            details={"selectors": {"vpn_auto_targets": []}},
+        ),
+        list_servers=lambda: [],
+        runtime_incarnation=lambda: "selector-provider-test-incarnation",
+    )
+    monkeypatch.setattr(selector_service, "_active_selector_runtime", lambda: ({
+        "adapter_id": "provider-selector-test",
+        "capabilities": ["health", "list_servers", "apply_server"],
+    }, operations))
+    monkeypatch.setattr(selector_service, "_load_runtime_target_inventory", lambda: [])
+    monkeypatch.setattr(selector_service, "_load_selector_candidates", lambda: [])
+    monkeypatch.setattr(selector_service, "check_server_delays", lambda *_args, **_kwargs: [])
+    candidate = {
+        "server_id": "logical-provider", "server_name": "Provider VPN", "source_ref": "source-a",
+        "member_id": "901", "execution_capability": "provider_switch", "runtime_evidence": "not_observed",
+        "provider_eligible": True, "vpn_auto": True, "vpn_auto_priority": 0,
+        "inventory_state": "active", "ping": {"status": "unknown", "last_ping_ms": None},
+    }
+    monkeypatch.setattr(provider_managed, "provider_candidates", lambda **_kwargs: [candidate])
+    captured: dict[str, object] = {}
+
+    def execute(*_args, **kwargs):
+        captured.update(kwargs)
+        return execution
+
+    monkeypatch.setattr(provider_managed, "execute_provider_operation", execute)
+    result = select_vpn_auto_server(
+        apply=True, check_on_demand=True, origin=origin, post_check=False,
+    )
+
+    assert captured["automatic_switch"] is True
+    assert captured["require_selector_automation"] is expected_selector_gate
+    assert result["selection_outcome"] == expected_outcome
+    if expected_outcome == "deferred":
+        assert result["ok"] is False
+        assert result["applied"] is False
+        assert result["error_code"] == "SELECTOR_MODULE_DISABLED"
+        assert result["auto_transition"]["outcome"] == "deferred"
+        assert result["retryable"] is False
+
+
+@pytest.mark.parametrize("exclude_active,expected_probe_ids", [(True, ["srv-2"]), (False, ["srv-1"])])
+def test_selector_disable_during_probe_prevents_apply_and_noop_repair(
+    monkeypatch, tmp_path: Path, exclude_active: bool, expected_probe_ids: list[str],
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    if exclude_active:
+        _seed_server("srv-2")
+    _seed_global_auto_state("srv-1")
+    applied = _install_fake_selector_runtime(monkeypatch)
+    probed_ids: list[str] = []
+
+    def disable_during_probe(server_ids, **_kwargs):
+        probed_ids.extend(server_ids)
+        # The module setter uses the shared writer guard; emulate its durable
+        # state transition after selection's optimistic check/probe phase.
+        with selector_service.xray_writer_guard(timeout_seconds=2.0):
+            _set_selector_module_enabled(False)
+        return [
+            {"status": "success", "last_ping_ms": 10 if server_id == "srv-1" else 30,
+             "error_code": None, "error_message": None, "latency_label": "ok",
+             "updated_state": False, "checked_at": "2026-12-02T00:00:00+00:00"}
+            for server_id in server_ids
+        ]
+
+    monkeypatch.setattr(selector_service, "check_server_delays", disable_during_probe)
+    result = select_vpn_auto_server(
+        apply=True,
+        check_on_demand=True,
+        exclude_active=exclude_active,
+        post_check=False,
+        origin="watchdog",
+    )
+
+    assert result["ok"] is False
+    assert result["applied"] is False
+    assert result["selection_outcome"] == "deferred"
+    assert result["error_code"] == "SELECTOR_MODULE_DISABLED"
+    assert result["auto_transition"]["outcome"] == "deferred"
+    assert probed_ids == expected_probe_ids
+    assert applied == []
+    assert get_routing_global_state()["active_auto_server_id"] == "srv-1"
+    with db_session() as connection:
+        provenance = connection.execute(
+            "SELECT value_json FROM settings WHERE key='routing.auto_selection_provenance'"
+        ).fetchone()
+    assert provenance is None
+
+
 def _install_synthetic_generation_owner(monkeypatch, tmp_path: Path) -> None:
     """Exercise real fixed generation reservation/publication around fake native I/O."""
     import hashlib
