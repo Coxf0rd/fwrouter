@@ -2100,7 +2100,10 @@ def select_vpn_auto_server(
             expected_selection_pool_signature=candidate_pool_signature,
             expected_runtime_incarnation=provider_runtime_incarnation,
         )
-        if str(execution.get("outcome") or "").strip().lower() == "deferred":
+        if (str(execution.get("outcome") or "").strip().lower() == "deferred"
+                and execution.get("error_code") in {
+                    "SELECTOR_MODULE_DISABLED", "SELECTOR_MODULE_STATE_UNAVAILABLE",
+                }):
             deferred = _deferred_selector_outcome(reason=reason, origin=origin, apply=True)
             transition = dict(deferred["auto_transition"])
             transition.update({

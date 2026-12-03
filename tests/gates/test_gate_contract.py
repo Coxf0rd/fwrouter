@@ -35,6 +35,19 @@ PLUGIN_SPEC = importlib.util.spec_from_file_location(
 assert PLUGIN_SPEC and PLUGIN_SPEC.loader
 gate_plugin = importlib.util.module_from_spec(PLUGIN_SPEC)
 PLUGIN_SPEC.loader.exec_module(gate_plugin)
+
+
+def _first_parent_with_different_tree() -> str:
+    """Return a real change base even when HEAD is a tree-identical merge."""
+    head = gate.git("rev-parse", "HEAD")
+    head_tree = gate.git("rev-parse", f"{head}^{{tree}}")
+    first_parent_history = gate.git("rev-list", "--first-parent", "HEAD").splitlines()
+    for ancestor in first_parent_history[1:]:
+        if gate.git("rev-parse", f"{ancestor}^{{tree}}") != head_tree:
+            return ancestor
+    raise AssertionError("test fixture needs an ancestor with a different committed tree")
+
+
 PLUGIN_PATH = gate.ROOT / "backend/tests/gate_plugin.py"
 PLUGIN_SPEC = importlib.util.spec_from_file_location("fwrouter_gate_plugin_contract", PLUGIN_PATH)
 assert PLUGIN_SPEC is not None and PLUGIN_SPEC.loader is not None
@@ -52,7 +65,7 @@ class GateContractTests(unittest.TestCase):
     def test_parallel_cli_main_prepare_full_safe_uses_real_entrypoint_and_current_manifest(self) -> None:
         script = Path(__file__).with_name("parallel_ci.py")
         source_sha = gate.git("rev-parse", "HEAD")
-        base_sha = gate.git("rev-parse", "HEAD^")
+        base_sha = _first_parent_with_different_tree()
         manifest = gate.load_manifest()
         safe_rows = [row for row in manifest["test_files"]
                      if row["primary_level"] in {"L1", "L2", "L3", "L4"}
@@ -765,7 +778,7 @@ class GateContractTests(unittest.TestCase):
                                    ('refs/heads/topic', 'RUN PRE-PR FULL', 'b' * 40)):
             with self.subTest(ref=ref, ack=ack, expected=expected), self.assertRaises(parallel_ci.gate.GateError):
                 resolve('workflow_dispatch', ref, acknowledge=ack, expected_sha=expected, actual_sha=sha)
-        base = gate.git('rev-parse', 'HEAD^')
+        base = _first_parent_with_different_tree()
         legacy_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
         prepr_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
         self.assertEqual(legacy_full, prepr_full)
