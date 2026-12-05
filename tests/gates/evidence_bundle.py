@@ -1438,15 +1438,35 @@ def quick_summary(args: argparse.Namespace) -> int:
             lines.append(f"- `{_safe_summary_text(node, 240)}` — {_safe_summary_text(value)}")
         if len(failed_ids) > 12:
             lines.append(f"- {len(failed_ids) - 12} additional IDs are in the runner report/logs.")
-    diagnostics = report.get('failure_diagnostics', []) if isinstance(report, dict) else []
+    diagnostics = report.get('failure_diagnostics', []) if verified else []
     for item in diagnostics[:4] if isinstance(diagnostics, list) else []:
         if isinstance(item, dict):
             cause = item.get('path') or item.get('suite') or item.get('captured_output_redacted') or 'failure details unavailable'
             lines.append('- Failure detail: ' + _safe_summary_text(cause, 240))
-    blocked = report.get('blocked_reasons', []) if isinstance(report, dict) else []
+            output = item.get('captured_output_redacted')
+            if isinstance(output, str):
+                lines.append('  - Test output: ' + _safe_summary_text(
+                    gate.redact_failure_output(output)[-1200:], 1200))
+    blocked = report.get('blocked_reasons', []) if verified else []
     for reason in blocked[:5] if isinstance(blocked, list) else []:
         if isinstance(reason, str):
             lines.append('- Failure cause: ' + _safe_summary_text(reason, 240))
+    if verified and isinstance(report.get('l0'), dict):
+        for reason in report['l0'].get('problems', [])[:4]:
+            lines.append('- Static check: ' + _safe_summary_text(reason, 360))
+    failure_log = getattr(args, 'failure_log', None)
+    if args.execution_outcome == 'failure' and failure_log is not None:
+        # A runner exception can occur before a structured report exists.
+        # Read only its bounded error tail, never publish raw test stdout.
+        try:
+            if not failure_log.is_symlink() and failure_log.is_file():
+                with failure_log.open('rb') as stream:
+                    stream.seek(max(0, failure_log.stat().st_size - 8192))
+                    tail = stream.read(8192).decode('utf-8', errors='replace')
+                for error in [line for line in tail.splitlines() if line.startswith('gate: ')][-3:]:
+                    lines.append('- Runner error: ' + _safe_summary_text(error, 500))
+        except OSError:
+            pass
     if state == 'unchanged':
         lines.append('- Source tree unchanged; test execution was NOT RUN. This is not a qualification result.')
     elif not verified:
@@ -1535,6 +1555,7 @@ def main() -> int:
     quick_summary_parser.add_argument("--ref", required=True)
     quick_summary_parser.add_argument("--execution-outcome", required=True)
     quick_summary_parser.add_argument("--run-url", default="")
+    quick_summary_parser.add_argument("--failure-log", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "build":

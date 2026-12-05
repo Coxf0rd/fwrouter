@@ -513,8 +513,17 @@ def recover_startup_intended_routing() -> dict[str, Any]:
 
     write_technical_log(
         component="bootstrap",
-        event_type="startup_intended_routing_reapplied",
-        message="Backend startup re-applied intended routing mode because live dataplane drifted.",
+        event_type=(
+            "startup_intended_routing_reapplied"
+            if result["reapplied"]
+            else "startup_intended_routing_failed"
+        ),
+        level="info" if result["reapplied"] else "warning",
+        message=(
+            "Backend startup re-applied intended routing mode because live dataplane drifted."
+            if result["reapplied"]
+            else "Backend startup could not re-apply intended routing mode because live dataplane drifted."
+        ),
         details=result,
     )
     return result
@@ -636,8 +645,17 @@ def recover_startup_scoped_subject_routing() -> dict[str, Any]:
 
     write_technical_log(
         component="bootstrap",
-        event_type="startup_scoped_subject_routing_reapplied",
-        message="Backend startup re-applied scoped subject routing because live nft rules were missing.",
+        event_type=(
+            "startup_scoped_subject_routing_reapplied"
+            if result["reapplied"]
+            else "startup_scoped_subject_routing_failed"
+        ),
+        level="info" if result["reapplied"] else "warning",
+        message=(
+            "Backend startup re-applied scoped subject routing because live nft rules were missing."
+            if result["reapplied"]
+            else "Backend startup could not re-apply scoped subject routing because live nft rules were missing."
+        ),
         details=result,
     )
     return result
@@ -758,8 +776,25 @@ def _recover_startup_xray_subscription_profiles_under_guard() -> dict[str, Any]:
             reconcile_xray_vpn_auto_subscription,
         )
 
+        module = _module_state("xray")
+        if module is None:
+            from fwrouter_api.services.xray_subscription_service import (
+                subscription_inventory_checkpoint_write_gate,
+            )
+
+            checkpoint_gate = subscription_inventory_checkpoint_write_gate()
+            if not checkpoint_gate.get("ok"):
+                write_technical_log(
+                    component="bootstrap",
+                    event_type="startup_xray_subscription_profiles_failed",
+                    level="warning",
+                    message="Backend startup could not verify the Xray generation checkpoint.",
+                    details=checkpoint_gate,
+                )
+                return checkpoint_gate
+            return {"ok": True, "status": "skipped", "reason": "xray_module_unregistered"}
+
         subscription_state = get_subscription_state()
-        module = _module_state("xray") or {}
         inventory_authoritative = (
             str(subscription_state.get("status") or "") == "success"
             and bool(subscription_state.get("last_success_at"))

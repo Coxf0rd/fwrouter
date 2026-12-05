@@ -1,6 +1,8 @@
 # Network Runtime Stability — Bugfix V1
 
-**Status: PLANNED.** Companion to the [FWRouter roadmap](ROADMAP.md). The existing VPN degradation/recovery priority and release gates govern scheduling. Planning does not authorize implementation, qualification on Stable or deployment.
+**Current status — 2026-12-05:** B1–B3 implementation, B2.1 version audit and scoped B4 QA are integrated through PR #88 (`38ae301`). Scoped native QA passed; the December 4 Main deployment subsequently passed genuine native proof and completed its lifecycle. This does **not** close unmeasured full LAN/TUN continuity, REALITY end-to-end, ARM64 runtime, or full staged rollback coverage; these remain **NOT VERIFIED**. Detailed dated incident and stage notes below remain historical evidence and are not rewritten as proof of those outstanding items.
+
+**Initial planning status (2026-11-19; superseded by current checkpoint above):** This companion defined B1–B4 scope and evidence requirements. See the current implementation and remaining acceptance status above.
 
 ## November 19, 2026 — evidence and open questions
 

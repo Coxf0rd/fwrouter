@@ -7,8 +7,12 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from fwrouter_api.jobs.extended_handlers import traffic_accounting_collect_handler
+from fwrouter_api.jobs.manager import JobManager
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.traffic import (
     cleanup_traffic_history,
@@ -20,6 +24,33 @@ from fwrouter_api.services.traffic import (
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
 
 
+
+
+@pytest.mark.parametrize("script_ok", [True, False])
+def test_traffic_job_status_matches_collector_result(monkeypatch, tmp_path: Path, script_ok: bool) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    script_result = {
+        "ok": script_ok, "returncode": 0 if script_ok else 1,
+        "script_id": "traffic_collect", "stdout": '{"counters": []}',
+        "stderr": "" if script_ok else "collector fixture failed", "duration_seconds": 0.01,
+    }
+    monkeypatch.setattr(
+        "fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run",
+        lambda *_args, **_kwargs: SimpleNamespace(**script_result, to_dict=lambda: dict(script_result)),
+    )
+    manager = JobManager()
+    manager.register_handler("traffic_accounting_collect", traffic_accounting_collect_handler)
+    job = manager.create("traffic_accounting_collect", input_data={"use_script": True, "dry_run": False})
+
+    finished = manager.run_job(job["job_id"])
+
+    assert finished["status"] == ("success" if script_ok else "failed")
+    assert finished["result"]["traffic"]["ok"] is script_ok
+    assert "stdout" not in finished["result"]["traffic"]["script_result"]
+    if not script_ok:
+        assert finished["error_code"] == "SCRIPT_RUN_FAILED"
+        assert finished["error_message"] == "collector fixture failed"
 
 
 def _seed_subject(subject_id: str) -> None:

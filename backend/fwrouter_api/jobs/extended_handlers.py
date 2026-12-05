@@ -141,16 +141,24 @@ def traffic_accounting_collect_handler(job: dict[str, object]) -> dict[str, obje
         samples = raw_samples if isinstance(raw_samples, list) else []
         traffic = record_traffic_samples(samples, collector=collector, dry_run=dry_run)
 
-    return {
+    compact = _compact_traffic_result(traffic)
+    result = {
         "handler": "traffic_accounting_collect",
         "job_id": job["job_id"],
-        "traffic": _compact_traffic_result(traffic),
+        "traffic": compact,
     }
+    if compact.get("ok") is False:
+        result.update(
+            job_status="failed",
+            error_code=compact.get("error_code") or "TRAFFIC_COLLECTION_FAILED",
+            error_message=compact.get("error_message") or "Traffic collection failed.",
+        )
+    return result
 
 
 def subject_inventory_sync_handler(job: dict[str, object]) -> dict[str, object]:
     input_data = job.get("input") if isinstance(job.get("input"), dict) else {}
-    return {
+    result = {
         "handler": "subject_inventory_sync",
         "job_id": job["job_id"],
         "subjects": sync_subject_inventory(
@@ -173,6 +181,13 @@ def subject_inventory_sync_handler(job: dict[str, object]) -> dict[str, object]:
             host_services=input_data.get("host_services") if isinstance(input_data.get("host_services"), list) else [],
         ),
     }
+    if result["subjects"].get("ok") is False:
+        result.update(
+            job_status="failed",
+            error_code="SUBJECT_INVENTORY_SYNC_FAILED",
+            error_message="Subject inventory sync failed; inspect per-source discovery warnings.",
+        )
+    return result
 
 
 def rules_full_update_handler(job: dict[str, object]) -> dict[str, object]:

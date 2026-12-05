@@ -504,6 +504,8 @@ def test_bootstrap_reapplies_intended_non_direct_mode_when_live_drifts(monkeypat
         "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
         lambda mode, requested_by="api": applied.append((mode, requested_by)) or {"ok": True, "mode": mode},
     )
+    logs: list[dict] = []
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: logs.append(kwargs))
 
     result = bootstrap_backend()
 
@@ -512,6 +514,45 @@ def test_bootstrap_reapplies_intended_non_direct_mode_when_live_drifts(monkeypat
     assert recovery["reapply_required"] is True
     assert recovery["reapplied"] is True
     assert recovery["intended_mode"] == "selective"
+    assert logs[0]["event_type"] == "startup_intended_routing_reapplied"
+    assert logs[0]["level"] == "info"
+
+
+def test_recover_startup_intended_routing_logs_failed_apply_as_warning(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE routing_global_state SET desired_mode = 'selective', selective_default = 'direct' WHERE id = 1"
+        )
+    monkeypatch.setattr(
+        bootstrap, "probe_live_global_mode",
+        lambda: {"ok": True, "table_exists": True, "mode": "direct", "selective_default": "direct"},
+    )
+    monkeypatch.setattr(
+        bootstrap, "_wait_for_startup_vpn_dataplane_ready",
+        lambda *, mode: {"ready": True, "reason": "pytest_ready", "mode": mode},
+    )
+    recovery = {"ok": False, "error_code": "APPLY_FAILED", "diagnostics": {"stage": "apply"}}
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
+        lambda *_args, **_kwargs: recovery,
+    )
+    logs: list[dict] = []
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    result = bootstrap.recover_startup_intended_routing()
+
+    assert result["reapplied"] is False
+    assert result["recovery"] is recovery
+    assert logs == [{
+        "component": "bootstrap",
+        "event_type": "startup_intended_routing_failed",
+        "level": "warning",
+        "message": "Backend startup could not re-apply intended routing mode because live dataplane drifted.",
+        "details": result,
+    }]
 
 
 def test_bootstrap_skips_intended_reapply_when_live_matches(monkeypatch, tmp_path: Path) -> None:
@@ -634,6 +675,8 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
         "fwrouter_api.services.bootstrap.probe_live_global_mode",
         lambda: {"ok": True, "table_exists": True, "mode": "selective", "selective_default": "direct"},
     )
+    logs: list[dict] = []
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: logs.append(kwargs))
 
     result = recover_startup_scoped_subject_routing()
 
@@ -644,6 +687,8 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
         ("lan:fc-41-16-df-f3-5e", "selective", "startup-scoped-subject-recovery")
     ]
     assert result["global_runtime_repair"]["committed"] is True
+    assert logs[0]["event_type"] == "startup_scoped_subject_routing_reapplied"
+    assert logs[0]["level"] == "info"
     with db_session() as connection:
         routing = connection.execute(
             "SELECT apply_state, error_code, error_message FROM routing_global_state WHERE id = 1"
@@ -652,6 +697,45 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
     assert routing["apply_state"] == "clean"
     assert routing["error_code"] is None
     assert routing["error_message"] is None
+
+
+def test_recover_startup_scoped_subject_routing_logs_failed_apply_as_warning(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, stable_key, display_name, desired_mode,
+                applied_mode, apply_state, runtime_state, is_active
+            ) VALUES ('lan:test', 'lan', 'lan:test', 'test', 'selective', 'selective', 'clean', 'active', 1)
+            """
+        )
+    monkeypatch.setattr(
+        bootstrap, "_read_live_classify_chain",
+        lambda: {"ok": True, "raw_chain": "", "error_code": None, "error_message": None},
+    )
+    recovery = {"ok": False, "error_code": "SCOPED_APPLY_FAILED", "diagnostics": {"stage": "apply"}}
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        lambda *_args, **_kwargs: recovery,
+    )
+    logs: list[dict] = []
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: logs.append(kwargs))
+
+    result = recover_startup_scoped_subject_routing()
+
+    assert result["reapplied"] is False
+    assert result["recovery"] is recovery
+    assert logs == [{
+        "component": "bootstrap",
+        "event_type": "startup_scoped_subject_routing_failed",
+        "level": "warning",
+        "message": "Backend startup could not re-apply scoped subject routing because live nft rules were missing.",
+        "details": result,
+    }]
 
 
 def test_recover_startup_scoped_subject_routing_skips_when_live_rules_exist(
@@ -1157,6 +1241,140 @@ def test_startup_skips_vpn_auto_pruning_when_latest_inventory_failed(monkeypatch
     assert calls == ["profiles"]
     assert result["vpn_auto_reconcile"]["status"] == "skipped"
     assert result["vpn_auto_reconcile"]["reason"] == "inventory_not_authoritative"
+
+
+def test_startup_skips_missing_xray_module_without_registering_or_reconciling(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    checkpoint = tmp_path / "xray" / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service._xray_adapter",
+        lambda: object(),
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service._xray_generation_checkpoint_path",
+        lambda _adapter: checkpoint,
+    )
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name = 'xray'")
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("missing optional Xray module must not query or reconcile runtime state")
+
+    clears: list[int] = []
+    monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", unexpected)
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service.reconcile_xray_vpn_auto_subscription",
+        unexpected,
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service.reconcile_xray_subscription_profile_nodes",
+        unexpected,
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_vpn_auto_pending.get_xray_vpn_auto_pending_state",
+        lambda: {"pending": True, "revision": 23},
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_vpn_auto_pending.clear_pending_revision_after_success",
+        lambda revision: clears.append(revision) or True,
+    )
+    monkeypatch.setattr("fwrouter_api.services.bootstrap.write_technical_log", lambda **_kwargs: None)
+
+    result = recover_startup_xray_subscription_profiles()
+
+    assert result == {"ok": True, "status": "skipped", "reason": "xray_module_unregistered"}
+    assert checkpoint.exists() is False
+    assert clears == []
+    with db_session() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM modules WHERE module_name = 'xray'"
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_state", "expected_error"),
+    [
+        ("ordinary", "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"),
+        ("proof_only", "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"),
+        ("dangling_symlink", "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"),
+        ("unavailable", "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"),
+    ],
+)
+def test_startup_missing_xray_module_preserves_and_blocks_generation_checkpoint(
+    monkeypatch, tmp_path: Path, checkpoint_state: str, expected_error: str,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    checkpoint = tmp_path / "xray" / ".generation" / "generation-checkpoint.json"
+    checkpoint.parent.mkdir(parents=True)
+    if checkpoint_state == "ordinary":
+        checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
+    elif checkpoint_state == "proof_only":
+        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+    elif checkpoint_state == "dangling_symlink":
+        checkpoint.symlink_to(checkpoint.parent / "missing-checkpoint-target")
+    if checkpoint_state == "unavailable":
+        monkeypatch.setattr(
+            "fwrouter_api.services.xray_subscription_service._xray_adapter",
+            lambda: (_ for _ in ()).throw(RuntimeError("adapter unavailable")),
+        )
+    else:
+        monkeypatch.setattr(
+            "fwrouter_api.services.xray_subscription_service._xray_adapter",
+            lambda: object(),
+        )
+        monkeypatch.setattr(
+            "fwrouter_api.services.xray_subscription_service._xray_generation_checkpoint_path",
+            lambda _adapter: checkpoint,
+        )
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name = 'xray'")
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("checkpoint recovery must block before subscription or runtime reconciliation")
+
+    clears: list[int] = []
+    monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", unexpected)
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service.reconcile_xray_vpn_auto_subscription",
+        unexpected,
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_subscription_service.reconcile_xray_subscription_profile_nodes",
+        unexpected,
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_vpn_auto_pending.get_xray_vpn_auto_pending_state",
+        lambda: {"pending": True, "revision": 29},
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.xray_vpn_auto_pending.clear_pending_revision_after_success",
+        lambda revision: clears.append(revision) or True,
+    )
+    monkeypatch.setattr("fwrouter_api.services.bootstrap.write_technical_log", lambda **_kwargs: None)
+
+    result = recover_startup_xray_subscription_profiles()
+
+    assert result["ok"] is False
+    assert result["status"] == "pending"
+    assert result["stage"] == "generation_recovery"
+    assert result["error_code"] == expected_error
+    assert result["last_good_retained"] is True
+    assert clears == []
+    with db_session() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM modules WHERE module_name = 'xray'"
+        ).fetchone() is None
+    if checkpoint_state == "ordinary":
+        assert checkpoint.read_text(encoding="utf-8") == '{"operation_mode":"inventory_generation"}'
+    elif checkpoint_state == "proof_only":
+        assert checkpoint.read_text(encoding="utf-8") == '{"operation_mode":"proof_only_legacy_admission"}'
+    elif checkpoint_state == "dangling_symlink":
+        assert checkpoint.is_symlink()
 
 
 def test_startup_vpn_auto_reconcile_promotes_profiles_after_final_mihomo(monkeypatch) -> None:

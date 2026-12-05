@@ -41,6 +41,36 @@ def _configure_env(monkeypatch, tmp_path: Path) -> None:
     get_settings.cache_clear()
 
 
+@pytest.mark.parametrize("warning_code", [None, "DOCKER_PS_FAILED", "XRAY_DISCOVERY_ERROR"])
+def test_inventory_job_preserves_partial_details_and_propagates_explicit_failure(
+    monkeypatch, tmp_path: Path, warning_code: str | None,
+) -> None:
+    from fwrouter_api.jobs.extended_handlers import subject_inventory_sync_handler
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    failed = warning_code is not None and warning_code.endswith("_ERROR")
+    subjects = {
+        "ok": not failed, "synced_counts": {"lan": 1},
+        "warnings": [{"error_code": warning_code, "message": "fixture discovery warning"}] if warning_code else [],
+    }
+    monkeypatch.setattr(
+        "fwrouter_api.jobs.extended_handlers.sync_subject_inventory",
+        lambda **_kwargs: subjects,
+    )
+    manager = JobManager()
+    manager.register_handler("subject_inventory_sync", subject_inventory_sync_handler)
+    job = manager.create("subject_inventory_sync")
+
+    finished = manager.run_job(job["job_id"])
+
+    assert finished["status"] == ("failed" if failed else "success")
+    assert finished["result"]["subjects"] == subjects
+    if failed:
+        assert finished["error_code"] == "SUBJECT_INVENTORY_SYNC_FAILED"
+        assert finished["error_message"]
+
+
 def test_default_handler_registration_is_instance_owned_and_concurrent() -> None:
     manager = JobManager()
     registration_entered = threading.Event()
