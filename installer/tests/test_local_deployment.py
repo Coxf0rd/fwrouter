@@ -1518,6 +1518,245 @@ def test_retired_backup_is_preserved_while_configured_recovery_references_it(
     assert deploy._read_identity(paths)["database_rollback_retired"] == pin
 
 
+@pytest.mark.parametrize("scenario", ["existing", "missing", "active_dev", "pending", "policy",
+                                      "unknown_file", "invalid_replacement", "corrupt_replacement", "interrupted_write",
+                                      "current_baseline"])
+def test_obsolete_dev_baseline_backup_is_removed_after_valid_stable_rollback(
+        deployment_fixture, monkeypatch, scenario) -> None:
+    import sqlite3
+
+    deploy, paths, *_ = deployment_fixture
+    paths.state_dir.mkdir(mode=0o700, parents=True)
+    root = paths.state_dir / "deploy-rollback-backups"
+    root.mkdir(mode=0o700)
+
+    def create_pin(identifier, source_sha, backend_sha):
+        directory = root / identifier
+        directory.mkdir(mode=0o700)
+        filename = f"rollback-{'d' * 32}.bak"
+        path = directory / filename
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE fixture(value TEXT)")
+            connection.execute("INSERT INTO fixture VALUES ('disposable')")
+        path.chmod(0o600)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return ({"id": identifier, "source_sha": source_sha, "backend_sha256": backend_sha,
+                 "schema": 27, "filename": filename, "sha256": digest,
+                 "snapshot_sha256": digest}, path)
+
+    obsolete, obsolete_path = create_pin("a" * 32, "1" * 40, "2" * 64)
+    if scenario == "missing":
+        obsolete_path.unlink()
+        obsolete_path.parent.rmdir()
+    rollback, rollback_path = create_pin("b" * 32, "3" * 40, "4" * 64)
+    current = {"source_sha": "5" * 40, "installed_content": {"backend_sha256": "6" * 64}}
+    previous = {"source_sha": "3" * 40, "installed_content": {"backend_sha256": "4" * 64}}
+    record = deploy._identity_record_base(paths)
+    record.update({"stable_current": current, "stable_previous": previous,
+                   "last_verified_install": {"fixture": True},
+                   "operation": {"status": "VERIFIED_CONTENT"},
+                   "dev_baseline_backup": obsolete, "database_rollback": rollback})
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: json.loads(json.dumps(record)))
+    writes = []
+    def save(_paths, value):
+        if scenario == "interrupted_write" and not writes:
+            writes.append("interrupted")
+            raise OSError("interrupted identity publication")
+        record.clear()
+        record.update(value)
+        writes.append("saved")
+    monkeypatch.setattr(deploy, "_write_identity", save)
+    monkeypatch.setattr(deploy, "_accepted_stable_pin", lambda _last: current)
+    monkeypatch.setattr(deploy, "_read_acceptance_policy", lambda _paths: {})
+
+    def verify_sqlite(_paths, _lifecycle, pin):
+        path = deploy._backup_directory(paths, pin) / pin["filename"]
+        info = deploy._protected_backup_file(paths, path)
+        if deploy._backup_file_digest(path, info) != pin["sha256"]:
+            raise deploy.DeploymentError("backup digest mismatch")
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+            assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", verify_sqlite)
+    lifecycle = SimpleNamespace(_read_checkpoint=lambda _path: {"status": "pending"})
+    if scenario == "active_dev":
+        record["dev_current"] = {"source_sha": "1" * 40}
+    elif scenario == "pending":
+        (paths.state_dir / "pending.json").write_text("{}")
+    elif scenario == "policy":
+        monkeypatch.setattr(deploy, "_read_acceptance_policy",
+                            lambda _paths: {"recovery": {"backup_path": str(obsolete_path)}})
+    elif scenario == "unknown_file":
+        (obsolete_path.parent / "user-file").write_text("preserve")
+    elif scenario == "invalid_replacement":
+        rollback_path.unlink()
+    elif scenario == "corrupt_replacement":
+        rollback_path.write_bytes(b"corrupt")
+    elif scenario == "current_baseline":
+        obsolete.update(source_sha=current["source_sha"],
+                        backend_sha256=current["installed_content"]["backend_sha256"])
+        record["dev_baseline_backup"] = obsolete
+    result = {}
+    deploy._cleanup_dev_baseline_backup(paths, lifecycle, result)
+    if scenario in {"active_dev", "pending", "policy", "unknown_file", "invalid_replacement", "corrupt_replacement"}:
+        assert obsolete_path.exists()
+        assert record["dev_baseline_backup"] == obsolete
+        assert not writes
+        if scenario in {"unknown_file", "invalid_replacement", "corrupt_replacement"}:
+            assert result["storage"]["cleanup_failures"]
+        return
+    if scenario == "interrupted_write":
+        assert not obsolete_path.exists()
+        assert record["dev_baseline_backup"] == obsolete
+        assert result["storage"]["cleanup_failures"]
+        result = {}
+        deploy._cleanup_dev_baseline_backup(paths, lifecycle, result)
+
+    assert not obsolete_path.exists(), result
+    assert rollback_path.exists()
+    assert deploy._read_identity(paths).get("dev_baseline_backup") is None
+    assert not result.get("storage", {}).get("cleanup_failures")
+    if scenario not in {"missing", "interrupted_write"}:
+        assert result["storage"]["cleanup_reclaimed_bytes"] > 0
+    else:
+        assert result["storage"]["cleanup_reclaimed_bytes"] == 0
+
+    before = json.loads(json.dumps(record))
+    deploy._cleanup_dev_baseline_backup(paths, lifecycle, {})
+    assert record == before
+
+
+def test_obsolete_dev_baseline_backup_is_preserved_without_matching_replacement(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    backup = {"id": "a" * 32, "source_sha": "1" * 40, "backend_sha256": "2" * 64,
+              "schema": 27, "filename": "rollback-" + "d" * 32 + ".bak",
+              "sha256": "e" * 64, "snapshot_sha256": "f" * 64}
+    current = {"source_sha": "5" * 40, "installed_content": {"backend_sha256": "6" * 64}}
+    previous = {"source_sha": "3" * 40, "installed_content": {"backend_sha256": "9" * 64}}
+    record = {"stable_current": current, "stable_previous": previous,
+              "last_verified_install": {"fixture": True},
+              "operation": {"status": "VERIFIED_CONTENT"}, "dev_baseline_backup": backup}
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: record)
+    monkeypatch.setattr(deploy, "_write_identity", lambda _paths, value: record.update(value))
+    monkeypatch.setattr(deploy, "_accepted_stable_pin", lambda _last: current)
+    monkeypatch.setattr(deploy, "_validate_managed_backup",
+                        lambda *_: pytest.fail("must not validate/delete without replacement"))
+    monkeypatch.setattr(deploy, "_read_acceptance_policy", lambda _paths: {})
+    result = {}
+    deploy._cleanup_dev_baseline_backup(paths, SimpleNamespace(), result)
+    assert record["dev_baseline_backup"] == backup
+    assert result["storage"]["retained"]
+
+
+def test_backup_storage_alias_matches_complete_and_reservation_pins(deployment_fixture) -> None:
+    deploy, paths, *_ = deployment_fixture
+    reservation = {"id": "a" * 32, "source_sha": "b" * 40,
+                   "backend_sha256": "c" * 64, "schema": 27}
+    complete = {**reservation, "filename": "rollback-" + "d" * 32 + ".bak",
+                "sha256": "e" * 64, "snapshot_sha256": "f" * 64}
+    assert deploy._same_managed_backup_storage(paths, reservation, complete)
+
+
+@pytest.mark.parametrize("scenario", ["retire", "active_dev", "candidate", "pending", "policy",
+                                      "wrong_replacement", "missing_replacement",
+                                      "interrupted_alias_write", "interrupted_final_write"])
+def test_retired_backup_cleanup_retires_stale_baseline_alias_before_deletion(
+        deployment_fixture, monkeypatch, scenario) -> None:
+    import sqlite3
+
+    deploy, paths, *_ = deployment_fixture
+    paths.state_dir.mkdir(mode=0o700, parents=True)
+    root = paths.state_dir / "deploy-rollback-backups"
+    root.mkdir(mode=0o700)
+
+    def create_pin(identifier, source_sha, backend_sha):
+        directory = root / identifier
+        directory.mkdir(mode=0o700)
+        filename = f"rollback-{'d' * 32}.bak"
+        path = directory / filename
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE fixture(value TEXT)")
+            connection.execute("INSERT INTO fixture VALUES ('disposable')")
+        path.chmod(0o600)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return ({"id": identifier, "source_sha": source_sha, "backend_sha256": backend_sha,
+                 "schema": 27, "filename": filename, "sha256": digest,
+                 "snapshot_sha256": digest}, path)
+
+    retired, retired_path = create_pin("a" * 32, "1" * 40, "2" * 64)
+    current, current_path = create_pin("b" * 32, "3" * 40, "4" * 64)
+    alias = {**retired, "source_sha": "7" * 40}
+    previous = {"source_sha": "3" * 40, "installed_content": {"backend_sha256": "4" * 64}}
+    record = {"database_rollback_retired": retired, "database_rollback": current,
+              "dev_baseline_backup": alias, "stable_previous": previous,
+              "operation": {"status": "VERIFIED_CONTENT"}}
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: json.loads(json.dumps(record)))
+    writes = []
+    def save(_paths, value):
+        interrupted = ((scenario == "interrupted_alias_write" and len(writes) == 0)
+                       or (scenario == "interrupted_final_write" and len(writes) == 1))
+        writes.append("attempt")
+        if interrupted:
+            raise OSError("interrupted identity publication")
+        record.clear()
+        record.update(value)
+    monkeypatch.setattr(deploy, "_write_identity", save)
+    monkeypatch.setattr(deploy, "_read_acceptance_policy", lambda _paths: {})
+
+    def verify_sqlite(_paths, _lifecycle, pin):
+        path = deploy._backup_directory(paths, pin) / pin["filename"]
+        info = deploy._protected_backup_file(paths, path)
+        if deploy._backup_file_digest(path, info) != pin["sha256"]:
+            raise deploy.DeploymentError("backup digest mismatch")
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+            assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", verify_sqlite)
+    lifecycle = SimpleNamespace(_read_checkpoint=lambda _path: {"status": "pending"})
+    if scenario == "active_dev":
+        record["dev_current"] = {"source_sha": alias["source_sha"]}
+    elif scenario == "candidate":
+        record["database_rollback_candidate"] = {key: retired[key] for key in
+                                                ("id", "source_sha", "backend_sha256", "schema")}
+    elif scenario == "pending":
+        (paths.state_dir / "pending.json").write_text("{}")
+    elif scenario == "policy":
+        monkeypatch.setattr(deploy, "_read_acceptance_policy",
+                            lambda _paths: {"recovery": {"backup_path": str(retired_path)}})
+    elif scenario == "wrong_replacement":
+        record["database_rollback"]["source_sha"] = "9" * 40
+    elif scenario == "missing_replacement":
+        current_path.unlink()
+    result = {}
+    deploy._cleanup_retired_backup(paths, lifecycle, result)
+    if scenario in {"active_dev", "candidate", "pending", "policy", "wrong_replacement", "missing_replacement"}:
+        assert retired_path.exists()
+        assert record["dev_baseline_backup"] == alias
+        assert record["database_rollback_retired"] == retired
+        assert not writes
+        return
+    if scenario in {"interrupted_alias_write", "interrupted_final_write"}:
+        assert record["database_rollback_retired"] == retired
+        assert result["storage"]["cleanup_failures"]
+        if scenario == "interrupted_alias_write":
+            assert retired_path.exists()
+            assert record["dev_baseline_backup"] == alias
+        else:
+            assert not retired_path.exists()
+            assert "dev_baseline_backup" not in record
+        result = {}
+        deploy._cleanup_retired_backup(paths, lifecycle, result)
+    assert not retired_path.exists()
+    assert "dev_baseline_backup" not in record
+    assert "database_rollback_retired" not in record
+    assert record["database_rollback"] == current
+
+    before = json.loads(json.dumps(record))
+    deploy._cleanup_retired_backup(paths, lifecycle, {})
+    assert record == before
+
+
 def test_rollback_source_without_cleanup_helper_preserves_pinned_ui_releases(deployment_fixture) -> None:
     deploy, paths, *_ = deployment_fixture
     paths.state_dir.mkdir(mode=0o700, parents=True)
