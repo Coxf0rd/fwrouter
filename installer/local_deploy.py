@@ -4917,10 +4917,13 @@ def _cleanup_dev_baseline_backup(paths: Paths, lifecycle, result: dict) -> None:
             stable = record.get("stable_current")
             previous = record.get("stable_previous")
             operation = record.get("operation") or {}
+            operation_complete = (operation.get("status") == "VERIFIED_CONTENT"
+                                  or (operation.get("kind") == "self_upgrade"
+                                      and operation.get("status") == "COMPLETE"))
             accepted = _accepted_stable_pin(record.get("last_verified_install"))
             if (record.get("stable_admission") or record.get("dev_admission") or record.get("rollback_admission")
                     or record.get("dev_current")
-                    or operation.get("status") != "VERIFIED_CONTENT" or not accepted or accepted != stable
+                    or not operation_complete or not accepted or accepted != stable
                     or not _valid_managed_backup(backup, complete=True)):
                 storage.setdefault("retained", []).append(
                     {"resource": "DEV baseline backup", "reason": "still pinned for Stable recovery"})

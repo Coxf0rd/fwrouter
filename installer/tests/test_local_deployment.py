@@ -1520,7 +1520,8 @@ def test_retired_backup_is_preserved_while_configured_recovery_references_it(
 
 @pytest.mark.parametrize("scenario", ["existing", "missing", "active_dev", "pending", "policy",
                                       "unknown_file", "invalid_replacement", "corrupt_replacement", "interrupted_write",
-                                      "current_baseline"])
+                                      "current_baseline", "completed_updater", "pending_updater",
+                                      "failed_updater", "unknown_complete"])
 def test_obsolete_dev_baseline_backup_is_removed_after_valid_stable_rollback(
         deployment_fixture, monkeypatch, scenario) -> None:
     import sqlite3
@@ -1592,13 +1593,20 @@ def test_obsolete_dev_baseline_backup_is_removed_after_valid_stable_rollback(
         rollback_path.unlink()
     elif scenario == "corrupt_replacement":
         rollback_path.write_bytes(b"corrupt")
+    elif scenario in {"completed_updater", "pending_updater", "failed_updater", "unknown_complete"}:
+        record["operation"] = {
+            "kind": "other" if scenario == "unknown_complete" else "self_upgrade",
+            "status": {"completed_updater": "COMPLETE", "pending_updater": "PENDING",
+                       "failed_updater": "FAILED", "unknown_complete": "COMPLETE"}[scenario],
+        }
     elif scenario == "current_baseline":
         obsolete.update(source_sha=current["source_sha"],
                         backend_sha256=current["installed_content"]["backend_sha256"])
         record["dev_baseline_backup"] = obsolete
     result = {}
     deploy._cleanup_dev_baseline_backup(paths, lifecycle, result)
-    if scenario in {"active_dev", "pending", "policy", "unknown_file", "invalid_replacement", "corrupt_replacement"}:
+    if scenario in {"active_dev", "pending", "policy", "unknown_file", "invalid_replacement", "corrupt_replacement",
+                    "pending_updater", "failed_updater", "unknown_complete"}:
         assert obsolete_path.exists()
         assert record["dev_baseline_backup"] == obsolete
         assert not writes
