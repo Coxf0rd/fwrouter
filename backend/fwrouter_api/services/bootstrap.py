@@ -427,10 +427,54 @@ def recover_startup_mihomo_selector() -> dict[str, Any]:
     to selector restore only; it must not change nftables/routing on the host.
     """
 
-    from fwrouter_api.services.selector import restore_mihomo_selector_state
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services.modules import get_module_state
+    from fwrouter_api.services.selector import _active_selector_runtime, restore_mihomo_selector_state
 
     try:
-        result = restore_mihomo_selector_state(requested_by="startup_restore")
+        # Keep the ownership decision and startup restore under the same writer
+        # fence used by Core/Xray operations. The selector restore's own guard
+        # is reentrant, so its existing revision and runtime checks still apply.
+        with xray_writer_guard(timeout_seconds=30.0):
+            runtime_adapter, runtime_operations = _active_selector_runtime()
+            adapter_id = str(runtime_adapter.get("adapter_id") or "").strip().lower()
+            capabilities = set(runtime_adapter.get("capabilities") or [])
+            selector_capabilities = {"health", "list_servers", "apply_selector"}
+            if adapter_id == "mihomo":
+                vpn_module = get_module_state("vpn")
+                allowed = bool(
+                    vpn_module
+                    and vpn_module.get("desired_state") == "enabled"
+                    and vpn_module.get("lifecycle_mode") == "managed"
+                    and runtime_adapter.get("ready")
+                    and runtime_adapter.get("lifecycle_mode") == "managed"
+                    and runtime_operations is not None
+                    and selector_capabilities.issubset(capabilities)
+                )
+                skip_reason = "vpn_module_not_enabled_managed"
+            else:
+                allowed = bool(
+                    adapter_id
+                    and adapter_id != "none"
+                    and runtime_adapter.get("ready")
+                    and runtime_adapter.get("lifecycle_mode") in {"managed", "external"}
+                    and runtime_operations is not None
+                    and selector_capabilities.issubset(capabilities)
+                )
+                skip_reason = "vpn_selector_adapter_unavailable"
+
+            if not allowed:
+                return {
+                    "ok": True,
+                    "status": "skipped",
+                    "skipped": True,
+                    "skip_reason": skip_reason,
+                    "runtime_adapter_id": adapter_id or None,
+                    "restored": False,
+                    "changed": False,
+                }
+
+            result = restore_mihomo_selector_state(requested_by="startup_restore")
     except Exception as exc:  # pragma: no cover - startup fallback path
         result = {
             "restored": False,

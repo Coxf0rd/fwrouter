@@ -335,30 +335,36 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
             runtime_state_unchanged=True,
         ), subject_id=subject_id, previous_server_id=previous_server_id, new_server_id=None)
 
-    mihomo_selector_switch = _switch_subject_mihomo_selector(subject_id, "vpn-global")
-    if (
-        not mihomo_selector_switch["ok"]
-        and mihomo_selector_switch.get("error_code") != "MIHOMO_SELECTOR_NOT_FOUND"
-    ):
-        return _build_failure_result(
-            intent=INTENT_CLEAR_SUBJECT_SERVER_OVERRIDE,
-            job_id=str(job["job_id"]),
-            requested_by=requested_by,
-            stage="mihomo_selector_switch",
-            code=str(mihomo_selector_switch.get("error_code") or "MIHOMO_SUBJECT_SELECTOR_SWITCH_FAILED"),
-            message=str(mihomo_selector_switch.get("error_message") or "Failed to reset subject Mihomo selector."),
-            details={
-                "mihomo_selector_switch": mihomo_selector_switch,
-                "server_override": existing_override,
-            },
-        )
+    routing = get_routing_snapshot()
+    mihomo_selector_switch: dict[str, Any] | None = None
+    if _subject_needs_mihomo_selector_from_committed(subject, routing=routing):
+        mihomo_selector_switch = _switch_subject_mihomo_selector(subject_id, "vpn-global")
+        if (
+            not mihomo_selector_switch["ok"]
+            and mihomo_selector_switch.get("error_code") != "MIHOMO_SELECTOR_NOT_FOUND"
+        ):
+            return _build_failure_result(
+                intent=INTENT_CLEAR_SUBJECT_SERVER_OVERRIDE,
+                job_id=str(job["job_id"]),
+                requested_by=requested_by,
+                stage="mihomo_selector_switch",
+                code=str(mihomo_selector_switch.get("error_code") or "MIHOMO_SUBJECT_SELECTOR_SWITCH_FAILED"),
+                message=str(mihomo_selector_switch.get("error_message") or "Failed to reset subject Mihomo selector."),
+                details={
+                    "mihomo_selector_switch": mihomo_selector_switch,
+                    "server_override": existing_override,
+                },
+            )
     cleared = clear_subject_server_override(
         subject_id,
         requested_by=requested_by,
         job_id=str(job["job_id"]),
     )
     previous_server_id = str(existing_override.get("selected_server_id") or "") or None
-    return _with_assignment_audit_context(_build_success_result(
+    no_selector_change_message = (
+        "Subject server override cleared; no Mihomo selector change was required."
+    )
+    result = _build_success_result(
         intent=INTENT_CLEAR_SUBJECT_SERVER_OVERRIDE,
         job_id=str(job["job_id"]),
         requested_by=requested_by,
@@ -366,7 +372,11 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
         apply_result={
             "ok": True,
             "apply_id": None,
-            "message": "Subject server selector reset; dataplane unchanged.",
+            "message": (
+                no_selector_change_message
+                if mihomo_selector_switch is None
+                else "Subject server selector reset; dataplane unchanged."
+            ),
         },
         details={
             "subject": get_subject(subject_id),
@@ -374,4 +384,13 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
             "mihomo_selector_switch": mihomo_selector_switch,
         },
         runtime_state_unchanged=True,
-    ), subject_id=subject_id, previous_server_id=previous_server_id, new_server_id=None)
+    )
+    if mihomo_selector_switch is None:
+        # _build_success_result does not expose apply_result.message.
+        result["message"] = no_selector_change_message
+    return _with_assignment_audit_context(
+        result,
+        subject_id=subject_id,
+        previous_server_id=previous_server_id,
+        new_server_id=None,
+    )
