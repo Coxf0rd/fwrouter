@@ -4915,21 +4915,39 @@ def _cleanup_dev_baseline_backup(paths: Paths, lifecycle, result: dict) -> None:
             if backup is None:
                 return
             stable = record.get("stable_current")
+            previous = record.get("stable_previous")
             operation = record.get("operation") or {}
             accepted = _accepted_stable_pin(record.get("last_verified_install"))
             if (record.get("stable_admission") or record.get("dev_admission") or record.get("rollback_admission")
+                    or record.get("dev_current")
                     or operation.get("status") != "VERIFIED_CONTENT" or not accepted or accepted != stable
-                    or stable["source_sha"] != backup["source_sha"]
-                    or stable["installed_content"]["backend_sha256"] != backup["backend_sha256"]):
+                    or not _valid_managed_backup(backup, complete=True)):
                 storage.setdefault("retained", []).append(
                     {"resource": "DEV baseline backup", "reason": "still pinned for Stable recovery"})
                 return
+            checkpoint = paths.state_dir / "pending.json"
+            if os.path.lexists(checkpoint) and lifecycle._read_checkpoint(checkpoint)["status"] != "complete":
+                storage.setdefault("retained", []).append(
+                    {"resource": "DEV baseline backup", "reason": "lifecycle recovery is pending"})
+                return
             pinned = [record.get(key) for key in ("database_rollback", "database_rollback_retired",
                                                  "database_rollback_candidate")]
-            if any(pin and pin["id"] == backup["id"] for pin in pinned):
+            if any(_same_managed_backup_storage(paths, pin, backup) for pin in pinned if pin is not None):
                 return
-            if not _valid_managed_backup(backup, complete=True):
-                raise DeploymentError("DEV baseline backup reservation has not been verified")
+            if _stable_identity_matches_backup(previous, backup):
+                storage.setdefault("retained", []).append(
+                    {"resource": "DEV baseline backup", "reason": "matches a retained Stable version"})
+                return
+            # Preserve the established cleanup for the currently accepted
+            # Stable baseline. An older baseline may be retired only after a
+            # verified backup for stable_previous is already in place.
+            if not _stable_identity_matches_backup(stable, backup):
+                replacement = record.get("database_rollback")
+                if not _stable_rollback_replacement_matches(previous, replacement):
+                    storage.setdefault("retained", []).append(
+                        {"resource": "DEV baseline backup", "reason": "verified rollback for the retained Stable version is unavailable"})
+                    return
+                _validate_managed_backup(paths, lifecycle, replacement)
             path = _backup_directory(paths, backup) / backup["filename"]
             recovery = _read_acceptance_policy(paths).get("recovery") or {}
             if recovery.get("backup_path"):
@@ -4941,10 +4959,12 @@ def _cleanup_dev_baseline_backup(paths: Paths, lifecycle, result: dict) -> None:
             if path.exists():
                 _validate_managed_backup(paths, lifecycle, backup)
             reclaimed = _remove_obsolete_managed_backup(paths, backup)
+            # A crash after file removal leaves a harmless stale identity pin;
+            # retries treat a missing managed directory as already cleaned.
             record.pop("dev_baseline_backup")
             _write_identity(paths, record)
             storage["cleanup_reclaimed_bytes"] = storage.get("cleanup_reclaimed_bytes", 0) + reclaimed
-    except (OSError, DeploymentError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         storage.setdefault("cleanup_failures", []).append(
             {"resource": "DEV baseline backup", "reason": str(exc) if isinstance(exc, DeploymentError)
              else type(exc).__name__})
@@ -4979,6 +4999,29 @@ def _remove_obsolete_managed_backup(paths: Paths, pin: dict) -> int:
     finally:
         os.close(fd)
     return size
+
+
+def _same_managed_backup_storage(paths: Paths, left: object, right: object) -> bool:
+    """Compare managed directories even when pins have different metadata."""
+    def recognized(pin: object) -> bool:
+        return (_valid_managed_backup(pin, complete=True)
+                or _valid_managed_backup(pin, complete=False))
+
+    if not (recognized(left) and recognized(right)):
+        return False
+    return _backup_directory(paths, left) == _backup_directory(paths, right)
+
+
+def _stable_identity_matches_backup(stable: object, backup: dict) -> bool:
+    return (isinstance(stable, dict)
+            and stable.get("source_sha") == backup["source_sha"]
+            and isinstance(stable.get("installed_content"), dict)
+            and stable["installed_content"].get("backend_sha256") == backup["backend_sha256"])
+
+
+def _stable_rollback_replacement_matches(stable: object, replacement: object) -> bool:
+    return (_valid_managed_backup(replacement, complete=True)
+            and _stable_identity_matches_backup(stable, replacement))
 
 
 STAGING_ROOT = Path("/tmp")
@@ -5558,10 +5601,14 @@ def _cleanup_retired_backup(paths: Paths, lifecycle, result: dict) -> None:
         record = _identity_record_base(paths)
         retired = record.get("database_rollback_retired")
         operation = record.get("operation") or {}
-        if (not retired or record.get("stable_admission") or record.get("rollback_admission")
+        candidate = record.get("database_rollback_candidate")
+        if (not retired or record.get("stable_admission") or record.get("dev_admission")
+                or record.get("rollback_admission")
                 or operation.get("status") in {"PENDING", "FAILED"}):
             return
-        if retired == record.get("database_rollback"):
+        current = record.get("database_rollback")
+        if (_same_managed_backup_storage(paths, retired, current)
+                or _same_managed_backup_storage(paths, retired, candidate)):
             result.setdefault("storage", {}).setdefault("retained", []).append(
                 {"resource": "managed SQLite backup", "reason": "still referenced by rollback identity"})
             return
@@ -5582,8 +5629,31 @@ def _cleanup_retired_backup(paths: Paths, lifecycle, result: dict) -> None:
                     result.setdefault("storage", {}).setdefault("retained", []).append(
                         {"resource": "managed SQLite backup", "reason": "referenced by the configured recovery backup pin"})
                     return
-            replacement = record.get("database_rollback")
+            replacement = current
+            if not _stable_rollback_replacement_matches(record.get("stable_previous"), replacement):
+                result.setdefault("storage", {}).setdefault("retained", []).append(
+                    {"resource": "managed SQLite backup", "reason": "verified rollback for the retained Stable version is unavailable"})
+                return
             _validate_managed_backup(paths, lifecycle, replacement)
+
+            baseline = record.get("dev_baseline_backup")
+            if baseline is not None and _same_managed_backup_storage(paths, retired, baseline):
+                stable = record.get("stable_current")
+                previous = record.get("stable_previous")
+                operation = record.get("operation") or {}
+                if (not _valid_managed_backup(baseline, complete=True)
+                        or record.get("dev_current") or record.get("stable_admission")
+                        or record.get("dev_admission") or record.get("rollback_admission")
+                        or operation.get("status") in {"PENDING", "FAILED"}
+                        or _stable_identity_matches_backup(stable, baseline)
+                        or _stable_identity_matches_backup(previous, baseline)):
+                    result.setdefault("storage", {}).setdefault("retained", []).append(
+                        {"resource": "managed SQLite backup", "reason": "still referenced by DEV or retained Stable recovery"})
+                    return
+                # The retired pin remains durable until deletion completes, so
+                # clearing only this obsolete alias is interruption-safe.
+                record.pop("dev_baseline_backup")
+                _write_identity(paths, record)
             reclaimed = _remove_obsolete_managed_backup(paths, retired)
             record.pop("database_rollback_retired", None)
             _write_identity(paths, record)
