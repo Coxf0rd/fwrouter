@@ -1124,6 +1124,25 @@ class EvidenceBundleTests(unittest.TestCase):
             self.assertIn('does not establish required CI', rendered)
             self.assertNotIn('Unique IDs: 2', rendered)
 
+            args.execution_outcome = 'failure'
+            report['eligible'] = False
+            report['node_status']['tests/example.py::test_pass'] = 'failed'
+            report['failure_diagnostics'] = [{
+                'path': 'tests/example.py',
+                'captured_output_redacted': 'AssertionError: expected failed job; token=private-value',
+            }]
+            report['l0'] = {'problems': ['static failure']}
+            report.pop('report_digest')
+            report['report_digest'] = bundle.gate.canonical_digest(report)
+            report_path.write_text(json.dumps(report))
+            with patch.object(bundle.gate, 'ensure_plan'):
+                self.assertEqual(0, bundle.quick_summary(args))
+            rendered = output.read_text()
+            self.assertIn('Quick-scope result: **FAIL**', rendered)
+            self.assertIn('AssertionError: expected failed job', rendered)
+            self.assertIn('Static check: static failure', rendered)
+            self.assertNotIn('private-value', rendered)
+
             report['source_commit'] = 'c' * 40
             report.pop('report_digest')
             report['report_digest'] = bundle.gate.canonical_digest(report)
@@ -1134,6 +1153,27 @@ class EvidenceBundleTests(unittest.TestCase):
             self.assertIn('Quick-scope result: **INCOMPLETE**', rendered)
             self.assertIn('counts are NOT AVAILABLE', rendered)
             self.assertNotIn('PASS 1; FAIL 0', rendered)
+            self.assertNotIn('AssertionError', rendered)
+
+            report_path.unlink()
+            args.failure_log = root / 'gate.log'
+            args.failure_log.write_text('raw-sensitive-test-output\n' + 'x' * 20000 +
+                                        '\ngate: exact-node report rejected; token=private-value\n')
+            with patch.object(bundle.gate, 'ensure_plan'):
+                self.assertEqual(0, bundle.quick_summary(args))
+            rendered = output.read_text()
+            self.assertIn('Runner error: gate: exact-node report rejected', rendered)
+            self.assertIn('Quick-scope result: **INCOMPLETE**', rendered)
+            self.assertNotIn('raw-sensitive-test-output', rendered)
+            self.assertNotIn('private-value', rendered)
+            self.assertLessEqual(output.stat().st_size, 8192)
+
+            linked_log = root / 'linked.log'
+            linked_log.symlink_to(args.failure_log)
+            args.failure_log = linked_log
+            with patch.object(bundle.gate, 'ensure_plan'):
+                self.assertEqual(0, bundle.quick_summary(args))
+            self.assertNotIn('Runner error:', output.read_text())
 
             state.write_text('unchanged')
             with patch.object(bundle.gate, 'ensure_plan'):

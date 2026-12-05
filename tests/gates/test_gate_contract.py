@@ -2792,6 +2792,9 @@ class GateContractTests(unittest.TestCase):
         self.assertIn("--quick-push --lint-changed", script)
         self.assertIn('if [ "$(cat "$RUNNER_TEMP/fwrouter-fast-state")" = unchanged ]; then exit 0; fi', script)
         self.assertIn("quick-summary", steps[-1]["run"])
+        self.assertIn('--failure-log "$RUNNER_TEMP/fwrouter-fast.log"', steps[-1]["run"])
+        self.assertIn('if [ "${EXECUTION_OUTCOME:-}" = failure ]; then', steps[-1]["run"])
+        self.assertIn('cat "$RUNNER_TEMP/fwrouter-fast-summary.md"', steps[-1]["run"])
         self.assertEqual("always()", steps[-1]["if"])
         self.assertNotIn("actions/upload-artifact", workflow)
 
@@ -2910,6 +2913,8 @@ class GateContractTests(unittest.TestCase):
             summary_completed = subprocess.run(["bash", "-c", summary_step["run"]], cwd=repo, env=env,
                                                capture_output=True, text=True)
             self.assertEqual(0, summary_completed.returncode, summary_completed.stderr)
+            if run_exit != "0":
+                self.assertIn("INCOMPLETE", summary_completed.stdout)
             calls = Path(env["STUB_CALLS"]).read_text(encoding="utf-8").splitlines() \
                 if Path(env["STUB_CALLS"]).exists() else []
             summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text(encoding="utf-8") \

@@ -65,11 +65,15 @@ jobs:
             --report "$RUNNER_TEMP/fwrouter-fast-report.json" \
             --state "$RUNNER_TEMP/fwrouter-fast-state" \
             --output "$RUNNER_TEMP/fwrouter-fast-summary.md" \
+            --failure-log "$RUNNER_TEMP/fwrouter-fast.log" \
             --expected-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
             --event "$EVENT_NAME" --ref "$EVENT_REF" --execution-outcome "${EXECUTION_OUTCOME:-unknown}" \
             --run-url "$RUN_URL"
           if [ -f "$RUNNER_TEMP/fwrouter-fast-summary.md" ]; then
             cat "$RUNNER_TEMP/fwrouter-fast-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${EXECUTION_OUTCOME:-}" = failure ]; then
+              cat "$RUNNER_TEMP/fwrouter-fast-summary.md"
+            fi
           else
             printf '## FWRouter branch quick check\n\n**Quick-scope result: INCOMPLETE.** Summary generation failed; inspect this run log.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
