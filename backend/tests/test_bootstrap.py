@@ -859,6 +859,10 @@ def test_recover_startup_mihomo_selector_restores_active_auto_target(monkeypatch
             """
         )
         connection.execute(
+            "UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+            "runtime_state='running', apply_state='clean' WHERE module_name='vpn'"
+        )
+        connection.execute(
             """
             UPDATE routing_global_state
             SET
@@ -910,6 +914,8 @@ def test_recover_startup_mihomo_selector_restores_active_auto_target(monkeypatch
     runtime_operations = _RuntimeOperations()
     runtime_adapter = {
         "adapter_id": "mihomo",
+        "lifecycle_mode": "managed",
+        "ready": True,
         "capabilities": ["health", "list_servers", "apply_selector"],
     }
     monkeypatch.setattr(
@@ -931,6 +937,146 @@ def test_recover_startup_mihomo_selector_restores_active_auto_target(monkeypatch
     with db_session() as connection:
         selection = read_selection_fence(connection)
     assert selection["active_server_id"] == "srv-norway"
+
+
+@pytest.mark.parametrize(
+    ("module_state", "adapter", "operations_available", "reason"),
+    [
+        (None, {"adapter_id": "mihomo", "lifecycle_mode": "managed", "ready": False,
+                "capabilities": ["health", "list_servers", "apply_selector"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "disabled", "lifecycle_mode": "managed"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "managed", "ready": False,
+          "capabilities": ["health", "list_servers", "apply_selector"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "enabled", "lifecycle_mode": "none"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "none", "ready": True,
+          "capabilities": ["health", "list_servers", "apply_selector"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "enabled", "lifecycle_mode": "external"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "external", "ready": True,
+          "capabilities": ["health", "list_servers", "apply_selector"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "enabled", "lifecycle_mode": "managed"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "managed", "ready": False,
+          "capabilities": ["health", "list_servers", "apply_selector"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "enabled", "lifecycle_mode": "managed"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "managed", "ready": True,
+          "capabilities": ["health", "list_servers"]}, True, "vpn_module_not_enabled_managed"),
+        ({"desired_state": "enabled", "lifecycle_mode": "managed"},
+         {"adapter_id": "mihomo", "lifecycle_mode": "managed", "ready": True,
+          "capabilities": ["health", "list_servers", "apply_selector"]}, False, "vpn_module_not_enabled_managed"),
+        (None, {"adapter_id": "none", "lifecycle_mode": "none", "ready": False,
+                "capabilities": []}, True, "vpn_selector_adapter_unavailable"),
+    ],
+    ids=["absent", "disabled", "unmanaged", "external-ownership", "not-ready",
+         "missing-capability", "missing-operations", "no-adapter"],
+)
+def test_startup_selector_skips_unavailable_managed_module_without_runtime_calls(
+    monkeypatch, tmp_path: Path, module_state, adapter, operations_available: bool, reason: str
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    if module_state is not None:
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE modules SET desired_state=?, lifecycle_mode=?, runtime_state='not_configured', "
+                "apply_state='clean' WHERE module_name='vpn'",
+                (module_state["desired_state"], module_state["lifecycle_mode"]),
+            )
+    else:
+        with db_session() as connection:
+            connection.execute("DELETE FROM modules WHERE module_name='vpn'")
+
+    runtime_calls: list[str] = []
+
+    class RuntimeOperations:
+        def health(self):
+            runtime_calls.append("health")
+            pytest.fail("selector health must not be queried for an unavailable module")
+
+        def list_servers(self):
+            runtime_calls.append("list_servers")
+            pytest.fail("server inventory must not be queried for an unavailable module")
+
+        def apply_server_to_selector(self, *_args):
+            runtime_calls.append("apply")
+            pytest.fail("selector API must not be called for an unavailable module")
+
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector._active_selector_runtime",
+        lambda: (adapter, RuntimeOperations() if operations_available else None),
+    )
+
+    result = recover_startup_mihomo_selector()
+
+    assert result["ok"] is True
+    assert result["status"] == "skipped"
+    assert result["skipped"] is True
+    assert result["skip_reason"] == reason
+    assert result["restored"] is False
+    assert result["changed"] is False
+    assert runtime_calls == []
+
+
+@pytest.mark.parametrize("lifecycle_mode", ["external", "managed"])
+def test_startup_selector_preserves_registered_selector_adapter(
+    monkeypatch, tmp_path: Path, lifecycle_mode: str
+) -> None:
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    adapter = {
+        "adapter_id": "external-selector",
+        "lifecycle_mode": lifecycle_mode,
+        "ready": True,
+        "capabilities": ["health", "list_servers", "apply_selector"],
+    }
+    operations = object()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector._active_selector_runtime",
+        lambda: (adapter, operations),
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector.restore_mihomo_selector_state",
+        lambda *, requested_by: calls.append(requested_by)
+        or {"ok": True, "changed": False, "writer_guard_held": xray_writer_guard_is_held()},
+    )
+
+    result = recover_startup_mihomo_selector()
+
+    assert calls == ["startup_restore"]
+    assert result["restored"] is True
+    assert result["changed"] is False
+    assert result["writer_guard_held"] is True
+
+
+def test_startup_selector_does_not_fall_back_from_external_adapter_without_operations(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    adapter = {
+        "adapter_id": "external_vpn_module",
+        "lifecycle_mode": "external",
+        "ready": True,
+        "capabilities": ["transparent_proxy"],
+    }
+    restore_calls: list[str] = []
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector._active_selector_runtime",
+        lambda: (adapter, None),
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector.restore_mihomo_selector_state",
+        lambda **_kwargs: restore_calls.append("restore") or {"ok": True},
+    )
+
+    result = recover_startup_mihomo_selector()
+
+    assert result["skipped"] is True
+    assert result["skip_reason"] == "vpn_selector_adapter_unavailable"
+    assert result["restored"] is False
+    assert result["changed"] is False
+    assert restore_calls == []
 
 
 @pytest.mark.parametrize(("result", "expected"), [
@@ -976,6 +1122,10 @@ def test_bootstrap_fixed_selector_restore_reports_actual_change(
             "applied_fixed_server_id='srv-fixed', fixed_server_until=datetime('now', '+1 day'), "
             "apply_state='clean', error_code=NULL, error_message=NULL WHERE id=1"
         )
+        connection.execute(
+            "UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+            "runtime_state='running', apply_state='clean' WHERE module_name='vpn'"
+        )
     monkeypatch.setattr(core_intent, "read_core_runtime_context", lambda: {
         "boot_id": "00000000-0000-0000-0000-000000000001",
         "network_namespace_inode": "1",
@@ -1010,6 +1160,8 @@ def test_bootstrap_fixed_selector_restore_reports_actual_change(
     operations = RuntimeOperations()
     runtime_adapter = {
         "adapter_id": "mihomo",
+        "lifecycle_mode": "managed",
+        "ready": True,
         "capabilities": ["health", "list_servers", "apply_selector"],
     }
     monkeypatch.setattr(

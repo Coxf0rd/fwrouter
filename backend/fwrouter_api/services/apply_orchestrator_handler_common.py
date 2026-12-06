@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
+from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.subject_taxonomy import subject_follows_global_mode
 
 from fwrouter_api.adapters.mihomo import (
@@ -19,6 +21,7 @@ from fwrouter_api.services.mihomo_config_paths import (
 from fwrouter_api.services.mihomo_reconcile import (
     reconcile_mihomo_runtime as reconcile_mihomo_runtime,
 )
+from fwrouter_api.services.runtime_adapters import vpn_runtime_not_configured
 
 
 
@@ -28,6 +31,24 @@ def _reconcile_vpn_runtime_for_apply(routing: dict[str, Any], *, job_id: str) ->
     if external_skip is not None:
         return external_skip
     return reconcile_mihomo_runtime(routing=routing, job_id=job_id)
+
+
+def _server_mode_requires_mihomo_reconcile(routing: dict[str, Any]) -> bool:
+    """Keep generic server-mode reconciliation strict unless clean DIRECT is proven."""
+    if (
+        str(routing.get("desired_mode") or "").strip().lower() != "direct"
+        or str(routing.get("applied_mode") or "").strip().lower() != "direct"
+        or str(routing.get("apply_state") or "").strip().lower() != "clean"
+    ):
+        return True
+    try:
+        with db_session() as connection:
+            unsettled_subject = connection.execute(
+                "SELECT 1 FROM subjects WHERE is_deleted = 0 AND COALESCE(apply_state, '') != 'clean' LIMIT 1"
+            ).fetchone()
+    except sqlite3.Error:
+        return True
+    return unsettled_subject is not None or not vpn_runtime_not_configured(routing)
 
 
 def _switch_subject_mihomo_selector(subject_id: str, server_id: str) -> dict[str, Any]:

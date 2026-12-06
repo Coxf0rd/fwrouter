@@ -1,6 +1,7 @@
 import hashlib
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -303,6 +304,16 @@ def test_generic_server_mode_holds_shared_owner_across_native_and_commit(monkeyp
     from fwrouter_api.services.server_state import ensure_routing_global_state
 
     ensure_routing_global_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='direct', applied_mode='direct',
+               apply_state='clean', server_mode='auto' WHERE id=1"""
+        )
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+               VALUES ('vpn', 'enabled', 'managed', 'running', 'clean')
+               ON CONFLICT(module_name) DO UPDATE SET desired_state='enabled', lifecycle_mode='managed'"""
+        )
     phases = []
 
     def owned_phase(name, value):
@@ -338,6 +349,431 @@ def test_generic_server_mode_holds_shared_owner_across_native_and_commit(monkeyp
     with db_session() as connection:
         row = connection.execute("SELECT server_mode FROM routing_global_state WHERE id=1").fetchone()
     assert row["server_mode"] == "fixed"
+
+
+def test_core_only_direct_server_mode_skips_mihomo_reconcile_and_keeps_core_apply(monkeypatch):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services.server_state import ensure_routing_global_state
+
+    ensure_routing_global_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='direct', applied_mode='direct',
+               apply_state='clean', server_mode='auto' WHERE id=1"""
+        )
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM subjects")
+        connection.execute("DELETE FROM servers")
+
+    phases: list[str] = []
+    monkeypatch.setattr(handlers, "get_routing_snapshot", lambda: {
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+        "server_mode": "auto", "desired_fixed_server_id": None,
+        "applied_fixed_server_id": None, "active_auto_server_id": None,
+    })
+    monkeypatch.setattr(handlers, "_current_routing_drift", lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "_applied_manifest_routing_drift", lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "validate_global_mode_request", lambda *args, **kwargs: {"ok": True})
+    monkeypatch.setattr(handlers, "touch_job_running", lambda *args: None)
+
+    def forbidden_reconcile(**kwargs):
+        raise AssertionError("a clean Core-only DIRECT operation must not require Mihomo")
+
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", forbidden_reconcile)
+    monkeypatch.setattr(handlers, "_load_user_override_map", lambda: {})
+    monkeypatch.setattr(handlers, "_load_server_override_map", lambda: {})
+    monkeypatch.setattr(handlers, "_load_subjects_with_overrides", lambda **kwargs: [])
+
+    def apply(**kwargs):
+        assert xray_writer_guard_is_held()
+        phases.append("core_apply")
+        return {"ok": True, "apply_id": "core-apply", "dataplane": {}}
+
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", apply)
+    monkeypatch.setattr(handlers, "_commit_global_server_mode", lambda **kwargs: phases.append("commit") or {"server_mode": "fixed"})
+    monkeypatch.setattr(handlers, "_sync_subject_server_override_statuses", lambda subjects: None)
+    monkeypatch.setattr(handlers, "_build_success_result", lambda **kwargs: {"ok": True, **kwargs})
+
+    result = handlers._execute_set_global_server_mode(
+        {"job_id": "synthetic-core-only-fixed", "requested_by": "pytest"},
+        {"server_mode": "fixed"},
+    )
+
+    assert result["ok"] is True
+    assert phases == ["core_apply", "commit"]
+
+
+def _seed_clean_direct_server_mode_intent() -> None:
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.server_state import ensure_routing_global_state
+
+    ensure_routing_global_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='direct', applied_mode='direct',
+               apply_state='clean', server_mode='auto' WHERE id=1"""
+        )
+        connection.execute("DELETE FROM modules WHERE module_name='vpn'")
+        connection.execute("DELETE FROM modules WHERE module_name='xray'")
+        connection.execute("DELETE FROM subjects")
+        connection.execute("DELETE FROM servers")
+
+
+def _insert_global_direct_lan_subject(*, applied_mode: str = "global") -> None:
+    from fwrouter_api.db.connection import db_session
+
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                display_name, desired_mode, applied_mode, apply_state, runtime_state,
+                is_active, is_deleted
+            ) VALUES (
+                'lan:core-only', 'lan', 'lan_client', 'lan', 'lan:core-only',
+                'Core only', 'global', ?, 'clean', 'active', 1, 0
+            )""",
+            (applied_mode,),
+        )
+
+
+def test_server_mode_mihomo_gate_ignores_unused_direct_inventory_and_override(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services.apply_orchestrator_state import _load_user_override_map
+
+    _seed_clean_direct_server_mode_intent()
+    _insert_global_direct_lan_subject()
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('unused', 'Unused', 'active')"
+        )
+        connection.execute(
+            """INSERT INTO subject_server_overrides (
+                subject_id, selected_server_id, selected_until, apply_state, error_code
+            ) VALUES ('lan:core-only', 'unused', datetime('now', '+1 day'), 'pending', 'SCOPED_RUNTIME_PENDING_NOT_VPN_PATH')"""
+        )
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
+               VALUES ('lan:core-only', 'vpn', datetime('now', '-1 day'), 'pytest')"""
+        )
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert _load_user_override_map() == {}
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is False
+
+
+@pytest.mark.parametrize(
+    ("desired_state", "lifecycle_mode"),
+    [("enabled", "managed"), ("disabled", "managed"), ("disabled", "external")],
+)
+def test_server_mode_mihomo_gate_keeps_any_configured_vpn_module(
+    monkeypatch, tmp_path, desired_state, lifecycle_mode,
+):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+               VALUES ('vpn', ?, ?, 'not_configured', 'clean')""",
+            (desired_state, lifecycle_mode),
+        )
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+@pytest.mark.parametrize(
+    ("routing", "subject_mode", "applied_mode", "user_override"),
+    [
+        ({"desired_mode": "vpn", "applied_mode": "vpn", "apply_state": "clean"}, None, None, None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "pending"}, None, None, None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "vpn", "vpn", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "global", "vpn"),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "vpn", None),
+    ],
+)
+def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
+    monkeypatch, tmp_path, routing, subject_mode, applied_mode, user_override,
+):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    if subject_mode is not None:
+        _insert_global_direct_lan_subject(applied_mode=applied_mode)
+        with db_session() as connection:
+            if subject_mode != "global":
+                connection.execute("UPDATE subjects SET desired_mode=? WHERE subject_id='lan:core-only'", (subject_mode,))
+            if user_override is not None:
+                connection.execute(
+                    """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
+                       VALUES ('lan:core-only', ?, datetime('now', '+1 day'), 'pytest')""",
+                    (user_override,),
+                )
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile(routing) is True
+
+
+def test_server_mode_apply_stays_strict_for_pending_direct_subject(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    _insert_global_direct_lan_subject(applied_mode="direct")
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET apply_state='pending' WHERE subject_id='lan:core-only'")
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+def test_server_mode_mihomo_gate_keeps_pending_fixed_generation_without_files(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services.xray_vpn_auto_pending import mark_xray_vpn_auto_pending
+
+    _seed_clean_direct_server_mode_intent()
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+    with db_session() as connection:
+        mark_xray_vpn_auto_pending(
+            connection,
+            trigger="pytest",
+            workflow={"kind": "global_fixed_server", "phase": "reserved"},
+        )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+def _complete_server_mode_xray_pending_record() -> None:
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.xray_vpn_auto_pending import (
+        _complete_revision_in_connection,
+        mark_xray_vpn_auto_pending,
+    )
+
+    with db_session() as connection:
+        state = mark_xray_vpn_auto_pending(connection, trigger="pytest")
+        assert _complete_revision_in_connection(connection, state["revision"])
+
+
+def test_server_mode_gate_ignores_completed_xray_pending_record_without_resources(monkeypatch, tmp_path):
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    _complete_server_mode_xray_pending_record()
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is False
+
+
+def test_server_mode_gate_keeps_completed_xray_record_with_mihomo_artifact(monkeypatch, tmp_path):
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services import mihomo_config_paths
+
+    _seed_clean_direct_server_mode_intent()
+    _complete_server_mode_xray_pending_record()
+    generated = tmp_path / "generated" / "mihomo"
+    generated.mkdir(parents=True)
+    (generated / "config.yaml").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_base_config_path", lambda: str(generated / "config.yaml"))
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_candidate_config_path", lambda: str(generated / "config.next.yaml"))
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_contours_path", lambda: generated / "contours.json")
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_last_good_mihomo_dir", lambda: tmp_path / "last-good")
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_debug_dir", lambda: tmp_path / "debug")
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+def test_server_mode_gate_keeps_completed_xray_record_with_configured_xray_module(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    _complete_server_mode_xray_pending_record()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+               VALUES ('xray', 'enabled', 'managed', 'running', 'clean')"""
+        )
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        "mihomo_base", "mihomo_candidate", "mihomo_contours", "mihomo_last_good",
+        "mihomo_debug", "mihomo_symlink", "mihomo_unreadable", "xray_config",
+        "xray_checkpoint", "xray_bindings", "xray_handoff",
+    ],
+)
+def test_server_mode_mihomo_gate_keeps_existing_runtime_artifacts(monkeypatch, tmp_path, artifact):
+    import json
+
+    from pathlib import Path
+
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services import mihomo_config_paths, xray_runtime_state
+
+    _seed_clean_direct_server_mode_intent()
+    generated = tmp_path / "generated" / "mihomo"
+    state = tmp_path / "state"
+    xray_config = tmp_path / "xray" / "config.json"
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_base_config_path", lambda: str(generated / "config.yaml"))
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_candidate_config_path", lambda: str(generated / "config.next.yaml"))
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_contours_path", lambda: generated / "contours.json")
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_last_good_mihomo_dir", lambda: state / "last-good" / "mihomo")
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_debug_dir", lambda: state / "debug")
+    monkeypatch.setattr(xray_runtime_state, "_xray_bindings_path", lambda: state / "xray" / "fwrouter-bindings.json")
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=xray_config),
+    )
+
+    if artifact in {"mihomo_base", "mihomo_candidate", "mihomo_contours"}:
+        path = {
+            "mihomo_base": generated / "config.yaml",
+            "mihomo_candidate": generated / "config.next.yaml",
+            "mihomo_contours": generated / "contours.json",
+        }[artifact]
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+    elif artifact == "mihomo_last_good":
+        last_good = state / "last-good" / "mihomo"
+        last_good.mkdir(parents=True)
+        (last_good / "config.previous.yaml").write_text("{}", encoding="utf-8")
+    elif artifact == "mihomo_debug":
+        debug_config = state / "debug" / "generation-1" / "mihomo-config.yaml"
+        debug_config.parent.mkdir(parents=True)
+        debug_config.write_text("{}", encoding="utf-8")
+    elif artifact == "mihomo_symlink":
+        generated.mkdir(parents=True)
+        target = tmp_path / "target.yaml"
+        target.write_text("{}", encoding="utf-8")
+        (generated / "config.yaml").symlink_to(target)
+    elif artifact == "mihomo_unreadable":
+        target = generated / "config.yaml"
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == target:
+                raise PermissionError("simulated unavailable artifact")
+            return original_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+    elif artifact in {"xray_config", "xray_checkpoint"}:
+        path = (
+            xray_config
+            if artifact == "xray_config"
+            else xray_config.parent / ".generation" / "generation-checkpoint.json"
+        )
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+    else:
+        bindings = {
+            "bindings_version": 1,
+            "bindings": [],
+            "handoff_listeners": [{"port": 10001}] if artifact == "xray_handoff" else [],
+            "bindings_count": 0,
+            "applied_count": 0,
+            "handoff_count": 1 if artifact == "xray_handoff" else 0,
+        }
+        if artifact == "xray_bindings":
+            bindings["bindings"] = [{"subject_id": "xray:retained", "status": "applied"}]
+            bindings["bindings_count"] = 1
+            bindings["applied_count"] = 1
+        binding_path = state / "xray" / "fwrouter-bindings.json"
+        binding_path.parent.mkdir(parents=True)
+        binding_path.write_text(json.dumps(bindings), encoding="utf-8")
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
+def test_server_mode_required_reconcile_failure_stops_core_pipeline_and_commit(monkeypatch):
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+
+    _seed_clean_direct_server_mode_intent()
+    monkeypatch.setattr(handlers, "get_routing_snapshot", lambda: {
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+        "server_mode": "auto", "desired_fixed_server_id": None,
+        "applied_fixed_server_id": None, "active_auto_server_id": None,
+    })
+    monkeypatch.setattr(handlers, "_current_routing_drift", lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "_applied_manifest_routing_drift", lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "validate_global_mode_request", lambda *args, **kwargs: {"ok": True})
+    monkeypatch.setattr(handlers, "touch_job_running", lambda *args: None)
+    monkeypatch.setattr(handlers, "_server_mode_requires_mihomo_reconcile", lambda routing: True)
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", lambda **kwargs: {
+        "ok": False, "stage": "runtime_check", "error_code": "MODULE_NOT_FOUND",
+    })
+    monkeypatch.setattr(
+        handlers,
+        "_run_pipeline_for_state",
+        lambda **kwargs: pytest.fail("Core pipeline must not proceed after required reconcile failure"),
+    )
+    monkeypatch.setattr(
+        handlers,
+        "_commit_global_server_mode",
+        lambda **kwargs: pytest.fail("server mode must not commit after required reconcile failure"),
+    )
+    monkeypatch.setattr(handlers, "_persist_global_error", lambda **kwargs: None)
+    monkeypatch.setattr(handlers, "_build_failure_result", lambda **kwargs: {"ok": False, **kwargs})
+
+    result = handlers._execute_set_global_server_mode(
+        {"job_id": "synthetic-required-reconcile-failure", "requested_by": "pytest"},
+        {"server_mode": "fixed"},
+    )
+
+    assert result["ok"] is False
+    assert result["code"] == "MIHOMO_RECONCILE_FAILED"
+    assert result["details"]["mihomo_reconcile"]["error_code"] == "MODULE_NOT_FOUND"
 
 
 @pytest.mark.parametrize("routing_state", ["clean", "pending", "failed", "different_mode"])

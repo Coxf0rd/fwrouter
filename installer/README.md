@@ -231,6 +231,13 @@ FWROUTER_DEV_UPDATER=/var/lib/fwrouter-v2/state/controlled-rollout/dev-updater/l
 sudo /usr/bin/python3 -I -B "$FWROUTER_DEV_UPDATER" --dev --source "$FWROUTER_TEMP_SOURCE" --check
 ```
 
+A qualified module-only self-upgrade does not replace the application or its
+retained lifecycle capsule. The capsule keeps its exact qualified helper and timer
+hashes; the installed Main updater and wrapper are verified against their own
+current component identity. A completed, verified self-upgrade can leave Stable
+idle for a local updater replacement only while its application content, lifecycle
+checkpoint and recovery references still satisfy the existing checks.
+
 The local updater is retained with its exact Git SHA, module digest and
 Main-qualified updater digest. It may run DEV and the existing qualified
 application rollback for DEV. Use that same retained updater for interrupted

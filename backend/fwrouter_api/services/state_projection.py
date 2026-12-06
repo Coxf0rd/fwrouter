@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fwrouter_api.adapters import mihomo as mihomo_adapter_module
 from fwrouter_api.adapters import xray as xray_adapter_module
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
@@ -21,6 +20,10 @@ from fwrouter_api.services.state_snapshot import (
     LIVE_HEALTH_TTL_SECONDS,
     StateSnapshot,
     adapter_health_snapshot,
+)
+from fwrouter_api.services.runtime_adapters import (
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
 )
 from fwrouter_api.services.subject_policy import enrich_subject_with_effective_state
 from fwrouter_api.services.subject_server_override_codec import project_row
@@ -471,10 +474,50 @@ def _project_module(module: dict[str, Any], runtime_context: dict[str, Any] | No
 
 
 def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, dict[str, Any]]:
-    runtime_enforcement = snapshot.runtime_enforcement() if snapshot else build_runtime_enforcement_state()
+    vpn_snapshot = snapshot or StateSnapshot()
+    vpn_not_configured = (
+        vpn_snapshot.vpn_not_configured()
+    )
+    runtime_enforcement = (
+        snapshot.runtime_enforcement()
+        if snapshot
+        else build_runtime_enforcement_state(
+            mihomo_health=vpn_snapshot.mihomo_health_model(),
+        )
+    )
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
-    mihomo_health = snapshot.mihomo_health() if snapshot else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-    xray_health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
+    mihomo_health = (
+        vpn_snapshot.mihomo_health()
+    )
+    if snapshot:
+        xray_health = snapshot.xray_health()
+    else:
+        from fwrouter_api.services.xray_runtime_state import (
+            _load_xray_bindings_state,
+            _module_state,
+            xray_runtime_not_configured,
+        )
+
+        xray_module = _module_state("xray")
+        xray_unconfigured = bool(
+            xray_module is None
+            and xray_runtime_not_configured(
+                module=None,
+                subjects=list_subjects(include_deleted=False, limit=1000),
+                bindings=_load_xray_bindings_state(),
+                adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+            )
+        )
+        xray_health = (
+            {
+                "runtime_state": "not_configured",
+                "message": "Xray runtime is not configured.",
+                "checked_at": None,
+                "details": {},
+            }
+            if xray_unconfigured
+            else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
+        )
     watchdog_runtime = snapshot.watchdog_runtime() if snapshot else _read_watchdog_runtime_state()
     core_state = (
         "paused"
@@ -494,7 +537,7 @@ def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, 
         },
         "vpn": {
             "observed_state": str(mihomo_health.get("runtime_state") or "unknown"),
-            "source": "mihomo_adapter",
+            "source": str(mihomo_health.get("source") or ("configuration" if vpn_not_configured else "vpn_adapter")),
             "observed_at": mihomo_health.get("checked_at"),
             "evidence": {"health": mihomo_health},
         },
@@ -1191,15 +1234,45 @@ def build_rules_state_projection(*, snapshot: StateSnapshot | None = None) -> di
 
 
 def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dict[str, Any]:
-    bindings = snapshot.xray_bindings() if snapshot else _load_xray_bindings_state()
-    health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
     module = snapshot.module("xray") if snapshot else next((item for item in fetch_modules() if item.get("module_name") == "xray"), {})
+    bindings = snapshot.xray_bindings() if snapshot else _load_xray_bindings_state()
+    all_subjects = snapshot.active_subjects() if snapshot else list_subjects(include_deleted=False, limit=1000)
+    from fwrouter_api.services.xray_runtime_state import xray_runtime_not_configured
+
+    if xray_runtime_not_configured(
+        module=module or None,
+        subjects=all_subjects,
+        bindings=bindings,
+        adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+    ):
+        item = EntityStateProjectionDTO(
+            entity={"type": "xray", "id": "xray", "role": "explicit_client_runtime", "label": "Xray"},
+            identity={"stable_key": "module:xray", "display_name": "Xray"},
+            intent=StateIntentDTO(state="not_configured", source="database"),
+            execution=StateExecutionDTO(state="idle"),
+            observation=StateObservationDTO(state="not_configured", source="configuration"),
+            reconcile=StateReconcileDTO(state="not_applicable", reason_code="XRAY_NOT_CONFIGURED"),
+            projection=StateProjectionDTO(state="unknown", severity="none"),
+            effective={
+                "active_clients_count": 0,
+                "runtime_bindings_count": 0,
+                "applied_bindings_count": 0,
+                "stale_bindings_count": 0,
+                "pending_apply_count": 0,
+                "failed_apply_count": 0,
+            },
+            reason={"code": "XRAY_NOT_CONFIGURED", "source": "configuration"},
+            legacy={"raw": {"module": {}, "bindings": bindings}},
+        )
+        return {"xray": _dump(item)}
+
+    health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
     runtime_enforcement = snapshot.runtime_enforcement() if snapshot else build_runtime_enforcement_state()
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
     routing = (snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()) or _routing_snapshot_readonly()
     xray_subjects = [
         subject
-        for subject in (snapshot.subjects(include_deleted=False, limit=1000) if snapshot else list_subjects(include_deleted=False, limit=1000))
+        for subject in all_subjects
         if bool(subject.get("is_active"))
         and str(subject.get("implementation_kind") or "") == "xray"
     ]
@@ -1333,14 +1406,26 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
 
 
 def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict[str, Any]:
-    health = snapshot.mihomo_health() if snapshot else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
+    vpn_snapshot = snapshot or StateSnapshot()
     module = snapshot.module("vpn") if snapshot else next((item for item in fetch_modules() if item.get("module_name") == "vpn"), {})
-    routing = (snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()) or _routing_snapshot_readonly()
+    routing_source = snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()
+    routing = routing_source or _routing_snapshot_readonly()
+    vpn_not_configured = (
+        snapshot.vpn_not_configured()
+        if snapshot
+        else not module and vpn_runtime_not_configured(routing_source)
+    )
+    health = (
+        vpn_snapshot.mihomo_health()
+    )
     runtime_state = str(health.get("runtime_state") or "unknown")
     selected_server_id = routing.get("desired_fixed_server_id") or routing.get("active_auto_server_id")
     active_server_id = health.get("active_server_id")
     active_server_canonical_id = (
-        _server_id_for_runtime_target(str(active_server_id)) if active_server_id else None
+        _server_id_for_runtime_target(str(active_server_id))
+        if active_server_id
+        and health.get("server_id_normalization", "mihomo") == "mihomo"
+        else active_server_id
     )
     selected_server = _read_server_runtime_summary_readonly(selected_server_id)
     active_server = _read_server_runtime_summary_readonly(active_server_canonical_id)
@@ -1353,12 +1438,20 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
             and active_server_canonical_id == selected_server_id
         ),
     }
+    managed_mihomo_selected = health.get("server_id_normalization") == "mihomo"
+    module_execution_relevant = managed_mihomo_selected
     execution = StateExecutionDTO(
-        state=_execution_state(module.get("apply_state"), error_code=module.get("error_code")),
-        legacy_apply_state=module.get("apply_state"),
-        error_code=module.get("error_code"),
-        error_message=module.get("error_message") or health.get("message"),
-        updated_at=module.get("updated_at"),
+        state=(
+            "not_configured"
+            if vpn_not_configured and not module
+            else _execution_state(module.get("apply_state"), error_code=module.get("error_code"))
+            if module_execution_relevant
+            else "unknown"
+        ),
+        legacy_apply_state=module.get("apply_state") if module_execution_relevant else None,
+        error_code=module.get("error_code") if module_execution_relevant else None,
+        error_message=(module.get("error_message") if module_execution_relevant else None) or health.get("message"),
+        updated_at=module.get("updated_at") if module_execution_relevant else None,
         details={
             "active_server_id": active_server_id,
             "selected_server_id": selected_server_id,
@@ -1371,13 +1464,34 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
     )
     observation = StateObservationDTO(
         state=runtime_state,
-        source="mihomo_adapter",
-        observed_at=health.get("checked_at") or module.get("updated_at"),
+        source=str(health.get("source") or ("configuration" if vpn_not_configured else "vpn_adapter")),
+        observed_at=(None if vpn_not_configured else health.get("checked_at")),
         evidence={"health": health, "routing": routing, "server_health": server_health},
     )
     routing_mode = str(routing.get("desired_mode") or "direct")
-    if routing_mode in {"selective", "vpn"} and runtime_state != "running":
+    if vpn_not_configured:
+        reconcile = StateReconcileDTO(state="not_applicable", reason_code="VPN_NOT_CONFIGURED")
+    elif (
+        snapshot.vpn_policy_requires_runtime()
+        if snapshot
+        else vpn_policy_requires_runtime(routing_source)
+    ) and runtime_state != "running":
         reconcile = StateReconcileDTO(state="runtime_drift", reason_code="VPN_ADAPTER_UNAVAILABLE")
+    elif (
+        runtime_state == "running"
+        and selected_server_id
+        and not active_server_id
+        and health.get("server_id_normalization") is None
+    ):
+        reconcile = StateReconcileDTO(state="unknown", reason_code="RUNTIME_SELECTOR_UNVERIFIED")
+    elif (
+        runtime_state == "running"
+        and selected_server_id
+        and active_server_id
+        and health.get("server_id_normalization") is None
+        and active_server_id != selected_server_id
+    ):
+        reconcile = StateReconcileDTO(state="runtime_drift", reason_code="VPN_SELECTED_SERVER_MISMATCH")
     elif runtime_state == "running":
         reconcile = StateReconcileDTO(state="in_sync")
     else:
@@ -1386,14 +1500,14 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         entity={"type": "vpn", "id": "vpn", "role": "vpn_dataplane", "label": "VPN dataplane"},
         identity={"stable_key": "module:vpn", "display_name": "VPN dataplane"},
         intent=StateIntentDTO(
-            state=str(module.get("desired_state") or "disabled"),
-            mode=routing_mode,
+            state=("not_configured" if vpn_not_configured and not module else str(module.get("desired_state") or "disabled")),
+            mode=(None if vpn_not_configured and routing_source is None else routing_mode),
             target_id=routing.get("active_auto_server_id") or routing.get("desired_fixed_server_id"),
-            source="database",
+            source="configuration" if vpn_not_configured and not module and routing_source is None else "database",
             updated_at=module.get("updated_at"),
             details={
                 "selected_server_id": selected_server_id,
-                "server_mode": routing.get("server_mode"),
+                "server_mode": None if vpn_not_configured and routing_source is None else routing.get("server_mode"),
                 "policy_owner": "fwrouter",
                 "adapter_role": "egress_adapter",
             },
@@ -1401,7 +1515,11 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         execution=execution,
         observation=observation,
         reconcile=reconcile,
-        projection=_basic_projection(execution=execution, observation=observation, reconcile=reconcile),
+        projection=(
+            StateProjectionDTO(state="unknown", severity="none", message_key="state.unknown")
+            if vpn_not_configured
+            else _basic_projection(execution=execution, observation=observation, reconcile=reconcile)
+        ),
         effective={
             "adapter_state": runtime_state,
             "active_server_id": active_server_id,
@@ -1410,7 +1528,7 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
             "fallback_state": execution.details["fallback_state"],
         },
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": {"module": module, "routing": routing}},
+        legacy={"raw": {"module": module, "routing": routing_source if vpn_not_configured else routing}},
     )
     return {"vpn": _dump(item)}
 

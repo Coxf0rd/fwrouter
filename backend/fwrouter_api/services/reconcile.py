@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from fwrouter_api.adapters import mihomo as mihomo_adapter_module
 from fwrouter_api.adapters import xray as xray_adapter_module
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.dataplane_status import (
@@ -27,7 +26,11 @@ from fwrouter_api.services.state_projection import (
     build_xray_state_projection,
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
-from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state
+from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
+from fwrouter_api.services.runtime_adapters import (
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
+)
 from fwrouter_api.services.subject_server_override_codec import project_row
 
 
@@ -359,15 +362,36 @@ class XrayReconciler(Reconciler):
         self._projection = projection
 
     def check(self, entity: Any = None) -> ReconcileResult:
+        all_subjects = self._snapshot.active_subjects() if self._snapshot else _read_active_subjects()
+        module = (
+            self._snapshot.module("xray")
+            if self._snapshot
+            else next((item for item in fetch_modules() if item.get("module_name") == "xray"), {})
+        )
+        bindings = self._snapshot.xray_bindings() if self._snapshot else self._bindings_loader()
+        if not module and xray_runtime_not_configured(
+            module=module or None,
+            subjects=all_subjects,
+            bindings=bindings,
+        ):
+            return ReconcileResult(
+                entity_type="xray",
+                entity_id="xray",
+                intent_state={"source": "database", "state": "not_configured"},
+                execution_state={"source": "database", "state": "not_configured"},
+                observed_state={"source": "configuration", "runtime_state": "not_configured"},
+                projection_state=self._projection or {"state": "unknown", "severity": "none"},
+                reconcile_state="unknown",
+                reason="not_configured",
+            )
         subjects = [
             subject
-            for subject in (self._snapshot.active_subjects() if self._snapshot else _read_active_subjects())
+            for subject in all_subjects
             if bool(subject.get("is_active"))
             and str(subject.get("implementation_kind") or "") == "xray"
         ]
         subject_ids = [str(subject["subject_id"]) for subject in subjects]
         overrides = self._snapshot.server_overrides(subject_ids) if self._snapshot else _read_subject_server_overrides(subject_ids)
-        bindings = self._snapshot.xray_bindings() if self._snapshot else self._bindings_loader()
         binding_items = (
             bindings.get("bindings")
             if isinstance(bindings.get("bindings"), list)
@@ -531,17 +555,41 @@ class VpnReconciler(Reconciler):
         snapshot: StateSnapshot | None = None,
         projection: dict[str, Any] | None = None,
     ) -> None:
-        self._health_loader = health_loader or (
-            lambda: _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-        )
+        self._health_loader = health_loader
         self._projection_loader = projection_loader
         self._snapshot = snapshot
         self._projection = projection
 
     def check(self, entity: Any = None) -> ReconcileResult:
         module = self._snapshot.module("vpn") if self._snapshot else next((item for item in fetch_modules() if item.get("module_name") == "vpn"), {})
-        routing = (self._snapshot.routing_global_state() if self._snapshot else _read_routing_state()) or {}
-        health = self._snapshot.mihomo_health() if self._snapshot else self._health_loader()
+        routing_source = self._snapshot.routing_global_state() if self._snapshot else _read_routing_state()
+        routing = routing_source or {}
+        vpn_not_configured = (
+            self._snapshot.vpn_not_configured()
+            if self._snapshot
+            else not module and vpn_runtime_not_configured(routing_source)
+        )
+        if vpn_not_configured:
+            return ReconcileResult(
+                entity_type="vpn",
+                entity_id="vpn",
+                intent_state={
+                    "source": "configuration" if routing_source is None else "database.routing_global_state",
+                    "desired_mode": routing_source.get("desired_mode") if routing_source else None,
+                },
+                execution_state={"source": "configuration", "apply_state": "not_configured"},
+                observed_state={"source": "configuration", "runtime_state": "not_configured"},
+                projection_state={"state": "unknown", "severity": "none"},
+                reconcile_state="unknown",
+                reason="not_configured",
+            )
+        health = (
+            self._snapshot.mihomo_health()
+            if self._snapshot
+            else StateSnapshot().mihomo_health()
+            if self._health_loader is None
+            else self._health_loader()
+        )
         projection = self._projection or self._projection_loader().get("vpn") or {}
         desired_mode = str(routing.get("desired_mode") or "direct")
         runtime_state = str(health.get("runtime_state") or "unknown")
@@ -551,23 +599,39 @@ class VpnReconciler(Reconciler):
         active_server_target = health.get("active_server_id")
         active_server_id = (
             _server_id_for_runtime_target(str(active_server_target))
+            if active_server_target and health.get("server_id_normalization", "mihomo") == "mihomo"
+            else str(active_server_target)
             if active_server_target
             else None
         )
-        if (
-            module.get("error_code")
-            or module.get("apply_state") == "failed"
-            or runtime_state == "failed"
-        ):
+        module_failure = health.get("server_id_normalization", "mihomo") == "mihomo" and (
+            module.get("error_code") or module.get("apply_state") == "failed"
+        )
+        if module_failure or runtime_state == "failed":
             state: ReconcileState = "failed"
             reason = str(
                 module.get("error_code")
                 or health.get("error_code")
                 or "vpn_runtime_failed"
             )
-        elif desired_mode in {"vpn", "selective"} and runtime_state != "running":
+        elif runtime_state in {"unknown", "not_configured", ""}:
+            state = "unknown"
+            reason = "runtime_unverified"
+        elif (
+            self._snapshot.vpn_policy_requires_runtime()
+            if self._snapshot
+            else vpn_policy_requires_runtime(routing_source)
+        ) and runtime_state != "running":
             state = "drift"
             reason = "adapter_unavailable"
+        elif (
+            runtime_state == "running"
+            and selected_server_id
+            and not active_server_id
+            and health.get("server_id_normalization") is None
+        ):
+            state = "unknown"
+            reason = "runtime_selector_unverified"
         elif selected_server_id and active_server_id and selected_server_id != active_server_id:
             state = "drift"
             reason = "selected_server_mismatch"
@@ -588,7 +652,7 @@ class VpnReconciler(Reconciler):
                 "module_runtime_state": module.get("runtime_state"),
             },
             observed_state={
-                "source": "vpn adapter health",
+                "source": str(health.get("source") or "vpn adapter health"),
                 "runtime_state": runtime_state,
                 "active_server_id": active_server_id,
             },

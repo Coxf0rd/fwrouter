@@ -775,6 +775,114 @@ def test_clear_subject_server_override_succeeds_when_mihomo_selector_missing(
         ]
 
 
+@pytest.mark.parametrize(
+    ("subject_mode", "routing_mode", "user_override"),
+    [
+        ("direct", "direct", None),
+        ("global", "direct", None),
+        ("disabled", "selective", None),
+        ("global", "selective", "direct"),
+    ],
+    ids=["direct", "global-direct", "admin-disabled", "user-direct"],
+)
+def test_clear_subject_server_override_skips_mihomo_outside_vpn_path(
+    monkeypatch, tmp_path: Path, subject_mode: str, routing_mode: str,
+    user_override: str | None,
+) -> None:
+    from fwrouter_api.services import apply_orchestrator_server_handlers as handlers
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("server-clear-no-vpn")
+    _seed_routing_state(desired_mode=routing_mode)
+    _seed_lan_subject(
+        "lan-clear-no-vpn", desired_mode=subject_mode, ip_address="192.168.30.18"
+    )
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO subject_server_overrides "
+            "(subject_id, selected_server_id, selected_until, apply_state) "
+            "VALUES ('lan-clear-no-vpn', 'server-clear-no-vpn', datetime('now', '+1 day'), 'clean')"
+        )
+        if user_override is not None:
+            connection.execute(
+                "INSERT INTO subject_user_overrides "
+                "(subject_id, override_mode, override_until, created_by) "
+                "VALUES ('lan-clear-no-vpn', ?, datetime('now', '+1 day'), 'pytest')",
+                (user_override,),
+            )
+
+    selector_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        handlers,
+        "_switch_subject_mihomo_selector",
+        lambda subject_id, server_id: selector_calls.append((subject_id, server_id))
+        or {"ok": False, "error_code": "UNEXPECTED_MIHOMO_CALL"},
+    )
+
+    result = handlers._execute_clear_subject_server_override(
+        {"job_id": "clear-no-vpn", "requested_by": "pytest"},
+        {"subject_id": "lan-clear-no-vpn"},
+    )
+
+    assert result["ok"] is True, result
+    assert selector_calls == []
+    assert get_subject_server_override("lan-clear-no-vpn") is None
+    assert result["server_override"]["cleared_override"]["selected_server_id"] == (
+        "server-clear-no-vpn"
+    )
+    assert result["message"] == (
+        "Subject server override cleared; no Mihomo selector change was required."
+    )
+    assert result["audit_context"] == {
+        "action": "server_assignment_changed",
+        "entity_type": "subject",
+        "entity_id": "lan-clear-no-vpn",
+        "previous_value": {"server_id": "server-clear-no-vpn"},
+        "new_value": {"server_id": None},
+    }
+
+
+def test_clear_subject_server_override_preserves_selective_selector_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from fwrouter_api.services import apply_orchestrator_server_handlers as handlers
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("server-clear-vpn")
+    _seed_routing_state(desired_mode="selective")
+    _seed_lan_subject(
+        "lan-clear-vpn-failure", desired_mode="global", ip_address="192.168.30.19"
+    )
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO subject_server_overrides "
+            "(subject_id, selected_server_id, selected_until, apply_state) "
+            "VALUES ('lan-clear-vpn-failure', 'server-clear-vpn', datetime('now', '+1 day'), 'clean')"
+        )
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        handlers,
+        "_switch_subject_mihomo_selector",
+        lambda subject_id, server_id: calls.append((subject_id, server_id))
+        or {"ok": False, "error_code": "MIHOMO_UNAVAILABLE", "error_message": "unavailable"},
+    )
+
+    result = handlers._execute_clear_subject_server_override(
+        {"job_id": "clear-vpn-failure", "requested_by": "pytest"},
+        {"subject_id": "lan-clear-vpn-failure"},
+    )
+
+    assert result["ok"] is False
+    assert result["stage"] == "mihomo_selector_switch"
+    assert result["code"] == "MIHOMO_UNAVAILABLE"
+    assert calls == [("lan-clear-vpn-failure", "vpn-global")]
+    assert get_subject_server_override("lan-clear-vpn-failure")["selected_server_id"] == (
+        "server-clear-vpn"
+    )
+
+
 def test_subject_server_override_applies_for_selective_vpn_rules(
     monkeypatch,
     tmp_path: Path,

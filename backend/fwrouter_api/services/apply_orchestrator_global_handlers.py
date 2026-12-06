@@ -7,6 +7,7 @@ from fwrouter_api.db.connection import db_session
 
 from fwrouter_api.services.apply_orchestrator_handler_common import (
     _reconcile_vpn_runtime_for_apply,
+    _server_mode_requires_mihomo_reconcile,
     _selective_default_artifact_drift_is_ignorable_for_global_direct,
 )
 
@@ -508,11 +509,13 @@ def _execute_set_global_server_mode(job: dict[str, Any], payload: dict[str, Any]
 
     touch_job_running(str(job["job_id"]))
 
-    mihomo_reconcile = _reconcile_vpn_runtime_for_apply(
-        routing=future_routing,
-        job_id=str(job["job_id"]),
-    )
-    if not mihomo_reconcile["ok"]:
+    mihomo_reconcile = None
+    if _server_mode_requires_mihomo_reconcile(routing):
+        mihomo_reconcile = _reconcile_vpn_runtime_for_apply(
+            routing=future_routing,
+            job_id=str(job["job_id"]),
+        )
+    if mihomo_reconcile is not None and not mihomo_reconcile["ok"]:
         result = _build_failure_result(
             intent=INTENT_SET_GLOBAL_SERVER_MODE,
             job_id=str(job["job_id"]),

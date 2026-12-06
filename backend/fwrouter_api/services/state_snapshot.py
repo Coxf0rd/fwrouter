@@ -20,6 +20,16 @@ from fwrouter_api.services.external_source_observations import (
 )
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
 from fwrouter_api.services.modules import fetch_modules
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_HEALTH,
+    RUNTIME_ROLE_VPN_DATAPLANE,
+    active_runtime_adapter_selection,
+    is_managed_mihomo_health_registration,
+    runtime_adapter_operations,
+    runtime_adapter_selection_is_current,
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
+)
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.subjects import get_subject, list_subjects
@@ -84,6 +94,121 @@ def mihomo_health_model_snapshot(*, force_refresh: bool = False) -> Any:
                 "error_message": str(exc),
             },
         )
+
+
+_HEALTH_STATES = {"running", "stopped", "failed", "degraded", "paused", "not_configured", "unknown"}
+
+
+def _health_value(health: Any, key: str, default: Any = None) -> Any:
+    if isinstance(health, dict):
+        return health.get(key, default)
+    return getattr(health, key, default)
+
+
+def _safe_runtime_target(value: Any) -> tuple[str | None, bool]:
+    if value is None:
+        return None, True
+    if type(value) is not str:
+        return None, False
+    target = value.strip()
+    if not target:
+        return None, True
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in target):
+        return None, False
+    return target, True
+
+
+def _safe_custom_health(
+    health: Any,
+    *,
+    adapter_id: str,
+    lifecycle_mode: str,
+    checked_at: str | None,
+) -> tuple[Any, dict[str, Any]]:
+    raw_state = _health_value(health, "runtime_state", "unknown")
+    state = str(getattr(raw_state, "value", raw_state) or "unknown").strip().lower()
+    if state not in _HEALTH_STATES:
+        state = "unknown"
+    server_id, valid_target = _safe_runtime_target(_health_value(health, "active_server_id"))
+    if not valid_target:
+        state = "unknown"
+    message = "Runtime health response was invalid." if not valid_target else (
+        "Runtime health verified." if state == "running" else
+        "Runtime health check reported failure." if state == "failed" else "Runtime health observed."
+    )
+    details = {
+        "adapter_id": adapter_id,
+        "role": RUNTIME_ROLE_VPN_DATAPLANE,
+        "lifecycle_mode": lifecycle_mode,
+        "health_capable": True,
+    }
+    model = mihomo_adapter_module.MihomoHealth(
+        runtime_state=mihomo_adapter_module.MihomoRuntimeState(state),
+        active_server_id=server_id,
+        message=message,
+        details=details,
+    )
+    observation = {
+        "runtime_state": state,
+        "active_server_id": server_id,
+        "message": message,
+        "error_code": (
+            "RUNTIME_HEALTH_RESPONSE_INVALID"
+            if not valid_target
+            else "RUNTIME_HEALTH_FAILED" if state == "failed" else None
+        ),
+        "checked_at": checked_at,
+        "details": details,
+        "adapter_id": adapter_id,
+        "role": RUNTIME_ROLE_VPN_DATAPLANE,
+        "lifecycle_mode": lifecycle_mode,
+        "readiness": "ready",
+        "health_capable": True,
+        "source": f"runtime_adapter:{adapter_id}",
+        "server_id_normalization": None,
+    }
+    return model, observation
+
+
+def _unknown_vpn_health_observation(
+    adapter: dict[str, Any], *, reason: str, health_capable: bool = False
+) -> tuple[Any, dict[str, Any]]:
+    adapter_id = str(adapter.get("adapter_id") or "none")
+    lifecycle_mode = str(adapter.get("lifecycle_mode") or "none")
+    source = adapter.get("source") if isinstance(adapter.get("source"), dict) else {}
+    identity = {
+        key: str(source[key])
+        for key in ("connection_id", "system_id", "identity")
+        if source.get(key) is not None and str(source[key]).strip()
+    }
+    details = {
+        "adapter_id": adapter_id,
+        "role": RUNTIME_ROLE_VPN_DATAPLANE,
+        "lifecycle_mode": lifecycle_mode,
+        "health_capable": bool(health_capable),
+    }
+    if identity:
+        details["identity"] = identity
+    model = mihomo_adapter_module.MihomoHealth(
+        runtime_state=mihomo_adapter_module.MihomoRuntimeState.UNKNOWN,
+        message=reason,
+        details=details,
+    )
+    return model, {
+        "runtime_state": "unknown",
+        "active_server_id": None,
+        "message": reason,
+        "error_code": None,
+        "checked_at": None,
+        "details": details,
+        "adapter_id": adapter_id,
+        "role": RUNTIME_ROLE_VPN_DATAPLANE,
+        "lifecycle_mode": lifecycle_mode,
+        "readiness": "ready" if adapter.get("ready") else "unavailable",
+        "health_capable": bool(health_capable),
+        "source": f"runtime_adapter:{adapter_id}",
+        "server_id_normalization": None,
+    }
 
 
 def _read_watchdog_runtime_state_snapshot() -> dict[str, Any]:
@@ -219,15 +344,22 @@ class StateSnapshot:
             self._values[key] = loader()
         return self._values[key]
 
-    def _probe(self, key: str, loader: Callable[[], Any], *, ttl_seconds: float = LIVE_HEALTH_TTL_SECONDS) -> Any:
+    def _probe(
+        self,
+        key: str,
+        loader: Callable[[], Any],
+        *,
+        ttl_seconds: float = LIVE_HEALTH_TTL_SECONDS,
+        cache_key: str | None = None,
+    ) -> Any:
         def counted_loader() -> Any:
             self.probe_counts[key] = self.probe_counts.get(key, 0) + 1
             return loader()
 
         return self._get(
-            key,
+            cache_key or key,
             lambda: get_live_probe_cache(
-                f"state_snapshot.{key}",
+                cache_key or f"state_snapshot.{key}",
                 ttl_seconds=ttl_seconds,
                 loader=counted_loader,
                 force_refresh=self.force_refresh,
@@ -264,26 +396,162 @@ class StateSnapshot:
             ),
         )
 
+    def vpn_not_configured(self) -> bool:
+        return self._get(
+            "vpn_not_configured",
+            lambda: not self.module("vpn")
+            and vpn_runtime_not_configured(self.routing_global_state()),
+        )
+
+    def vpn_policy_requires_runtime(self) -> bool:
+        return self._get(
+            "vpn_policy_requires_runtime",
+            lambda: vpn_policy_requires_runtime(self.routing_global_state()),
+        )
+
     def live_dataplane_payload(self) -> dict[str, Any] | None:
         return self._probe("live_dataplane_payload", read_live_dataplane_payload)
 
     def mihomo_health(self) -> dict[str, Any]:
-        return self._get(
-            "mihomo_health",
-            lambda: adapter_health_model_snapshot(self.mihomo_health_model()),
-        )
+        return self.vpn_dataplane_health_observation()[1]
 
     def mihomo_health_model(self) -> Any:
+        return self.vpn_dataplane_health_observation()[0]
+
+    def vpn_dataplane_health_observation(self) -> tuple[Any, dict[str, Any]]:
+        if self.vpn_not_configured():
+            model = mihomo_adapter_module.MihomoHealth(
+                runtime_state=mihomo_adapter_module.MihomoRuntimeState.NOT_CONFIGURED,
+                message="VPN runtime is not configured.",
+                details={},
+            )
+            return model, {
+                "runtime_state": "not_configured",
+                "active_server_id": None,
+                "message": "VPN runtime is not configured.",
+                "error_code": None,
+                "checked_at": None,
+                "details": {},
+                "adapter_id": "none",
+                "role": RUNTIME_ROLE_VPN_DATAPLANE,
+                "lifecycle_mode": "none",
+                "readiness": "unavailable",
+                "health_capable": False,
+                "source": "configuration",
+                "server_id_normalization": None,
+            }
+
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+        operations = runtime_adapter_operations(adapter, registration=registration)
+        capabilities = set(adapter.get("capabilities") or ())
+        health_method = getattr(operations, "health", None) if operations is not None else None
+        health_capable = RUNTIME_CAPABILITY_HEALTH in capabilities and callable(health_method)
+        adapter_id = str(adapter.get("adapter_id") or "none")
+        is_builtin_mihomo = is_managed_mihomo_health_registration(registration)
+        if not adapter.get("ready"):
+            model, observation = _unknown_vpn_health_observation(
+                adapter,
+                reason="Selected VPN runtime is unavailable.",
+                health_capable=health_capable,
+            )
+            return model, observation
+        if not health_capable or operations is None:
+            model, observation = _unknown_vpn_health_observation(
+                adapter,
+                reason="Selected VPN runtime does not provide health verification.",
+            )
+            return model, observation
+
+        identity = f"{id(registration):x}.{id(operations):x}"
+        cache_key = f"state_snapshot.vpn_health.{RUNTIME_ROLE_VPN_DATAPLANE}.{adapter_id}.{identity}"
+        counter_key = "mihomo_health_model" if is_builtin_mihomo else f"vpn_health:{adapter_id}"
+
+        def load_observation() -> tuple[Any, dict[str, Any]]:
+            if is_builtin_mihomo:
+                model = (
+                    mihomo_health_model_snapshot(force_refresh=True)
+                    if self.force_refresh
+                    else mihomo_health_model_snapshot()
+                )
+                observation = adapter_health_model_snapshot(model)
+                observation.update(
+                    {
+                        "adapter_id": adapter_id,
+                        "role": RUNTIME_ROLE_VPN_DATAPLANE,
+                        "lifecycle_mode": str(adapter.get("lifecycle_mode") or "managed"),
+                        "readiness": "ready",
+                        "health_capable": True,
+                        "source": "mihomo_adapter",
+                        "server_id_normalization": "mihomo",
+                    }
+                )
+            else:
+                probe_completed_at: str | None = None
+
+                def load_custom_health() -> Any:
+                    nonlocal probe_completed_at
+                    try:
+                        return health_method()
+                    finally:
+                        probe_completed_at = _format_timestamp(datetime.now(UTC))
+
+                try:
+                    custom_health = (
+                        load_custom_health()
+                        if self.force_refresh
+                        else get_readonly_mihomo_health(operations, loader=load_custom_health)
+                    )
+                except Exception:
+                    model, observation = _unknown_vpn_health_observation(
+                        adapter,
+                        reason="Selected VPN runtime health check failed.",
+                        health_capable=True,
+                    )
+                    observation["checked_at"] = probe_completed_at
+                    observation["error_code"] = "RUNTIME_HEALTH_PROBE_FAILED"
+                else:
+                    model, observation = _safe_custom_health(
+                        custom_health,
+                        adapter_id=adapter_id,
+                        lifecycle_mode=str(adapter.get("lifecycle_mode") or "external"),
+                        checked_at=probe_completed_at,
+                    )
+            if registration is None or not runtime_adapter_selection_is_current(
+                RUNTIME_ROLE_VPN_DATAPLANE, adapter, registration, operations
+            ):
+                model, observation = _unknown_vpn_health_observation(
+                    adapter,
+                    reason="Selected VPN runtime changed during health verification.",
+                    health_capable=health_capable,
+                )
+            return model, observation
+
         return self._probe(
-            "mihomo_health_model",
-            (lambda: mihomo_health_model_snapshot(force_refresh=True))
-            if self.force_refresh else mihomo_health_model_snapshot,
-            # The adapter snapshot already owns the cross-request TTL. Do not
-            # extend its age by retaining it in a second completed-value cache.
+            counter_key,
+            load_observation,
+            # Preserve the adapter-owned two-second cache while ensuring the
+            # outer in-flight key is specific to the resolved role/operations.
             ttl_seconds=0.0,
+            cache_key=cache_key,
         )
 
     def xray_health(self) -> dict[str, Any]:
+        from fwrouter_api.services.xray_runtime_state import xray_runtime_not_configured
+
+        module = self.module("xray")
+        if not module and xray_runtime_not_configured(
+            module=None,
+            subjects=self.active_subjects(),
+            bindings=self.xray_bindings(),
+            adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+        ):
+            return {
+                "runtime_state": "not_configured",
+                "message": "Xray runtime is not configured.",
+                "error_code": None,
+                "checked_at": None,
+                "details": {},
+            }
         return self._probe(
             "xray_health",
             lambda: adapter_health_snapshot(xray_adapter_module.DEFAULT_XRAY_ADAPTER),

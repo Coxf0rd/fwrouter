@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.xray_vpn_auto_pending import XRAY_VPN_AUTO_PENDING_KEY
 
 
 def _xray_bindings_path() -> Path:
@@ -52,6 +54,116 @@ def _load_xray_bindings_state() -> dict[str, Any]:
             "error_code": "XRAY_BINDINGS_INVALID_SHAPE",
         }
     return payload
+
+
+def xray_runtime_not_configured(
+    *,
+    module: dict[str, Any] | None,
+    subjects: list[dict[str, Any]],
+    bindings: dict[str, Any],
+    adapter: Any | None = None,
+) -> bool:
+    """Identify an unconfigured Xray integration before skipping runtime health.
+
+    Unknown, malformed, or residual state is deliberately treated as applicable
+    so existing reconciliation continues to report real drift and failures.
+    """
+    adapter = adapter or DEFAULT_XRAY_ADAPTER
+    if module is not None:
+        return False
+    if any(
+        str(subject.get("implementation_kind") or "") == "xray"
+        and not bool(subject.get("is_deleted"))
+        for subject in subjects
+    ):
+        return False
+    # Snapshot subject lists are intentionally bounded. Prove absence from the
+    # durable table as well, so an Xray client beyond that page remains visible.
+    try:
+        with db_session() as connection:
+            persisted_subject = connection.execute(
+                "SELECT 1 FROM subjects WHERE implementation_kind = 'xray' AND is_deleted = 0 LIMIT 1"
+            ).fetchone()
+            pending_workflow = connection.execute(
+                "SELECT value_json FROM settings WHERE key = ? LIMIT 1",
+                (XRAY_VPN_AUTO_PENDING_KEY,),
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    if persisted_subject is not None:
+        return False
+    if pending_workflow is not None:
+        try:
+            state = json.loads(pending_workflow["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if (
+            not isinstance(state, dict)
+            or state.get("pending") is not False
+            or state.get("status") != "applied"
+            or state.get("workflow") is not None
+            or type(state.get("revision")) is not int
+            or type(state.get("applied_revision")) is not int
+            or state["revision"] < 1
+            or state["revision"] != state["applied_revision"]
+        ):
+            return False
+
+    if not isinstance(bindings, dict) or bindings.get("error_code"):
+        return False
+    if type(bindings.get("bindings_version")) is not int or bindings["bindings_version"] != 1:
+        return False
+    allowed_keys = {
+        "bindings_version",
+        "generated_at",
+        "bindings_count",
+        "applied_count",
+        "bindings",
+        "handoff_count",
+        "handoff_listeners",
+        "client_modes_count",
+        "client_modes",
+        "error_code",
+    }
+    if set(bindings) - allowed_keys:
+        return False
+    if bindings.get("generated_at") is not None and not isinstance(bindings.get("generated_at"), str):
+        return False
+    for key in ("bindings", "handoff_listeners"):
+        if not isinstance(bindings.get(key), list) or bindings[key]:
+            return False
+    client_modes = bindings.get("client_modes", [])
+    if not isinstance(client_modes, list) or client_modes:
+        return False
+    if "client_modes_count" in bindings and (
+        type(bindings["client_modes_count"]) is not int or bindings["client_modes_count"] != 0
+    ):
+        return False
+    for key in ("bindings_count", "applied_count", "handoff_count"):
+        value = bindings.get(key)
+        if type(value) is not int or value != 0:
+            return False
+
+    try:
+        from fwrouter_api.services.xray_generation_checkpoint import _xray_generation_checkpoint_path
+
+        config_path = Path(
+            getattr(adapter, "config_path", get_settings().paths.state_dir / "xray" / "config.json")
+        )
+        checkpoint_path = _xray_generation_checkpoint_path(adapter)
+        # lstat also treats broken symlinks as residual artifacts. Only a clear
+        # ENOENT proves absence; permission and other I/O errors fail closed.
+        for path in (config_path, checkpoint_path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _module_state(module_name: str) -> dict[str, Any] | None:
