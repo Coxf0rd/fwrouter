@@ -2456,6 +2456,12 @@ def test_qualified_stable_lifecycle_capsule_is_exact_and_bound_to_installed_upda
     shutil.copyfile(MODULE, updater)
     updater.chmod(0o644)
     updater_sha = deploy._digest(updater)
+    wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+    wrapper.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    wrapper_payload = b"#!/bin/sh\n# original qualified wrapper\n"
+    wrapper.write_bytes(wrapper_payload)
+    wrapper.chmod(0o755)
+    original_wrapper_sha = hashlib.sha256(wrapper_payload).hexdigest()
 
     synced = []
     sync_directory = deploy._sync_lifecycle_owner_directory
@@ -2478,13 +2484,50 @@ def test_qualified_stable_lifecycle_capsule_is_exact_and_bound_to_installed_upda
     record = {"stable_current": {"source_sha": source_sha, "qualification": qualification},
               "lifecycle_owners": {source_sha: pin},
               "components": {"updater": {"installed_sha256": updater_sha,
-                                           "qualification_status": "VERIFIED_MAIN_CI"}}}
+                                           "qualification_status": "VERIFIED_MAIN_CI",
+                                           "wrapper_sha256": original_wrapper_sha}}}
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: record)
     loaded, directory = deploy._read_lifecycle_owner_capsule(paths, source_sha)
     assert loaded == pin
     assert deploy._digest(directory / "installer/controlled_backend_lifecycle.py") == pin["lifecycle_sha256"]
     assert set((directory / "host/systemd").iterdir()) == {
         directory / "host/systemd" / name for name in pin["timer_sha256"]}
+
+    # A qualified Main self-upgrade may replace the installed engine while
+    # the retained Stable lifecycle capsule remains pinned to its original bytes.
+    installed_updater = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+    upgraded_payload = installed_updater.read_bytes() + b"\n# qualified Main self-upgrade\n"
+    installed_updater.write_bytes(upgraded_payload)
+    upgraded_digest = hashlib.sha256(upgraded_payload).hexdigest()
+    wrapper_payload = b"#!/bin/sh\n# qualified wrapper\n"
+    wrapper.write_bytes(wrapper_payload)
+    wrapper.chmod(0o755)
+    current_main_sha = "1" * 40
+    wrapper_digest = hashlib.sha256(wrapper_payload).hexdigest()
+    record["components"]["updater"] = {
+        "source_sha": current_main_sha,
+        "qualification_status": "VERIFIED_MAIN_CI",
+        "installed_sha256": upgraded_digest,
+        "wrapper_sha256": wrapper_digest,
+    }
+    record["operation"] = {
+        "kind": "self_upgrade", "status": "COMPLETE", "source_sha": current_main_sha,
+        "candidate_module_sha256": upgraded_digest, "wrapper": "unchanged",
+        "wrapper_sha256": wrapper_digest,
+    }
+    loaded_after_upgrade, same_directory = deploy._read_lifecycle_owner_capsule(paths, source_sha)
+    assert loaded_after_upgrade == pin
+    assert same_directory == directory
+
+    record["components"]["updater"]["qualification_status"] = "LOCAL_DEV"
+    with pytest.raises(deploy.DeploymentError, match="does not verify the installed D2 updater"):
+        deploy._read_lifecycle_owner_capsule(paths, source_sha)
+    record["components"]["updater"]["qualification_status"] = "VERIFIED_MAIN_CI"
+    wrapper.write_bytes(b"#!/bin/sh\n# tampered wrapper\n")
+    with pytest.raises(deploy.DeploymentIncomplete, match="must match their verified identity"):
+        deploy._read_lifecycle_owner_capsule(paths, source_sha)
+    wrapper.write_bytes(wrapper_payload)
+    wrapper.chmod(0o755)
 
     (directory / "host/systemd/fwrouter-maintenance.timer").write_text("tampered\n")
     with pytest.raises(deploy.DeploymentError, match="exact digest pin"):
@@ -3204,6 +3247,71 @@ def test_superseded_local_updater_can_be_replaced_after_idle_stable_verification
     monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
     monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
     deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+
+
+def test_completed_qualified_main_self_upgrade_preserves_idle_stable_dev_updater_path(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, _main_source, source, *_ = deployment_fixture
+    identity, installed, operation_id = _idle_stable_updater_identity(deploy)
+    lifecycle = type("Lifecycle", (), {"_read_checkpoint": lambda _self, _path: {
+        "status": "complete", "operation_id": operation_id}})()
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_args, **_kwargs: (lifecycle, object(), object()))
+    monkeypatch.setattr(deploy, "_installed_content_identity", lambda *_args: installed)
+
+    main_sha = "b" * 40
+    module = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+    module.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    module_payload = b"# independently verified Main updater module\n"
+    module.write_bytes(module_payload)
+    module.chmod(0o644)
+    wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+    wrapper.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    wrapper_payload = b"#!/bin/sh\n# independently verified Main wrapper\n"
+    wrapper.write_bytes(wrapper_payload)
+    wrapper.chmod(0o755)
+    module_digest = hashlib.sha256(module_payload).hexdigest()
+    wrapper_digest = hashlib.sha256(wrapper_payload).hexdigest()
+    updater = {
+        "source_sha": main_sha,
+        "qualification_status": "VERIFIED_MAIN_CI",
+        "installed_sha256": module_digest,
+        "wrapper_sha256": wrapper_digest,
+        "operation_id": "main-upgrade-op",
+        "run_id": 44550000000,
+        "run_attempt": 1,
+        "artifact_id": 44550000001,
+        "artifact_digest": "sha256:" + "c" * 64,
+    }
+    identity["components"] = {"updater": updater}
+    identity["operation"] = {
+        "kind": "self_upgrade",
+        "status": "COMPLETE",
+        "provenance": "verified_actual_main_ci",
+        "source_sha": main_sha,
+        "candidate_module_sha256": module_digest,
+        "wrapper": "unchanged",
+        "wrapper_sha256": wrapper_digest,
+        "operation_id": updater["operation_id"],
+        "run_id": updater["run_id"],
+        "run_attempt": updater["run_attempt"],
+        "artifact_id": updater["artifact_id"],
+        "artifact_digest": updater["artifact_digest"],
+    }
+
+    deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+
+    identity["components"]["updater"]["qualification_status"] = "LOCAL_DEV"
+    with pytest.raises(deploy.DeploymentIncomplete, match="idle verified Stable operation"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+    identity["components"]["updater"]["qualification_status"] = "VERIFIED_MAIN_CI"
+    identity["operation"]["status"] = "PENDING"
+    with pytest.raises(deploy.DeploymentIncomplete, match="idle verified Stable operation"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
+    identity["operation"]["status"] = "COMPLETE"
+
+    wrapper.write_bytes(b"#!/bin/sh\n# changed after qualification\n")
+    with pytest.raises(deploy.DeploymentIncomplete, match="must match their verified identity"):
+        deploy._verify_idle_stable_for_dev_updater_replacement(paths, source, identity)
 
 
 def test_idle_stable_updater_replacement_rejects_dev_or_pending_state(

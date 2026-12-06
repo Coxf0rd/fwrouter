@@ -663,14 +663,14 @@ def _read_lifecycle_owner_capsule(paths: Paths, source_sha: str, *, pin: dict | 
     try:
         info = updater.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != paths.owner_uid
-                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
-                or verify_installed_updater and _digest(updater) != pin["updater_sha256"]):
-            raise DeploymentError("installed updater differs from the capsule's pinned engine digest")
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+            raise DeploymentError("installed updater has an unsafe type, owner, mode or link count")
         directory = _verify_lifecycle_owner_files(paths, source_sha, pin)
         updater_record = identity.get("components", {}).get("updater") or {}
-        if (verify_installed_updater and updater_record.get("installed_sha256") != pin["updater_sha256"]
-                or updater_record.get("qualification_status") != "VERIFIED_MAIN_CI"):
+        if updater_record.get("qualification_status") != "VERIFIED_MAIN_CI":
             raise DeploymentError("deployment identity does not verify the installed D2 updater owner")
+        if verify_installed_updater:
+            _verified_main_updater(paths, identity)
         return pin, directory
     except FileNotFoundError as exc:
         raise DeploymentIncomplete("Pinned Stable lifecycle owner capsule is missing; DEV recovery is unavailable.") from exc
@@ -3316,17 +3316,45 @@ def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, 
     last = identity.get("last_verified_install") or {}
     operation = identity.get("operation") or {}
     requested = operation.get("requested_source") or {}
+    verified_content_operation = (
+        operation.get("kind") != "self_upgrade"
+        and operation.get("status") == "VERIFIED_CONTENT"
+        and operation.get("lifecycle_status") == "complete"
+        and operation.get("pending_units") == []
+        and operation.get("pending_units_status") == "OBSERVED"
+        and requested.get("mode") == "STABLE"
+        and requested.get("git_sha") == last.get("git_sha")
+        and requested.get("qualification") == last.get("qualification")
+    )
+    completed_main_self_upgrade = (
+        operation.get("kind") == "self_upgrade"
+        and operation.get("status") == "COMPLETE"
+        and operation.get("provenance") == "verified_actual_main_ci"
+    )
+    if completed_main_self_upgrade:
+        updater = identity.get("components", {}).get("updater") or {}
+        candidate_sha = operation.get("candidate_module_sha256")
+        wrapper_sha = operation.get("wrapper_sha256")
+        completed_main_self_upgrade = (
+            operation.get("wrapper") == "unchanged"
+            and _hex(operation.get("source_sha"), 40)
+            and _hex(candidate_sha, 64)
+            and _hex(wrapper_sha, 64)
+            and updater.get("qualification_status") == "VERIFIED_MAIN_CI"
+            and updater.get("source_sha") == operation.get("source_sha")
+            and updater.get("installed_sha256") == candidate_sha
+            and updater.get("wrapper_sha256") == wrapper_sha
+            and updater.get("operation_id") == operation.get("operation_id")
+            and all(updater.get(key) == operation.get(key)
+                    for key in ("run_id", "run_attempt", "artifact_id", "artifact_digest"))
+        )
+        if completed_main_self_upgrade and _verified_main_updater(paths, identity) != candidate_sha:
+            completed_main_self_upgrade = False
     if (last.get("mode") != "STABLE"
             or last.get("qualification_status") != "VERIFIED_MAIN_CI"
             or not _valid_qualification(last.get("qualification"))
             or last.get("qualification", {}).get("source_sha") != last.get("git_sha")
-            or operation.get("status") != "VERIFIED_CONTENT"
-            or operation.get("lifecycle_status") != "complete"
-            or operation.get("pending_units") != []
-            or operation.get("pending_units_status") != "OBSERVED"
-            or requested.get("mode") != "STABLE"
-            or requested.get("git_sha") != last.get("git_sha")
-            or requested.get("qualification") != last.get("qualification")
+            or not (verified_content_operation or completed_main_self_upgrade)
             or (identity.get("dev_admission") != pending_admission)
             or (pending_admission is not None and not isinstance(pending_admission, dict))
             or any(identity.get(key) is not None for key in (
