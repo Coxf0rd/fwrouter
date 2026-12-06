@@ -20,6 +20,10 @@ from fwrouter_api.services.external_source_observations import (
 )
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
 from fwrouter_api.services.modules import fetch_modules
+from fwrouter_api.services.runtime_adapters import (
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
+)
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.subjects import get_subject, list_subjects
@@ -264,16 +268,43 @@ class StateSnapshot:
             ),
         )
 
+    def vpn_not_configured(self) -> bool:
+        return self._get(
+            "vpn_not_configured",
+            lambda: not self.module("vpn")
+            and vpn_runtime_not_configured(self.routing_global_state()),
+        )
+
+    def vpn_policy_requires_runtime(self) -> bool:
+        return self._get(
+            "vpn_policy_requires_runtime",
+            lambda: vpn_policy_requires_runtime(self.routing_global_state()),
+        )
+
     def live_dataplane_payload(self) -> dict[str, Any] | None:
         return self._probe("live_dataplane_payload", read_live_dataplane_payload)
 
     def mihomo_health(self) -> dict[str, Any]:
+        if self.vpn_not_configured():
+            return {
+                "runtime_state": "not_configured",
+                "active_server_id": None,
+                "message": "VPN runtime is not configured.",
+                "checked_at": None,
+                "details": {},
+            }
         return self._get(
             "mihomo_health",
             lambda: adapter_health_model_snapshot(self.mihomo_health_model()),
         )
 
     def mihomo_health_model(self) -> Any:
+        if self.vpn_not_configured():
+            return mihomo_adapter_module.MihomoHealth(
+                runtime_state=mihomo_adapter_module.MihomoRuntimeState.NOT_CONFIGURED,
+                message="VPN runtime is not configured.",
+                details={},
+            )
         return self._probe(
             "mihomo_health_model",
             (lambda: mihomo_health_model_snapshot(force_refresh=True))

@@ -17,8 +17,10 @@ from fwrouter_api.services.runtime_adapters import (
     active_explicit_client_runtime_adapter,
     active_vpn_dataplane_adapter,
     register_runtime_adapter,
+    registered_runtime_adapters,
     runtime_adapter_operations,
     runtime_role_for_replacement_target,
+    vpn_runtime_not_configured,
 )
 from fwrouter_api.services.ui_display_settings import ExternalConnectionValidationError
 from fwrouter_api.services.vpn_runtime_control import MihomoVpnRuntimeController, VpnRuntimeController
@@ -57,6 +59,97 @@ def test_runtime_adapter_prefers_ready_external_vpn_dataplane(monkeypatch, tmp_p
     assert adapter["ready"] is True
     assert adapter["source"]["connection_id"] == "connection-a"
     assert adapter["contour"]["tproxy_port"] == 16081
+
+
+def test_persisted_external_vpn_keeps_read_model_health_applicable(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM routing_global_state")
+        connection.execute("DELETE FROM subjects")
+    upsert_external_connection_record(
+        {
+            "connection_id": "configured-external-vpn",
+            "system_id": "configured-external-vpn",
+            "label": "Configured external VPN",
+            "connection_type": "external_vpn_module",
+            "runtime_type": "provider-a",
+            "replacement_target": "mihomo",
+            "location": "host",
+            "endpoints": {"tcp_redir_port": "16080", "udp_tproxy_port": "16081"},
+        }
+    )
+
+    assert vpn_runtime_not_configured() is False
+
+
+def test_custom_vpn_adapter_registration_keeps_health_applicable_without_resolving(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM routing_global_state")
+        connection.execute("DELETE FROM subjects")
+    monkeypatch.setattr(
+        "fwrouter_api.services.runtime_adapters._RUNTIME_ADAPTER_REGISTRY",
+        list(registered_runtime_adapters()),
+    )
+
+    def forbidden_resolver():
+        raise AssertionError("applicability must inspect registration metadata only")
+
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="custom-vpn-test",
+            capabilities=frozenset({RUNTIME_CAPABILITY_HEALTH}),
+            priority=200,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=forbidden_resolver,
+        )
+    )
+
+    assert vpn_runtime_not_configured() is False
+
+
+def test_core_direct_pending_without_vpn_is_not_a_vpn_runtime_dependency(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM routing_global_state")
+        connection.execute("DELETE FROM subjects")
+        connection.execute(
+            """INSERT INTO routing_global_state (
+                id, desired_mode, applied_mode, selective_default, server_mode, apply_state
+            ) VALUES (1, 'direct', NULL, 'direct', 'auto', 'pending')"""
+        )
+
+    assert vpn_runtime_not_configured() is True
+
+
+def test_direct_subject_apply_pending_does_not_make_vpn_runtime_configured(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM routing_global_state")
+        connection.execute("DELETE FROM subjects")
+        connection.execute(
+            """INSERT INTO routing_global_state (
+                id, desired_mode, applied_mode, selective_default, server_mode, apply_state
+            ) VALUES (1, 'direct', 'direct', 'direct', 'auto', 'clean')"""
+        )
+        connection.execute(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                display_name, desired_mode, applied_mode, apply_state, is_active, is_deleted
+            ) VALUES ('lan:pending-direct', 'lan', 'lan_client', 'lan', 'lan:pending-direct',
+                'Pending direct', 'direct', 'direct', 'pending', 1, 0)"""
+        )
+
+    assert vpn_runtime_not_configured() is True
 
 
 def test_managed_vpn_runtime_declares_logical_health_operations(monkeypatch, tmp_path: Path) -> None:

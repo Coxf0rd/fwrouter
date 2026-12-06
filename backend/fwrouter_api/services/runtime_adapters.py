@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
@@ -145,6 +147,185 @@ def _module_state(module_name: str) -> dict[str, Any] | None:
         return get_module_state(module_name)
     except sqlite3.OperationalError:
         return None
+
+
+def vpn_policy_requires_runtime(routing: dict[str, Any] | None = None) -> bool:
+    """Whether durable or supplied policy depends on a VPN runtime adapter."""
+    try:
+        from fwrouter_api.services.subject_policy import (
+            _load_active_user_overrides,
+            resolve_effective_capture_mode,
+        )
+
+        if routing is not None:
+            supplied_desired = str(routing.get("desired_mode") or "").strip().lower()
+            supplied_applied = str(routing.get("applied_mode") or "").strip().lower()
+            if supplied_desired != "direct" or supplied_applied not in {"", "direct"}:
+                return True
+        with db_session() as connection:
+            routing_row = connection.execute(
+                "SELECT desired_mode, applied_mode FROM routing_global_state WHERE id = 1"
+            ).fetchone()
+            persisted_routing = dict(routing_row) if routing_row is not None else None
+            if persisted_routing is not None and (
+                str(persisted_routing.get("desired_mode") or "").strip().lower() != "direct"
+                or str(persisted_routing.get("applied_mode") or "").strip().lower() not in {"", "direct"}
+            ):
+                return True
+            rows = connection.execute(
+                """SELECT subject_id, subject_type, implementation_kind, desired_mode,
+                          applied_mode, apply_state, is_active, is_deleted
+                   FROM subjects WHERE is_deleted = 0"""
+            ).fetchall()
+        subjects = [dict(row) for row in rows]
+        effective_routing = persisted_routing or {
+            "desired_mode": "direct",
+            "applied_mode": None,
+            "selective_default": "direct",
+            "server_mode": "auto",
+        }
+        overrides = _load_active_user_overrides(
+            [str(subject.get("subject_id") or "") for subject in subjects]
+        )
+        for subject in subjects:
+            for mode_key in ("desired_mode", "applied_mode"):
+                raw_mode = str(subject.get(mode_key) or "").strip().lower()
+                if not raw_mode:
+                    if mode_key == "applied_mode":
+                        continue
+                    return True
+                effective_mode, _source = resolve_effective_capture_mode(
+                    {**subject, "desired_mode": raw_mode},
+                    effective_routing,
+                    user_override=(
+                        overrides.get(str(subject.get("subject_id") or ""))
+                        if mode_key == "desired_mode"
+                        else None
+                    ),
+                )
+                if str(effective_mode or "").strip().lower() not in {"direct", "disabled"}:
+                    return True
+        return False
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return True
+
+
+def vpn_runtime_not_configured(routing: dict[str, Any] | None = None) -> bool:
+    """Return true only when no persisted intent or runtime state needs VPN.
+
+    This is read-model applicability, not runtime health. Any uncertainty keeps
+    the existing Mihomo health/reconciliation path active.
+    """
+    try:
+        from fwrouter_api.adapters import xray as xray_adapter_module
+        from fwrouter_api.services.external_connections_registry import list_external_connections
+        from fwrouter_api.services.mihomo_config_paths import (
+            _resolved_base_config_path,
+            _resolved_candidate_config_path,
+            _resolved_contours_path,
+            _resolved_debug_dir,
+            _resolved_last_good_mihomo_dir,
+        )
+        from fwrouter_api.services.xray_runtime_state import (
+            _load_xray_bindings_state,
+            xray_runtime_not_configured,
+        )
+
+        if get_module_state("vpn") is not None:
+            return False
+
+        if vpn_policy_requires_runtime(routing):
+            return False
+
+        # A custom registration may own VPN even when its resolver currently
+        # returns no adapter. Inspect metadata only; never execute resolvers to
+        # decide whether their own health check can be skipped.
+        builtins = {
+            ("mihomo", _managed_mihomo_vpn_dataplane_adapter),
+            ("external_vpn_module", _external_vpn_dataplane_adapter),
+        }
+        for item in registered_runtime_adapters(RUNTIME_ROLE_VPN_DATAPLANE):
+            if (item.adapter_id, item.resolver) not in builtins:
+                return False
+
+        # Persisted enabled external VPN modules are configuration even if the
+        # built-in VPN module row is absent or not currently selected.
+        if any(
+            str(item.get("connection_type") or "").strip().lower() == "external_vpn_module"
+            for item in list_external_connections(enabled_only=True)
+        ):
+            return False
+
+        # A missing row is a valid first-boot state. Do not mistake the
+        # read-model's synthesized DIRECT/pending fallback for stored intent.
+        if not xray_runtime_not_configured(
+            module=get_module_state("xray"),
+            subjects=[],
+            bindings=_load_xray_bindings_state(),
+            adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+        ):
+            return False
+
+        for raw_path in (
+            _resolved_base_config_path(),
+            _resolved_candidate_config_path(),
+            _resolved_contours_path(),
+        ):
+            try:
+                Path(raw_path).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+
+        last_good = _resolved_last_good_mihomo_dir()
+        try:
+            info = last_good.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            return False
+        if info is not None:
+            if not last_good.is_dir() or last_good.is_symlink():
+                return False
+            try:
+                with os.scandir(last_good) as entries:
+                    if next(entries, None) is not None:
+                        return False
+            except OSError:
+                return False
+
+        debug_dir = _resolved_debug_dir()
+        try:
+            debug_info = debug_dir.lstat()
+        except FileNotFoundError:
+            debug_info = None
+        except OSError:
+            return False
+        if debug_info is not None:
+            if not debug_dir.is_dir() or debug_dir.is_symlink():
+                return False
+            try:
+                with os.scandir(debug_dir) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            return False
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        candidate = Path(entry.path) / "mihomo-config.yaml"
+                        try:
+                            candidate.lstat()
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            return False
+                        return False
+            except OSError:
+                return False
+        return True
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
 
 
 def _runtime_adapter(

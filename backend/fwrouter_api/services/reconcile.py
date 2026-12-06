@@ -28,6 +28,10 @@ from fwrouter_api.services.state_projection import (
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
 from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
+from fwrouter_api.services.runtime_adapters import (
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
+)
 from fwrouter_api.services.subject_server_override_codec import project_row
 
 
@@ -561,7 +565,27 @@ class VpnReconciler(Reconciler):
 
     def check(self, entity: Any = None) -> ReconcileResult:
         module = self._snapshot.module("vpn") if self._snapshot else next((item for item in fetch_modules() if item.get("module_name") == "vpn"), {})
-        routing = (self._snapshot.routing_global_state() if self._snapshot else _read_routing_state()) or {}
+        routing_source = self._snapshot.routing_global_state() if self._snapshot else _read_routing_state()
+        routing = routing_source or {}
+        vpn_not_configured = (
+            self._snapshot.vpn_not_configured()
+            if self._snapshot
+            else not module and vpn_runtime_not_configured(routing_source)
+        )
+        if vpn_not_configured:
+            return ReconcileResult(
+                entity_type="vpn",
+                entity_id="vpn",
+                intent_state={
+                    "source": "configuration" if routing_source is None else "database.routing_global_state",
+                    "desired_mode": routing_source.get("desired_mode") if routing_source else None,
+                },
+                execution_state={"source": "configuration", "apply_state": "not_configured"},
+                observed_state={"source": "configuration", "runtime_state": "not_configured"},
+                projection_state={"state": "unknown", "severity": "none"},
+                reconcile_state="unknown",
+                reason="not_configured",
+            )
         health = self._snapshot.mihomo_health() if self._snapshot else self._health_loader()
         projection = self._projection or self._projection_loader().get("vpn") or {}
         desired_mode = str(routing.get("desired_mode") or "direct")
@@ -586,7 +610,14 @@ class VpnReconciler(Reconciler):
                 or health.get("error_code")
                 or "vpn_runtime_failed"
             )
-        elif desired_mode in {"vpn", "selective"} and runtime_state != "running":
+        elif runtime_state in {"unknown", "not_configured", ""}:
+            state = "unknown"
+            reason = "runtime_unverified"
+        elif (
+            self._snapshot.vpn_policy_requires_runtime()
+            if self._snapshot
+            else vpn_policy_requires_runtime(routing_source)
+        ) and runtime_state != "running":
             state = "drift"
             reason = "adapter_unavailable"
         elif selected_server_id and active_server_id and selected_server_id != active_server_id:

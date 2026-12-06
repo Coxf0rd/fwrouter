@@ -209,6 +209,33 @@ def test_unconfigured_xray_snapshot_skips_adapter_probe(monkeypatch, tmp_path) -
     observed = snapshot.xray_health()
 
     assert observed["runtime_state"] == "not_configured"
+
+
+def test_unconfigured_vpn_snapshot_skips_health_and_has_no_observation_time(monkeypatch) -> None:
+    from fwrouter_api.db.connection import db_session
+
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+    calls = {"health": 0}
+
+    def forbidden_health():
+        calls["health"] += 1
+        raise AssertionError("unconfigured VPN must not be probed")
+
+    monkeypatch.setattr(
+        state_snapshot.mihomo_adapter_module,
+        "DEFAULT_MIHOMO_ADAPTER",
+        SimpleNamespace(health=forbidden_health),
+    )
+
+    snapshot = StateSnapshot()
+    observed = snapshot.mihomo_health()
+    model = snapshot.mihomo_health_model()
+
+    assert calls["health"] == 0
+    assert observed["runtime_state"] == "not_configured"
+    assert observed["checked_at"] is None
+    assert model.runtime_state.value == "not_configured"
     assert snapshot.probe_counts.get("xray_health", 0) == 0
     assert calls["health"] == 0
 

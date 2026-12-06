@@ -532,6 +532,24 @@ def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
     assert common._server_mode_requires_mihomo_reconcile(routing) is True
 
 
+def test_server_mode_apply_stays_strict_for_pending_direct_subject(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+
+    _seed_clean_direct_server_mode_intent()
+    _insert_global_direct_lan_subject(applied_mode="direct")
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET apply_state='pending' WHERE subject_id='lan:core-only'")
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    assert common._server_mode_requires_mihomo_reconcile({
+        "desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean",
+    }) is True
+
+
 def test_server_mode_mihomo_gate_keeps_pending_fixed_generation_without_files(monkeypatch, tmp_path):
     from fwrouter_api.db.connection import db_session
     from fwrouter_api.services import apply_orchestrator_handler_common as common

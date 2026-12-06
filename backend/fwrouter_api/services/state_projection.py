@@ -22,6 +22,10 @@ from fwrouter_api.services.state_snapshot import (
     StateSnapshot,
     adapter_health_snapshot,
 )
+from fwrouter_api.services.runtime_adapters import (
+    vpn_policy_requires_runtime,
+    vpn_runtime_not_configured,
+)
 from fwrouter_api.services.subject_policy import enrich_subject_with_effective_state
 from fwrouter_api.services.subject_server_override_codec import project_row
 from fwrouter_api.services.subjects import get_subject, list_subjects
@@ -471,9 +475,34 @@ def _project_module(module: dict[str, Any], runtime_context: dict[str, Any] | No
 
 
 def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, dict[str, Any]]:
-    runtime_enforcement = snapshot.runtime_enforcement() if snapshot else build_runtime_enforcement_state()
+    vpn_not_configured = (
+        snapshot.vpn_not_configured() if snapshot else vpn_runtime_not_configured()
+    )
+    runtime_enforcement = (
+        snapshot.runtime_enforcement()
+        if snapshot
+        else build_runtime_enforcement_state(
+            mihomo_health=mihomo_adapter_module.MihomoHealth(
+                runtime_state=mihomo_adapter_module.MihomoRuntimeState.NOT_CONFIGURED,
+                message="VPN runtime is not configured.",
+            )
+        )
+        if vpn_not_configured
+        else build_runtime_enforcement_state()
+    )
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
-    mihomo_health = snapshot.mihomo_health() if snapshot else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
+    mihomo_health = (
+        snapshot.mihomo_health()
+        if snapshot
+        else {
+            "runtime_state": "not_configured",
+            "message": "VPN runtime is not configured.",
+            "checked_at": None,
+            "details": {},
+        }
+        if vpn_not_configured
+        else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
+    )
     if snapshot:
         xray_health = snapshot.xray_health()
     else:
@@ -522,7 +551,7 @@ def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, 
         },
         "vpn": {
             "observed_state": str(mihomo_health.get("runtime_state") or "unknown"),
-            "source": "mihomo_adapter",
+            "source": "configuration" if vpn_not_configured else "mihomo_adapter",
             "observed_at": mihomo_health.get("checked_at"),
             "evidence": {"health": mihomo_health},
         },
@@ -1391,9 +1420,27 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
 
 
 def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict[str, Any]:
-    health = snapshot.mihomo_health() if snapshot else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
     module = snapshot.module("vpn") if snapshot else next((item for item in fetch_modules() if item.get("module_name") == "vpn"), {})
-    routing = (snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()) or _routing_snapshot_readonly()
+    routing_source = snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()
+    routing = routing_source or _routing_snapshot_readonly()
+    vpn_not_configured = (
+        snapshot.vpn_not_configured()
+        if snapshot
+        else not module and vpn_runtime_not_configured(routing_source)
+    )
+    health = (
+        snapshot.mihomo_health()
+        if snapshot
+        else {
+            "runtime_state": "not_configured",
+            "active_server_id": None,
+            "message": "VPN runtime is not configured.",
+            "checked_at": None,
+            "details": {},
+        }
+        if vpn_not_configured
+        else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
+    )
     runtime_state = str(health.get("runtime_state") or "unknown")
     selected_server_id = routing.get("desired_fixed_server_id") or routing.get("active_auto_server_id")
     active_server_id = health.get("active_server_id")
@@ -1412,7 +1459,11 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         ),
     }
     execution = StateExecutionDTO(
-        state=_execution_state(module.get("apply_state"), error_code=module.get("error_code")),
+        state=(
+            "not_configured"
+            if vpn_not_configured and not module
+            else _execution_state(module.get("apply_state"), error_code=module.get("error_code"))
+        ),
         legacy_apply_state=module.get("apply_state"),
         error_code=module.get("error_code"),
         error_message=module.get("error_message") or health.get("message"),
@@ -1429,12 +1480,18 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
     )
     observation = StateObservationDTO(
         state=runtime_state,
-        source="mihomo_adapter",
-        observed_at=health.get("checked_at") or module.get("updated_at"),
+        source="configuration" if vpn_not_configured else "mihomo_adapter",
+        observed_at=(None if vpn_not_configured else health.get("checked_at") or module.get("updated_at")),
         evidence={"health": health, "routing": routing, "server_health": server_health},
     )
     routing_mode = str(routing.get("desired_mode") or "direct")
-    if routing_mode in {"selective", "vpn"} and runtime_state != "running":
+    if vpn_not_configured:
+        reconcile = StateReconcileDTO(state="not_applicable", reason_code="VPN_NOT_CONFIGURED")
+    elif (
+        snapshot.vpn_policy_requires_runtime()
+        if snapshot
+        else vpn_policy_requires_runtime(routing_source)
+    ) and runtime_state != "running":
         reconcile = StateReconcileDTO(state="runtime_drift", reason_code="VPN_ADAPTER_UNAVAILABLE")
     elif runtime_state == "running":
         reconcile = StateReconcileDTO(state="in_sync")
@@ -1444,14 +1501,14 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         entity={"type": "vpn", "id": "vpn", "role": "vpn_dataplane", "label": "VPN dataplane"},
         identity={"stable_key": "module:vpn", "display_name": "VPN dataplane"},
         intent=StateIntentDTO(
-            state=str(module.get("desired_state") or "disabled"),
-            mode=routing_mode,
+            state=("not_configured" if vpn_not_configured and not module else str(module.get("desired_state") or "disabled")),
+            mode=(None if vpn_not_configured and routing_source is None else routing_mode),
             target_id=routing.get("active_auto_server_id") or routing.get("desired_fixed_server_id"),
-            source="database",
+            source="configuration" if vpn_not_configured and not module and routing_source is None else "database",
             updated_at=module.get("updated_at"),
             details={
                 "selected_server_id": selected_server_id,
-                "server_mode": routing.get("server_mode"),
+                "server_mode": None if vpn_not_configured and routing_source is None else routing.get("server_mode"),
                 "policy_owner": "fwrouter",
                 "adapter_role": "egress_adapter",
             },
@@ -1459,7 +1516,11 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         execution=execution,
         observation=observation,
         reconcile=reconcile,
-        projection=_basic_projection(execution=execution, observation=observation, reconcile=reconcile),
+        projection=(
+            StateProjectionDTO(state="unknown", severity="none", message_key="state.unknown")
+            if vpn_not_configured
+            else _basic_projection(execution=execution, observation=observation, reconcile=reconcile)
+        ),
         effective={
             "adapter_state": runtime_state,
             "active_server_id": active_server_id,
@@ -1468,7 +1529,7 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
             "fallback_state": execution.details["fallback_state"],
         },
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": {"module": module, "routing": routing}},
+        legacy={"raw": {"module": module, "routing": routing_source if vpn_not_configured else routing}},
     )
     return {"vpn": _dump(item)}
 
