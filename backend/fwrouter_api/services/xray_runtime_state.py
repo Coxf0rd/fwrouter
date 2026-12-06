@@ -8,6 +8,7 @@ from typing import Any
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.xray_vpn_auto_pending import XRAY_VPN_AUTO_PENDING_KEY
 
 
 def _xray_bindings_path() -> Path:
@@ -83,10 +84,30 @@ def xray_runtime_not_configured(
             persisted_subject = connection.execute(
                 "SELECT 1 FROM subjects WHERE implementation_kind = 'xray' AND is_deleted = 0 LIMIT 1"
             ).fetchone()
+            pending_workflow = connection.execute(
+                "SELECT value_json FROM settings WHERE key = ? LIMIT 1",
+                (XRAY_VPN_AUTO_PENDING_KEY,),
+            ).fetchone()
     except sqlite3.Error:
         return False
     if persisted_subject is not None:
         return False
+    if pending_workflow is not None:
+        try:
+            state = json.loads(pending_workflow["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if (
+            not isinstance(state, dict)
+            or state.get("pending") is not False
+            or state.get("status") != "applied"
+            or state.get("workflow") is not None
+            or type(state.get("revision")) is not int
+            or type(state.get("applied_revision")) is not int
+            or state["revision"] < 1
+            or state["revision"] != state["applied_revision"]
+        ):
+            return False
 
     if not isinstance(bindings, dict) or bindings.get("error_code"):
         return False

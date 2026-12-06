@@ -254,3 +254,93 @@ def test_unconfigured_predicate_checks_xray_subjects_beyond_snapshot_page(tmp_pa
         bindings=bindings,
         adapter=adapter,
     )
+
+
+def test_unconfigured_predicate_keeps_persisted_pending_workflow_without_files(tmp_path) -> None:
+    from fwrouter_api.services.xray_vpn_auto_pending import mark_xray_vpn_auto_pending
+
+    adapter = SimpleNamespace(config_path=tmp_path / "absent" / "config.json")
+    bindings = {
+        "bindings_version": 1,
+        "bindings": [],
+        "handoff_listeners": [],
+        "bindings_count": 0,
+        "applied_count": 0,
+        "handoff_count": 0,
+    }
+    with db_session() as connection:
+        mark_xray_vpn_auto_pending(
+            connection,
+            trigger="pytest",
+            workflow={"kind": "global_fixed_server", "phase": "reserved"},
+        )
+
+    assert not xray_runtime_state.xray_runtime_not_configured(
+        module=None,
+        subjects=[],
+        bindings=bindings,
+        adapter=adapter,
+    )
+
+
+def test_unconfigured_predicate_ignores_completed_pending_owner_record(tmp_path) -> None:
+    from fwrouter_api.services.xray_vpn_auto_pending import (
+        _complete_revision_in_connection,
+        mark_xray_vpn_auto_pending,
+    )
+
+    adapter = SimpleNamespace(config_path=tmp_path / "absent" / "config.json")
+    bindings = {
+        "bindings_version": 1,
+        "bindings": [],
+        "handoff_listeners": [],
+        "bindings_count": 0,
+        "applied_count": 0,
+        "handoff_count": 0,
+    }
+    with db_session() as connection:
+        state = mark_xray_vpn_auto_pending(connection, trigger="pytest")
+        assert _complete_revision_in_connection(connection, state["revision"])
+
+    assert xray_runtime_state.xray_runtime_not_configured(
+        module=None,
+        subjects=[],
+        bindings=bindings,
+        adapter=adapter,
+    )
+
+
+@pytest.mark.parametrize(
+    "value_json",
+    [
+        "not-json",
+        "[]",
+        '{"pending": true, "status": "applied", "revision": 1, "applied_revision": 1}',
+        '{"pending": false, "status": "applied", "revision": 1}',
+        '{"pending": false, "status": "applied", "revision": 1, "applied_revision": 0}',
+        '{"pending": false, "status": "applied", "revision": true, "applied_revision": 1}',
+        '{"pending": false, "status": "applied", "revision": 1, "applied_revision": 1, "workflow": {}}',
+    ],
+)
+def test_unconfigured_predicate_fails_closed_for_ambiguous_pending_record(tmp_path, value_json) -> None:
+    adapter = SimpleNamespace(config_path=tmp_path / "absent" / "config.json")
+    bindings = {
+        "bindings_version": 1,
+        "bindings": [],
+        "handoff_listeners": [],
+        "bindings_count": 0,
+        "applied_count": 0,
+        "handoff_count": 0,
+    }
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            ("xray.vpn_auto_pending", value_json),
+        )
+
+    assert not xray_runtime_state.xray_runtime_not_configured(
+        module=None,
+        subjects=[],
+        bindings=bindings,
+        adapter=adapter,
+    )
