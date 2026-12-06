@@ -474,7 +474,35 @@ def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, 
     runtime_enforcement = snapshot.runtime_enforcement() if snapshot else build_runtime_enforcement_state()
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
     mihomo_health = snapshot.mihomo_health() if snapshot else _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-    xray_health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
+    if snapshot:
+        xray_health = snapshot.xray_health()
+    else:
+        from fwrouter_api.services.xray_runtime_state import (
+            _load_xray_bindings_state,
+            _module_state,
+            xray_runtime_not_configured,
+        )
+
+        xray_module = _module_state("xray")
+        xray_unconfigured = bool(
+            xray_module is None
+            and xray_runtime_not_configured(
+                module=None,
+                subjects=list_subjects(include_deleted=False, limit=1000),
+                bindings=_load_xray_bindings_state(),
+                adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+            )
+        )
+        xray_health = (
+            {
+                "runtime_state": "not_configured",
+                "message": "Xray runtime is not configured.",
+                "checked_at": None,
+                "details": {},
+            }
+            if xray_unconfigured
+            else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
+        )
     watchdog_runtime = snapshot.watchdog_runtime() if snapshot else _read_watchdog_runtime_state()
     core_state = (
         "paused"
@@ -1191,15 +1219,45 @@ def build_rules_state_projection(*, snapshot: StateSnapshot | None = None) -> di
 
 
 def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dict[str, Any]:
-    bindings = snapshot.xray_bindings() if snapshot else _load_xray_bindings_state()
-    health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
     module = snapshot.module("xray") if snapshot else next((item for item in fetch_modules() if item.get("module_name") == "xray"), {})
+    bindings = snapshot.xray_bindings() if snapshot else _load_xray_bindings_state()
+    all_subjects = snapshot.active_subjects() if snapshot else list_subjects(include_deleted=False, limit=1000)
+    from fwrouter_api.services.xray_runtime_state import xray_runtime_not_configured
+
+    if xray_runtime_not_configured(
+        module=module or None,
+        subjects=all_subjects,
+        bindings=bindings,
+        adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+    ):
+        item = EntityStateProjectionDTO(
+            entity={"type": "xray", "id": "xray", "role": "explicit_client_runtime", "label": "Xray"},
+            identity={"stable_key": "module:xray", "display_name": "Xray"},
+            intent=StateIntentDTO(state="not_configured", source="database"),
+            execution=StateExecutionDTO(state="idle"),
+            observation=StateObservationDTO(state="not_configured", source="configuration"),
+            reconcile=StateReconcileDTO(state="not_applicable", reason_code="XRAY_NOT_CONFIGURED"),
+            projection=StateProjectionDTO(state="unknown", severity="none"),
+            effective={
+                "active_clients_count": 0,
+                "runtime_bindings_count": 0,
+                "applied_bindings_count": 0,
+                "stale_bindings_count": 0,
+                "pending_apply_count": 0,
+                "failed_apply_count": 0,
+            },
+            reason={"code": "XRAY_NOT_CONFIGURED", "source": "configuration"},
+            legacy={"raw": {"module": {}, "bindings": bindings}},
+        )
+        return {"xray": _dump(item)}
+
+    health = snapshot.xray_health() if snapshot else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
     runtime_enforcement = snapshot.runtime_enforcement() if snapshot else build_runtime_enforcement_state()
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
     routing = (snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()) or _routing_snapshot_readonly()
     xray_subjects = [
         subject
-        for subject in (snapshot.subjects(include_deleted=False, limit=1000) if snapshot else list_subjects(include_deleted=False, limit=1000))
+        for subject in all_subjects
         if bool(subject.get("is_active"))
         and str(subject.get("implementation_kind") or "") == "xray"
     ]

@@ -6,7 +6,12 @@ from fwrouter_api.adapters.xray_common import XrayHealth, XrayRuntimeState
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.artifacts import atomic_write_json
-from fwrouter_api.services.state_projection import build_subject_state_projection, build_xray_state_projection
+from fwrouter_api.services import state_projection
+from fwrouter_api.services.state_projection import (
+    build_module_state_projection,
+    build_subject_state_projection,
+    build_xray_state_projection,
+)
 
 
 class _XrayAdapter:
@@ -102,3 +107,52 @@ def test_active_xray_subject_without_binding_is_not_clean_runtime(monkeypatch) -
     assert subject["execution"]["state"] == "idle"
     assert subject["reconcile"]["state"] == "intent_newer_than_runtime"
     assert subject["projection"]["state"] == "warning"
+
+
+def test_unconfigured_xray_projection_does_not_probe_runtime(monkeypatch) -> None:
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name = 'xray'")
+        connection.execute("DELETE FROM subjects WHERE implementation_kind = 'xray'")
+    calls = {"health": 0, "enforcement": 0}
+
+    def unexpected_health(_adapter):
+        calls["health"] += 1
+        raise AssertionError("Xray health must not be queried when Xray is unconfigured")
+
+    def unexpected_enforcement(**_kwargs):
+        calls["enforcement"] += 1
+        raise AssertionError("Xray projection must not query unrelated enforcement for an empty runtime")
+
+    monkeypatch.setattr("fwrouter_api.services.state_projection._safe_health", unexpected_health)
+    monkeypatch.setattr(
+        "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
+        unexpected_enforcement,
+    )
+
+    xray = build_xray_state_projection()["xray"]
+
+    assert xray["observation"]["state"] == "not_configured"
+    assert xray["reconcile"]["state"] == "not_applicable"
+    assert xray["projection"]["state"] == "unknown"
+    assert calls == {"health": 0, "enforcement": 0}
+
+
+def test_module_runtime_context_skips_unconfigured_xray_health(monkeypatch) -> None:
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name = 'xray'")
+        connection.execute("DELETE FROM subjects WHERE implementation_kind = 'xray'")
+    calls = {"xray": 0}
+
+    def safe_health(adapter):
+        if adapter is state_projection.xray_adapter_module.DEFAULT_XRAY_ADAPTER:
+            calls["xray"] += 1
+            raise AssertionError("unconfigured Xray must not be queried from module projection")
+        return {"runtime_state": "not_configured", "checked_at": None}
+
+    monkeypatch.setattr(state_projection, "_safe_health", safe_health)
+    monkeypatch.setattr(state_projection, "build_runtime_enforcement_state", lambda **_: {})
+    monkeypatch.setattr(state_projection, "get_core_bypass_state", lambda: {"enabled": False})
+
+    build_module_state_projection()
+
+    assert calls["xray"] == 0

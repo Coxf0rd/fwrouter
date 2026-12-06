@@ -284,6 +284,22 @@ class StateSnapshot:
         )
 
     def xray_health(self) -> dict[str, Any]:
+        from fwrouter_api.services.xray_runtime_state import xray_runtime_not_configured
+
+        module = self.module("xray")
+        if not module and xray_runtime_not_configured(
+            module=None,
+            subjects=self.active_subjects(),
+            bindings=self.xray_bindings(),
+            adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+        ):
+            return {
+                "runtime_state": "not_configured",
+                "message": "Xray runtime is not configured.",
+                "error_code": None,
+                "checked_at": None,
+                "details": {},
+            }
         return self._probe(
             "xray_health",
             lambda: adapter_health_snapshot(xray_adapter_module.DEFAULT_XRAY_ADAPTER),

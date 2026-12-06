@@ -27,7 +27,7 @@ from fwrouter_api.services.state_projection import (
     build_xray_state_projection,
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
-from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state
+from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
 from fwrouter_api.services.subject_server_override_codec import project_row
 
 
@@ -359,15 +359,36 @@ class XrayReconciler(Reconciler):
         self._projection = projection
 
     def check(self, entity: Any = None) -> ReconcileResult:
+        all_subjects = self._snapshot.active_subjects() if self._snapshot else _read_active_subjects()
+        module = (
+            self._snapshot.module("xray")
+            if self._snapshot
+            else next((item for item in fetch_modules() if item.get("module_name") == "xray"), {})
+        )
+        bindings = self._snapshot.xray_bindings() if self._snapshot else self._bindings_loader()
+        if not module and xray_runtime_not_configured(
+            module=module or None,
+            subjects=all_subjects,
+            bindings=bindings,
+        ):
+            return ReconcileResult(
+                entity_type="xray",
+                entity_id="xray",
+                intent_state={"source": "database", "state": "not_configured"},
+                execution_state={"source": "database", "state": "not_configured"},
+                observed_state={"source": "configuration", "runtime_state": "not_configured"},
+                projection_state=self._projection or {"state": "unknown", "severity": "none"},
+                reconcile_state="unknown",
+                reason="not_configured",
+            )
         subjects = [
             subject
-            for subject in (self._snapshot.active_subjects() if self._snapshot else _read_active_subjects())
+            for subject in all_subjects
             if bool(subject.get("is_active"))
             and str(subject.get("implementation_kind") or "") == "xray"
         ]
         subject_ids = [str(subject["subject_id"]) for subject in subjects]
         overrides = self._snapshot.server_overrides(subject_ids) if self._snapshot else _read_subject_server_overrides(subject_ids)
-        bindings = self._snapshot.xray_bindings() if self._snapshot else self._bindings_loader()
         binding_items = (
             bindings.get("bindings")
             if isinstance(bindings.get("bindings"), list)

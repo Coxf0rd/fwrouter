@@ -127,6 +127,18 @@ def test_external_source_observations_share_snapshot_and_direct_cache(monkeypatc
 
 def test_state_snapshot_reuses_live_probes_within_request(monkeypatch) -> None:
     clear_live_probe_cache()
+    from fwrouter_api.db.connection import db_session
+
+    with db_session() as connection:
+        connection.execute(
+            """
+            INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+            VALUES ('xray', 'enabled', 'managed', 'running', 'clean')
+            ON CONFLICT(module_name) DO UPDATE SET
+                desired_state = excluded.desired_state,
+                lifecycle_mode = excluded.lifecycle_mode
+            """
+        )
     calls = {"dataplane": 0, "health": 0}
 
     def dataplane_probe(**kwargs):
@@ -177,6 +189,28 @@ def test_state_snapshot_reuses_live_probes_within_request(monkeypatch) -> None:
     assert snapshot.probe_counts["mihomo_health_model"] == 1
     assert snapshot.probe_counts["xray_health"] == 1
     assert calls == {"dataplane": 2, "health": 2}
+
+
+def test_unconfigured_xray_snapshot_skips_adapter_probe(monkeypatch, tmp_path) -> None:
+    clear_live_probe_cache()
+    calls = {"health": 0}
+
+    def health():
+        calls["health"] += 1
+        raise AssertionError("unconfigured Xray must not be probed")
+
+    monkeypatch.setattr(
+        state_snapshot.xray_adapter_module,
+        "DEFAULT_XRAY_ADAPTER",
+        SimpleNamespace(health=health, config_path=tmp_path / "xray" / "config.json"),
+    )
+
+    snapshot = StateSnapshot()
+    observed = snapshot.xray_health()
+
+    assert observed["runtime_state"] == "not_configured"
+    assert snapshot.probe_counts.get("xray_health", 0) == 0
+    assert calls["health"] == 0
 
 
 def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch) -> None:
