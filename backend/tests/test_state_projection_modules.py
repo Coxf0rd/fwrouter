@@ -45,7 +45,7 @@ def test_module_projection_reports_enabled_running_as_healthy(monkeypatch, tmp_p
     assert watchdog_runtime["path_key"] == "pytest-watchdog"
     monkeypatch.setattr(
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
-        lambda: {"traffic_enforcement_guaranteed": False, "enforcement_level": "owned_table_missing"},
+        lambda **_kwargs: {"traffic_enforcement_guaranteed": False, "enforcement_level": "owned_table_missing"},
     )
     monkeypatch.setattr(
         "fwrouter_api.services.state_projection._safe_health",

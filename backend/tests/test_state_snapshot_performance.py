@@ -32,6 +32,14 @@ def _projection_item(entity_type: str, entity_id: str, *, role: str | None = Non
 
 def test_forced_state_snapshot_bypasses_inner_readonly_mihomo_cache(monkeypatch) -> None:
     clear_live_probe_cache()
+    from fwrouter_api.db.connection import db_session
+
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+               VALUES ('vpn', 'enabled', 'managed', 'running', 'clean')
+               ON CONFLICT(module_name) DO UPDATE SET desired_state='enabled', lifecycle_mode='managed'"""
+        )
     calls = []
 
     def health():
@@ -130,6 +138,11 @@ def test_state_snapshot_reuses_live_probes_within_request(monkeypatch) -> None:
     from fwrouter_api.db.connection import db_session
 
     with db_session() as connection:
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)
+               VALUES ('vpn', 'enabled', 'managed', 'running', 'clean')
+               ON CONFLICT(module_name) DO UPDATE SET desired_state='enabled', lifecycle_mode='managed'"""
+        )
         connection.execute(
             """
             INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state)

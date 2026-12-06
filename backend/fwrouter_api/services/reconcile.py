@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from fwrouter_api.adapters import mihomo as mihomo_adapter_module
 from fwrouter_api.adapters import xray as xray_adapter_module
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.dataplane_status import (
@@ -556,9 +555,7 @@ class VpnReconciler(Reconciler):
         snapshot: StateSnapshot | None = None,
         projection: dict[str, Any] | None = None,
     ) -> None:
-        self._health_loader = health_loader or (
-            lambda: _safe_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-        )
+        self._health_loader = health_loader
         self._projection_loader = projection_loader
         self._snapshot = snapshot
         self._projection = projection
@@ -586,7 +583,13 @@ class VpnReconciler(Reconciler):
                 reconcile_state="unknown",
                 reason="not_configured",
             )
-        health = self._snapshot.mihomo_health() if self._snapshot else self._health_loader()
+        health = (
+            self._snapshot.mihomo_health()
+            if self._snapshot
+            else StateSnapshot().mihomo_health()
+            if self._health_loader is None
+            else self._health_loader()
+        )
         projection = self._projection or self._projection_loader().get("vpn") or {}
         desired_mode = str(routing.get("desired_mode") or "direct")
         runtime_state = str(health.get("runtime_state") or "unknown")
@@ -596,14 +599,15 @@ class VpnReconciler(Reconciler):
         active_server_target = health.get("active_server_id")
         active_server_id = (
             _server_id_for_runtime_target(str(active_server_target))
+            if active_server_target and health.get("server_id_normalization", "mihomo") == "mihomo"
+            else str(active_server_target)
             if active_server_target
             else None
         )
-        if (
-            module.get("error_code")
-            or module.get("apply_state") == "failed"
-            or runtime_state == "failed"
-        ):
+        module_failure = health.get("server_id_normalization", "mihomo") == "mihomo" and (
+            module.get("error_code") or module.get("apply_state") == "failed"
+        )
+        if module_failure or runtime_state == "failed":
             state: ReconcileState = "failed"
             reason = str(
                 module.get("error_code")
@@ -620,6 +624,14 @@ class VpnReconciler(Reconciler):
         ) and runtime_state != "running":
             state = "drift"
             reason = "adapter_unavailable"
+        elif (
+            runtime_state == "running"
+            and selected_server_id
+            and not active_server_id
+            and health.get("server_id_normalization") is None
+        ):
+            state = "unknown"
+            reason = "runtime_selector_unverified"
         elif selected_server_id and active_server_id and selected_server_id != active_server_id:
             state = "drift"
             reason = "selected_server_mismatch"
@@ -640,7 +652,7 @@ class VpnReconciler(Reconciler):
                 "module_runtime_state": module.get("runtime_state"),
             },
             observed_state={
-                "source": "vpn adapter health",
+                "source": str(health.get("source") or "vpn adapter health"),
                 "runtime_state": runtime_state,
                 "active_server_id": active_server_id,
             },

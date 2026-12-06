@@ -422,7 +422,9 @@ def _managed_xray_explicit_client_runtime_adapter() -> dict[str, Any] | None:
     )
 
 
-def active_runtime_adapter(role: str) -> dict[str, Any]:
+def active_runtime_adapter_selection(
+    role: str,
+) -> tuple[dict[str, Any], RuntimeAdapterRegistration | None]:
     normalized_role = _normalize_token(role)
     for registration in registered_runtime_adapters(normalized_role):
         adapter = registration.resolver()
@@ -433,7 +435,7 @@ def active_runtime_adapter(role: str) -> dict[str, Any]:
         resolved["adapter_id"] = registration.adapter_id
         resolved["capabilities"] = sorted(registration.capabilities)
         resolved["registry_priority"] = registration.priority
-        return resolved
+        return resolved, registration
     return _runtime_adapter(
         role=normalized_role,
         adapter_id="none",
@@ -441,10 +443,22 @@ def active_runtime_adapter(role: str) -> dict[str, Any]:
         ready=False,
         source={"kind": "none"},
         reason="runtime_adapter_not_registered",
-    )
+    ), None
 
 
-def runtime_adapter_operations(adapter: dict[str, Any]) -> Any | None:
+def active_runtime_adapter(role: str) -> dict[str, Any]:
+    return active_runtime_adapter_selection(role)[0]
+
+
+def runtime_adapter_operations(
+    adapter: dict[str, Any],
+    *,
+    registration: RuntimeAdapterRegistration | None = None,
+) -> Any | None:
+    if registration is not None:
+        if registration.role != _normalize_token(adapter.get("role")) or registration.adapter_id != _normalize_token(adapter.get("adapter_id")):
+            return None
+        return registration.operations_factory(adapter) if registration.operations_factory else None
     role = _normalize_token(adapter.get("role"))
     adapter_id = _normalize_token(adapter.get("adapter_id"))
     for registration in registered_runtime_adapters(role):
@@ -454,6 +468,43 @@ def runtime_adapter_operations(adapter: dict[str, Any]) -> Any | None:
             return None
         return registration.operations_factory(adapter)
     return None
+
+
+def runtime_adapter_selection_is_current(
+    role: str,
+    adapter: dict[str, Any],
+    registration: RuntimeAdapterRegistration,
+    operations: Any | None = None,
+) -> bool:
+    """Check that an async observation still belongs to the selected registration."""
+    try:
+        current_adapter, current_registration = active_runtime_adapter_selection(role)
+    except Exception:
+        return False
+    if current_registration is not registration or current_adapter != adapter:
+        return False
+    if operations is None:
+        return True
+    try:
+        current_operations = runtime_adapter_operations(
+            current_adapter,
+            registration=current_registration,
+        )
+    except Exception:
+        return False
+    return current_operations is operations
+
+
+def is_managed_mihomo_health_registration(
+    registration: RuntimeAdapterRegistration | None,
+) -> bool:
+    return bool(
+        registration is not None
+        and registration.role == RUNTIME_ROLE_VPN_DATAPLANE
+        and registration.adapter_id == "mihomo"
+        and registration.resolver is _managed_mihomo_vpn_dataplane_adapter
+        and registration.operations_factory is _managed_mihomo_operations
+    )
 
 
 def runtime_role_for_replacement_target(target: str) -> str | None:

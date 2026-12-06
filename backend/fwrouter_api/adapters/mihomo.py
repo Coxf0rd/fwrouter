@@ -127,6 +127,7 @@ def _int_or_none(value: Any) -> int | None:
 
 
 class MihomoRuntimeState(str, Enum):
+    UNKNOWN = "unknown"
     NOT_CONFIGURED = "not_configured"
     RUNNING = "running"
     STOPPED = "stopped"

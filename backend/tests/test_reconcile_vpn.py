@@ -82,6 +82,118 @@ def test_vpn_genuine_canonical_server_mismatch_still_drifts(monkeypatch) -> None
     assert result.reason == "selected_server_mismatch"
 
 
+def _register_custom_health_adapter(monkeypatch, health):
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_CAPABILITY_HEALTH,
+        RUNTIME_ROLE_VPN_DATAPLANE,
+        RuntimeAdapterRegistration,
+        register_runtime_adapter,
+        registered_runtime_adapters,
+    )
+
+    monkeypatch.setattr(
+        "fwrouter_api.services.runtime_adapters._RUNTIME_ADAPTER_REGISTRY",
+        list(registered_runtime_adapters()),
+    )
+    operations = type("CustomHealthOperations", (), {"health": staticmethod(health)})()
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="custom-reconcile-health",
+            capabilities=frozenset({RUNTIME_CAPABILITY_HEALTH}),
+            priority=200,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=lambda: {
+                "role": RUNTIME_ROLE_VPN_DATAPLANE,
+                "adapter_id": "custom-reconcile-health",
+                "lifecycle_mode": "external",
+                "ready": True,
+                "source": {},
+            },
+            operations_factory=lambda _descriptor: operations,
+        )
+    )
+
+
+def test_custom_actual_selector_target_is_compared_without_mihomo_normalization(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.services.state_snapshot import StateSnapshot
+
+    _seed_vpn_intent()
+    _register_custom_health_adapter(
+        monkeypatch,
+        lambda: SimpleNamespace(runtime_state="running", active_server_id="custom-target-2"),
+    )
+    monkeypatch.setattr(
+        "fwrouter_api.services.reconcile._server_id_for_runtime_target",
+        lambda _target: (_ for _ in ()).throw(AssertionError("custom ID must not use Mihomo normalization")),
+    )
+
+    result = VpnReconciler(snapshot=StateSnapshot(), projection_loader=lambda: {"vpn": {}}).check()
+
+    assert result.reconcile_state == "drift"
+    assert result.reason == "selected_server_mismatch"
+    assert result.observed_state["active_server_id"] == "custom-target-2"
+
+
+def test_custom_running_health_without_selector_readback_remains_unknown(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.services.state_snapshot import StateSnapshot
+
+    _seed_vpn_intent()
+    _register_custom_health_adapter(monkeypatch, lambda: SimpleNamespace(runtime_state="running"))
+
+    result = VpnReconciler(snapshot=StateSnapshot(), projection_loader=lambda: {"vpn": {}}).check()
+
+    assert result.reconcile_state == "unknown"
+    assert result.reason == "runtime_selector_unverified"
+    assert result.observed_state["runtime_state"] == "running"
+    assert result.observed_state["active_server_id"] is None
+
+
+def test_custom_health_failure_remains_failed(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.services.state_snapshot import StateSnapshot
+
+    _seed_vpn_intent()
+    _register_custom_health_adapter(
+        monkeypatch,
+        lambda: SimpleNamespace(runtime_state="failed", message="private endpoint"),
+    )
+
+    result = VpnReconciler(snapshot=StateSnapshot(), projection_loader=lambda: {"vpn": {}}).check()
+
+    assert result.reconcile_state == "failed"
+    assert result.reason == "RUNTIME_HEALTH_FAILED"
+
+
+def test_stale_managed_module_error_does_not_fail_selected_custom_runtime(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.state_snapshot import StateSnapshot
+
+    _seed_vpn_intent()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state, error_code)
+               VALUES ('vpn', 'enabled', 'managed', 'failed', 'failed', 'MIHOMO_OLD_FAILURE')
+               ON CONFLICT(module_name) DO UPDATE SET runtime_state='failed', apply_state='failed', error_code='MIHOMO_OLD_FAILURE'"""
+        )
+    _register_custom_health_adapter(
+        monkeypatch,
+        lambda: SimpleNamespace(runtime_state="running", active_server_id="server-1"),
+    )
+
+    result = VpnReconciler(snapshot=StateSnapshot(), projection_loader=lambda: {"vpn": {}}).check()
+
+    assert result.reconcile_state == "in_sync"
+    assert result.reason is None
+
+
 def test_unconfigured_vpn_without_routing_row_is_unknown_not_in_sync(monkeypatch) -> None:
     from fwrouter_api.db.connection import db_session
 
