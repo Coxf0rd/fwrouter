@@ -200,6 +200,9 @@ def prepare_native_candidates(
     transition_context = None
     transition_written = None
     transition_candidate_path: Path | None = None
+    transition_candidate_hash: str | None = None
+    transition_candidate_config: dict[str, Any] | None = None
+    transition_local_validation: dict[str, Any] | None = None
     def reuse_active_bytes_when_proven(candidate_path: Path) -> dict[str, Any] | None:
         """Return a runtime fence only when the current exact active config is proven loaded."""
         from fwrouter_api.services.mihomo_config_paths import _resolved_base_config_path
@@ -316,7 +319,18 @@ def prepare_native_candidates(
         if write_reused and candidate_hash != expected_transition_hash:
             return {"ok": False, "stage": "mihomo_final_candidate", "error_code": "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"}
         candidate_config = written.get("_candidate_config") if isinstance(written.get("_candidate_config"), dict) else {}
-        if routing_snapshot is None:
+        # Reuse only the transition result for its exact copied bytes and input-owned config.
+        cached_local_validation = (
+            transition_local_validation
+            if (name == "final" and write_reused
+                and context_before is not None and context_before == transition_context
+                and candidate_hash == transition_candidate_hash
+                and candidate_config is transition_candidate_config)
+            else None
+        )
+        if cached_local_validation is not None:
+            local_validation = dict(cached_local_validation)
+        elif routing_snapshot is None:
             local_validation = validate_local_mihomo(
                 candidate_path=candidate_path, candidate_config=candidate_config,
             )
@@ -345,6 +359,7 @@ def prepare_native_candidates(
             "ok": bool(local_validation.get("ok")) and bool(native_validation.get("ok")),
             "local": _strip_raw_payload(local_validation),
             "native": _strip_raw_payload(native_validation),
+            "local_validation_reused": cached_local_validation is not None,
             "native_validation_reused": cached_native_validation is not None,
             "candidate_write_reused": write_reused,
         }
@@ -382,6 +397,10 @@ def prepare_native_candidates(
                     "error_code": "MIHOMO_SEMANTIC_NOOP_RUNTIME_FENCE_CHANGED"}
         if cached_native_validation is None and native_validator_identity is not None:
             validated_native_candidates[native_cache_key] = dict(native_validation)
+        if name == "transition":
+            transition_candidate_hash = candidate_hash
+            transition_candidate_config = candidate_config
+            transition_local_validation = dict(local_validation)
         native[name] = {
             "candidate_path": str(candidate_path),
             "candidate_sha256": candidate_hash,

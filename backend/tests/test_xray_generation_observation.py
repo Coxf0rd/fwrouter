@@ -337,11 +337,12 @@ def test_staged_candidate_validates_transition_then_final_and_uses_unpinned_fall
     assert validations == [
         ("mihomo-transition.candidate.yaml", "local"),
         ("mihomo-transition.candidate.yaml", "native"),
-        ("mihomo-final.candidate.yaml", "local"),
         ("mihomo-final.candidate.yaml", "native"),
     ]
     assert result["native_validation"]["transition"]["validation"]["native_validation_reused"] is False
     assert result["native_validation"]["final"]["validation"]["candidate_write_reused"] is True
+    assert result["native_validation"]["final"]["validation"]["local_validation_reused"] is True
+    assert result["native_validation"]["final"]["validation"]["native_validation_reused"] is False
     assert Path(result["stage_dir"]).stat().st_mode & 0o777 == 0o700
 
 

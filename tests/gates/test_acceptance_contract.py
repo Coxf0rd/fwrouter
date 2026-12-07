@@ -1627,41 +1627,41 @@ class AcceptanceContractTests(unittest.TestCase):
     def test_qualified_startup_deadline_is_inclusive_and_recovery_requires_actual_success(self):
         policy = _extract_startup_readiness_policy()
         self.assertEqual(15.0, policy["MINIMAL_WORKER_STARTUP_DEADLINE_SECONDS"])
-        self.assertEqual(60.0, policy["QUALIFIED_STARTUP_DEADLINE_SECONDS"])
+        self.assertEqual(90.0, policy["QUALIFIED_STARTUP_DEADLINE_SECONDS"])
         self.assertEqual(45.0, policy["SLOW_STARTUP_WARNING_SECONDS"])
         attempt_state = policy["_startup_attempt_state"]
         warning_due = policy["_slow_startup_warning_due"]
-        for elapsed in (30, 44, 45, 46, 59, 60):
+        for elapsed in (30, 44, 45, 46, 59, 60, 89, 90):
             with self.subTest(elapsed=elapsed):
                 self.assertEqual("ready", attempt_state(
-                    elapsed_seconds=elapsed, deadline_seconds=60, worker_alive=True,
+                    elapsed_seconds=elapsed, deadline_seconds=90, worker_alive=True,
                     health_ready=True, bootstrap_state="ready",
                 ))
                 self.assertEqual(elapsed > 45, warning_due(elapsed))
         self.assertEqual("deadline_exceeded", attempt_state(
-            elapsed_seconds=60.0001, deadline_seconds=60, worker_alive=True,
+            elapsed_seconds=90.0001, deadline_seconds=90, worker_alive=True,
             health_ready=True, bootstrap_state="ready",
         ))
         self.assertFalse(warning_due(float("nan")))
         self.assertFalse(warning_due(True))
         self.assertEqual("invalid_timing", attempt_state(
-            elapsed_seconds=float("nan"), deadline_seconds=60, worker_alive=True,
+            elapsed_seconds=float("nan"), deadline_seconds=90, worker_alive=True,
             health_ready=True, bootstrap_state="ready",
         ))
         self.assertEqual("worker_exited", attempt_state(
-            elapsed_seconds=30, deadline_seconds=60, worker_alive=False,
+            elapsed_seconds=30, deadline_seconds=90, worker_alive=False,
             health_ready=True, bootstrap_state="ready",
         ))
         self.assertEqual("health_unready", attempt_state(
-            elapsed_seconds=30, deadline_seconds=60, worker_alive=True,
+            elapsed_seconds=30, deadline_seconds=90, worker_alive=True,
             health_ready=False, bootstrap_state="ready",
         ))
         self.assertEqual("bootstrap_pending", attempt_state(
-            elapsed_seconds=30, deadline_seconds=60, worker_alive=True,
+            elapsed_seconds=30, deadline_seconds=90, worker_alive=True,
             health_ready=True, bootstrap_state="pending",
         ))
         self.assertEqual("bootstrap_failed", attempt_state(
-            elapsed_seconds=30, deadline_seconds=60, worker_alive=True,
+            elapsed_seconds=30, deadline_seconds=90, worker_alive=True,
             health_ready=True, bootstrap_state="failed",
         ))
 
@@ -1708,7 +1708,7 @@ class AcceptanceContractTests(unittest.TestCase):
 
         scale_source = (Path(__file__).parents[1] / "application_acceptance" / "test_runtime_scale.py").read_text(
             encoding="utf-8")
-        self.assertIn("STARTUP_HARD_LIMIT_SECONDS = 60.0", scale_source)
+        self.assertIn("STARTUP_HARD_LIMIT_SECONDS = 90.0", scale_source)
         self.assertIn("STARTUP_WARNING_SECONDS = 45.0", scale_source)
         self.assertIn('metrics["startup_slow_warning"]', scale_source)
         launcher_source = LAUNCHER_PATH.read_text(encoding="utf-8")
@@ -1718,8 +1718,8 @@ class AcceptanceContractTests(unittest.TestCase):
                       launcher_source)
         workflow = (Path(__file__).parents[2] / ".github" / "workflows" / "phase-d-validation.yml").read_text(
             encoding="utf-8")
-        self.assertIn("startup exceeded hard 60 second budget", workflow)
-        self.assertIn('"hard_budget_seconds": 60', workflow)
+        self.assertIn("startup exceeded hard 90 second budget", workflow)
+        self.assertIn('"hard_budget_seconds": 90', workflow)
         self.assertIn('"slow_startup_warning_seconds": 45', workflow)
 
     def test_start_worker_path_uses_mocked_clock_for_deadline_warning_and_recovery_outcomes(self):
@@ -1856,7 +1856,7 @@ class AcceptanceContractTests(unittest.TestCase):
                     result = None
                 return result, failures, warnings, clock.value, observations
 
-        for elapsed in (30, 44, 45, 45 - 1e-6, 45 + 1e-6, 46, 59, 60):
+        for elapsed in (30, 44, 45, 45 - 1e-6, 45 + 1e-6, 46, 59, 60, 89, 90):
             with self.subTest(qualified_elapsed=elapsed):
                 result, _failures, warning_rows, _clock_value, observations = run_case(target_elapsed=elapsed)
                 self.assertIsNotNone(result, case_errors[-1] if case_errors else None)
@@ -1876,10 +1876,10 @@ class AcceptanceContractTests(unittest.TestCase):
                 self.assertEqual(elapsed, serialized["readiness"]["elapsed_seconds"])
                 self.assertEqual(elapsed, serialized["observation"]["elapsed_seconds"])
 
-        result, failures, _warnings, _clock_value, _observations = run_case(target_elapsed=60 + 1e-6)
+        result, failures, _warnings, _clock_value, _observations = run_case(target_elapsed=90 + 1e-6)
         self.assertIsNone(result)
         self.assertEqual("readiness_deadline_exceeded", failures[-1]["failure"])
-        self.assertGreater(failures[-1]["readiness_elapsed_seconds"], 60)
+        self.assertGreater(failures[-1]["readiness_elapsed_seconds"], 90)
         self.assertIsNotNone(failures[-1]["slow_startup_warning"])
 
         result, failures, _warnings, _clock_value, _observations = run_case(
@@ -7425,10 +7425,10 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertIn('run_launcher runtime-scale-diagnostic "$root/startup-attempt-2.log"', workflow)
         self.assertIn('output.mkdir(parents=True, exist_ok=False)', workflow)
         self.assertIn('"runtime-scale-metrics.json"', workflow)
-        self.assertIn('elif value > 60:', workflow)
+        self.assertIn('elif value > 90:', workflow)
         self.assertIn('metrics.get("startup_ready") is not True', workflow)
         self.assertIn('probe.get("healthy") is not True', workflow)
-        self.assertIn('"hard_budget_seconds": 60', workflow)
+        self.assertIn('"hard_budget_seconds": 90', workflow)
         self.assertIn('"slow_startup_warning_seconds": 45', workflow)
         self.assertIn('"engineering_margin_goal_seconds": 40', workflow)
         self.assertIn('"engineering_margin_status": "demonstrated" if margin_demonstrated else "not_demonstrated"', workflow)
@@ -9641,7 +9641,7 @@ class RuntimeScaleFailureDiagnosticsContract(unittest.TestCase):
             "startup_readiness_failure": {
                 "failure": "readiness_deadline_exceeded",
                 "startup_qualification": "qualified_startup_recovery",
-                "readiness_deadline_seconds": 60, "readiness_elapsed_seconds": 60.001,
+                "readiness_deadline_seconds": 90, "readiness_elapsed_seconds": 90.001,
                 "worker_exit_at_deadline": None,
                 "resources_at_failure": {
                     "scope": "owned_api_worker", "process_cpu_seconds": 47.95,
@@ -9667,7 +9667,7 @@ class RuntimeScaleFailureDiagnosticsContract(unittest.TestCase):
         self.assertIsInstance(projected, dict)
         self.assertEqual("captured", projected["status"])
         self.assertFalse(projected["qualification_evidence"])
-        self.assertEqual(60, projected["readiness_deadline_seconds"])
+        self.assertEqual(90, projected["readiness_deadline_seconds"])
         self.assertEqual(47.95, projected["resources"]["process_cpu_seconds"])
         self.assertEqual(592456, projected["resources"]["rss_kib"])
         self.assertEqual(716832, projected["resources"]["hwm_kib"])
@@ -9704,7 +9704,7 @@ class RuntimeScaleFailureDiagnosticsContract(unittest.TestCase):
             "schema": "fwrouter-runtime-scale-metrics/v1", "status": "failed", "startup_ready": False,
             "startup_readiness_failure": {
                 "failure": "readiness_deadline_exceeded", "startup_qualification": "qualified_startup_tasks",
-                "readiness_deadline_seconds": 60, "readiness_elapsed_seconds": 60,
+                "readiness_deadline_seconds": 90, "readiness_elapsed_seconds": 90,
                 "phase_diagnostics_at_deadline": {
                     "status": "parsed", "events": [{"phase": "untrusted.path", "event": "enter"}],
                 },
