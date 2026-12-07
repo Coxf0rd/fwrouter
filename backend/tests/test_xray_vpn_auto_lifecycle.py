@@ -701,7 +701,7 @@ def test_profile_binding_plan_reuses_owned_enforcement_without_per_client_native
 
 
 @pytest.mark.parametrize("case", ["identical", "different-handoffs", "changed-inputs", "copy-corrupted"])
-def test_identical_candidate_copy_retains_both_validations_and_rejects_changed_context(monkeypatch, tmp_path: Path, case: str) -> None:
+def test_identical_candidate_copy_reuses_local_validation_and_rejects_changed_context(monkeypatch, tmp_path: Path, case: str) -> None:
     old = [{"selected_server_id": "retiring-target", "port": 53124}] if case == "different-handoffs" else []
     if case == "copy-corrupted":
         from fwrouter_api.services import artifacts
@@ -726,11 +726,14 @@ def test_identical_candidate_copy_retains_both_validations_and_rejects_changed_c
         assert len(local_calls) == 1 and len(native_calls) == 1
         return
     assert result["ok"] is True
-    assert len(local_calls) == 2 and len(native_calls) == 2
+    assert len(native_calls) == 2
     transition = result["native_validation"]["transition"]
     final = result["native_validation"]["final"]
     assert transition["validation"]["candidate_write_reused"] is False
     assert final["validation"]["candidate_write_reused"] is (case == "identical")
+    assert len(local_calls) == (1 if case == "identical" else 2)
+    assert transition["validation"]["local_validation_reused"] is False
+    assert final["validation"]["local_validation_reused"] is (case == "identical")
     assert final["validation"]["native_validation_reused"] is False
     if case != "different-handoffs":
         assert transition["candidate_sha256"] == final["candidate_sha256"]
