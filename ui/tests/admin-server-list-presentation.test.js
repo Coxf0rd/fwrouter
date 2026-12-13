@@ -383,14 +383,14 @@ assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top :is\(\.server-
 assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top :is\(\.server-matrix__head,[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\) 44px 36px 36px 34px/);
 assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top \.server-matrix__row \.server-switch\s*\{[\s\S]*width:\s*100%[\s\S]*min-width:\s*0/,
   "Narrow Admin switch controls must stay within their grid columns.");
-assert.match(adminJs, /if \(!currentCandidates\.includes\(name\)\) currentCandidates\.push\(name\);[\s\S]*currentPriorities\[name\] = 1;/);
+assert.match(adminJs, /if \(auto\) currentCandidates\.push\(id\);/);
 assert.match(adminJs, /priorityOrigin:\s*String\(server\?\.preferences\?\.vpn_auto_priority_origin \|\| "legacy"\)/);
-assert.match(adminJs, /currentPriority === 0 && meta\.priorityOrigin !== "manual"/);
-assert.match(adminJs, /currentPriority === 1 && meta\.priorityOrigin === "auto"[\s\S]*currentPriorities\[name\] = 0/);
-assert.match(adminJs, /const body = \{[\s\S]*global_list: nextVisible/);
-assert.match(adminJs, /body\.vpn_auto = nextVpnAuto;/,
-  "Admin saves persist configured Auto membership separately from effective eligibility.");
-assert.match(adminJs, /if \(touchedPriorities\.has\(serverId\) && nextPriority !== currentPriority\) \{[\s\S]*body\.vpn_auto_priority = nextPriority;/);
+assert.match(adminJs, /auto && !prefs\.vpn_auto && priority === 0 && meta\.priorityOrigin !== "manual"\) priority = 1;/);
+assert.match(adminJs, /!auto && prefs\.vpn_auto && priority === 1 && meta\.priorityOrigin === "auto"\) priority = 0;/);
+assert.match(adminJs, /if \(prefs\.vpn_auto && meta\.autoEligible && !meta\.vpnAutoExcluded\) currentEffectiveCandidates\.push\(id\);/);
+assert.match(adminJs, /currentPriorities\[id\] = edits\?\.vpn_auto_priority\?\.value \?\? priority/);
+assert.match(adminJs, /const changes = changedPreferences\(id, edits, catalog\);[\s\S]*if \(!fields\.length\) continue;[\s\S]*JSON\.stringify\(\{ \.\.\.changes, requested_by: "ui", reconcile_mihomo: false \}\)/,
+  "Only changed fields may be submitted; vpn-auto-exclusive exercises exact request bodies.");
 assert.match(adminJs, /String\(server\.server_id \|\| ""\)/);
 assert.match(adminJs, /data-topology-members/);
 assert.match(autolist, /data-topology-server/);

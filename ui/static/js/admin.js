@@ -127,7 +127,10 @@
   let autolistDelays = new Map();
   let autolistStatuses = new Map();
   let manualCheckPending = false;
-  let touchedPriorities = new Set();
+  const preferenceEdits = new Map();
+  let catalogRead = 0;
+  let savingPreferences = false;
+  let preferenceIssue = null;
   let autolistSortKey = "";
   let autolistSortDir = "asc";
   let adminCurrentMode = "SELECTIVE";
@@ -470,7 +473,8 @@
     const selected = selectedAutolistServerKey || "";
     const hasSelected = Boolean(selected && autolistServers.includes(selected));
     const meta = autolistServerMeta.get(selected) || {};
-    const fixedEligible = Boolean(hasSelected && isGlobalFixedTargetKind(meta.kind) && meta.globalList !== false);
+    const fixedEligible = Boolean(hasSelected && isGlobalFixedTargetKind(meta.kind) && meta.globalList !== false
+      && !preferenceEdits.get(selected)?.global_list);
     const isSelectedCurrent = Boolean(selected && selected === adminCurrentServerId);
     const isManualCurrent = adminCurrentSource === "manual";
 
@@ -521,6 +525,52 @@
     btn.setAttribute("aria-label", t("admin.action.make_current", { server: selected }));
   }
 
+  const preferenceInputs = "input[data-auto-candidate], input[data-auto-visible], input[data-auto-priority]";
+
+  function preferenceField(input) {
+    const { autoCandidate, autoVisible, autoPriority } = input.dataset;
+    if (autoCandidate) return [autoCandidate, "vpn_auto"];
+    if (autoVisible) return [autoVisible, "global_list"];
+    return [autoPriority, "vpn_auto_priority"];
+  }
+
+  function canEditPreference(meta, field) {
+    if (!meta?.editable) return false;
+    if (field === "global_list") return true;
+    if (field === "vpn_auto") return !(meta.providerRoot && meta.vpnAutoExcluded);
+    return meta.preferences.vpn_auto && !meta.vpnAutoExcluded;
+  }
+
+  function priorityPending(id) {
+    return Boolean(preferenceEdits.get(id)?.vpn_auto_priority || autolistServerMeta.get(id)?.prioritySubmitted);
+  }
+
+  function syncPriorityLock(auto, id) {
+    if (!auto || (auto.disabled && !auto.dataset.priorityPending)) return;
+    auto.disabled = priorityPending(id);
+    auto.dataset.priorityPending = auto.disabled ? "1" : "";
+  }
+
+  function projectPreferences() {
+    currentCandidates = [];
+    currentEffectiveCandidates = [];
+    currentHiddenUser = [];
+    currentPriorities = Object.create(null);
+    for (const [id, meta] of autolistServerMeta) {
+      const edits = preferenceEdits.get(id);
+      const prefs = meta.preferences;
+      const auto = edits?.vpn_auto?.value ?? prefs.vpn_auto;
+      let priority = prefs.vpn_auto_priority;
+      // Preview Core's defaults, never submit them as manual priorities.
+      if (auto && !prefs.vpn_auto && priority === 0 && meta.priorityOrigin !== "manual") priority = 1;
+      if (!auto && prefs.vpn_auto && priority === 1 && meta.priorityOrigin === "auto") priority = 0;
+      currentPriorities[id] = edits?.vpn_auto_priority?.value ?? priority;
+      if (auto) currentCandidates.push(id);
+      if (prefs.vpn_auto && meta.autoEligible && !meta.vpnAutoExcluded) currentEffectiveCandidates.push(id);
+      if (!(edits?.global_list?.value ?? prefs.global_list)) currentHiddenUser.push(id);
+    }
+  }
+
   function renderAutolistServers() {
     const wrap = el("autoServerTable");
     if (!wrap) {
@@ -528,6 +578,7 @@
       return;
     }
 
+    projectPreferences();
     const prevBody = wrap.querySelector(".server-matrix__body");
     const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
 
@@ -548,6 +599,12 @@
       pingPending: manualCheckPending,
       sortKey: autolistSortKey,
       sortDir: autolistSortDir,
+    });
+    wrap.querySelectorAll(preferenceInputs).forEach((input) => {
+      const [id, field] = preferenceField(input);
+      if (!canEditPreference(autolistServerMeta.get(id), field)
+          || (field === "vpn_auto_priority" && preferenceEdits.get(id)?.vpn_auto)) input.disabled = true;
+      if (field === "vpn_auto") syncPriorityLock(input, id);
     });
 
     const exclusiveNotice = el("autolistExclusiveNotice");
@@ -669,7 +726,7 @@
     const serverName = String(name || "").trim();
     if (!serverName || activatingAutolistServerKey) return;
     const meta = autolistServerMeta.get(serverName) || {};
-    if (!isGlobalFixedTargetKind(meta.kind) || meta.globalList === false) {
+    if (!isGlobalFixedTargetKind(meta.kind) || meta.globalList === false || preferenceEdits.get(serverName)?.global_list) {
       setAdminStatus(t("status.error_prefix", { message: t("admin.action.not_global_fixed") }));
       syncAutolistApplyButton();
       return;
@@ -763,118 +820,99 @@
     return loadAutolistHistoryPingData();
   }
 
-  async function loadAutolistHistoryPingData() {
-    const serversData = dataStore
-      ? await dataStore.getServers({ include_provider_legacy: true })
-      : await fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_legacy=true", { cache: "no-store" });
-    const servers = Array.isArray(serversData.servers) ? serversData.servers : [];
-    return {
-      servers: servers
-        .filter((server) => server && String(server.server_id || "").trim())
-        .map((server) => ({
-          name: String(server.server_id || ""),
-          delay: typeof server?.topology?.effective_latency_ms === "number" ? server.topology.effective_latency_ms : null,
-          status: window.FwrouterUserServers?.projectCanonicalHealth(server?.topology) || "unknown",
-        })),
-    };
+  async function loadAutolistHistoryPingData(force = false) {
+    const data = !dataStore
+      ? await fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_legacy=true", { cache: "no-store" })
+      : force ? await dataStore.getServers({ include_provider_legacy: true, force: true })
+        : await dataStore.getServers({ include_provider_legacy: true });
+    if (!Array.isArray(data?.servers)) throw new Error(t("state.apply_unconfirmed"));
+    const seen = new Set();
+    for (const server of data.servers) {
+      const id = server && String(server.server_id || "").trim();
+      if (!id || id !== server.server_id || seen.has(id)) throw new Error(t("state.apply_unconfirmed"));
+      seen.add(id);
+    }
+    const catalog = new Map();
+    for (const server of data.servers.filter((server) => !Boolean(server.provider_internal_member))) {
+      const id = server.server_id;
+      if (id.startsWith("virtual:")) continue;
+      const prefs = server.preferences || {};
+      const editable = server.inventory_state === "active" && !prefs.manually_deleted_at
+        && !server.provider_managed_legacy && (!server.kind || isGlobalFixedTargetKind(server.kind));
+      if (editable && (typeof prefs.vpn_auto !== "boolean" || typeof prefs.global_list !== "boolean"
+          || !Number.isInteger(prefs.vpn_auto_priority) || prefs.vpn_auto_priority < -1 || prefs.vpn_auto_priority > 5
+          || !["auto", "manual", "legacy"].includes(prefs.vpn_auto_priority_origin))) {
+        throw new Error(t("state.apply_unconfirmed"));
+      }
+      catalog.set(id, {
+        id, editable, preferences: prefs,
+        label: String(server.provider_managed_legacy ? (server.server_name || id)
+          : (server.provider_group_label || server.server_name || id)),
+        kind: String(server.kind || ""),
+        providerRoot: Boolean(server.provider_admin_group),
+        providerManagedLegacy: Boolean(server.provider_managed_legacy),
+        vpnAutoExcluded: Boolean(server.vpn_auto_excluded),
+        autoEligible: server.auto_eligible !== false,
+        vpnAutoExclusiveSourceRef: String(server.vpn_auto_exclusive_source_ref || ""),
+        countryCode: String(server.country_code || ""),
+        globalList: prefs.global_list === true,
+        priorityOrigin: String(server?.preferences?.vpn_auto_priority_origin || "legacy"),
+        topology: {
+          healthStatus: window.FwrouterUserServers?.projectCanonicalHealth(server?.topology) || "unknown",
+          usableMembers: Number(server?.topology?.usable_members || 0),
+          totalMembers: Number(server?.topology?.total_members || 0),
+          breakdown: server?.topology?.breakdown || {},
+        },
+        delay: typeof server?.topology?.effective_latency_ms === "number" ? server.topology.effective_latency_ms : null,
+        manual: server?.ping?.manual || null,
+      });
+    }
+    return catalog;
+  }
+
+  function acceptAutolist(catalog) {
+    autolistServerMeta = catalog;
+    autolistServers = [...catalog.keys()];
+    autolistDelays = new Map(autolistServers.map((id) => [id, catalog.get(id).delay]));
+    autolistStatuses = new Map(autolistServers.map((id) => [id, catalog.get(id).topology.healthStatus]));
+    if (!catalog.has(selectedAutolistServerKey)) selectedAutolistServerKey = "";
+    renderAutolistServers();
   }
 
   async function loadAutolist(options) {
-    const opts = options || {};
-    const liveMeasure = Boolean(opts.liveMeasure);
-    const skipOverview = Boolean(opts.skipOverview);
-
+    if (savingPreferences) return;
+    const read = ++catalogRead;
+    const liveMeasure = Boolean(options?.liveMeasure);
     clearDynamicStatus("autolistState");
-
     try {
-      const [serversData, srv, settingsResponse] = await Promise.all([
-        dataStore ? dataStore.getServers({ include_provider_legacy: true }) : fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_legacy=true", { cache: "no-store" }),
-        (liveMeasure ? loadAutolistPickPingData() : loadAutolistHistoryPingData()).catch(() => null),
+      const [catalog, settingsResponse] = await Promise.all([
+        (liveMeasure ? loadAutolistPickPingData() : loadAutolistHistoryPingData()),
         dataStore
           ? dataStore.getSettingsWorkspace().catch(() => null)
           : fetchApiV2("/ui/settings/workspace", { cache: "no-store" }).catch(() => null),
       ]);
-
-      const cfg = getUiAutolistConfig();
-      const servers = Array.isArray(serversData.servers) ? serversData.servers : [];
-      const visibleServers = servers
-        .filter((server) => server && String(server.server_id || "").trim())
-        .filter((server) => !Boolean(server.provider_internal_member))
-        .filter((server) => !String(server.server_id || "").startsWith("virtual:"));
+      if (read !== catalogRead) return;
       const subscription = settingsResponse?.workspace?.subscription || {};
       const exclusiveRefFromWorkspace = String(subscription?.vpn_auto_exclusive?.source_ref || "");
       const exclusiveSource = (Array.isArray(subscription?.metadata?.subscriptions?.items)
         ? subscription.metadata.subscriptions.items : [])
         .find((item) => String(item?.source_ref || "") === exclusiveRefFromWorkspace);
       adminVpnAutoExclusiveSourceRef = exclusiveRefFromWorkspace
-        || String(visibleServers.find((server) => server?.vpn_auto_exclusive_source_ref)?.vpn_auto_exclusive_source_ref || "");
+        || [...catalog.values()].find((meta) => meta.vpnAutoExclusiveSourceRef)?.vpnAutoExclusiveSourceRef || "";
       adminVpnAutoExclusiveSourceLabel = String(exclusiveSource?.display_label || "").trim();
-
-      if (el("autoGroup")) el("autoGroup").value = cfg.group || "PROXY";
-      if (el("autoUrl")) el("autoUrl").value = cfg.url || "";
-      if (el("autoIpDirectUrl")) el("autoIpDirectUrl").value = cfg.ip_check_direct_url || cfg.url || "https://api.ipify.org?format=json";
-      if (el("autoIpVpnUrl")) el("autoIpVpnUrl").value = cfg.ip_check_vpn_url || cfg.url || "https://api.ipify.org?format=json";
-      if (el("autoTimeout")) el("autoTimeout").value = cfg.timeout_ms || 2500;
-      if (el("autoCooldown")) el("autoCooldown").value = cfg.cooldown_sec || 900;
-      if (el("autoInterval")) el("autoInterval").value = cfg.min_interval_sec || 300;
-
-      const list = visibleServers.map((server) => String(server.server_id || ""));
-      autolistServerMeta = new Map(visibleServers.map((server) => [
-        String(server.server_id || ""),
-        {
-          id: String(server.server_id || ""),
-          label: String(server.provider_managed_legacy
-            ? (server.server_name || server.server_id || "")
-            : (server.provider_group_label || server.server_name || server.server_id || "")),
-          kind: String(server.kind || ""),
-          providerManagedLegacy: Boolean(server.provider_managed_legacy),
-          vpnAutoExcluded: Boolean(server.vpn_auto_excluded),
-          vpnAutoExclusiveSourceRef: String(server.vpn_auto_exclusive_source_ref || ""),
-          countryCode: String(server.country_code || ""),
-          globalList: Boolean(server?.preferences?.global_list) !== false,
-          priorityOrigin: String(server?.preferences?.vpn_auto_priority_origin || "legacy"),
-          topology: {
-            healthStatus: window.FwrouterUserServers?.projectCanonicalHealth(server?.topology) || "unknown",
-            usableMembers: Number(server?.topology?.usable_members || 0),
-            totalMembers: Number(server?.topology?.total_members || 0),
-            breakdown: server?.topology?.breakdown || {},
-          },
-          manual: server?.ping?.manual || null,
-        },
-      ]));
-
-      currentCandidates = visibleServers
-        .filter((server) => Boolean(server?.preferences?.vpn_auto))
-        .map((server) => String(server.server_id || ""));
-      currentEffectiveCandidates = visibleServers
-        .filter((server) => server.auto_eligible !== false && !Boolean(server.vpn_auto_excluded) && Boolean(server?.preferences?.vpn_auto))
-        .map((server) => String(server.server_id || ""));
-      currentPriorities = Object.fromEntries(visibleServers.map((server) => [
-        String(server.server_id || ""),
-        Number(server?.preferences?.vpn_auto_priority ?? 0),
-      ]));
-      currentHiddenUser = visibleServers
-        .filter((server) => Boolean(server?.preferences?.global_list) === false)
-        .map((server) => String(server.server_id || ""));
-      autolistServers = list.slice();
-      autolistDelays = srv ? new Map((srv.servers || []).map((item) => [item.name, item.delay])) : new Map();
-      autolistStatuses = srv ? new Map((srv.servers || []).map((item) => [item.name, item.status])) : new Map();
-
-      if (selectedAutolistServerKey && !autolistServers.includes(selectedAutolistServerKey)) {
-        selectedAutolistServerKey = "";
+      acceptAutolist(catalog);
+      if (preferenceIssue?.key === "admin.autolist.load_failed") {
+        preferenceIssue = null;
+        showPreferenceState();
       }
-
-      renderAutolistServers();
-
-      clearDynamicStatus("autolistState");
-
-      if (!skipOverview) {
-        await loadAdminVpnOverview({ silent: true });
-      }
+      if (!options?.skipOverview) await loadAdminVpnOverview({ silent: true });
     } catch (e) {
-      setText("autolistState", t("status.error_prefix", { message: actionMessage(e) }));
-    } finally {
-      syncAutolistApplyButton();
+      if (read !== catalogRead) return;
+      if (autolistServerMeta.size) setText("autolistState", t("status.error_prefix", { message: actionMessage(e) }));
+      else if (!preferenceEdits.size) {
+        preferenceIssue = { key: "admin.autolist.load_failed" };
+        showPreferenceState();
+      }
     }
   }
 
@@ -938,74 +976,187 @@
     });
   }
 
-  async function saveAutolist() {
-    setDynamicStatus("autolistState", "status.saving");
+  function wireAutolistConfig() {
+    const cfg = getUiAutolistConfig();
+    if (el("autoGroup")) el("autoGroup").value = cfg.group || "PROXY";
+    if (el("autoUrl")) el("autoUrl").value = cfg.url || "";
+    if (el("autoIpDirectUrl")) el("autoIpDirectUrl").value = cfg.ip_check_direct_url || cfg.url || "https://api.ipify.org?format=json";
+    if (el("autoIpVpnUrl")) el("autoIpVpnUrl").value = cfg.ip_check_vpn_url || cfg.url || "https://api.ipify.org?format=json";
+    if (el("autoTimeout")) el("autoTimeout").value = cfg.timeout_ms || 2500;
+    if (el("autoCooldown")) el("autoCooldown").value = cfg.cooldown_sec || 900;
+    if (el("autoInterval")) el("autoInterval").value = cfg.min_interval_sec || 300;
+    const saveLocal = () => setUiAutolistConfig({
+      group: el("autoGroup")?.value || "PROXY",
+      url: el("autoUrl")?.value || "https://cp.cloudflare.com/generate_204",
+      ip_check_direct_url: el("autoIpDirectUrl")?.value || "https://api64.ipify.org?format=json",
+      ip_check_vpn_url: el("autoIpVpnUrl")?.value || "https://api64.ipify.org?format=json",
+      timeout_ms: Number(el("autoTimeout")?.value || 2500),
+      cooldown_sec: Number(el("autoCooldown")?.value || 900),
+      min_interval_sec: Number(el("autoInterval")?.value || 300),
+    });
+    ["autoGroup", "autoUrl", "autoIpDirectUrl", "autoIpVpnUrl", "autoTimeout", "autoCooldown", "autoInterval"].forEach((id) => {
+      el(id)?.addEventListener("change", saveLocal);
+      el(id)?.addEventListener("input", saveLocal);
+    });
+  }
 
-    try {
-      const serversData = dataStore
-        ? await dataStore.getServers({ include_provider_legacy: true })
-        : await fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_legacy=true", { cache: "no-store" });
-      const servers = (Array.isArray(serversData.servers) ? serversData.servers : [])
-        .filter((server) => !Boolean(server?.provider_internal_member))
-        .filter((server) => !String(server?.server_id || "").startsWith("virtual:"));
-
-      for (const server of servers) {
-        const serverId = String(server.server_id || "").trim();
-        if (!serverId) continue;
-        if (server.provider_managed_legacy || server.provider_internal_member) continue;
-
-        const nextVpnAuto = currentCandidates.includes(serverId);
-        const nextVisible = !currentHiddenUser.includes(serverId);
-        const nextPriority = nextVpnAuto ? Number(currentPriorities[serverId] ?? 0) : Number(server?.preferences?.vpn_auto_priority ?? 0);
-
-        const currentVpnAuto = Boolean(server?.preferences?.vpn_auto);
-        const currentVisible = Boolean(server?.preferences?.global_list) !== false;
-        const currentPriority = Number(server?.preferences?.vpn_auto_priority ?? 0);
-
-        if ((nextVpnAuto !== currentVpnAuto || nextPriority !== currentPriority) || nextVisible !== currentVisible) {
-          const body = {
-            global_list: nextVisible,
-            requested_by: "ui",
-            reconcile_mihomo: false,
-          };
-          body.vpn_auto = nextVpnAuto;
-          if (touchedPriorities.has(serverId) && nextPriority !== currentPriority) {
-            body.vpn_auto_priority = nextPriority;
-          }
-
-          await fetchApiV2(`/servers/${encodeURIComponent(serverId)}/preferences`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body),
-          });
-        }
-      }
-
-      touchedPriorities = new Set();
-
-      setUiAutolistConfig({
-        group: el("autoGroup")?.value || "PROXY",
-        url: el("autoUrl")?.value || "https://cp.cloudflare.com/generate_204",
-        ip_check_direct_url: el("autoIpDirectUrl")?.value || "https://api64.ipify.org?format=json",
-        ip_check_vpn_url: el("autoIpVpnUrl")?.value || "https://api64.ipify.org?format=json",
-        timeout_ms: Number(el("autoTimeout")?.value || 2500),
-        cooldown_sec: Number(el("autoCooldown")?.value || 900),
-        min_interval_sec: Number(el("autoInterval")?.value || 300),
-      });
-
-      dataStore?.invalidate?.("servers");
-      clearDynamicStatus("autolistState");
-      await loadAutolist({ liveMeasure: false, skipOverview: true });
-    } catch (e) {
-      setText("autolistState", t("status.error_prefix", { message: actionMessage(e) }));
-    }
+  function showPreferenceState() {
+    const status = el("autolistPreferences");
+    if (!status) return;
+    status.hidden = !savingPreferences && !preferenceIssue && !preferenceEdits.size;
+    const issue = preferenceIssue;
+    setText("autolistPreferenceMessage", issue ? t(issue.key, {
+      server: issue.server, field: issue.field && t(`admin.autolist.${issue.field}`),
+    }) : t(savingPreferences ? "status.saving" : "admin.autolist.unsaved"));
+    el("autolistRetry").hidden = !issue || savingPreferences;
+    el("autolistDiscard").hidden = !preferenceEdits.size || savingPreferences;
   }
 
   function scheduleAutolistSave() {
     clearTimeout(autolistSaveTimer);
-    autolistSaveTimer = setTimeout(() => {
-      saveAutolist();
-    }, 450);
+    showPreferenceState();
+    if (!savingPreferences && !preferenceIssue && preferenceEdits.size) {
+      autolistSaveTimer = setTimeout(() => saveAutolist(), 450);
+    }
+  }
+
+  function editPreference(input, typing = false) {
+    const [id, field] = preferenceField(input);
+    const meta = autolistServerMeta.get(id);
+    if (input.disabled || !canEditPreference(meta, field)) return;
+    const edits = { ...preferenceEdits.get(id) };
+    if (field === "vpn_auto" && priorityPending(id)) return;
+    let value = input.checked;
+    if (field === "vpn_auto_priority") {
+      if (edits.vpn_auto) return;
+      value = Number(input.value);
+      if (!input.value.trim() || !Number.isInteger(value) || value < -1 || value > 5) {
+        if (!typing) input.value = String(meta.preferences[field]);
+        if (!edits[field]) return;
+        value = null; // Withdraw the draft, never PATCH a fallback or the previous digit.
+      } else if (value === currentPriorities[id] && (edits[field] || !meta.prioritySubmitted)) return;
+    }
+    const base = edits[field]?.base || meta.preferences;
+    // A return to the original value can be a new edit while the first PATCH is in flight.
+    if (value === null || (!savingPreferences && !preferenceIssue && value === base[field])) delete edits[field];
+    else edits[field] = { base, value };
+    if (Object.keys(edits).length) preferenceEdits.set(id, edits);
+    else preferenceEdits.delete(id);
+    if (field === "vpn_auto_priority") {
+      // Capture input before a late refresh, without replacing the focused number field.
+      currentPriorities[id] = value ?? meta.preferences[field];
+      syncPriorityLock(input.closest("[data-auto-server-row]")?.querySelector("input[data-auto-candidate]"), id);
+    } else renderAutolistServers();
+    if (value === null && preferenceEdits.size) showPreferenceState();
+    else scheduleAutolistSave();
+  }
+
+  function matchesPreference(prefs, field, value, auto, origin = "manual") {
+    return prefs?.[field] === value && (field !== "vpn_auto_priority"
+      || (prefs.vpn_auto === auto && prefs.vpn_auto_priority_origin === origin));
+  }
+
+  function matchesIntent(meta, field, { base, value }) {
+    const origin = value === base[field] ? base.vpn_auto_priority_origin : "manual";
+    return meta?.editable && matchesPreference(meta.preferences, field, value, base.vpn_auto, origin);
+  }
+
+  function changedPreferences(id, edits, catalog) {
+    const meta = catalog.get(id);
+    const prefs = meta?.preferences;
+    const changes = {};
+    for (const [field, edit] of Object.entries(edits)) {
+      if (matchesIntent(meta, field, edit)) continue;
+      const { base, value } = edit;
+      if (!canEditPreference(meta, field)
+          || !matchesPreference(prefs, field, base[field], base.vpn_auto, base.vpn_auto_priority_origin)) {
+        preferenceIssue = {
+          key: "admin.autolist.conflict", server: meta?.label || autolistServerMeta.get(id)?.label || id,
+          field: { vpn_auto: "auto", global_list: "visible", vpn_auto_priority: "priority" }[field],
+        };
+        return null;
+      }
+      changes[field] = value;
+    }
+    return changes;
+  }
+
+  async function saveAutolist(discard = false) {
+    if (savingPreferences) return;
+    clearTimeout(autolistSaveTimer);
+    const batch = [...preferenceEdits];
+    ++catalogRead;
+    savingPreferences = true;
+    preferenceIssue = null;
+    showPreferenceState();
+    try {
+      let catalog = await loadAutolistHistoryPingData(true);
+      // A pre-read match is already confirmed. A later reversal is a conflict, not a pending write.
+      if (!discard) {
+        for (const [id, edits] of batch) {
+          const meta = catalog.get(id);
+          for (const [field, edit] of Object.entries(edits)) {
+            if (preferenceEdits.get(id)?.[field] === edit && matchesIntent(meta, field, edit)) edit.base = meta.preferences;
+          }
+        }
+      }
+      let submitted = false;
+      for (const [id, edits] of batch) {
+        const latest = preferenceEdits.get(id);
+        if (!latest) continue;
+        if (discard) {
+          for (const field of Object.keys(edits)) if (latest[field] === edits[field]) delete latest[field];
+          if (!Object.keys(latest).length) preferenceEdits.delete(id);
+          continue;
+        }
+        if (latest !== edits) continue;
+        const changes = changedPreferences(id, edits, catalog);
+        if (!changes) break;
+        const fields = Object.keys(changes);
+        if (!fields.length) continue;
+        submitted = true;
+        // Keep Auto locked even if typing withdraws the draft. A fresh catalog replaces this row.
+        const row = autolistServerMeta.get(id);
+        if (row && "vpn_auto_priority" in changes) row.prioritySubmitted = true;
+        try {
+          const result = await fetchApiV2(`/servers/${encodeURIComponent(id)}/preferences`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...changes, requested_by: "ui", reconcile_mihomo: false }),
+          });
+          const saved = result?.server_preferences;
+          const prefs = saved?.server?.preferences;
+          if (saved?.ok !== true || saved.server_id !== id || saved.server?.server_id !== id
+              || !fields.every((field) => matchesPreference(prefs, field, changes[field], changes.vpn_auto ?? true))) {
+            throw new Error(t("state.apply_unconfirmed"));
+          }
+          // Rebase only acknowledged fields. Do not lose edits made during the request.
+          for (const field of fields) {
+            const edit = preferenceEdits.get(id)?.[field];
+            if (edit) edit.base = prefs;
+          }
+        } catch {
+          preferenceIssue = { key: "admin.autolist.save_failed" };
+          break;
+        }
+      }
+      if (submitted) {
+        dataStore?.invalidate?.("servers");
+        catalog = await loadAutolistHistoryPingData(true);
+      }
+      for (const [id, edits] of preferenceEdits) {
+        const remaining = changedPreferences(id, edits, catalog);
+        if (!remaining) continue;
+        for (const field of Object.keys(edits)) if (!(field in remaining)) delete edits[field];
+        if (!Object.keys(edits).length) preferenceEdits.delete(id);
+      }
+      acceptAutolist(catalog);
+    } catch {
+      preferenceIssue = { key: "admin.autolist.save_failed" };
+    } finally {
+      savingPreferences = false;
+      scheduleAutolistSave();
+    }
   }
 
   async function loadSelectiveDefault(options) {
@@ -1568,10 +1719,9 @@
     el("adminDevicesTabDocker")?.addEventListener("click", () => setAdminDevicesTab("docker"));
     el("adminDevicesTabHost")?.addEventListener("click", () => setAdminDevicesTab("host"));
 
-    ["autoGroup", "autoUrl", "autoIpDirectUrl", "autoIpVpnUrl", "autoTimeout", "autoCooldown", "autoInterval"].forEach((id) => {
-      el(id)?.addEventListener("change", scheduleAutolistSave);
-      el(id)?.addEventListener("input", scheduleAutolistSave);
-    });
+    wireAutolistConfig();
+    el("autolistRetry")?.addEventListener("click", () => saveAutolist());
+    el("autolistDiscard")?.addEventListener("click", () => saveAutolist(true));
 
     document.addEventListener("change", (ev) => {
       const providerAuto = ev.target.closest("input[data-provider-auto]");
@@ -1594,71 +1744,13 @@
         });
         return;
       }
-      const autoBox = ev.target.closest("input[data-auto-candidate]");
-      if (autoBox) {
-        const name = autoBox.dataset.autoCandidate || "";
-        if (!name) return;
-        if (autoBox.checked) {
-          if (!currentCandidates.includes(name)) currentCandidates.push(name);
-          const meta = autolistServerMeta.get(name) || {};
-          const currentPriority = Number(currentPriorities[name] ?? 0);
-          if (currentPriorities[name] == null || (currentPriority === 0 && meta.priorityOrigin !== "manual")) {
-            currentPriorities[name] = 1;
-          }
-        } else {
-          currentCandidates = currentCandidates.filter((item) => item !== name);
-          const meta = autolistServerMeta.get(name) || {};
-          const currentPriority = Number(currentPriorities[name] ?? 0);
-          if (currentPriority === 1 && meta.priorityOrigin === "auto") {
-            currentPriorities[name] = 0;
-          }
-        }
-
-        const meta = autolistServerMeta.get(name) || {};
-        const effectiveEligible = Number(currentPriorities[name] ?? 0) >= 0;
-        if (meta.vpnAutoExcluded || !effectiveEligible || !currentCandidates.includes(name)) {
-          currentEffectiveCandidates = currentEffectiveCandidates.filter((item) => item !== name);
-        } else if (!currentEffectiveCandidates.includes(name)) {
-          currentEffectiveCandidates.push(name);
-        }
-
-        renderAutolistServers();
-        scheduleAutolistSave();
-        return;
-      }
-
-      const priorityInput = ev.target.closest("input[data-auto-priority]");
-      if (priorityInput) {
-        const name = priorityInput.dataset.autoPriority || "";
-        if (!name || !currentCandidates.includes(name)) return;
-
-        let value = Number(priorityInput.value || 0);
-        if (!Number.isFinite(value)) value = 0;
-        value = Math.max(-1, Math.min(5, Math.trunc(value)));
-        priorityInput.value = String(value);
-        currentPriorities[name] = value;
-        touchedPriorities.add(name);
-        scheduleAutolistSave();
-        return;
-      }
-
-      const visibleBox = ev.target.closest("input[data-auto-visible]");
-      if (visibleBox) {
-        const name = visibleBox.dataset.autoVisible || "";
-        if (!name) return;
-
-        if (visibleBox.checked) {
-          currentHiddenUser = currentHiddenUser.filter((item) => item !== name);
-        } else if (!currentHiddenUser.includes(name)) {
-          currentHiddenUser.push(name);
-        }
-
-        scheduleAutolistSave();
-        return;
-      }
+      const preference = ev.target.closest(preferenceInputs);
+      if (preference && el("autoServerTable")?.contains(preference)) editPreference(preference);
     });
 
     document.addEventListener("input", (ev) => {
+      const priority = ev.target.closest("input[data-auto-priority]");
+      if (priority && el("autoServerTable")?.contains(priority)) return editPreference(priority, true);
       const aliasInput = ev.target.closest("input[data-admin-alias-for]");
       if (!aliasInput) return;
       aliasInput.dataset.editedValue = aliasInput.value.trim();
@@ -1771,6 +1863,7 @@
     updateAdminCurrentView(adminCurrentProxy, adminCurrentMode, adminCurrentSource, adminCurrentServerId, adminServerMode);
     const latestRouter = window.FwrouterUI?.currentRouterSummary?.();
     if (latestRouter) applyAdminRoutingSummary(latestRouter);
+    showPreferenceState();
     renderAutolistServers();
     syncAdminDeviceTabs();
     renderAdminDevices();
