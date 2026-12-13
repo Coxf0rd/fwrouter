@@ -1335,6 +1335,7 @@ def delete_subscription_source_intent(
     if match is None:
         return {"ok": False, "error_code": "SUBSCRIPTION_SOURCE_NOT_FOUND", "message": "Saved subscription source was not found."}
 
+    expected_state_fingerprint = subscription_state_fingerprint(state)
     source_url = str(match.get("url") or "")
     source_id = _source_id(source_url)
     from fwrouter_api.services.vpn_auto_selection_state import (
@@ -1429,6 +1430,22 @@ def delete_subscription_source_intent(
                     "error_code": "SUBSCRIPTION_DELETE_ACTIVE_XRAY_OVERRIDES",
                     "message": "Clear or reassign active Xray client server overrides that point to servers owned only by this source before deleting it.",
                     "active_override_count": active_xray_overrides,
+                }
+            # Preflight ran unlocked. A save can change the registry or primary
+            # without changing the selection pool or removing this source.
+            try:
+                _assert_subscription_snapshot(
+                    connection,
+                    expected_revision=expected_fence["revision"],
+                    expected_state_fingerprint=expected_state_fingerprint,
+                )
+            except RuntimeError as exc:
+                if exc.args != ("SUBSCRIPTION_STATE_SNAPSHOT_STALE",):
+                    raise
+                return {
+                    "ok": False,
+                    "error_code": "SUBSCRIPTION_STATE_SNAPSHOT_STALE",
+                    "message": "Saved subscription sources changed during deletion. Reload the list and retry.",
                 }
             connection.execute(
                 """INSERT INTO subscription_state (id, url, status, error_code, error_message, metadata_json, server_inventory_updated_at)

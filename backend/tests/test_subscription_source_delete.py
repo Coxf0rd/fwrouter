@@ -300,6 +300,86 @@ def test_source_delete_selector_probe_is_outside_guard_and_stale_snapshot_preser
     assert get_subscription_state()["url"] == url
 
 
+@pytest.mark.parametrize("change", ["add", "metadata", "primary"])
+def test_source_delete_rejects_concurrent_registry_save_before_intent(
+    monkeypatch, tmp_path: Path, change: str,
+) -> None:
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.services import subscription_refresh_job as refresh_job
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence, selection_pool_signature
+
+    _setup(monkeypatch, tmp_path)
+    target, other = "https://one.example/sub?token=private", "https://other.example/sub"
+    added = "https://two.example/sub?token=winner"
+    source_ref = _source_id(target)
+    _import(monkeypatch, {target: ("only",), other: ("other",)})
+    # Normalize batch and registry timestamps so primary-only is a real URL-only change.
+    monkeypatch.setattr(subscription_service, "_utc_timestamp", lambda: "2026-01-01T00:00:00+00:00")
+    before = subscription_service.save_subscription_url(other)["state"]
+    assert before["url"] == other
+    with subscription_service.db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET server_mode='auto', active_auto_server_id='only' WHERE id=1")
+        connection.execute(
+            """INSERT INTO provider_bindings(source_ref,provider_id,resource_id,logical_server_id,protocol,enabled,updated_at)
+               VALUES(?,'pytest','resource','only','hysteria2',1,0)""",
+            (source_ref,),
+        )
+
+    def inventory_snapshot():
+        with subscription_service.db_session() as connection:
+            return (
+                read_selection_fence(connection), selection_pool_signature(connection),
+                connection.execute("SELECT * FROM subscription_server_memberships ORDER BY source_id, server_id").fetchall(),
+                connection.execute("SELECT * FROM servers ORDER BY server_id").fetchall(),
+                connection.execute("SELECT * FROM provider_bindings ORDER BY source_ref").fetchall(),
+            )
+
+    inventory = inventory_snapshot()
+    winners = []
+
+    def save_during_probe(*, read_only):
+        assert read_only and not xray_writer_guard_is_held()
+        saved = subscription_service.save_subscription_url(
+            {"add": added, "metadata": other, "primary": target}[change],
+            metadata={"description": "private description"} if change == "metadata" else None,
+        )
+        assert saved["saved"]
+        winners.append(saved["state"])
+        assert inventory_snapshot() == inventory
+        return {"auto_selectable_candidate_ids": ["only", "other"]}
+
+    def unexpected_reconcile(*_args, **_kwargs):
+        pytest.fail("A registry conflict must not reach inventory reconciliation or apply")
+
+    monkeypatch.setattr("fwrouter_api.services.selector.get_vpn_auto_state", save_during_probe)
+    monkeypatch.setattr(subscription_service, "_upsert_subscription_servers", unexpected_reconcile)
+    monkeypatch.setattr(refresh_job, "apply_subscription_import_result", unexpected_reconcile)
+    result = refresh_job.run_subscription_source_delete_job({"job_id": "delete-race", "input": {"source_ref": source_ref}})
+
+    assert result["job_status"] == "failed" and result["stage"] == "preflight"
+    assert result["error_code"] == "SUBSCRIPTION_STATE_SNAPSHOT_STALE"
+    assert result["source"] == {"source_ref": source_ref, "deleted": False}
+    assert result["runtime_verified"] is False and result["reconcile_pending"] is False
+    assert "https://" not in repr(result) and "private" not in repr(result) and "winner" not in repr(result)
+    winner, = winners
+    urls = {item["url"] for item in winner["metadata"]["subscriptions"]["items"]}
+    assert urls == ({target, other, added} if change == "add" else {target, other})
+    if change == "metadata":
+        assert winner["url"] == before["url"]
+        assert winner["metadata"] == {**before["metadata"], "description": "private description"}
+    elif change == "primary":
+        assert winner["url"] == target != before["url"]
+        assert winner["metadata"] == before["metadata"]
+    else:
+        assert winner["url"] == added
+    assert get_subscription_state() == winner
+    assert inventory_snapshot() == inventory
+    with subscription_service.db_session() as connection:
+        assert connection.execute(
+            "SELECT 1 FROM operational_logs WHERE event_type='subscription.source_delete_requested'"
+        ).fetchone() is None
+
+
 def test_source_delete_remaining_inventory_rejects_superseded_metadata_snapshot(monkeypatch, tmp_path: Path) -> None:
     _setup(monkeypatch, tmp_path)
     url = "https://one.example/sub"
