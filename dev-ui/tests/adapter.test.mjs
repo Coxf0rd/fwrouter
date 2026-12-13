@@ -398,7 +398,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const filter = (value) => settings.bar.change({ target: { dataset: { tableFilter: "status" }, value } });
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
       const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
-      const items = [client, module];
+      const items = [client, { ...client, id: "b" }, module,
+        { ...client, category: "connections", id: "link", name: "Link" }];
       const full = json({ ok: true, data: { items, complete: true } });
       const modules = json({ ok: true, data: {
         items: [{ ...module, typeId: "type" }], types: [], complete: true,
@@ -451,7 +452,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const { loadPolicy, loadInitialPolicy, renderPolicy } =
         await import("../static/js/settings/rules.js");
       const { selectModuleFromInventory } = await import("../static/js/settings/modules.js");
-      const { setupClientDetails, openClientDetails, syncClientRow, renderClientDetails } =
+      const { setupClientDetails, syncClientRow, renderClientDetails } =
         await import("../static/js/settings/client-details.js");
       const node = () => ({
         ...button(), ...table(), dataset: {}, value: "", innerHTML: "", textContent: "",
@@ -464,7 +465,12 @@ test("read-only views interpret the actual facade projections", async (t) => {
       drawer.showModal = () => { drawer.open = true; };
       drawer.addEventListener = (_, close) => { drawer.close = () => { drawer.open = false; close(); }; };
       elements.moduleDetail.replaceChildren = () => {};
-      elements.settingsClientsRefresh.focus = () => {};
+      let focused;
+      elements.settingsClientsRefresh.focus = () => { focused = "settings"; };
+      elements.adminDevicesRefresh.focus = () => { focused = "overview"; };
+      admin.querySelectorAll = () => ["c", "b"].map((id) => ({
+        dataset: { clientOpen: "id:" + id }, focus() { focused = id; },
+      }));
       settings.querySelectorAll = () => [];
       document.getElementById = el;
       document.querySelectorAll = () => [];
@@ -542,6 +548,25 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(elements.moduleDetail.innerHTML, "");
       assert.match(settings.innerHTML, /LAN-client/);
 
+      // Only a native button opens a card from the overview. Same name, distinct IDs.
+      const activate = (host, id, viaButton = true) => {
+        const key = "id:" + id;
+        const opener = { dataset: { clientOpen: key } };
+        const row = { dataset: { clientRow: key } };
+        host.onclick({ target: { closest: (selector) =>
+          selector === "[data-client-open]" && viaButton ? opener
+            : selector === "[data-client-row]" ? row : null } });
+      };
+      assert.match(admin.innerHTML, /<button [^>]*data-client-open="id:c"/);
+      assert.match(admin.innerHTML, /data-client-open="id:b"/);
+      assert.doesNotMatch(settings.innerHTML, /data-client-open="id:(m|link)"/);
+      await noRetry(() => {
+        renderDevices();
+        activate(admin, "c", false);
+        activate(admin, "missing");
+        activate(settings, "m");
+        activate(settings, "link");
+      });
       const profile = { id: "c", name: "private-card", address: "private-address" };
       const refresh = el("clientProfileRefresh").onclick;
       const hidden = () => {
@@ -552,19 +577,22 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.match(settings.innerHTML, /LAN-client/);
       };
       replies.push(ok(profile), json(null, 403));
-      openClientDetails(client);
+      activate(settings, "c");
       await settle();
       assert.equal(el("clientDetailName").textContent, profile.name);
       await refresh();
       syncClientRow({ ...client, address: "private-fallback" });
       hidden();
       drawer.close();
+      assert.equal(focused, "settings");
       replies.push(ok({ id: "b", name: "other" }));
-      openClientDetails({ ...client, id: "b" });
+      activate(admin, "b");
       await settle();
       assert.equal(el("clientDetailName").textContent, "other");
+      renderDevices();
       drawer.close();
-      await noRetry(() => openClientDetails(client));
+      assert.equal(focused, "b");
+      await noRetry(() => activate(admin, "c"));
       hidden();
       for (const response of [json(null, 503), ok({ ...profile, id: "b" })]) {
         replies.push(response);
@@ -590,6 +618,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       release(ok(profile));
       await pending;
       assert.equal(drawer.open, false);
+      assert.equal(focused, "overview");
       assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
       assert.equal(elements.moduleDetail.innerHTML, "");
     });
