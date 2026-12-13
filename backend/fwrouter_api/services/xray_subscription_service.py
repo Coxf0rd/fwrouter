@@ -3032,7 +3032,7 @@ def _record_xray_generation_snapshot_postimage(checkpoint_path: Path) -> None:
     _atomic_write_private_checkpoint(checkpoint_path, json.dumps(data, sort_keys=True))
 
 
-def _pin_staged_auto_receipt_profile(
+def _pin_staged_receipt_profile(
     pending: dict[str, Any], checkpoint: dict[str, Any],
 ) -> Callable[[], dict[str, Any] | None] | None:
     """Keep the routed input form on an exact no-op, never reuse the proof."""
@@ -3041,21 +3041,49 @@ def _pin_staged_auto_receipt_profile(
     )
     from fwrouter_api.services.servers import get_routing_global_state
     from fwrouter_api.services.subscription import _read_subscription_native_generation
+    from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
 
     binding = checkpoint.get("subscription_inventory_generation")
     if (pending.get("inventory_admission") is not None or not binding or binding.get("revision") is None
             or checkpoint.get("phase") != "projections_cleaned" or checkpoint.get("selection_verification_required")
             or checkpoint.get("operation_mode") is not None or "supersession" in checkpoint
             or checkpoint.get("fixed_workflow_revision") is not None
-            or checkpoint.get("fixed_routing_snapshot") is not None):
+            or checkpoint.get("fixed_origin_selection_revision") is not None):
+        return None
+    fixed = checkpoint.get("fixed_routing_snapshot")
+    selection = checkpoint["auto_selection_before"]
+    routing = selection["routing"]
+    if (not routing or routing.get("apply_state") != "clean" or routing["desired_mode"] != routing["applied_mode"]
+            or selection != checkpoint["auto_selection_after"]
+            or selection["selection_revision"] != checkpoint["selection_revision"]):
+        return None
+    if fixed is not None:
+        target = routing.get("desired_fixed_server_id")
+        if (routing.get("server_mode") != "fixed" or not isinstance(target, str) or not target.strip()
+                or routing["applied_fixed_server_id"] != target or not routing["fixed_server_until"]
+                or fixed != _fixed_xray_routing_projection(routing)
+                or set(routing) != set(fixed) | {"active_auto_server_id", "updated_at"}
+                or type(selection["selection_revision"]) is not int or type(binding["revision"]) is not int
+                or checkpoint.get("selection_operation_id") != checkpoint["generation_id"]
+                or checkpoint.get("source_fingerprint") != checkpoint["derived_source_fingerprint"]):
+            return None
+    elif (routing.get("server_mode") != "auto" or not routing.get("active_auto_server_id")
+            or routing["desired_fixed_server_id"] is not None or routing["applied_fixed_server_id"] is not None):
         return None
     values = pending["result_values"]
-    for stage in (values["applied_transition"], values["applied_final_mihomo"]):
+    for name, stage in (("transition", values["applied_transition"]), ("final", values["applied_final_mihomo"])):
         if (stage.get("ok") is not True or stage.get("stage") != "unchanged"
                 or stage.get("runtime_verified") is False
                 or stage.get("selection_revision") not in (None, checkpoint["selection_revision"])
                 or stage["container"].get("ok") is not True or stage["container"].get("action") != "none"):
             return None
+        if fixed is not None:
+            semantic = values["staged_generation"]["native_validation"][name].get("runtime_noop_proof_required")
+            if (type(stage.get("selection_revision")) is not int or type(semantic) is not bool
+                    or "runtime_verified" not in stage
+                    or (semantic and stage["runtime_verified"] is not True)
+                    or (not semantic and stage["runtime_verified"] is not None)):
+                return None
     applied = values["applied_xray"]
     details = applied.details
     staged = checkpoint["staged_generation"]
@@ -3066,14 +3094,6 @@ def _pin_staged_auto_receipt_profile(
             or not (staged["xray_candidate_sha256"] == checkpoint["xray_mounted_config_sha256_before"]
                     == checkpoint["xray_mounted_config_sha256_after"])
             or staged["mihomo_transition_sha256"] != staged["mihomo_final_sha256"]):
-        return None
-    selection = checkpoint["auto_selection_before"]
-    routing = selection["routing"]
-    if (not routing or routing.get("server_mode") != "auto" or not routing.get("active_auto_server_id")
-            or routing["desired_fixed_server_id"] is not None or routing["applied_fixed_server_id"] is not None
-            or routing.get("apply_state") != "clean" or routing["desired_mode"] != routing["applied_mode"]
-            or selection != checkpoint["auto_selection_after"]
-            or selection["selection_revision"] != checkpoint["selection_revision"]):
         return None
 
     receipt = _load_state()
@@ -3091,12 +3111,35 @@ def _pin_staged_auto_receipt_profile(
         return None
 
     # Only the input form is pinned. Compare the internal marker opaquely;
-    # strict native proof, including backend and selected targets, stays separate.
+    # strict native generation proof (including the backend) stays separate.
     def read_pinned_profile() -> dict[str, Any] | None:
+        if fixed is not None:
+            # UDP membership alone cannot attest the selected fixed peer. Close
+            # the owner fences again after this extra native read, on both passes.
+            readback = _verify_generation_selection_readback(selection)
+            expected = readback.get("expected_effective_target")
+            if (readback.get("ok") is not True or readback.get("mode") != "fixed"
+                    or readback.get("logical_server_id") != target
+                    or not isinstance(expected, str) or not expected.strip()
+                    or readback.get("effective_target") != expected
+                    or not _ordinary_fixed_checkpoint_context_matches(
+                        checkpoint, expected_source=checkpoint["derived_source_fingerprint"],
+                        expected_revision=checkpoint["selection_revision"],
+                    )):
+                return None
+            for name in ("xray", "vpn"):
+                module = _module_state(name) or {}
+                if module.get("desired_state") != "enabled" or module.get("lifecycle_mode") != "managed":
+                    return None
+            if (current_mihomo_input_fingerprint(fixed)["hash"]
+                    != values["staged_generation"]["mihomo_input_fingerprint"]["hash"]):
+                return None
         fingerprint = current_mihomo_input_fingerprint(routing)
         api = get_routing_global_state(expire_ttl=False)
         with db_session() as connection:
             current_generation = _read_subscription_native_generation(connection)
+            if fixed is not None and _admission_fixed_workflow_pending(connection):
+                return None
         if (fingerprint["hash"] != receipt["fingerprint_hash"]
                 or generation != current_generation
                 or generation["status"] != "verified" or not generation["inventory_count"]
@@ -3249,7 +3292,7 @@ def _publish_xray_generation_mihomo_udp_receipt(
             owner_matches=owned,
             routing_snapshot=routing_snapshot,
             read_staged_profile=(
-                _pin_staged_auto_receipt_profile(*staged_publication) if staged_publication is not None else None
+                _pin_staged_receipt_profile(*staged_publication) if staged_publication is not None else None
             ),
         )
     except Exception:
