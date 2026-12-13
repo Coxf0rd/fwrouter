@@ -185,13 +185,16 @@ test("malformed envelopes and transport errors fail closed", async () => {
     ok: false, status: 403, url: "private-url",
     json() { throw new Error("private body"); },
   }));
-  await assert.rejects(forbidden.getEvents(), (error) => {
-    assert.equal(error.status, 403);
-    assert.deepEqual(Object.keys(error), ["status"]);
-    assert.equal(error.message, "FWRouter data request failed (403).");
-    return true;
-  });
-  await assert.rejects(forbidden.getHealth(), (error) => error.status === undefined);
+  for (const [name, get] of Object.entries(forbidden)) {
+    if (typeof get !== "function") continue;
+    await assert.rejects(get(name === "getClientDetails" ? "example" : undefined), (error) => {
+      const withStatus = name === "getEvents" || name === "getHealth";
+      assert.equal(error.status, withStatus ? 403 : undefined);
+      assert.deepEqual(Object.keys(error), withStatus ? ["status"] : []);
+      assert.equal(error.message, "FWRouter data request failed (403).");
+      return true;
+    });
+  }
   for (const id of ["", ".", ".."]) await assert.rejects(api.getClientDetails(id), /invalid/);
 });
 
@@ -505,14 +508,52 @@ test("read-only views interpret the actual facade projections", async (t) => {
     });
 
     await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
-      const { loadHealth } = await import("../static/js/settings/health.js");
+      const { loadHealth, loadInitialHealth, renderHealth } = await import("../static/js/settings/health.js");
+      const { setupRecovery } = await import("../static/js/core/interaction.js");
+      const openDetail = { dataset: { block: "database" }, open: true };
       const elements = {
         healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
         runDiagnostics: { toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
-        healthComponents: { querySelectorAll: () => [] },
+        healthComponents: { querySelectorAll: () => [openDetail] },
       };
+      let online, retry;
+      const timers = new Set();
+      const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      t.after(() => {
+        if (nav) Object.defineProperty(globalThis, "navigator", nav);
+        else delete globalThis.navigator;
+        delete window.addEventListener;
+        delete document.getElementById;
+        delete document.visibilityState;
+        state.locale = "ru";
+      });
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+      window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
+      document.visibilityState = "visible";
       document.getElementById = (id) => elements[id] ?? null;
-      t.after(() => { delete document.getElementById; });
+      t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
+      // The VM adapter captured its own request timers. Track only expiry redraws.
+      t.mock.method(globalThis, "setTimeout", (fn) => { timers.add(fn); return fn; });
+      t.mock.method(globalThis, "clearTimeout", (fn) => timers.delete(fn));
+      setupRecovery();
+      const denied = async () => {
+        const readsBefore = reads.length;
+        assert.equal(timers.size, 0);
+        renderHealth();
+        assert.equal(elements.runDiagnostics.disabled, true);
+        assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+        assert.match(elements.healthProgress.textContent, /^(Сведения о состоянии недоступны|Health data unavailable)\.$/);
+        assert.doesNotMatch(elements.healthComponents.innerHTML, /retained|В кэше|Cached|badge (green|error)/);
+        assert.doesNotMatch(elements.healthTechnical.textContent, /retained/);
+        loadInitialHealth();
+        await retry();
+        online();
+        await new Promise(setImmediate);
+        assert.equal(reads.length, readsBefore);
+      };
+      replies.push(json(null, 403));
+      assert.equal(await loadHealth(), false);
+      await denied();
       replies.push(json({ ok: true, data: { components: {
         vpn: { state: "ok" }, clients: { state: "failed", checkedAt: "2026-04-02T10:00:00Z" },
       } } }));
@@ -523,6 +564,38 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(html, /В кэше Mihomo: Работает/);
       assert.match(html, /В кэше Xray: Не работает/);
       assert.doesNotMatch(html, /badge (green|error)/);
+
+      const snapshot = json({ ok: true, data: {
+        components: { database: {
+          state: "ok", checkedAt: "2000-01-01T00:00:00Z", freshUntil: "2099-01-01T00:00:00Z",
+          summary: "retained-summary", issues: [{ name: "retained-issue", reason: "retained-reason" }],
+        } },
+        technical: "retained-technical",
+      } });
+      replies.push(snapshot, json(null, 401), json(null, 503));
+      assert.equal(await loadHealth(), true);
+      assert.equal(timers.size, 1);
+      assert.match(elements.healthComponents.innerHTML, /retained-issue/);
+      assert.equal(elements.healthTechnical.textContent, "retained-technical");
+      assert.equal(await loadHealth(), false);
+      await denied();
+      // A manual failure after denial cannot opt the view back into retries.
+      state.locale = "en";
+      assert.equal(await loadHealth(), false);
+      await denied();
+
+      replies.push(snapshot, json(null, 503), json(null, 403));
+      assert.equal(await loadHealth(), true);
+      assert.equal(elements.healthProgress.textContent, "");
+      assert.equal(await loadHealth(), false);
+      assert.match(elements.healthProgress.textContent, /stale data/);
+      assert.match(elements.healthComponents.innerHTML, /retained-issue/);
+      await retry(); // Ordinary transient failures still register recovery.
+      await denied();
+      replies.push(json({ ok: true, data: { components: {} } }));
+      assert.equal(await loadHealth(), true);
+      assert.equal(elements.healthProgress.textContent, "");
+      assert.doesNotMatch(elements.healthComponents.innerHTML, /retained/);
     });
 
     await t.test("the journal window and its time column order real instants, unknowns last", async () => {
@@ -692,7 +765,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
-      "/api/v2/ui-next/api/health",
+      ...Array(9).fill("/api/v2/ui-next/api/health"),
       ...Array(11).fill("/api/v2/ui-next/api/events"),
     ]);
   } finally {

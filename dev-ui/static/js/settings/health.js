@@ -13,6 +13,7 @@ let health = null,
   healthBusy = false,
   healthError = "",
   stale = false,
+  healthDenied = false,
   healthLoaded = false;
 const healthKeys = {
   database: ["База данных", "Database"],
@@ -58,7 +59,9 @@ export function renderHealth() {
   const components = health?.components ?? {};
   if (readOnly) {
     clearTimeout(expiryTimer);
-    if (!stale) expiryTimer = redrawOnExpiry(Object.values(components), renderHealth);
+    expiryTimer = stale || healthDenied
+      ? undefined
+      : redrawOnExpiry(Object.values(components), renderHealth);
   }
   const now = Date.now();
   const current = Object.keys(healthKeys).map((k) =>
@@ -81,11 +84,13 @@ export function renderHealth() {
       )
     : "";
   showPending($("runDiagnostics"), healthBusy);
-  $("healthProgress").textContent = healthError
-    ? l("Не удалось получить данные: ", "Could not obtain data: ") +
-      healthError +
-      (stale ? l(" · устаревшие данные", " · stale data") : "")
-    : "";
+  $("healthProgress").textContent = healthDenied
+    ? l("Сведения о состоянии недоступны.", "Health data unavailable.")
+    : healthError
+      ? l("Не удалось получить данные: ", "Could not obtain data: ") +
+        healthError +
+        (stale ? l(" · устаревшие данные", " · stale data") : "")
+      : "";
   updateDetails(
     $("healthComponents"),
     Object.entries(healthKeys)
@@ -142,6 +147,7 @@ export async function loadHealth(run = false) {
     if (!isObj(data?.components)) throw invalid();
     health = data;
     healthLoaded = true;
+    healthDenied = false;
     stale = false;
     reportRead("health", null, loadHealth);
     if (run)
@@ -150,9 +156,15 @@ export async function loadHealth(run = false) {
       );
     return true;
   } catch (e) {
-    healthError = errorText(e);
+    if (readOnly && (e?.status === 401 || e?.status === 403)) {
+      health = null;
+      healthLoaded = false;
+      healthDenied = true;
+    }
+    // A failed manual refresh must not re-enable background reads after denial.
+    healthError = healthDenied ? "" : errorText(e);
     stale = !!health;
-    reportRead("health", e, has("getHealth") ? loadHealth : null);
+    reportRead("health", e, !healthDenied && has("getHealth") ? loadHealth : null);
     if (run)
       notify(
         l(
@@ -168,7 +180,7 @@ export async function loadHealth(run = false) {
   }
 }
 export function loadInitialHealth() {
-  if (!healthLoaded) loadHealth();
+  if (!healthLoaded && !healthDenied) loadHealth();
 }
 export function setupHealth(isVisible) {
   $("runDiagnostics").onclick = () => loadHealth(true);
