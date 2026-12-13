@@ -2,7 +2,7 @@ import { notify } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid, errorText, readDenied, recordRead } from "../core/backend.js";
+import { api, has, isObj, invalid, errorText, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { na, absent, stamp, text, number } from "../core/format.js";
 import { label, badgeOf, facts, detail, updateDetails } from "./components.js";
 let policy = null,
@@ -50,6 +50,22 @@ const phaseKeys = {
   apply: ["Применение", "Application"],
   verify: ["Проверка результата", "Verification"],
 };
+// The read-only facade puts the last operation state in refilter.configuration.
+const operationStates = {
+  running: ["Выполнялась", "Was running", "neutral"],
+  failed: ["Завершилась с ошибкой", "Failed", "neutral"],
+  success: ["Завершилась успешно", "Succeeded", "neutral"],
+  not_configured: ["Не настроено", "Not configured", "neutral"],
+  unknown: outcomes.unknown,
+};
+function groupStatus(key, group) {
+  if (key === "protected") return l("Встроенное правило", "Built-in rule");
+  // A fallback and a persisted default have the same projection.
+  if (key === "default") return l("Сохранение не подтверждено", "Save unconfirmed");
+  return group.configuration === "saved"
+    ? l("Сохранено по данным группы", "Saved according to group metadata")
+    : na();
+}
 export function renderPolicy() {
   const r = job?.refilter ?? policy?.refilter;
   const phases = job?.phases ?? r?.phases ?? {};
@@ -59,11 +75,16 @@ export function renderPolicy() {
     has("getRules") || has("startRefilterUpdate")
   )
     ? absent()
-    : l(
+    : readOnly
+      ? l("Снимок не подтверждает применение правил.", "The snapshot does not confirm that rules were applied.")
+      : l(
         "Источник, этапы и фактическое применение.",
         "Source, phases and runtime application.",
       );
-  $("refilterFacts").innerHTML = facts([
+  $("refilterFacts").innerHTML = readOnly ? facts([
+    [l("Состояние операции по снимку", "Operation status in snapshot"),
+      badgeOf(operationStates, r?.configuration)],
+  ]) : facts([
     [l("Источник правил", "Rule source"), text(r?.source)],
     [l("Последняя попытка", "Last attempt"), esc(stamp(r?.lastAttemptAt))],
     [
@@ -109,6 +130,10 @@ export function renderPolicy() {
     );
   $("refilterProgress").textContent = messages.join("\n");
   const update = $("updateRefilter");
+  update.hidden = readOnly;
+  $("rulesEditorLink").hidden = !readOnly;
+  $("rawRulesEditor").hidden = readOnly;
+  if (readOnly) $("rulesHeading").textContent = l("Правила по снимку", "Rules in snapshot");
   update.disabled =
     refilterBusy ||
     ruleBusy ||
@@ -133,6 +158,16 @@ export function renderPolicy() {
     Object.entries(ruleKeys)
       .map(([k, name]) => {
         const g = policy?.groups?.[k];
+        if (readOnly) {
+          if (!g) return "";
+          const decision = g.decision === "unknown" ? na() : text(g.decision);
+          return detail(k, label(name), l("Решение: ", "Decision: ") + decision,
+            `<span class="badge neutral">${esc(groupStatus(k, g))}</span>`,
+            `<dl class="tool-facts">${facts([
+              [l("Источник", "Source"), text(g.source)],
+              [l("Назначения", "Targets"), number(g.count)],
+            ])}</dl>`);
+        }
         const caption = [
           `${l("Источник", "Source")}: ${text(g?.source)}`,
           `${l("Назначения", "Targets")}: ${number(g?.count)}`,
@@ -154,7 +189,7 @@ export function renderPolicy() {
   );
   const raw = $("rulesText");
   if (!rawDirty)
-    raw.value = typeof policy?.rawRules === "string" ? policy.rawRules : "";
+    raw.value = !readOnly && typeof policy?.rawRules === "string" ? policy.rawRules : "";
   raw.placeholder = na();
   raw.readOnly =
     !policy ||
@@ -176,12 +211,13 @@ export function renderPolicy() {
 export async function loadPolicy() {
   if (!has("getRules") || policyBusy) return;
   policyBusy = true;
-  policyError = "";
+  if (!readOnly) policyError = "";
   renderPolicy();
   try {
     const data = await api.getRules();
     if (!isObj(data?.groups)) throw invalid();
     policy = data;
+    policyError = "";
     policyLoaded = true;
     recordRead("rules", null, loadPolicy);
     return true;

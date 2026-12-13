@@ -32,6 +32,7 @@ const json = (body, status = 200) => ({
 test("the read-only UI links back to the local primary UI without a referrer", async () => {
   const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
   assert.match(html, /<a [^>]*href="\/" referrerpolicy="no-referrer" data-t="mainUI"/);
+  assert.match(html, /<a [^>]*href="\/\?view=settings" referrerpolicy="no-referrer" data-t="mainSettings"/);
 });
 
 test("adapter exposes only same-origin GET projections", async () => {
@@ -254,8 +255,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const row = { subject_id: "a", period_month: "2026-07", total_direct_bytes: 0 };
       const page = { items: [row], complete: false, aggregation: "subject-calendar-month" };
       assert.equal(validateMonthlyTraffic(page), page);
-      assert.match(monthlyStatus({ ...page, signalAuthority: "authoritative" }), /часть строк/);
-      assert.match(monthlyStatus(page), /актуальность строк не подтверждены/);
+      assert.match(monthlyStatus(page), /актуальность и полнота данных по строкам не подтверждены/);
       const wall = "2026-04-02 10:00:00";
       assert.equal(monthlyStamp(wall), wall + " (пояс не указан)");
       assert.equal(monthlyStamp("2026-04-02T13:00:00+03:00"), monthlyStamp("2026-04-02T10:00:00Z"));
@@ -269,8 +269,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.throws(() => validateMonthlyTraffic({ ...page, complete: undefined }));
       const bounded = Array.from({ length: 500 }, (_, i) => ({ ...row, subject_id: String(i) }));
       assert.equal(validateMonthlyTraffic({ ...page, items: bounded }).complete, false);
+      const limited = monthlyStatus({ ...page, items: bounded, signalAuthority: "authoritative" });
+      assert.match(limited, /Достигнут лимит выборки, возможны другие строки/);
+      assert.match(limited, /полнота данных по строкам не подтверждены/);
+      assert.doesNotMatch(limited, /только часть строк/);
       const empty = validateMonthlyTraffic({ ...page, items: [], complete: true });
       assert.deepEqual(empty.items, []);
+      assert.match(monthlyStatus(empty), /полнота данных по строкам не подтверждены/);
+      assert.doesNotMatch(monthlyStatus(empty), /лимит выборки/);
     });
 
     await t.test("monthly failure clears rows and waits for explicit refresh, unlike other reads", async (t) => {
@@ -568,6 +574,45 @@ test("read-only views interpret the actual facade projections", async (t) => {
         groups: { manual: { source: "private-source" } },
         refilter: { source: "private-filter" }, rawRules: "private-raw",
       }, () => contains("refilterFacts", "rulesPolicyView", "rulesText"), loadInitialPolicy);
+      assert.equal(el("rawRulesEditor").hidden, true);
+      assert.equal(el("rulesText").value, "");
+      assert.equal(el("updateRefilter").hidden, true);
+      assert.equal(el("rulesEditorLink").hidden, false);
+      const groups = {
+        protected: { decision: "DIRECT", configuration: "unknown" },
+        default: { decision: "DIRECT", configuration: "saved" },
+      };
+      const policyWith = (configuration) => ok({ groups, refilter: { configuration, runtime: "unknown" } });
+      const operation = el("refilterFacts"), policyView = el("rulesPolicyView");
+      replies.push(policyWith("not_configured"), json(null, 503), policyWith("running"),
+        policyWith("failed"), policyWith("success"), json(null, 403));
+      await loadPolicy();
+      assert.match(operation.innerHTML, /Не настроено/);
+      const defaults = policyView.innerHTML;
+      assert.match(defaults, /Встроенное правило/);
+      assert.match(defaults, /Решение: DIRECT/);
+      assert.match(defaults, /Сохранение не подтверждено/);
+      assert.doesNotMatch(defaults, /Сохранена|Сохранено|Применено/);
+      await loadPolicy();
+      assert.match(el("refilterProgress").textContent, /устаревшие данные/);
+      const rereadPolicy = loadPolicy();
+      assert.match(el("refilterProgress").textContent, /устаревшие данные/);
+      assert.equal(await rereadPolicy, true);
+      assert.equal(el("refilterProgress").textContent, "");
+      assert.match(operation.innerHTML, /Состояние операции по снимку.*Выполнялась/);
+      await loadPolicy();
+      assert.match(operation.innerHTML, /Завершилась с ошибкой/);
+      await loadPolicy();
+      assert.match(operation.innerHTML, /Завершилась успешно/);
+      assert.doesNotMatch(operation.innerHTML, /Сохранена|Применено|badge green/);
+      assert.equal(policyView.innerHTML, defaults);
+      await loadPolicy();
+      assert.equal(policyView.innerHTML, "");
+      assert.doesNotMatch(operation.innerHTML, /Завершилась успешно/);
+      replies.push(policyWith("unknown"));
+      assert.equal(await loadPolicy(), true);
+      assert.match(operation.innerHTML, /Нет данных/);
+      assert.equal(policyView.innerHTML, defaults);
       filter("");
       selectModuleFromInventory("m");
       assert.match(elements.moduleDetail.innerHTML, /Module-M/);
@@ -984,7 +1029,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
       ...Array(6).fill("/api/v2/ui-next/api/servers"),
       ...Array(11).fill("/api/v2/ui-next/api/subscriptions"),
-      ...Array(6).fill("/api/v2/ui-next/api/rules"),
+      ...Array(13).fill("/api/v2/ui-next/api/rules"),
       ...Array(6).fill("/api/v2/ui-next/api/modules"),
       ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
