@@ -8,8 +8,6 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.jobs.manager import JobManager
 from fwrouter_api.services.jobs import update_job_running_result
 from fwrouter_api.services.subscription import (
-    _server_from_metadata,
-    _subscription_sources,
     compact_subscription_metadata,
     delete_subscription_source_intent,
     redact_subscription_public_value,
@@ -342,10 +340,7 @@ def _run_subscription_source_delete_job(job: dict[str, Any]) -> dict[str, Any]:
         return _source_delete_failure(job_id=job_id, source_ref=source_ref, stage="intent", code="SUBSCRIPTION_SOURCE_REF_INVALID", message="Subscription source reference is invalid.")
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
-    from fwrouter_api.services.subscription import (
-        SubscriptionInventoryGenerationBlocked, _upsert_subscription_servers,
-        get_subscription_state, subscription_state_fingerprint,
-    )
+    from fwrouter_api.services.subscription import SubscriptionInventoryGenerationBlocked, get_subscription_state
     from fwrouter_api.services.jobs import update_job_running_result
     from fwrouter_api.services.vpn_auto_exclusive import get_vpn_auto_exclusive_source_ref
 
@@ -358,7 +353,14 @@ def _run_subscription_source_delete_job(job: dict[str, Any]) -> dict[str, Any]:
                 code="SUBSCRIPTION_SOURCE_IS_VPN_AUTO_EXCLUSIVE",
                 message="Disable exclusive vpn-auto for this source before deleting it.",
             )
-    intent = delete_subscription_source_intent(source_ref)
+    try:
+        intent = delete_subscription_source_intent(source_ref)
+    except SubscriptionInventoryGenerationBlocked as exc:
+        return _source_delete_failure(
+            job_id=job_id, source_ref=source_ref, stage="inventory",
+            code=str(exc.result.get("error_code") or "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED"),
+            message="The source was not removed because its inventory generation could not be saved.",
+        )
     if not intent.get("ok"):
         return _source_delete_failure(
             job_id=job_id, source_ref=source_ref, stage="preflight",
@@ -374,53 +376,27 @@ def _run_subscription_source_delete_job(job: dict[str, Any]) -> dict[str, Any]:
         "message": "Reconciling servers after saved subscription removal.",
     })
 
-    state_after_delete = get_subscription_state()
-    state_fingerprint = subscription_state_fingerprint(state_after_delete)
-    metadata = state_after_delete.get("metadata") if isinstance(state_after_delete.get("metadata"), dict) else {}
-    remaining_sources = _subscription_sources(metadata)
-    remaining_servers_by_url: dict[str, list[Any]] = {}
-    remaining_servers: dict[str, Any] = {}
-    for source in remaining_sources:
-        url = str(source.get("url") or "").strip()
-        parsed_servers = [
-            server for payload in source.get("servers") or []
-            if isinstance(payload, dict) and (server := _server_from_metadata(payload)) is not None
-        ]
-        if url:
-            remaining_servers_by_url[url] = parsed_servers
-        for server in parsed_servers:
-            remaining_servers.setdefault(server.server_id, server)
-    try:
-        inventory = _upsert_subscription_servers(
-            list(remaining_servers.values()), servers_by_url=remaining_servers_by_url,
-            expected_selection_revision=intent.get("selection_revision"),
-            expected_subscription_state_fingerprint=state_fingerprint,
-        )
-    except SubscriptionInventoryGenerationBlocked as exc:
-        blocked = exc.result
-        return _source_delete_failure(
-            job_id=job_id, source_ref=source_ref, stage="inventory",
-            code=str(blocked.get("error_code") or "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"),
-            message=(
-                "The source intent was removed, but a concurrent Xray generation checkpoint "
-                "must be verified before inventory reconciliation. The prior verified runtime "
-                "remains active and reconciliation is pending."
-            ),
-            result={"intent_deleted": True, "inventory_error": blocked.get("error_code")},
-        )
     refresh_result = {
         "ok": True, "stage": "source_deleted", "state": get_subscription_state(),
-        "inventory": inventory, "source": {"source_ref": source_ref, "deleted": True},
+        "inventory": intent["inventory"], "source": {"source_ref": source_ref, "deleted": True},
+        "_delete_generation": intent["_delete_generation"],
     }
     apply = apply_subscription_import_result(refresh_result)
-    if not apply.get("ok"):
+    promotion = apply.get("inventory_generation_promotion")
+    if (apply.get("ok") is not True or apply.get("runtime_verified") is not True
+            or not isinstance(promotion, dict) or promotion.get("ok") is not True
+            or type(promotion.get("revision")) is not int
+            or (promotion.get("digest"), promotion["revision"]) != intent["_delete_generation"]):
         error = apply.get("error") if isinstance(apply.get("error"), dict) else {}
+        stage = str(apply.get("stage") or "apply_runtime")
+        code = str(error.get("code") or apply.get("error_code") or "SUBSCRIPTION_SOURCE_DELETE_APPLY_FAILED")
+        if apply.get("ok") is True:
+            stage = "inventory_generation_promotion"
+            code = "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
         return _source_delete_failure(
-            job_id=job_id, source_ref=source_ref,
-            stage=str(apply.get("stage") or "apply_runtime"),
-            code=str(error.get("code") or apply.get("error_code") or "SUBSCRIPTION_SOURCE_DELETE_APPLY_FAILED"),
-            message="The source was removed, but runtime reconciliation did not complete. The previous verified runtime remains active and reconciliation is pending.",
-            result={"intent_deleted": True, "apply": apply},
+            job_id=job_id, source_ref=source_ref, stage=stage, code=code,
+            message="The source was removed, but runtime reconciliation is still pending.",
+            result={"intent_deleted": True},
         )
 
     needs_auto_verification = bool(intent.get("current_auto_server_id") and intent.get("current_auto_server_id") in (intent.get("orphaned_server_ids") or []))
@@ -498,7 +474,7 @@ def run_subscription_source_delete_job(job: dict[str, Any]) -> dict[str, Any]:
             job_id=job_id, source_ref=source_ref,
             stage="apply_runtime" if not still_saved else "delete",
             code="SUBSCRIPTION_SOURCE_DELETE_INTERNAL_ERROR",
-            message=("The source was removed, but runtime reconciliation did not complete. The previous verified runtime remains active and reconciliation is pending." if not still_saved else "The saved subscription source could not be deleted."),
+            message=("The source was removed, but runtime reconciliation is still pending." if not still_saved else "The saved subscription source could not be deleted."),
             result={"intent_deleted": not still_saved, "apply": None},
         )
 
