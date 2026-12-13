@@ -13,7 +13,6 @@ from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
     DEFAULT_TRAFFIC_PANEL_KEYS,
     KINDS_BY_INVENTORY_ROLE,
-    TRAFFIC_METRIC_KEYS,
     _active_user_override_modes,
     _activity_state,
     _aggregate_subject_health,
@@ -24,10 +23,9 @@ from fwrouter_api.services.ui_state_common import (
     _latest_text,
     _localpart,
     _normalize_inventory_role,
-    _panel_traffic_metrics,
+    _populate_traffic,
     _row_bool,
     _subject_health_by_subject_for_ui,
-    _subject_traffic_metric_keys,
     _subscription_client_for_group,
     _subscription_client_map,
     _subscription_client_recent,
@@ -87,16 +85,6 @@ def list_ui_settings_inventory(
         include_system_kinds = True
     routing = get_routing_global_state(expire_ttl=False) or {}
     global_effective_mode = str(routing.get("desired_mode") or routing.get("applied_mode") or "direct").upper()
-
-    def traffic_payload(subject_id: str) -> dict[str, Any]:
-        month_breakdown = month_breakdown_map.get(subject_id, {})
-        return {
-            "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-            "traffic_month_bytes": int(month_map.get(subject_id, 0)),
-            "traffic_month": month_breakdown,
-            "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
-        }
 
     def subject_health(subject_id: str, *, desired_mode: Any, is_active: Any) -> dict[str, Any]:
         current = health_by_subject.get(subject_id)
@@ -197,7 +185,6 @@ def list_ui_settings_inventory(
                             "is_internal": False,
                             "last_seen_at": row["last_seen_at"],
                             "last_traffic_at": row["last_traffic_at"],
-                            **traffic_payload(subject_id),
                         }
                     )
 
@@ -305,7 +292,6 @@ def list_ui_settings_inventory(
                             "is_internal": False,
                             "last_seen_at": row["last_seen_at"],
                             "last_traffic_at": row["last_traffic_at"],
-                            **traffic_payload(subject_id),
                         }
                     )
 
@@ -381,16 +367,12 @@ def list_ui_settings_inventory(
                                 "last_traffic_values": [],
                                 "last_subscription_values": [],
                                 "last_user_agent_values": [],
-                                "traffic_total_bytes": 0,
-                                "traffic_month_bytes": 0,
-                                "traffic_month": {key: 0 for key in TRAFFIC_METRIC_KEYS},
                                 "member_count": 0,
                                 "is_aggregate": True,
                                 "aggregate_kind": "xray_subscription",
                                 "can_delete": True,
                             },
                         )
-                        month_breakdown = month_breakdown_map.get(subject_id, {})
                         bucket["subject_ids"].append(subject_id)
                         bucket["member_count"] += 1
                         bucket["desired_values"].append(row["desired_mode"] or "enabled")
@@ -408,10 +390,6 @@ def list_ui_settings_inventory(
                         bucket["last_traffic_values"].append(row["last_traffic_at"])
                         bucket["last_subscription_values"].append(row["last_subscription_at"])
                         bucket["last_user_agent_values"].append(subscription_client.get("last_user_agent"))
-                        bucket["traffic_total_bytes"] += int(total_map.get(subject_id, 0))
-                        bucket["traffic_month_bytes"] += int(month_map.get(subject_id, 0))
-                        for key in TRAFFIC_METRIC_KEYS:
-                            bucket["traffic_month"][key] += int(month_breakdown.get(key, 0))
                         continue
                     items.append(
                         {
@@ -456,14 +434,12 @@ def list_ui_settings_inventory(
                             "last_traffic_at": row["last_traffic_at"],
                             "last_subscription_at": row["last_subscription_at"],
                             "last_user_agent": subscription_client.get("last_user_agent"),
-                            **traffic_payload(subject_id),
                         }
                     )
                 for bucket in grouped_xray.values():
                     if _xray_opaque_subscription_label(bucket["display_name"]):
                         continue
                     subject_id = str(bucket["subject_id"])
-                    month_breakdown = dict(bucket["traffic_month"])
                     group_runtime_present = bool(bucket["is_active"])
                     group_last_seen_at = _latest_text(bucket["last_seen_values"])
                     group_last_traffic_at = _latest_text(bucket["last_traffic_values"])
@@ -549,11 +525,6 @@ def list_ui_settings_inventory(
                             "last_traffic_at": group_last_traffic_at,
                             "last_subscription_at": _latest_text(bucket["last_subscription_values"]),
                             "last_user_agent": _latest_text(bucket["last_user_agent_values"]),
-                            "traffic_total_bytes": int(bucket["traffic_total_bytes"]),
-                            "traffic_month_bytes": int(bucket["traffic_month_bytes"]),
-                            "traffic_month": month_breakdown,
-                            "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
                             "member_count": int(bucket["member_count"]),
                             "is_aggregate": True,
                             "aggregate_kind": "xray_subscription",
@@ -790,4 +761,6 @@ def list_ui_settings_inventory(
         filtered.append(item)
         if len(filtered) >= limit:
             break
+    for item in filtered:
+        _populate_traffic(item, display_settings, total_map, month_map, month_breakdown_map)
     return filtered

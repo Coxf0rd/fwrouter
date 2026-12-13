@@ -2328,6 +2328,21 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
     assert inventory[0]["desired_mode_mixed"] is False
     assert inventory[0]["mode_support_state"] == "supported"
 
+    # A missing direction from one subscription member must not hide a known
+    # zero in another direction, raise int(None), or synthesize a group total.
+    maps = ({"xray:sub-nina-de": 42}, {}, {
+        "_traffic_source_meta": {"traffic_external": True, "traffic_state": "available"},
+        "xray:sub-nina-de": {"vpn_rx_bytes": None, "vpn_tx_bytes": 0},
+        "xray:sub-nina-nl": {"vpn_rx_bytes": 5, "vpn_tx_bytes": 0},
+    })
+    monkeypatch.setattr("fwrouter_api.services.ui_state_clients._traffic_maps", lambda: maps)
+    monkeypatch.setattr("fwrouter_api.services.ui_state_inventory._traffic_maps", lambda: maps)
+    for result in (list_ui_clients(), list_ui_settings_inventory(role="vless_client")):
+        group = next(row for row in result if row["subject_id"] == "xray-subscription:nina")
+        assert group["traffic_month"]["vpn_rx_bytes"] is None
+        assert group["traffic_month"]["vpn_tx_bytes"] == 0
+        assert group["traffic_total_bytes"] is None and group["traffic_month_bytes"] is None
+
 
 def test_disabled_xray_subscription_profile_remains_visible_with_separate_runtime_state(
     monkeypatch,

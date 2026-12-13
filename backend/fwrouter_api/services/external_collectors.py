@@ -9,13 +9,21 @@ from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
+from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_connections_registry import get_external_connection
 from fwrouter_api.services.logs import write_technical_log
-from fwrouter_api.services.traffic import record_traffic_samples
+from fwrouter_api.services.traffic import (
+    MAX_ACCOUNTING_SAMPLES,
+    _EXTERNAL_ACCOUNTING_CAPABILITY,
+    _traffic_owner_identity,
+    get_external_traffic_accounting_owner,
+    record_traffic_samples,
+)
 from fwrouter_api.services.ui_display_settings import (
     UI_DISPLAY_SETTINGS_KEY,
     _json_loads,
@@ -24,6 +32,7 @@ from fwrouter_api.services.worker_lifecycle import WorkerLifecycle
 
 ALLOWED_FILE_ROOT = Path("/var/lib/fwrouter-v2/external-collectors").resolve()
 MAX_COLLECTOR_RESPONSE_BYTES = 256 * 1024
+MAX_ACCOUNTING_RESPONSE_BYTES = 2 * 1024 * 1024
 
 _SCHEDULER_WORKER = WorkerLifecycle()
 _LAST_RUN_AT: dict[str, float] = {}
@@ -60,7 +69,9 @@ def _load_interval_external_systems() -> list[dict[str, Any]]:
     systems = []
     for system in list_external_connections(enabled_only=True):
         connection_id = str(system.get("connection_id") or "")
-        if visibility.get(connection_id) is False:
+        config = system.get("collector_config") if isinstance(system.get("collector_config"), dict) else {}
+        # Display visibility must not disable the explicitly selected accounting owner.
+        if visibility.get(connection_id) is False and config.get("accounting_source") is not True:
             continue
         if system.get("refresh_mode") != "interval":
             continue
@@ -86,14 +97,26 @@ def _read_http_json(url: str, timeout_seconds: int) -> dict[str, Any]:
     return _safe_json_loads(raw.decode("utf-8"))
 
 
+def _read_local_accounting_json(url: str, timeout_seconds: int) -> dict[str, Any]:
+    parsed = urlsplit(url)
+    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or not parsed.path.startswith("/") or parsed.path.startswith("//")
+            or ".." in parsed.path or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 5):
+        raise ValueError("Accounting endpoint must use bounded loopback HTTP.")
+    raw = read_metrics_response(url, timeout=timeout_seconds, limit=MAX_ACCOUNTING_RESPONSE_BYTES)
+    return _safe_json_loads(raw.decode("utf-8"))
+
+
 def _read_file_json(path_value: str) -> dict[str, Any]:
     path = Path(path_value).expanduser().resolve()
     if not path.is_relative_to(ALLOWED_FILE_ROOT):
         raise ValueError(f"Collector file must be inside {ALLOWED_FILE_ROOT}.")
-    raw = path.read_text(encoding="utf-8")[: MAX_COLLECTOR_RESPONSE_BYTES + 1]
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_COLLECTOR_RESPONSE_BYTES + 1)
     if len(raw) > MAX_COLLECTOR_RESPONSE_BYTES:
         raise ValueError("Collector file is too large.")
-    return _safe_json_loads(raw)
+    return _safe_json_loads(raw.decode("utf-8"))
 
 
 def _run_command_json(script_id: str, *, extra_args: list[str], timeout_seconds: int) -> dict[str, Any]:
@@ -112,6 +135,80 @@ def _payload_samples(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(raw_samples, list):
         return []
     return [item for item in raw_samples if isinstance(item, dict)]
+
+
+def _validate_accounting_snapshot(system: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
+    config = _collector_config(system)
+    adapter, _, _ = accounting_endpoint(str(system.get("runtime_type") or ""), config)
+    if payload.get("schema_version") != 1 or payload.get("source") != adapter["source"] or payload.get("source_complete") is not True:
+        raise ValueError("Accounting source snapshot is incomplete or unsupported.")
+    if str(payload.get("status") or "").lower() != "ok":
+        raise ValueError("Accounting source reports an unhealthy snapshot.")
+    if not str(payload.get("snapshot_id") or "").strip():
+        raise ValueError("Accounting source snapshot_id is required.")
+    try:
+        inventory_revision = int(payload.get("inventory_revision"))
+        sampled_at = datetime.fromisoformat(str(payload.get("sampled_at") or "").replace("Z", "+00:00"))
+        if sampled_at.tzinfo is None:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Accounting source revision or sampled_at is invalid.")
+    age = (datetime.now(timezone.utc) - sampled_at.astimezone(timezone.utc)).total_seconds()
+    interval = max(30, int(config.get("interval_seconds") or 300))
+    if inventory_revision < 0 or age > max(120, interval * 2) or age < -15:
+        raise ValueError("Accounting source snapshot is stale or future-dated.")
+    from fwrouter_api.services.native_traffic_export import active_xray_subject_ids, native_traffic_bindings
+
+    bindings_payload = native_traffic_bindings()
+    if bindings_payload.get("complete") is not True or inventory_revision != bindings_payload.get("inventory_revision"):
+        raise ValueError("Accounting source inventory is partial or changed during collection.")
+    expected = {item["counter_key"]: item for item in bindings_payload.get("bindings", [])}
+    xray_subjects = active_xray_subject_ids()
+    if xray_subjects is None:
+        raise ValueError("Xray inventory is incomplete.")
+    samples = payload.get("traffic_samples")
+    if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:
+        raise ValueError("Accounting source traffic_samples is invalid.")
+    validated = []
+    seen: set[str] = set()
+    for sample in samples:
+        if not isinstance(sample, dict):
+            raise ValueError("Accounting source contains a malformed sample.")
+        key = str(sample.get("counter_key") or "")
+        subject = str(sample.get("subject_id") or "")
+        path = str(sample.get("path") or "")
+        binding = expected.get(key)
+        valid_binding = bool(binding) and binding.get("subject_id") == subject and binding.get("path") == path
+        valid_xray = key == f"xray:subject:{subject}" and subject in xray_subjects and path == "vpn"
+        direction_valid = (
+            valid_xray
+            or (valid_binding and binding.get("direction") == "rx" and sample.get("tx_bytes") == 0)
+            or (valid_binding and binding.get("direction") == "tx" and sample.get("rx_bytes") == 0)
+        )
+        if (not (valid_binding or valid_xray) or not direction_valid or key in seen or not subject
+                or path not in {"direct", "vpn", "blocked"}
+                or type(sample.get("rx_bytes")) is not int or sample["rx_bytes"] < 0
+                or type(sample.get("tx_bytes")) is not int or sample["tx_bytes"] < 0):
+            raise ValueError("Accounting source contains invalid counter identity or values.")
+        seen.add(key)
+        item = dict(sample)
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        counter_epoch = metadata.get("counter_epoch")
+        if not isinstance(counter_epoch, str) or not counter_epoch or len(counter_epoch) > 256:
+            raise ValueError("Accounting source counter epoch is missing or invalid.")
+        item["metadata"] = {"source": "nftables" if valid_binding else "xray_api",
+                            "scope": "subject_policy_classified" if valid_binding else "client",
+                            "counter_epoch": counter_epoch,
+                            "inventory_revision": inventory_revision,
+                            "sampled_at": sampled_at.astimezone(timezone.utc).isoformat(),
+                            "accounting_epoch": str(payload.get("snapshot_id"))}
+        validated.append(item)
+    if set(expected) - seen:
+        raise ValueError("Accounting source omitted one or more active native counters.")
+    expected_xray = {f"xray:subject:{subject}" for subject in xray_subjects}
+    if expected_xray - seen:
+        raise ValueError("Accounting source omitted one or more active Xray counters.")
+    return validated
 
 
 def _payload_summary(payload: dict[str, Any]) -> dict[str, Any]:
@@ -157,10 +254,16 @@ def run_external_connection_collector(
             "collected_at": _utc_timestamp(),
         }
 
+    captured_owner_identity = _traffic_owner_identity(system) if config.get("accounting_source") is True else None
     try:
         timeout_seconds = int(config.get("timeout_seconds") or 5)
         if integration_mode == "http_poll":
-            payload = _read_http_json(str(config.get("url") or ""), timeout_seconds)
+            if bool(config.get("accounting_source")):
+                adapter, base, timeout_seconds = accounting_endpoint(str(system.get("runtime_type") or ""), config)
+                endpoint = base._replace(path=adapter["snapshot_path"])
+                payload = _read_local_accounting_json(endpoint.geturl(), timeout_seconds)
+            else:
+                payload = _read_http_json(str(config.get("url") or ""), timeout_seconds)
         elif integration_mode == "file_read":
             payload = _read_file_json(str(config.get("path") or ""))
         elif integration_mode == "command_probe":
@@ -195,10 +298,29 @@ def run_external_connection_collector(
 
     traffic_result = None
     samples = _payload_samples(payload)
+    owner = get_external_traffic_accounting_owner()
+    if captured_owner_identity is not None and _traffic_owner_identity(owner) != captured_owner_identity:
+        return {"ok": False, "error_code": "TRAFFIC_ACCOUNTING_SOURCE_CHANGED", "connection_id": resolved_connection_id}
+    is_owner = bool(owner) and owner.get("connection_id") == resolved_connection_id
+    if is_owner:
+        try:
+            samples = _validate_accounting_snapshot(system, payload)
+        except ValueError as exc:
+            return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_SNAPSHOT_INVALID", "error_message": str(exc),
+                    "connection_id": resolved_connection_id}
     if samples and bool(config.get("apply_traffic")) and not dry_run:
-        traffic_result = record_traffic_samples(samples, collector=collector_name, dry_run=False)
+        traffic_result = record_traffic_samples(
+            samples,
+            collector=collector_name,
+            dry_run=False,
+            _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY if is_owner else None,
+            _expected_owner_identity=captured_owner_identity,
+        )
+        if not traffic_result.get("ok"):
+            return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_INGEST_FAILED", "connection_id": resolved_connection_id,
+                    "traffic_result": traffic_result}
 
-    if refresh_mode == "interval" and not dry_run:
+    if refresh_mode == "interval" and not dry_run and (not is_owner or (traffic_result is not None and traffic_result.get("ok"))):
         from fwrouter_api.services.external_connections_registry import mark_external_connection_seen
 
         # This timestamp records a successful collector execution only. Provider

@@ -286,6 +286,7 @@ def list_subjects(
     include_deleted: bool = False,
     include_detail: bool = True,
     limit: int = 100,
+    after_subject_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return subjects from SQLite.
 
@@ -316,6 +317,12 @@ def list_subjects(
     if not include_deleted:
         where.append("is_deleted = 0")
 
+    order = "is_active DESC, last_seen_at DESC, created_at DESC"
+    if after_subject_id is not None:
+        # Internal snapshot scans need a stable cursor even when last_seen_at changes.
+        where.append("subject_id > ?")
+        params.append(after_subject_id)
+        order = "subject_id ASC"
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 
     with db_session() as connection:
@@ -324,7 +331,7 @@ def list_subjects(
             SELECT *
             FROM subjects
             {where_sql}
-            ORDER BY is_active DESC, last_seen_at DESC, created_at DESC
+            ORDER BY {order}
             LIMIT ?
             """,
             (*params, safe_limit),

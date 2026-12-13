@@ -12,6 +12,7 @@ from fwrouter_api.services.subject_taxonomy import external_network_source_displ
 from fwrouter_api.services.subject_groups import XRAY_SUBSCRIPTION_GROUP_PREFIX, xray_subscription_group_from_row
 from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.health_contract import max_health, normalize_health_state
+from fwrouter_api.services.traffic import ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable, get_external_traffic_accounting_owner, get_external_traffic_monthly
 
 
 XRAY_INTERNAL_PREFIXES = ("sub-", "vpn-auto-")
@@ -77,7 +78,7 @@ IMPLEMENTATION_LABELS = {
 }
 
 
-__all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 'TRAFFIC_METRIC_KEYS', 'DEFAULT_TRAFFIC_PANEL_KEYS', 'INVENTORY_ROLE_BY_KIND', 'INVENTORY_ROLE_ALIASES', 'KINDS_BY_INVENTORY_ROLE', 'DOMAIN_CATEGORY_BY_INVENTORY_ROLE', 'IMPLEMENTATION_LABELS', 'list_subjects_with_effective_state', '_inventory_role_for_kind', '_domain_category_for_inventory_role', '_implementation_label_for_kind', '_display_system_id_for_external_network_source', '_normalize_inventory_role', '_month_key', '_parse_ui_timestamp', '_subscription_group_token', '_subscription_client_for_group', '_subscription_client_recent', '_confirmed_activity_state', '_activity_state', '_xray_subject_recent_activity_ids', '_subject_health_by_subject_for_ui', '_aggregate_subject_health', '_normalize_traffic_metric_keys', '_subject_traffic_metric_keys', '_panel_traffic_metrics', '_traffic_maps', '_load_traffic_maps', '_subscription_client_map', '_load_subscription_client_map', '_list_effective_subjects_for_ui', '_effective_state_by_subject_for_ui', '_active_user_override_modes', '_human_xray_email', '_xray_internal', '_xray_service_subject', '_xray_legacy_subscription_shadow', '_localpart', '_xray_subscription_group', '_sum_month_breakdowns', '_latest_text', '_xray_group_mode', '_xray_opaque_subscription_label', '_row_bool', '_active_job', '_job_summary', '_system_subject_counts']
+__all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 'TRAFFIC_METRIC_KEYS', 'DEFAULT_TRAFFIC_PANEL_KEYS', 'INVENTORY_ROLE_BY_KIND', 'INVENTORY_ROLE_ALIASES', 'KINDS_BY_INVENTORY_ROLE', 'DOMAIN_CATEGORY_BY_INVENTORY_ROLE', 'IMPLEMENTATION_LABELS', 'list_subjects_with_effective_state', '_inventory_role_for_kind', '_domain_category_for_inventory_role', '_implementation_label_for_kind', '_display_system_id_for_external_network_source', '_normalize_inventory_role', '_month_key', '_parse_ui_timestamp', '_subscription_group_token', '_subscription_client_for_group', '_subscription_client_recent', '_confirmed_activity_state', '_activity_state', '_xray_subject_recent_activity_ids', '_subject_health_by_subject_for_ui', '_aggregate_subject_health', '_normalize_traffic_metric_keys', '_subject_traffic_metric_keys', '_panel_traffic_metrics', '_traffic_maps', '_load_traffic_maps', '_traffic_source_meta', '_populate_traffic', '_subscription_client_map', '_load_subscription_client_map', '_list_effective_subjects_for_ui', '_effective_state_by_subject_for_ui', '_active_user_override_modes', '_human_xray_email', '_xray_internal', '_xray_service_subject', '_xray_legacy_subscription_shadow', '_localpart', '_xray_subscription_group', '_sum_month_breakdowns', '_latest_text', '_xray_group_mode', '_xray_opaque_subscription_label', '_row_bool', '_active_job', '_job_summary', '_system_subject_counts']
 
 
 def _inventory_role_for_kind(kind: Any) -> str:
@@ -303,28 +304,105 @@ def _subject_traffic_metric_keys(subject_id: str, display_settings: dict[str, An
     return list(DEFAULT_TRAFFIC_PANEL_KEYS)
 
 
-def _panel_traffic_metrics(subject_id: str, month_breakdown: dict[str, int], display_settings: dict[str, Any]) -> list[dict[str, Any]]:
+def _panel_traffic_metrics(subject_id: str, month_breakdown: dict[str, Any], display_settings: dict[str, Any],
+                           *, source_meta: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     metric_keys = _subject_traffic_metric_keys(subject_id, display_settings)
-    return [
-        {
+    meta = source_meta or month_breakdown
+    external = bool(meta.get("traffic_external", meta.get("traffic_source") not in {None, "fwrouter"}))
+    result = []
+    for key in metric_keys:
+        value = month_breakdown.get(key, None if external else 0)
+        available = type(value) is int and value >= 0 and meta.get("traffic_state", "available") == "available"
+        result.append({
             "key": key,
             "label": _ui_text_title("traffic.metric", key) or key,
-            "bytes": int(month_breakdown.get(key, 0)),
-        }
-        for key in metric_keys
-    ]
+            "bytes": value if available else None,
+            "available": available,
+        })
+    return result
 
 
 def _traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict[str, int]]]:
-    return get_live_probe_cache(
-        "ui_state.traffic_maps",
-        ttl_seconds=5.0,
-        loader=_load_traffic_maps,
-    )
+    from fwrouter_api.services.traffic import _traffic_owner_identity
+    def selected_identity() -> str:
+        try:
+            return _traffic_owner_identity(get_external_traffic_accounting_owner())
+        except ExternalTrafficOwnerConflict:
+            return "owner_conflict"
+    source_key = selected_identity()
+    def load_selected():
+        if selected_identity() != source_key:
+            raise ExternalTrafficSourceUnavailable("Traffic source changed before projection.")
+        result = _load_traffic_maps()
+        if selected_identity() != source_key:
+            raise ExternalTrafficSourceUnavailable("Traffic source changed during projection.")
+        return result
+    try:
+        result = get_live_probe_cache("ui_state.traffic_maps." + source_key, ttl_seconds=5.0, loader=load_selected)
+        if selected_identity() == source_key:
+            return result
+    except ExternalTrafficSourceUnavailable:
+        pass
+    return {}, {}, {"_traffic_source_meta": {"traffic_source": "external_metrics", "traffic_external": True,
+                                              "traffic_state": "unavailable", "traffic_available": False}}
 
 
 def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict[str, int]]]:
     current_month = _month_key()
+    try:
+        accounting_owner = get_external_traffic_accounting_owner()
+    except ExternalTrafficOwnerConflict:
+        accounting_owner = True
+    if accounting_owner:
+        try:
+            payload = get_external_traffic_monthly()
+            rows = payload.get("traffic_monthly", [])
+            state = str(payload.get("source_state") or "available")
+            source_meta = {
+                "traffic_source": str(payload.get("source") or "external_metrics"),
+                "traffic_external": True,
+                "traffic_state": state,
+                "traffic_accounting_epoch": payload.get("accounting_epoch"),
+                "traffic_coverage_started_at": payload.get("coverage_started_at"),
+                "traffic_period_timezone": payload.get("period_timezone"),
+                "traffic_available": state == "available" and bool(rows),
+            }
+        except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable):
+            rows = []
+            source_meta = {"traffic_source": "external_metrics", "traffic_external": True,
+                           "traffic_state": "unavailable", "traffic_available": False}
+        total_map: dict[str, int] = {}
+        month_map: dict[str, int] = {}
+        month_breakdown_map: dict[str, dict[str, Any]] = {}
+        incomplete: set[str] = set()
+        for row in rows:
+            subject_id = str(row["subject_id"])
+            current = row.get("period_month") == current_month
+            values = [row.get(key) for key in ("total_direct_bytes", "total_vpn_bytes", "total_blocked_bytes")]
+            if all(type(value) is int for value in values):
+                total_map[subject_id] = total_map.get(subject_id, 0) + sum(values)
+                if current:
+                    month_map[subject_id] = sum(values)
+            else:
+                incomplete.add(subject_id)
+            month_breakdown = month_breakdown_map.setdefault(subject_id, {
+                "direct_rx_bytes": None, "direct_tx_bytes": None, "vpn_rx_bytes": None, "vpn_tx_bytes": None,
+                "direct_rx_total_bytes": None, "direct_tx_total_bytes": None,
+                "vpn_rx_total_bytes": None, "vpn_tx_total_bytes": None,
+            })
+            if current:
+                month_breakdown["traffic_blocked_observed"] = type(row.get("total_blocked_bytes")) is int
+            for key in TRAFFIC_METRIC_KEYS:
+                value = row.get(key)
+                if type(value) is int:
+                    total_key = key.replace("_bytes", "_total_bytes")
+                    month_breakdown[total_key] = (month_breakdown[total_key] or 0) + value
+                    if current:
+                        month_breakdown[key] = value
+        for subject_id in incomplete:
+            total_map.pop(subject_id, None)
+        month_breakdown_map["_traffic_source_meta"] = source_meta
+        return total_map, month_map, month_breakdown_map
     with db_session() as connection:
         rows = connection.execute(
             """
@@ -380,6 +458,44 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
             "vpn_tx_total_bytes": int(row["vpn_tx_total_bytes"] or 0),
         }
     return total_map, month_map, month_breakdown_map
+
+
+def _traffic_source_meta(month_breakdown_map: dict[str, dict[str, int]]) -> dict[str, Any]:
+    value = month_breakdown_map.get("_traffic_source_meta")
+    return value if isinstance(value, dict) else {"traffic_source": "fwrouter", "traffic_state": "available"}
+
+
+def _populate_traffic(
+    item: dict[str, Any], display_settings: dict[str, Any],
+    total_map: dict[str, int], month_map: dict[str, int], breakdowns: dict[str, dict[str, Any]],
+) -> None:
+    """Project one subject or subscription without turning missing external counters into zero."""
+    subject_id = item["subject_id"]
+    members = item.get("subject_ids") or [subject_id]
+    meta = dict(_traffic_source_meta(breakdowns))
+    external = meta.get("traffic_external", False)
+    if not external and "traffic_panel_metrics" in item:  # Existing system-only inventory placeholders.
+        item.update(meta)
+        return
+    breakdown = (_sum_month_breakdowns(members, breakdowns) if item.get("subject_ids")
+                 else dict(breakdowns.get(subject_id, {})))
+
+    def aggregate(values: dict[str, int]) -> int | None:
+        if external and (meta.get("traffic_state") != "available" or any(key not in values for key in members)):
+            return None
+        return sum(values.get(key, 0) for key in members)
+
+    total, month = aggregate(total_map), aggregate(month_map)
+    if external:
+        meta["traffic_available"] = month is not None or total is not None
+        meta["traffic_blocked_observed"] = all(
+            breakdowns.get(key, {}).get("traffic_blocked_observed", False) for key in members
+        )
+        meta["traffic_total_quality"] = "full" if total is not None else "partial_or_unobserved"
+        breakdown.update(meta)
+    item.update(meta, traffic_total_bytes=total, traffic_month_bytes=month, traffic_month=breakdown,
+                traffic_panel_metric_keys=_subject_traffic_metric_keys(subject_id, display_settings),
+                traffic_panel_metrics=_panel_traffic_metrics(subject_id, breakdown, display_settings, source_meta=meta))
 
 
 def _subscription_client_map() -> dict[str, dict[str, Any]]:
@@ -547,6 +663,14 @@ def _xray_subscription_group(row: Any) -> tuple[str, str] | None:
 
 
 def _sum_month_breakdowns(subject_ids: list[str], month_breakdown_map: dict[str, dict[str, int]]) -> dict[str, int]:
+    meta = _traffic_source_meta(month_breakdown_map)
+    external = bool(meta.get("traffic_external", meta.get("traffic_source") not in {None, "fwrouter"}))
+    if external:
+        result = {}
+        for key in TRAFFIC_METRIC_KEYS:
+            values = [month_breakdown_map.get(subject_id, {}).get(key) for subject_id in subject_ids]
+            result[key] = sum(values) if values and all(type(value) is int for value in values) else None
+        return result
     result = {key: 0 for key in TRAFFIC_METRIC_KEYS}
     for subject_id in subject_ids:
         breakdown = month_breakdown_map.get(subject_id, {})

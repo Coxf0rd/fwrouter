@@ -4,10 +4,10 @@
   "inventory_method": "Expanded FastAPI effective route table in app registration order, recursively resolving deferred APIRouter includes; compared to OpenAPI operations while retaining schema-hidden framework routes. Effective FastAPI dependency graphs and app/router/include/route declarations are recorded where exposed.",
   "counts": {
     "router_includes": 26,
-    "route_declarations": 149,
-    "http_methods": 153,
-    "openapi_paths": 125,
-    "openapi_operations": 144,
+    "route_declarations": 151,
+    "http_methods": 155,
+    "openapi_paths": 127,
+    "openapi_operations": 146,
     "schema_hidden_route_declarations": 5
   },
   "router_includes": [
@@ -1192,6 +1192,24 @@
           "effective_dependencies": []
         },
         {
+          "path": "/traffic/native-bindings",
+          "methods": [
+            "GET"
+          ],
+          "handler": "fwrouter_api.routes.traffic:native_traffic_bindings_endpoint",
+          "declared_dependencies": [],
+          "effective_dependencies": []
+        },
+        {
+          "path": "/traffic/native-xray",
+          "methods": [
+            "GET"
+          ],
+          "handler": "fwrouter_api.routes.traffic:native_xray_traffic_endpoint",
+          "declared_dependencies": [],
+          "effective_dependencies": []
+        },
+        {
           "path": "/traffic/collect",
           "methods": [
             "POST"
@@ -1672,7 +1690,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/traffic.py",
-      "sha256": "d13c545e6a11a56c11505f6bd21188f8e4fca6c2468bd6c30c223927aa563b18"
+      "sha256": "0a4c19f0964a3507005e47b7519035f80e1dcb1277cd937291f4cbde764b40c6"
     },
     {
       "path": "backend/fwrouter_api/routes/transfer.py",
@@ -1780,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "6d1ea76d1109a38c3bc7a59f135549c67f5f9500e70400f38454fc7dae3dc4de",
+  "authority_projection_sha256": "29f03630c2fd8992f01b452481980139640a670f6d612f062f0dfae15d611254",
   "routes": [
     {
       "order": 0,
@@ -3458,7 +3476,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.traffic:list_monthly_traffic_endpoint",
-      "handler_source_sha256": "6f86567917d4bc59e4059008c4806cf749775942c55077db71407efe113dd4ad",
+      "handler_source_sha256": "90497bb5b6405d6b2d601c20ec42c88e47251c8dde35191e59b3244be35247f8",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3468,6 +3486,36 @@
     },
     {
       "order": 112,
+      "path": "/api/v2/traffic/native-bindings",
+      "methods": [
+        "GET"
+      ],
+      "handler": "fwrouter_api.routes.traffic:native_traffic_bindings_endpoint",
+      "handler_source_sha256": "8e4335e34d3b02d3d09e7de20be47532d0c21a2a4424abce946fb7fe6278d6f1",
+      "include_in_schema": true,
+      "route_kind": "APIRoute",
+      "application_dependencies": [],
+      "dependencies": [],
+      "authority_class": "trusted_host_uncredentialed",
+      "admission_contract": "trusted_host_transport_only"
+    },
+    {
+      "order": 113,
+      "path": "/api/v2/traffic/native-xray",
+      "methods": [
+        "GET"
+      ],
+      "handler": "fwrouter_api.routes.traffic:native_xray_traffic_endpoint",
+      "handler_source_sha256": "beacf3f0722594681344d87d3ae34b2e4398364ec871b73fad117be7c15b9f64",
+      "include_in_schema": true,
+      "route_kind": "APIRoute",
+      "application_dependencies": [],
+      "dependencies": [],
+      "authority_class": "trusted_host_uncredentialed",
+      "admission_contract": "trusted_host_transport_only"
+    },
+    {
+      "order": 114,
       "path": "/api/v2/traffic/collect",
       "methods": [
         "POST"
@@ -3482,7 +3530,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 113,
+      "order": 115,
       "path": "/api/v2/transfer/control-plane/export",
       "methods": [
         "GET"
@@ -3497,7 +3545,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 114,
+      "order": 116,
       "path": "/api/v2/transfer/control-plane/files",
       "methods": [
         "GET"
@@ -3512,7 +3560,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 115,
+      "order": 117,
       "path": "/api/v2/transfer/control-plane/validate",
       "methods": [
         "POST"
@@ -3527,7 +3575,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 116,
+      "order": 118,
       "path": "/api/v2/transfer/control-plane/plan",
       "methods": [
         "POST"
@@ -3542,7 +3590,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 117,
+      "order": 119,
       "path": "/api/v2/transfer/control-plane/import",
       "methods": [
         "POST"
@@ -3568,7 +3616,7 @@
       "admission_contract": "maintenance_import_capability"
     },
     {
-      "order": 118,
+      "order": 120,
       "path": "/api/v2/ui/settings/client-list",
       "methods": [
         "GET"
@@ -3583,7 +3631,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 119,
+      "order": 121,
       "path": "/api/v2/ui/settings/client-list",
       "methods": [
         "PATCH"
@@ -3598,7 +3646,7 @@
       "admission_contract": "api_client_registry_scoped"
     },
     {
-      "order": 120,
+      "order": 122,
       "path": "/api/v2/ui/router-summary",
       "methods": [
         "GET"
@@ -3613,7 +3661,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 121,
+      "order": 123,
       "path": "/api/v2/ui/external-ip",
       "methods": [
         "GET"
@@ -3628,7 +3676,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 122,
+      "order": 124,
       "path": "/api/v2/ui/clients",
       "methods": [
         "GET"
@@ -3643,7 +3691,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 123,
+      "order": 125,
       "path": "/api/v2/ui/settings/workspace",
       "methods": [
         "GET"
@@ -3658,7 +3706,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 124,
+      "order": 126,
       "path": "/api/v2/ui/settings/inventory",
       "methods": [
         "GET"
@@ -3673,7 +3721,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 125,
+      "order": 127,
       "path": "/api/v2/ui/external-connections/preview",
       "methods": [
         "POST"
@@ -3688,7 +3736,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 126,
+      "order": 128,
       "path": "/api/v2/ui/external-connections",
       "methods": [
         "POST"
@@ -3703,7 +3751,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 127,
+      "order": 129,
       "path": "/api/v2/ui/external-connections/{connection_id}",
       "methods": [
         "PUT"
@@ -3718,7 +3766,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 128,
+      "order": 130,
       "path": "/api/v2/ui/external-connections/{connection_id}",
       "methods": [
         "PATCH"
@@ -3733,7 +3781,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 129,
+      "order": 131,
       "path": "/api/v2/ui/external-connections/{connection_id}",
       "methods": [
         "DELETE"
@@ -3748,7 +3796,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 130,
+      "order": 132,
       "path": "/api/v2/ui/external-connections/{connection_id}/contract",
       "methods": [
         "GET"
@@ -3763,7 +3811,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 131,
+      "order": 133,
       "path": "/api/v2/ui/external-connections/{connection_id}/collect",
       "methods": [
         "POST"
@@ -3778,7 +3826,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 132,
+      "order": 134,
       "path": "/api/v2/ui/settings/display",
       "methods": [
         "GET"
@@ -3793,7 +3841,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 133,
+      "order": 135,
       "path": "/api/v2/ui/settings/display",
       "methods": [
         "PUT"
@@ -3808,7 +3856,7 @@
       "admission_contract": "api_client_registry_scoped"
     },
     {
-      "order": 134,
+      "order": 136,
       "path": "/api/v2/ui-next/",
       "methods": [
         "GET"
@@ -3823,7 +3871,7 @@
       "admission_contract": "secondary_ui_readonly"
     },
     {
-      "order": 135,
+      "order": 137,
       "path": "/api/v2/ui-next/api/{resource}",
       "methods": [
         "GET"
@@ -3838,7 +3886,7 @@
       "admission_contract": "secondary_ui_readonly"
     },
     {
-      "order": 136,
+      "order": 138,
       "path": "/api/v2/ui-next/api/client/{subject_id}",
       "methods": [
         "GET"
@@ -3853,7 +3901,7 @@
       "admission_contract": "secondary_ui_readonly"
     },
     {
-      "order": 137,
+      "order": 139,
       "path": "/api/v2/xray",
       "methods": [
         "GET"
@@ -3868,7 +3916,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 138,
+      "order": 140,
       "path": "/api/v2/xray/vpn-auto/reconcile",
       "methods": [
         "POST"
@@ -3883,7 +3931,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 139,
+      "order": 141,
       "path": "/api/v2/xray/clients",
       "methods": [
         "GET"
@@ -3898,7 +3946,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 140,
+      "order": 142,
       "path": "/api/v2/xray/clients",
       "methods": [
         "POST"
@@ -3913,7 +3961,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 141,
+      "order": 143,
       "path": "/api/v2/xray/clients/{client_id}",
       "methods": [
         "PATCH"
@@ -3928,7 +3976,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 142,
+      "order": 144,
       "path": "/api/v2/xray/clients/{client_id}",
       "methods": [
         "DELETE"
@@ -3943,7 +3991,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 143,
+      "order": 145,
       "path": "/api/v2/xray/subscription-profiles/{token}",
       "methods": [
         "DELETE"
@@ -3958,7 +4006,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 144,
+      "order": 146,
       "path": "/api/v2/xray/reload",
       "methods": [
         "POST"
@@ -3973,7 +4021,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 145,
+      "order": 147,
       "path": "/api/v2/xray/sync-subjects",
       "methods": [
         "POST"
@@ -3988,7 +4036,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 146,
+      "order": 148,
       "path": "/api/v2/xray/clients/{client_id}/subscription",
       "methods": [
         "GET"
@@ -4003,7 +4051,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 147,
+      "order": 149,
       "path": "/api/v2/xray/clients/{client_id}/subscription.txt",
       "methods": [
         "GET"
@@ -4018,7 +4066,7 @@
       "admission_contract": "legacy_subscription_route_no_http_auth"
     },
     {
-      "order": 148,
+      "order": 150,
       "path": "/s/{token}",
       "methods": [
         "GET"

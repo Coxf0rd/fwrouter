@@ -33,6 +33,8 @@ def _compact_traffic_result(traffic: object) -> dict[str, object]:
     compact_keys = [
         "ok",
         "dry_run",
+        "skipped",
+        "reason",
         "collector",
         "collected_at",
         "period_month",
