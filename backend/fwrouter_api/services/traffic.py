@@ -920,6 +920,24 @@ def _record_traffic_samples_unlocked(
     dry_run: bool,
     accounting_owner: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    # Each native delta is measured against the same pre-batch snapshot.
+    # Reject ambiguous keys before validation can discard either occurrence.
+    if accounting_owner is None:
+        first_index: dict[str, int] = {}
+        for index, payload in enumerate(samples):
+            key = str(payload.get("counter_key") or "").strip()
+            if not key:
+                continue
+            if key in first_index:
+                return {
+                    "ok": False, "error_code": "TRAFFIC_DUPLICATE_COUNTER_KEY",
+                    "collector": collector, "dry_run": dry_run, "received_count": len(samples),
+                    "invalid_count": 2, "invalid_samples": [{"index": first_index[key]}, {"index": index}],
+                    "processed": [], "processed_count": 0, "updated_count": 0, "seeded_count": 0,
+                    "total_rx_delta": 0, "total_tx_delta": 0,
+                }
+            first_index[key] = index
+
     normalized_samples: list[TrafficCounterSample] = []
     invalid_samples: list[dict[str, Any]] = []
 
@@ -1426,6 +1444,8 @@ def collect_traffic_from_script(
         collector=collector,
         dry_run=dry_run,
     )
+    if collected.get("error_code") == "TRAFFIC_DUPLICATE_COUNTER_KEY":
+        return {**collected, "script_id": script_id}
     if not dry_run:
         cleanup_traffic_history(dry_run=False)
 
