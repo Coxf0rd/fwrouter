@@ -4607,9 +4607,10 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
     return result
 
 
-def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest: str) -> dict:
-    if paths.test_driver:
-        return {"status": "SKIP", "detail": "disposable installer target"}
+_RECOVERY_FILE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def _recovery_backup_stamp(paths: Paths, policy: dict, old_manifest: str) -> tuple[int, ...]:
     recovery = policy.get("recovery")
     if (not isinstance(recovery, dict)
             or set(recovery) != {"backup_path", "backup_sha256", "installed_backend_sha256"}
@@ -4627,6 +4628,18 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
         for suffix in ("-wal", "-shm", "-journal"):
             if path.with_name(path.name + suffix).exists():
                 raise DeploymentError("recovery backup has a SQLite sidecar")
+        return tuple(getattr(info, key) for key in _RECOVERY_FILE_FIELDS)
+    except OSError as exc:
+        raise DeploymentError("recovery backup could not be read safely") from exc
+
+
+def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest: str) -> dict:
+    if paths.test_driver:
+        return {"status": "SKIP", "detail": "disposable installer target"}
+    before = _recovery_backup_stamp(paths, policy, old_manifest)
+    recovery = policy["recovery"]
+    path = Path(recovery["backup_path"])
+    try:
         python = lifecycle._verified_backend_interpreter()
         script = (
             "import sys; from pathlib import Path; "
@@ -4637,8 +4650,7 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
         verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
                         timeout=180, host_environment=True)
         after = path.lstat()
-        fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
-        if verified.returncode or any(getattr(after, key) != getattr(info, key) for key in fields):
+        if verified.returncode or tuple(getattr(after, key) for key in _RECOVERY_FILE_FIELDS) != before:
             raise DeploymentError("recovery backup failed structural or pinned content verification")
     except OSError as exc:
         raise DeploymentError("recovery backup could not be read safely") from exc
@@ -5520,12 +5532,25 @@ def _adopt_legacy_dev_baseline(paths: Paths, source: Path, identity: dict, resul
     _stage(result, "Stable recovery", "PASS", "historical source and D2 lifecycle verified; historical acceptance NOT_VERIFIED")
 
 
+def _unaccepted_stable_backend(identity: dict) -> str | None:
+    """Return the installed digest only when the accepted backup owner covers a different backend."""
+    last = identity.get("last_verified_install") or {}
+    current = identity.get("stable_current")
+    if (current and last.get("mode") == "STABLE"
+            and last.get("acceptance", {}).get("status") == "NOT_VERIFIED"
+            and last["installed_content"]["backend_sha256"] != current["installed_content"]["backend_sha256"]):
+        return last["installed_content"]["backend_sha256"]
+    return None
+
+
 def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rollback: bool = False,
-                               baseline: dict | None = None, ui=None, rollback_identity: dict | None = None) -> None:
+                               baseline: dict | None = None, ui=None, expected_identity: dict | None = None,
+                               forward_digest: str | None = None,
+                               checked_recovery: tuple[dict, tuple[int, ...]] | None = None) -> None:
     selection = paths.stable_source
     with _configuration_component_lock(paths):
         record = _identity_record_base(paths)
-        if rollback and record != rollback_identity:
+        if rollback and record != expected_identity:
             raise DeploymentIncomplete("Rollback identity changed before admission.")
         dev_admission = record.get("dev_admission")
         operation = record.get("operation") or {}
@@ -5568,6 +5593,14 @@ def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rol
             lifecycle._validate_state_dir(paths.state_dir)
         else:
             paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if forward_digest is not None and (checked_recovery is not None or _unaccepted_stable_backend(record)):
+            if checked_recovery is None or record != expected_identity:
+                raise DeploymentIncomplete("The unaccepted Stable identity changed before admission.")
+            policy, stamp = checked_recovery
+            actual = lifecycle._manifest_digest(lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
+            if (actual != forward_digest or _read_acceptance_policy(paths) != policy
+                    or _recovery_backup_stamp(paths, policy, forward_digest) != stamp):
+                raise DeploymentIncomplete("The installed backend or its recovery evidence changed before admission.")
         record["stable_admission"] = selection.qualification
         if accepted is not None and not record.get("stable_current"):
             record["stable_current"] = accepted
@@ -6108,7 +6141,8 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                 active = (checkpoint["active_units"] if checkpoint.get("status") == "pending" else
                           {unit: lifecycle._is_active(unit) for unit in lifecycle.PERSISTENT_TIMERS})
                 lifecycle._preflight_timer_restore(engine_source, active)
-            policy = _require_acceptance_policy(paths, policy)
+            raw_policy = policy
+            policy = _require_acceptance_policy(paths, raw_policy)
             _stage(result, "Runtime images", "SKIP" if paths.test_driver else "PASS",
                    "disposable target" if paths.test_driver else "running image identities match local configuration")
             baseline = None
@@ -6116,9 +6150,20 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                     and not _accepted_stable_pin(last) and not all(facts[:3])):
                 progress("Checking the installed Stable recovery baseline")
                 baseline = _discover_stable_baseline(selected, source, identity, lifecycle, ui)
+            forward_digest = None if paths.test_driver or rollback or recovery else old_digest
+            checked_recovery = None
+            if forward_digest is not None and (installed := _unaccepted_stable_backend(identity)) is not None:
+                if installed != forward_digest:
+                    raise DeploymentIncomplete("The backend differs from the unaccepted Stable installation.")
+                # Check the external backup before committing to a forward-only recovery path.
+                # The stamp fences this check at admission; publication still requires full verification.
+                stamp = _recovery_backup_stamp(paths, raw_policy, installed)
+                _verify_backend_recovery(paths, lifecycle, raw_policy, installed)
+                checked_recovery = (raw_policy, stamp)
             _stage(result, "Preflight", "PASS", "schema admission and recoverable lifecycle source")
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback, baseline=baseline, ui=ui, rollback_identity=identity)
+                                       rollback=rollback, baseline=baseline, ui=ui, expected_identity=identity,
+                                       forward_digest=forward_digest, checked_recovery=checked_recovery)
             if old_digest is not None:
                 external_recovery = policy.get("recovery")
                 if last.get("mode") == "DEV":
@@ -6156,7 +6201,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         elif status == "NOOP" and (last.get("mode") == "DEV"
                                   or (rollback and (not rollback_recovery or last.get("git_sha") != commit))):
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback, rollback_identity=identity)
+                                       rollback=rollback, expected_identity=identity)
             operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fwrouter-stable:{commit}"))
             _record_operation(selected, lock_module, source.root, commit, lifecycle, ui, operation_id,
                               "complete", "VERIFIED_CONTENT", [], details={"kind": "stable_deploy"})
