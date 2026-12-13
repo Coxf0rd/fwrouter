@@ -1435,16 +1435,16 @@ def test_staging_cleanup_requires_expired_owner_marker_and_unlocked_lease(
     assert deploy._cleanup_expired_staging(paths) == {"reclaimed_bytes": 0, "failures": []}
 
 
-def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(
-        deployment_fixture, monkeypatch, capsys) -> None:
-    deploy, paths, _, old_source, _marker, _env, active, calls, owner_driver, system_driver = deployment_fixture
+def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, accept_latest=True):
+    deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
     origin = pristine_checkout(old_source.parent / "rollback-origin")
     monkeypatch.setattr(deploy, "MAIN_ORIGIN", str(origin))
     monkeypatch.setattr(deploy, "_current_main",
                         lambda: command(["/usr/bin/git", "-C", str(origin), "rev-parse", "refs/heads/main"]).stdout.strip())
     monkeypatch.setattr(deploy, "_stable_qualification", lambda _source, sha, *_: _qualification(sha))
-    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
-        "status": "PASS", "reason": None, "scope": "ui", "proof_sha256": "e" * 64})
+    proof = {"status": "PASS", "reason": None, "scope": "ui", "proof_sha256": "e" * 64}
+    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: dict(proof))
+
     def invoke(*argv):
         code = deploy.main([*argv, "--json"], paths_override=paths, owner_driver=owner_driver,
                            system_driver=system_driver)
@@ -1458,18 +1458,33 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
             marker = origin / "backend/fwrouter_api/__init__.py"
             with marker.open("a", encoding="utf-8") as stream:
                 stream.write("\n# newer backend content\n")
-            command(["/usr/bin/git", "-C", str(origin), "add", "backend/fwrouter_api/__init__.py"])
+            for name in ("new-a.json", "new-b.json"):
+                (marker.parent / name).write_text("{}\n")
+            command(["/usr/bin/git", "-C", str(origin), "add", "backend/fwrouter_api/__init__.py",
+                     "backend/fwrouter_api/new-a.json", "backend/fwrouter_api/new-b.json"])
+            if not accept_latest:
+                proof.update(status="NOT_VERIFIED", reason="awaiting native proof")
         command(["/usr/bin/git", "-C", str(origin), "-c", "user.name=FWRouter Test",
                  "-c", "user.email=fwrouter-test@example.invalid", "commit", "--quiet", "-m", version])
         sha = command(["/usr/bin/git", "-C", str(origin), "rev-parse", "HEAD"]).stdout.strip()
         command(["/usr/bin/git", "-C", str(origin), "update-ref", "refs/heads/main", sha])
         shas.append(sha)
         code, result = invoke("--stable")
+        if not accept_latest and version == "stable-c":
+            assert code == 3 and result["installed_content"] == "VERIFIED", result["stages"]
+            assert result["storage"]["stable_rollback"] == shas[1]
+            break
         assert code == 0, result["stages"]
         assert result["status"] == "SUCCESS"
         assert result["storage"]["stable_current"] == sha
         assert result["backup"]["status"] == ("SKIP" if version == "stable-c" else "NOT_CREATED")
+    return invoke, shas, proof
 
+
+def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, _source, _marker, _env, active, calls, *_ = deployment_fixture
+    invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys)
     accepted = deploy._read_identity(paths)
     assert accepted["stable_current"]["source_sha"] == shas[2]
     assert accepted["stable_previous"]["source_sha"] == shas[1]
@@ -1488,6 +1503,14 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     assert (paths.target("opt/fwrouter-ui/index.html")).read_text() == "stable-c"
     deploy._write_identity(paths, accepted)
 
+    # A previous acceptance alone does not establish ownership of installed bytes.
+    wrong_owner = json.loads(json.dumps(accepted))
+    wrong_owner["stable_current"]["proof_sha256"] = "0" * 64
+    deploy._write_identity(paths, wrong_owner)
+    assert invoke("--rollback")[0] == 3
+    assert calls == before
+    deploy._write_identity(paths, accepted)
+
     code, result = invoke("--rollback")
     assert code == 0, result["stages"]
     assert result["storage"]["stable_current"] == shas[1]
@@ -1495,7 +1518,116 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     assert result["backup"]["status"] == "SKIP"
     assert (paths.target("opt/fwrouter-ui/index.html")).read_text() == "stable-b"
     assert "# newer backend content" not in paths.target("opt/fwrouter-api/fwrouter_api/__init__.py").read_text()
+    assert not paths.target("opt/fwrouter-api/fwrouter_api/new-a.json").exists()
+    assert not paths.target("opt/fwrouter-api/fwrouter_api/new-b.json").exists()
     assert active["fwrouter-xray.service"] and active["fwrouter-mihomo.service"]
+
+
+def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollback(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, old_source, marker, env, _, calls, *_ = deployment_fixture
+    invoke, shas, proof = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, accept_latest=False)
+    first = paths.target("opt/fwrouter-api/fwrouter_api/new-a.json")
+    second = first.with_name("new-b.json")
+    before = calls.copy()
+    real_run = deploy._run
+
+    def missing_owner(argv, **kwargs):
+        if argv[-1] == f"{shas[2]}:refs/fwrouter/old-owner":
+            return subprocess.CompletedProcess(argv, 1, "", "installed SHA unavailable")
+        return real_run(argv, **kwargs)
+
+    with monkeypatch.context() as missing:
+        missing.setattr(deploy, "_run", missing_owner)
+        assert invoke("--rollback")[0] == 3
+    assert calls == before and first.exists() and second.exists()
+
+    lifecycle, _, ui = deploy._source_modules(old_source, paths)
+    plan = deploy._prepare_backend_retirements(paths, old_source, lifecycle)
+    alias = old_source.parent / "other-owner"
+    os.link(second, alias)
+    with pytest.raises(deploy.DeploymentError, match="ownership or links"):
+        deploy._retire_installed_backend_files(paths, old_source, lifecycle, plan)
+    assert first.exists() and second.exists()
+    alias.unlink()
+    original = second.read_bytes()
+    second.write_bytes(b"modified")
+    with pytest.raises(deploy.DeploymentError, match="unpinned extra"):
+        deploy._retire_installed_backend_files(paths, old_source, lifecycle, plan)
+    assert first.exists() and second.read_bytes() == b"modified"
+    second.write_bytes(original)
+    unexpected = first.with_name("operator-file")
+    unexpected.write_text("must survive")
+    assert invoke("--rollback")[0] == 3
+    assert calls == before and unexpected.read_text() == "must survive"
+    unexpected.unlink()
+
+    unlink = Path.unlink
+
+    def interrupt(path, *args, **kwargs):
+        if path == second:
+            raise OSError("interrupted during retirement")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "unlink", interrupt)
+        code, result = invoke("--rollback")
+    assert code == 1, result["stages"]
+    assert not first.exists() and second.exists()
+    pending = deploy._read_identity(paths)
+    assert pending["rollback_admission"]["source_sha"] == shas[1]
+    assert pending["operation"]["retire_paths"] == plan
+    after_stop = calls.copy()
+    corrupt = json.loads(json.dumps(pending))
+    corrupt["operation"]["retire_paths"].pop(0)
+    deploy._write_identity(paths, corrupt)
+    assert invoke("--rollback")[0] == 3
+    assert calls == after_stop and second.exists()
+    deploy._write_identity(paths, pending)
+
+    checkpoint = lifecycle._read_checkpoint(paths.state_dir / "pending.json")
+    checkpoint["source_transitions"][-1]["from_manifest_sha256"] = "0" * 64
+    with deploy._temporary_main(paths, pending["rollback_admission"], additionally_fetch_sha=shas[2]) as source:
+        selected = deploy.replace(paths, stable_source=source, retire_paths=plan)
+        with monkeypatch.context() as mismatch:
+            mismatch.setattr(lifecycle, "_read_checkpoint", lambda _: checkpoint)
+            with pytest.raises(deploy.DeploymentIncomplete, match="both backend pins"):
+                deploy._stable_rollback_retirements(selected, lifecycle, ui, pending, pending["stable_current"])
+    assert calls == after_stop and second.exists()
+
+    # Exercise the actual backup gate, not the disposable-target shortcut.
+    live_gate = deploy.replace(paths, test_driver=False)
+    with pytest.raises(deploy.DeploymentIncomplete, match="verified SQLite backup"):
+        deploy._ensure_dev_baseline_backup(live_gate, lifecycle, {}, {}, returning=True, verify_only=True)
+    candidate = {"id": "c" * 32, "source_sha": shas[1], "schema": 27,
+                 "backend_sha256": pending["stable_current"]["installed_content"]["backend_sha256"],
+                 "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    previous = {**candidate, "id": "a" * 32, "source_sha": shas[0]}
+    pending.update(database_rollback=previous, database_rollback_candidate=candidate)
+    deploy._write_identity(paths, pending)
+    verified = []
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, pin: verified.append(pin))
+    deploy._ensure_dev_baseline_backup(live_gate, lifecycle, {}, {}, returning=True, verify_only=True)
+    assert verified == [candidate] and deploy._read_identity(paths) == pending
+
+    code, result = invoke("--rollback")
+    assert code == 3 and result["installed_content"] == "VERIFIED", result["stages"]
+    assert not second.exists() and result["storage"]["stable_rollback"] == shas[1]
+    code, retry = invoke("--rollback")
+    assert code == 3 and retry["content_noop"]
+    assert deploy._read_identity(paths)["rollback_admission"] == pending["rollback_admission"]
+    proof.update(status="PASS", reason=None)
+    code, accepted = invoke("--rollback")
+    assert code == 0 and accepted["content_noop"], accepted["stages"]
+    assert calls == after_stop
+    final = deploy._read_identity(paths)
+    assert "rollback_admission" not in final and "stable_admission" not in final
+    assert final["stable_current"]["source_sha"] == shas[1]
+    assert final["stable_previous"] == pending["stable_previous"]
+    assert final["database_rollback"] == previous and final["database_rollback_candidate"] == candidate
+    assert "database_rollback_retired" not in final and "dev_baseline_backup" not in final
+    assert marker.read_bytes() == b"sqlite-marker\x00with-existing-bytes"
+    assert env.read_text() == "FWROUTER_TEST_SETTING=preserve\n"
 
 
 def test_retired_backup_is_preserved_while_configured_recovery_references_it(

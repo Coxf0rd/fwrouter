@@ -1658,34 +1658,47 @@ def _prepare_backend_retirements(paths: Paths, source: Path, lifecycle) -> list[
             raise DeploymentIncomplete("Installed backend has unknown ownership; cannot safely proceed with DEV.")
         if not recovered:
             return []
+    return _backend_retirement_plan(installed, selected_paths)
+
+
+def _backend_retirement_plan(installed: list[dict], selected_paths: set[str]) -> list[dict]:
     return [{"path": item["path"], "sha256": item["sha256"], "size": item["size"]}
             for item in installed if item["path"] not in selected_paths]
 
 
-def _retire_installed_backend_files(paths: Paths, source: Path, lifecycle,
-                                   retirement: list[dict]) -> None:
-    if not retirement:
-        return
+def _checked_backend_retirements(paths: Paths, source: Path, lifecycle,
+                                 retirement: list[dict]) -> list[tuple[Path, dict]]:
+    """Check all remaining files before unlinking even the first one."""
     selected = {entry["path"] for entry in lifecycle._backend_manifest(source / "backend")}
     plan = {item["path"]: item for item in retirement}
-    current = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
-    for entry in current:
+    if len(plan) != len(retirement) or selected.intersection(plan):
+        raise DeploymentError("backend retirement contains duplicate or selected paths")
+    for name in plan:
+        rel = PurePosixPath(name)
+        if (not rel.parts or rel.is_absolute() or ".." in rel.parts or rel.as_posix() != name
+                or lifecycle._excluded(rel)):
+            raise DeploymentError("backend retirement plan contains an unsafe path")
+    pending = []
+    root = paths.target("opt/fwrouter-api")
+    for entry in lifecycle._backend_manifest(root):
         name = entry["path"]
         if name in selected:
             continue
-        pinned = plan.get(name)
-        if pinned is None or entry["sha256"] != pinned["sha256"] or entry["size"] != pinned["size"]:
-            raise DeploymentError("installed backend contains an unpinned extra file; refusing DEV retirement")
-    for name, pinned in plan.items():
-        rel = PurePosixPath(name)
-        if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
-            raise DeploymentError("backend retirement plan contains an unsafe path")
-        target = paths.target("opt/fwrouter-api").joinpath(*rel.parts)
-        try:
-            info = target.lstat()
-        except FileNotFoundError:
-            continue
-        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+        if plan.get(name) != entry:
+            raise DeploymentError("installed backend contains an unpinned extra file; refusing retirement")
+        target = root / name
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != paths.owner_uid:
+            raise DeploymentError("backend retirement target has unsafe ownership or links")
+        pending.append((target, entry))
+    return pending
+
+
+def _retire_installed_backend_files(paths: Paths, source: Path, lifecycle,
+                                   retirement: list[dict]) -> None:
+    for target, pinned in _checked_backend_retirements(paths, source, lifecycle, retirement):
+        info = target.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != paths.owner_uid or info.st_size != pinned["size"]
                 or _digest(target) != pinned["sha256"]):
             raise DeploymentError("backend retirement target changed from its pinned source identity")
@@ -4866,7 +4879,7 @@ def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
 
 
 def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: dict, *,
-                                returning: bool = False) -> None:
+                                returning: bool = False, verify_only: bool = False) -> None:
     """Protect the accepted Stable database without replacing its rollback backup."""
     if paths.test_driver:
         result["backup"] = {"status": "SKIP", "detail": "disposable installer target"}
@@ -4877,6 +4890,8 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
         if record.get(admission) is None:
             raise DeploymentError("deployment admission changed before SQLite recovery verification")
         stable = record.get("stable_current") or _accepted_stable_pin(record.get("last_verified_install"))
+        if verify_only and (not stable or record.get("rollback_admission") != stable["qualification"]):
+            raise DeploymentIncomplete("The accepted Stable baseline changed before rollback verification.")
         actual = lifecycle._manifest_digest(lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
         if stable is None:
             result["backup"] = _verify_backend_recovery(paths, lifecycle, policy, actual)
@@ -4888,7 +4903,7 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
             if (_valid_managed_backup(pin, complete=True)
                     and all(pin.get(field) == value for field, value in expected.items())):
                 _validate_managed_backup(paths, lifecycle, pin)
-                if key == "database_rollback_candidate":
+                if key == "database_rollback_candidate" and not verify_only:
                     existing = record.get("dev_baseline_backup")
                     if existing is not None and existing != pin:
                         raise DeploymentIncomplete("A different DEV baseline backup is already reserved.")
@@ -4901,6 +4916,8 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
         if isinstance(approved, dict) and approved.get("installed_backend_sha256") == expected["backend_sha256"]:
             result["backup"] = _verify_backend_recovery(paths, lifecycle, policy, expected["backend_sha256"])
             return
+        if verify_only:
+            raise DeploymentIncomplete("Returning to the accepted Stable release requires its verified SQLite backup.")
         reservation = record.get("dev_baseline_backup")
         if reservation is not None:
             if (not _valid_managed_backup(reservation, complete=False)
@@ -5321,6 +5338,107 @@ def _accepted_stable_pin(last: object) -> dict | None:
             "accepted_at": last["acceptance"]["verified_at"], "proof_sha256": proof[0]}
 
 
+def _rollback_target(identity: dict) -> dict | None:
+    """An admitted target stays pinned through publication and native acceptance."""
+    admission = identity.get("rollback_admission")
+    if admission:
+        return next((pin for pin in (identity.get("stable_current"), identity.get("stable_previous"))
+                     if pin and pin["qualification"] == admission), None)
+    if identity.get("stable_admission"):
+        return None
+    last = identity.get("last_verified_install") or {}
+    if last.get("mode") == "DEV" or (last.get("mode") == "STABLE"
+                                     and last.get("acceptance", {}).get("status") == "NOT_VERIFIED"):
+        return identity.get("stable_current")
+    return identity.get("stable_previous")
+
+
+def _stable_rollback_retirements(paths: Paths, lifecycle, ui, identity: dict, target: dict) -> set[str]:
+    """Prove the installed side independently of the already reconstructed rollback target."""
+    source = paths.stable_source
+    last = identity["last_verified_install"]
+    current = identity.get("stable_current") or {}
+    operation = identity.get("operation") or {}
+    admitted = identity.get("rollback_admission") == target["qualification"]
+    pending = operation.get("status") in {"PENDING", "FAILED"}
+    accepted = _accepted_stable_pin(last)
+    if accepted:
+        if (any(current.get(key) != value for key, value in accepted.items())
+                or target != identity.get("stable_previous")):
+            raise DeploymentIncomplete("Installed Stable acceptance differs from the current rollback owner.")
+    elif (last["acceptance"]["status"] != "NOT_VERIFIED" or last["native_proof"]["status"] != "NOT_VERIFIED"
+          or (target != current and not (admitted and last["qualification"] == target["qualification"]))):
+        raise DeploymentIncomplete("The unaccepted Stable installation has no matching return pin.")
+
+    content = last["installed_content"]
+    for name in ("backend", "ui", "host_pair"):
+        component = identity["components"].get(name) or {}
+        if (component.get("mode") != "STABLE" or component.get("source_sha") != last["git_sha"]
+                or component.get("operation_id") != last["operation_id"]
+                or component.get("installed_sha256") != content[f"{name}_sha256"]):
+            raise DeploymentIncomplete("Rollback component identities do not match the installed Stable source.")
+    if not paths.test_driver:
+        _verified_main_updater(paths, identity)  # Its independent self-upgrade has its own operation ID.
+
+    checkpoint_path = paths.state_dir / "pending.json"
+    checkpoint = lifecycle._read_checkpoint(checkpoint_path) if checkpoint_path.exists() else {}
+    if checkpoint.get("status") == "pending" and not admitted:
+        raise DeploymentIncomplete("Resume the active lifecycle before starting another rollback.")
+    if pending:
+        if (not admitted or not checkpoint or operation.get("requested_source") != source.provenance()
+                or operation.get("source_content") != target["installed_content"]
+                or operation.get("operation_id") != checkpoint["operation_id"]
+                or operation.get("lifecycle_operation_id") != checkpoint["operation_id"]):
+            raise DeploymentIncomplete("Interrupted rollback is not bound to the selected source and lifecycle.")
+    else:
+        if not (accepted and operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE"):
+            if (operation.get("status") != "VERIFIED_CONTENT" or operation.get("lifecycle_status") != "complete"
+                    or operation.get("operation_id") != last["operation_id"]
+                    or operation.get("lifecycle_operation_id") != last["operation_id"]
+                    or operation.get("requested_source") != StableSource(source.root, last["qualification"]).provenance()
+                    or operation.get("source_content") != content or operation.get("acceptance") != last["acceptance"]
+                    or operation.get("native_proof") != last["native_proof"]):
+                raise DeploymentIncomplete("Stable rollback requires a completed, content-verified installation.")
+        if _installed_content_identity(source.root, paths, lifecycle, ui) != content:
+            raise DeploymentIncomplete("Installed components changed since the verified Stable installation.")
+
+    if paths.retire_paths is None:
+        return set()
+    # Both SHAs were fetched from the fixed origin. Do not infer the original
+    # deletion plan from a partially retired installation or another local ref.
+    origin = _materialize_old_source(source.root, last["git_sha"], source.root.parent / "rollback-origin")
+    original = lifecycle._backend_manifest(origin / "backend")
+    selected = lifecycle._backend_manifest(source.root / "backend")
+    plan = _backend_retirement_plan(original, {item["path"] for item in selected})
+    if (lifecycle._manifest_digest(original) != content["backend_sha256"]
+            or lifecycle._manifest_digest(selected) != target["installed_content"]["backend_sha256"]
+            or paths.retire_paths != plan
+            or (pending and operation.get("retire_paths") != plan)):
+        raise DeploymentIncomplete("Rollback retirement does not match the exact installed Git source.")
+    installed = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
+    if pending or checkpoint.get("status") == "pending":
+        transitions = checkpoint.get("source_transitions") or []
+        if checkpoint["backend_manifest_sha256"] == target["installed_content"]["backend_sha256"]:
+            if (not transitions or transitions[-1]["operation_id"] != checkpoint["operation_id"]
+                    or transitions[-1]["from_manifest_sha256"] != content["backend_sha256"]
+                    or transitions[-1]["to_manifest_sha256"] != checkpoint["backend_manifest_sha256"]):
+                raise DeploymentIncomplete("Rollback source transfer does not match both backend pins.")
+            # A stopped, transferred operation can have retired only some files.
+            # Files already copied by the installer must match the target exactly.
+            old = {item["path"]: item for item in original}
+            new = {item["path"]: item for item in selected}
+            live = {item["path"]: item for item in installed}
+            if ((old.keys() & new.keys()) - live.keys()
+                    or any(item not in (old.get(name), new.get(name)) for name, item in live.items())):
+                raise DeploymentIncomplete("Interrupted rollback contains unowned or changed backend files.")
+        elif checkpoint["backend_manifest_sha256"] != content["backend_sha256"] or installed != original:
+            raise DeploymentIncomplete("Rollback has no matching pre-transfer checkpoint.")
+    elif installed != original:
+        raise DeploymentIncomplete("Installed backend differs from its qualified Git source.")
+    _checked_backend_retirements(paths, source.root, lifecycle, plan)
+    return {item["path"] for item in plan}
+
+
 def _discover_stable_baseline(paths: Paths, selection: StableSource, identity: dict,
                               lifecycle, ui) -> dict:
     """Verify historical rollback resources without asserting prior runtime acceptance."""
@@ -5403,10 +5521,12 @@ def _adopt_legacy_dev_baseline(paths: Paths, source: Path, identity: dict, resul
 
 
 def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rollback: bool = False,
-                               baseline: dict | None = None, ui=None) -> None:
+                               baseline: dict | None = None, ui=None, rollback_identity: dict | None = None) -> None:
     selection = paths.stable_source
     with _configuration_component_lock(paths):
         record = _identity_record_base(paths)
+        if rollback and record != rollback_identity:
+            raise DeploymentIncomplete("Rollback identity changed before admission.")
         dev_admission = record.get("dev_admission")
         operation = record.get("operation") or {}
         last = record.get("last_verified_install") or {}
@@ -5436,12 +5556,10 @@ def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rol
                 _pin_legacy_lifecycle_owner(paths, record, selection)
             accepted = baseline
         if rollback:
-            last = record.get("last_verified_install") or {}
-            target = (record.get("stable_current") if last.get("mode") == "DEV"
-                      else record.get("stable_previous"))
+            target = _rollback_target(record)
             if accepted is None or target is None:
                 raise DeploymentIncomplete("No accepted Stable version is available for rollback.")
-            if target["qualification"]["source_sha"] != selection.commit:
+            if target["qualification"] != selection.qualification:
                 raise DeploymentError("the selected rollback source differs from its durable accepted pin")
             record["rollback_admission"] = target["qualification"]
         elif not rollback and _current_main() != selection.commit:
@@ -5543,9 +5661,7 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
     storage["stable_current"] = (identity.get("stable_current") or {}).get("source_sha")
     storage["stable_previous"] = (identity.get("stable_previous") or {}).get("source_sha")
     storage["dev_current"] = identity.get("dev_current")
-    last = identity.get("last_verified_install") or {}
-    storage["stable_rollback"] = (storage["stable_current"] if last.get("mode") == "DEV"
-                                  else storage["stable_previous"])
+    storage["stable_rollback"] = (_rollback_target(identity) or {}).get("source_sha")
     storage.setdefault("cleanup_reclaimed_bytes", 0)
     storage.setdefault("retained", [])
     try:
@@ -5748,6 +5864,10 @@ def _record_stable_acceptance(paths: Paths, result: dict, commit: str, proof: di
         record = _read_identity(paths)
         current = record.get("operation") or {}
         rollback = bool(record.get("rollback_admission"))
+        target = _rollback_target(record) if rollback else None
+        if rollback and (not target or target["qualification"] != last.get("qualification")
+                         or target["installed_content"] != last["installed_content"]):
+            raise DeploymentError("Rollback admission changed before acceptance.")
         if (record.get("last_verified_install") != last or (record.get("stable_admission") and not rollback)
                 or current.get("operation_id") != last["operation_id"]):
             raise DeploymentError("deployment operation changed before acceptance publication")
@@ -5778,10 +5898,8 @@ def _record_stable_acceptance(paths: Paths, result: dict, commit: str, proof: di
                     paths, owner_source, commit, new_accepted["qualification"], updater_digest)
                 owners[commit] = owner_pin
             elif rollback and owners:
-                previous_pin = next((row for row in (record.get("stable_previous"), old_accepted)
-                                     if row and row.get("source_sha") == commit and row.get("lifecycle_owner_sha")), None)
-                if previous_pin:
-                    new_accepted["lifecycle_owner_sha"] = previous_pin["lifecycle_owner_sha"]
+                if target.get("lifecycle_owner_sha"):
+                    new_accepted["lifecycle_owner_sha"] = target["lifecycle_owner_sha"]
                 result.setdefault("warnings", []).append(
                     "Rollback source predates the D2 lifecycle owner; the retained qualified D2 Stable capsule remains the DEV recovery owner.")
             else:
@@ -5789,7 +5907,9 @@ def _record_stable_acceptance(paths: Paths, result: dict, commit: str, proof: di
             if len(owners) > 4:
                 raise DeploymentError("lifecycle owner retention exceeds the two accepted Stable releases")
             record["lifecycle_owners"] = owners
-        candidate_backup = record.get("database_rollback_candidate")
+        # A return to current did not supersede any accepted generation. Keep
+        # both the previous rollback backup and the existing candidate in place.
+        candidate_backup = None if rollback and target == old_accepted else record.get("database_rollback_candidate")
         dev_backup = record.get("dev_baseline_backup")
         promote_dev_backup = (
             candidate_backup is None and old_accepted is not None
@@ -5876,21 +5996,19 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
     rollback_pin = None
     if rollback and not rollback_recovery and recovery is not None:
         raise DeploymentIncomplete("A different Stable operation is already admitted; resume it before rollback.")
-    if rollback and recovery is None:
-        rollback_pin = (identity.get("stable_current") if last.get("mode") == "DEV"
-                        else identity.get("stable_previous"))
-        target = rollback_pin
-        if not target:
+    if rollback:
+        rollback_pin = _rollback_target(identity)
+        if not rollback_pin:
             raise DeploymentIncomplete("No accepted Stable version is available as a rollback target.")
-        recovery = target["qualification"]
-    elif rollback and rollback_recovery:
-        rollback_pin = next((identity.get(name) for name in ("stable_current", "stable_previous")
-                             if (identity.get(name) or {}).get("qualification") == rollback_recovery), None)
+        recovery = rollback_pin["qualification"]
     operation = identity.get("operation") or {}
     if operation.get("kind") == "self_upgrade" and operation.get("status") == "PENDING" and not recovery:
         raise DeploymentIncomplete("Resume the existing D1 source transition before starting a Stable deployment.")
     progress("Resolving qualified Stable source")
-    additional_sha = ((identity.get("stable_current") or {}).get("source_sha") if rollback else None)
+    additional_sha = None
+    if rollback:
+        additional_sha = (last["git_sha"] if last.get("mode") == "STABLE"
+                          else (identity.get("stable_current") or {}).get("source_sha"))
     source_context = (_temporary_main(paths, recovery) if additional_sha is None
                       else _temporary_main(paths, recovery, additionally_fetch_sha=additional_sha))
     with source_context as source:
@@ -5910,11 +6028,10 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         lifecycle, lock_module, ui = (_source_modules(source.root, selected) if engine_source == source.root
                                       else _source_modules(source.root, selected, engine_source=engine_source))
         if rollback:
-            pinned_previous = rollback_pin or identity.get("stable_previous")
-            if not pinned_previous or pinned_previous.get("qualification") != source.qualification:
-                raise DeploymentIncomplete("Stable rollback source no longer matches the last accepted previous pin.")
+            if rollback_pin["qualification"] != source.qualification:
+                raise DeploymentIncomplete("Stable rollback source no longer matches the accepted pin.")
             reconstructed = _source_content_identity(source.root, lifecycle, ui, selected)
-            if reconstructed != pinned_previous["installed_content"]:
+            if reconstructed != rollback_pin["installed_content"]:
                 raise DeploymentIncomplete("The accepted rollback SHA no longer reconstructs the installed component content.")
         status = (check(selected, source.root, commit) if engine_source == source.root
                   else check(selected, source.root, commit, engine_source=engine_source))
@@ -5925,11 +6042,20 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         if status == "UPDATER_SELF_UPGRADE_PENDING" and updater is None:
             raise DeploymentIncomplete("Resume the existing D1 updater transition with its pinned inputs.")
         changed = [name for name, same in zip(("Backend", "UI", "Host files"), facts[:3]) if not same]
-        if "Backend" in changed:
-            saved_retirement = operation.get("retire_paths") if operation.get("status") in {"PENDING", "FAILED"} else None
-            retirement = saved_retirement if saved_retirement is not None else _prepare_backend_retirements(paths, source.root, lifecycle)
+        resuming = operation.get("status") in {"PENDING", "FAILED"}
+        # A retry after the last unlink may already have the target bytes.
+        # It must still account for the original retirement and source transfer.
+        if "Backend" in changed or (rollback and resuming and last.get("mode") == "STABLE"
+                                   and last["installed_content"]["backend_sha256"]
+                                   != rollback_pin["installed_content"]["backend_sha256"]):
+            retirement = operation.get("retire_paths") if resuming else None
+            if retirement is None:
+                retirement = _prepare_backend_retirements(paths, source.root, lifecycle)
             selected = replace(selected, retire_paths=retirement)
             paths = selected
+        proven_retirements = set()
+        if rollback and last.get("mode") == "STABLE":
+            proven_retirements = _stable_rollback_retirements(selected, lifecycle, ui, identity, rollback_pin)
         timer_update = not paths.test_driver and lifecycle._traffic_timer_update_required(engine_source)
         if timer_update:
             changed.append("Traffic timer")
@@ -5958,7 +6084,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                         line for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
                         if line and not line.startswith("#")
                     }
-                    if last.get("mode") != "DEV" and installed_paths - rollback_paths - obsolete:
+                    if last.get("mode") != "DEV" and installed_paths - rollback_paths - obsolete - proven_retirements:
                         raise DeploymentIncomplete(
                             "The rollback installer cannot retire every newer backend file through its supported allowlist.")
                 checkpoint = (lifecycle._read_checkpoint(paths.state_dir / "pending.json")
@@ -5992,11 +6118,13 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                 baseline = _discover_stable_baseline(selected, source, identity, lifecycle, ui)
             _stage(result, "Preflight", "PASS", "schema admission and recoverable lifecycle source")
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback, baseline=baseline, ui=ui)
+                                       rollback=rollback, baseline=baseline, ui=ui, rollback_identity=identity)
             if old_digest is not None:
                 external_recovery = policy.get("recovery")
                 if last.get("mode") == "DEV":
                     _ensure_dev_baseline_backup(selected, lifecycle, policy, result, returning=True)
+                elif rollback and rollback_pin == identity.get("stable_current") and last.get("mode") == "STABLE":
+                    _ensure_dev_baseline_backup(selected, lifecycle, policy, result, returning=True, verify_only=True)
                 elif (paths.test_driver or (isinstance(external_recovery, dict)
                         and external_recovery.get("installed_backend_sha256") == old_digest)):
                     result["backup"] = _verify_backend_recovery(paths, lifecycle, policy, old_digest)
@@ -6023,21 +6151,21 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                 result["install_status"] = outcome["status"]
             except (DeploymentError, RuntimeError, OSError, ValueError) as exc:
                 publication_error = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                result["warnings"].append("Inspect the owner checkpoint and rerun --stable to resume the admitted operation.")
+                command = "--rollback" if rollback else "--stable"
+                result["warnings"].append(f"Inspect the owner checkpoint and rerun {command} to resume the admitted operation.")
         elif status == "NOOP" and (last.get("mode") == "DEV"
-                                  or (rollback and last.get("git_sha") != commit)):
+                                  or (rollback and (not rollback_recovery or last.get("git_sha") != commit))):
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback)
+                                       rollback=rollback, rollback_identity=identity)
             operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fwrouter-stable:{commit}"))
             _record_operation(selected, lock_module, source.root, commit, lifecycle, ui, operation_id,
                               "complete", "VERIFIED_CONTENT", [], details={"kind": "stable_deploy"})
-        elif identity.get("stable_admission") or updater is not None:
+        elif not rollback and (identity.get("stable_admission") or updater is not None):
             with _configuration_component_lock(paths):
                 record = _identity_record_base(paths)
                 if record.get("stable_admission") != source.qualification:
                     raise DeploymentError("Stable admission changed before NOOP finalization")
                 record.pop("stable_admission")
-                record.pop("rollback_admission", None)
                 _write_identity(paths, record)
         else:
             _stage(result, "Preflight", "SKIP", "no component publication needed")
