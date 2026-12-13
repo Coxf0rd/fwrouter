@@ -1,6 +1,8 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
+const test = require("node:test");
+const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
@@ -206,5 +208,204 @@ assert.match(admin, /selectedAutolistServerKey === adminCurrentServerId/);
 // actionMessage is a user-visible error formatter, not an alternate pending/action lifecycle.
 assert.doesNotMatch(admin, /setPendingState|setPendingStateMany|setPendingScope|flashScopeResult|createPendingHelpers|pollJob/, "Admin should not import or call manual mutation lifecycle helpers.");
 assert.doesNotMatch(user, /setPendingState|setPendingStateMany|setPendingScope|flashScopeResult|createPendingHelpers|pollJob/, "User should not import or call manual mutation lifecycle helpers.");
+
+// Exercise the real Admin renderer, delegated DOM events and ActionManager with synthetic inventory.
+async function deviceEditor(fields = {}) {
+  const id = "lan:1";
+  const item = { subject_id: id, inventory_role: "lan_client", is_active: true, alias: null,
+    display_name: "Laptop", committed_desired_mode: "DISABLED", effective_mode: "DIRECT", ...fields };
+  const app = { writes: [], jobs: [], invalidated: [], reloads: 0 };
+  const listeners = {};
+  const emit = (event, target) => listeners[event].forEach((fn) => fn({ target, detail: { view: "admin" } }));
+  const tick = () => new Promise(setImmediate);
+  const node = (selector, dataset = {}) => ({
+    dataset, disabled: false, closest(s) { return selector === s ? this : null; },
+    classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, removeAttribute() {},
+  });
+  const state = node();
+  const wrap = {
+    set innerHTML(markup) {
+      if (!markup.includes(`data-admin-device-row="${id}"`)) { app.row = null; return; }
+      const initialValue = markup.match(/data-admin-alias-for="[^"]+" data-initial-value="([^"]*)"/)[1];
+      app.alias = node("input[data-admin-alias-for]", { adminAliasFor: id, initialValue });
+      app.alias.value = initialValue;
+      const [, initialMode, flags, body] = markup.match(/<select [^>]+data-initial-value="([^"]*)"([^>]*)>([\s\S]*?)<\/select>/);
+      const options = [...body.matchAll(/<option value="([^"]*)"([^>]*)>/g)].map(([, value, attrs]) =>
+        ({ value, disabled: attrs.includes("disabled"), selected: attrs.includes("selected") }));
+      const selected = options.find((option) => option.selected) || options[0];
+      app.mode = node("select[data-admin-device]", { adminDevice: id, initialValue: initialMode });
+      Object.assign(app.mode, { options, value: selected.value, disabled: flags.includes("disabled"), selectedOptions: [selected] });
+      app.button = node("button[data-admin-save-device]", { adminSaveDevice: id });
+      app.button.disabled = true;
+      app.row = node();
+      app.row.querySelector = (s) => ({
+        '[data-admin-alias-for="lan:1"]': app.alias, '[data-admin-device="lan:1"]': app.mode,
+        '[data-admin-save-device="lan:1"]': app.button,
+      })[s];
+    },
+  };
+  const document = {
+    addEventListener(event, fn) { (listeners[event] ||= []).push(fn); },
+    getElementById: (key) => ({ adminDevicesWrap: wrap, adminDevicesState: state })[key],
+    querySelector: (s) => s === '[data-admin-device-row="lan:1"]' ? app.row : null,
+  };
+  const window = {
+    addEventListener() {}, setTimeout() {}, clearTimeout() {}, FwrouterAdminAutolist: {},
+    FwrouterDataStore: {
+      getServers: async () => ({ servers: [] }), getRouterSummary: async () => ({}),
+      getSettingsWorkspace: async () => ({}), getSettingsDisplay: async () => ({}),
+      invalidate: (keys) => app.invalidated.push(...keys),
+      async getSettingsInventory({ role, force }) {
+        if (role !== "lan_client") return { items: [] };
+        if (!force) return { items: [{ ...item }] };
+        app.reloads++;
+        if (app.fail === "reload") throw new Error("read failed");
+        const fresh = { ...item, ...app.readback };
+        return { items: app.fail === "duplicate" ? [fresh, fresh] : [fresh] };
+      },
+    },
+    FwrouterUI: {
+      escapeHtml: String, actionMessage: String, setText() {}, clearDynamicStatus() {}, renderCurrentAutoProvenance() {},
+      async fetchApiV2(url, { method, body }) {
+        const data = JSON.parse(body);
+        app.writes.push([method, url, data]);
+        assert.ok(app.button.disabled && app.alias.disabled, "snapshot submitted while pending");
+        if (app.fail === method) throw new Error("write failed");
+        if (method === "PATCH") {
+          item.alias = data.alias;
+          item.display_name = item.alias || "Laptop";
+          return { subject: { ...item } };
+        }
+        if (app.fail !== "job") item.committed_desired_mode = data.mode.toUpperCase();
+        return { job: { job_id: "job-1" } };
+      },
+      async pollJob(job) { app.jobs.push(job); if (app.fail === "job") throw new Error("job failed"); },
+      async waitForAppliedState(load, applied) {
+        await load();
+        if (!applied()) throw new Error("state.apply_unconfirmed");
+      },
+    },
+  };
+  const context = vm.createContext({ window, document, CSS: { escape: String } });
+  for (const file of ["fwrouter-labels", "fwrouter-admin-devices", "fwrouter-ui-action"]) {
+    vm.runInContext(fs.readFileSync(path.join(root, `static/js/${file}.js`), "utf8"), context);
+  }
+  vm.runInContext(admin, context);
+  emit("fwrouter:view");
+  await tick();
+  app.rename = (value) => { app.alias.value = value; emit("input", app.alias); };
+  app.changeMode = (option) => {
+    app.mode.value = option.value;
+    app.mode.selectedOptions = [option];
+    emit("change", app.mode);
+  };
+  app.select = (value) => {
+    const option = app.mode.options.find((item) => item.value === value);
+    assert.ok(!app.mode.disabled && option && !option.disabled, `${value} must be selectable`);
+    app.changeMode(option);
+  };
+  app.save = async () => { emit("click", app.button); await tick(); return state.dataset.actionState; };
+  return app;
+}
+
+const rename = ["PATCH", "/subjects/lan%3A1/alias", { alias: "Desk" }];
+const switchMode = ["POST", "/subjects/lan%3A1/mode", { mode: "vpn", actor_scope: "admin", requested_by: "ui", run_now: false }];
+
+test("Admin preserves disabled intent across rename, clear and an untouched control", async () => {
+  const app = await deviceEditor();
+  assert.strictEqual(app.mode.value, "DISABLED");
+  assert.ok(app.button.disabled);
+  await app.save();
+  assert.deepStrictEqual(app.writes, []);
+  app.mode.value = "GLOBAL"; // A browser default is not an edit.
+  app.rename(" Desk ");
+  assert.strictEqual(await app.save(), "SUCCESS");
+  app.rename("");
+  assert.strictEqual(await app.save(), "SUCCESS");
+  assert.strictEqual(app.alias.value, "Laptop");
+  assert.deepStrictEqual(app.writes, [rename, ["PATCH", rename[1], { alias: null }]]);
+  assert.deepStrictEqual(app.jobs, []);
+  assert.strictEqual(app.reloads, 2);
+});
+
+test("Admin can cancel a change from DISABLED before saving or after a failed mode request", async () => {
+  for (const failure of [null, "POST", "job"]) {
+    const app = await deviceEditor();
+    app.select("VPN");
+    assert.ok(!app.button.disabled);
+    if (failure) {
+      app.fail = failure;
+      assert.strictEqual(await app.save(), "FAILED");
+      app.fail = null;
+    }
+    const attempts = failure ? [switchMode] : [];
+    app.select("DISABLED");
+    assert.ok(app.button.disabled);
+    await app.save();
+    assert.deepStrictEqual(app.writes, attempts);
+    app.rename("Desk");
+    assert.strictEqual(await app.save(), "SUCCESS");
+    assert.deepStrictEqual(app.writes, [...attempts, rename]);
+    assert.deepStrictEqual(app.jobs, failure === "job" ? ["job-1"] : []);
+    assert.strictEqual(app.mode.value, "DISABLED");
+  }
+});
+
+test("Admin submits only an explicit permitted mode, never the displayed fallback name", async () => {
+  const app = await deviceEditor({ committed_desired_mode: "DIRECT", supported_admin_modes: ["direct", "vpn"] });
+  // Programmatic changes can inject options that LiquidSelect would not offer.
+  for (const value of ["GLOBAL", "DISABLED", "", "UNKNOWN", "VPN"]) {
+    app.changeMode({ value, disabled: value === "VPN" });
+    assert.ok(app.button.disabled);
+    await app.save();
+    assert.deepStrictEqual(app.writes, []);
+  }
+  for (const value of ["VPN", "DIRECT"]) {
+    app.select(value);
+    assert.strictEqual(app.button.disabled, value !== "VPN");
+  }
+  await app.save();
+  assert.deepStrictEqual(app.writes, []);
+  app.select("VPN");
+  assert.strictEqual(await app.save(), "SUCCESS");
+  assert.deepStrictEqual(app.writes, [switchMode]);
+  assert.deepStrictEqual(app.jobs, ["job-1"]);
+  const unknown = await deviceEditor({ committed_desired_mode: undefined });
+  assert.ok(unknown.mode.disabled);
+  unknown.mode = null;
+  unknown.rename("Desk");
+  assert.strictEqual(await unknown.save(), "SUCCESS");
+  assert.deepStrictEqual(unknown.writes, [rename]);
+});
+
+test("Admin retries only the unconfirmed write after a partial failure", async () => {
+  for (const failure of ["PATCH", "POST", "job"]) {
+    const app = await deviceEditor();
+    app.rename("Desk");
+    app.select("VPN");
+    app.fail = failure;
+    assert.strictEqual(await app.save(), "FAILED");
+    assert.deepStrictEqual(app.writes, failure === "PATCH" ? [rename] : [rename, switchMode]);
+    if (failure !== "PATCH") assert.ok(app.invalidated.includes("settingsInventory"));
+    app.fail = null;
+    assert.strictEqual(await app.save(), "SUCCESS");
+    assert.deepStrictEqual(app.writes.slice(-2), failure === "PATCH" ? [rename, switchMode] : [switchMode, switchMode]);
+  }
+});
+
+test("Admin cannot confirm from stale state, ambiguous identity or a display fallback", async () => {
+  for (const fail of ["reload", "duplicate", "missing alias", "wrong subject"]) {
+    const app = await deviceEditor({ alias: "Desk", display_name: "Desk" });
+    app.fail = fail;
+    if (fail === "missing alias") app.readback = { alias: undefined };
+    if (fail === "wrong subject") app.readback = { subject_id: "other" };
+    app.rename("");
+    assert.strictEqual(await app.save(), "TIMEOUT");
+  }
+  const app = await deviceEditor();
+  app.select("VPN");
+  app.readback = { committed_desired_mode: undefined, effective_mode: "VPN" };
+  assert.strictEqual(await app.save(), "TIMEOUT");
+});
 
 console.log("fwrouter admin/user UI action integration contract ok");
