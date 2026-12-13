@@ -23,6 +23,8 @@
   let settingsInventoryItems = [];
   let settingsHiddenSubjectIds = new Set();
   let settingsTrafficPreferences = {};
+  const trafficDrafts = new Map();
+  let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
@@ -1075,28 +1077,38 @@
     `;
   }
 
-  function getSettingsDisplayPayload() {
-    const current = (settingsWorkspace && settingsWorkspace.display_settings) || {};
-    const systemVisibility = {
-      ...systemVisibilityFromSettings(current),
-      ...settingsSystemVisibility,
-    };
-    document.querySelectorAll("[data-settings-system-toggle]").forEach((node) => {
-      const displayKey = slugifySystemId(node.dataset.settingsSystemToggle);
-      if (displayKey) systemVisibility[displayKey] = node.getAttribute("aria-pressed") !== "false";
+  // The endpoint replaces the whole metric map. Serialize this page's read/modify/write.
+  function saveTrafficPreference(subjectId, draft) {
+    const update = trafficWrite.then(async () => {
+      const current = await fetchApiV2("/ui/settings/display", { cache: "no-store" });
+      const preferences = current?.display_settings?.subject_traffic_preferences;
+      if (!preferences || typeof preferences !== "object" || Array.isArray(preferences)) {
+        throw new Error(t("settings.unsaved"));
+      }
+      const { base, selected } = draft;
+      const samePair = (pair, other) => Array.isArray(pair) && pair.length === 2 && other.every(key => pair.includes(key));
+      const changed = !samePair(base, selected);
+      const latest = Object.hasOwn(preferences, subjectId) ? preferences[subjectId] : ["vpn_rx_bytes", "vpn_tx_bytes"];
+      let display = current.display_settings;
+      if (changed && !samePair(latest, selected)) {
+        if (!samePair(latest, base)) throw new Error(t("settings.client_list.conflict"));
+        const result = await fetchApiV2("/ui/settings/display", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject_traffic_preferences: { ...preferences, [subjectId]: selected } }),
+        });
+        display = result?.display_settings;
+        if (!samePair(display?.subject_traffic_preferences?.[subjectId], selected)) {
+          throw new Error(t("settings.unsaved"));
+        }
+      }
+      const pending = trafficDrafts.get(subjectId);
+      if (pending === draft) trafficDrafts.delete(subjectId);
+      else if (pending && changed) pending.base = selected;
+      return display;
     });
-
-    return window.FwrouterClientListSetting?.legacyDisplayPayload({
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    }) || {
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    };
+    trafficWrite = update.catch(() => {});
+    return update;
   }
 
   function renderSubscriptionMeta() {
@@ -1583,7 +1595,9 @@
     wrap.innerHTML = renderSettingsClientsHtml(items, {
       hiddenSubjectIds: settingsHiddenSubjectIds,
       trafficPreferences: settingsTrafficPreferences,
+      trafficDrafts,
     });
+    trafficDrafts.forEach((_, id) => markSettingsRowDirty(id));
 
     syncSettingsClientTabs();
   }
@@ -3268,12 +3282,8 @@
     const quickButtons = Array.from(document.querySelectorAll(`[data-settings-quick-mode="${CSS.escape(normalized)}"]`));
     const alias = aliasInput ? String(aliasInput.value || "").trim() : "";
     const mode = String(forcedMode || (modeSelect ? modeSelect.value : "") || "").trim().toLowerCase();
-    const selectedTraffic = trafficChoiceButtons
-      .filter((button) => button.classList.contains("is-selected"))
-      .map((button) => String(button.dataset.metric || "").trim())
-      .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-
-    if (selectedTraffic.length !== 2) {
+    const selectedTraffic = trafficDrafts.get(normalized);
+    if (selectedTraffic && selectedTraffic.selected.length !== 2) {
       setText("settingsClientsState", t("status.error_prefix", { message: t("settings.traffic.pick_two") }));
       return;
     }
@@ -3339,25 +3349,33 @@
       },
       job: (modeAction) => modeAction?.job?.job_id,
       onProgress: (status) => status === "queued" ? "status.queued" : "status.applying",
-      refresh: async () => {
-        settingsTrafficPreferences[normalized] = selectedTraffic;
-
-        const payload = getSettingsDisplayPayload();
-        const j = await fetchApiV2("/ui/settings/display", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || payload;
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsTrafficPreferences = normalizeTrafficPreferences(settingsWorkspace.display_settings.subject_traffic_preferences);
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
+      refresh: async (action, job) => {
+        const modeSaved = job?.job_id && job.status === "success" && job.job_id === action?.job?.job_id;
+        if (modeSaved && modeSelect?.value === mode) {
+          delete modeSelect.dataset.settingsModeDirty;
+          modeSelect.dataset.settingsModeOriginal = mode;
+        }
+        let trafficError;
+        if (selectedTraffic) {
+          const display = await saveTrafficPreference(normalized, selectedTraffic).catch((error) => {
+            trafficError = error;
+          });
+          if (display) {
+            settingsWorkspace = settingsWorkspace || {};
+            settingsWorkspace.display_settings = display;
+            applyDisplaySettings();
+            document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
+              detail: { display_settings: display },
+            }));
+          }
+        }
         invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
-        await loadSettingsWorkspace();
-        clearSettingsClientsDirty();
+        const currentMode = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
+        if (!currentMode?.dataset.settingsModeDirty && (!trafficError || modeSaved)) {
+          await loadSettingsWorkspace();
+          clearSettingsClientsDirty();
+        }
+        if (trafficError) throw trafficError;
 
         const freshRow = getSettingsClientRow(normalized);
         const freshModeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
@@ -3474,7 +3492,9 @@
       .filter((item) => item.classList.contains("is-selected"))
       .map((item) => String(item.dataset.metric || "").trim())
       .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-    settingsTrafficPreferences[subjectId] = nextSelected;
+    const base = trafficDrafts.get(subjectId)?.base || selected.map(item => item.dataset.metric);
+    trafficDrafts.set(subjectId, { base, selected: nextSelected });
+    markSettingsRowDirty(subjectId);
     setText("settingsClientsState", nextSelected.length === 2 ? "" : t("settings.traffic.pick_two"));
   }
 
@@ -3552,17 +3572,12 @@
       action: async () => fetchApiV2("/ui/settings/display", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
+        body: JSON.stringify({ hidden_subject_ids: Array.from(settingsHiddenSubjectIds) }),
       }),
       refresh: async (j) => {
+        if (!Array.isArray(j?.display_settings?.hidden_subject_ids)) throw new Error(t("settings.unsaved"));
         settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsHiddenSubjectIds = new Set(
-          Array.isArray(settingsWorkspace.display_settings.hidden_subject_ids)
-            ? settingsWorkspace.display_settings.hidden_subject_ids.map((item) => String(item || "").trim()).filter(Boolean)
-            : []
-        );
+        settingsWorkspace.display_settings = j.display_settings;
         applyDisplaySettings();
         renderSettingsClients();
         invalidateSettingsCaches(["workspace", "display"]);
@@ -3595,12 +3610,12 @@
       action: async () => fetchApiV2("/ui/settings/display", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
+        body: JSON.stringify({ system_visibility: settingsSystemVisibility }),
       }),
       refresh: async (j) => {
+        if (!j?.display_settings?.system_visibility) throw new Error(t("settings.unsaved"));
         settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
+        settingsWorkspace.display_settings = j.display_settings;
         applyDisplaySettings();
         invalidateSettingsCaches(["workspace", "inventory", "display"]);
         await loadSettingsWorkspace();

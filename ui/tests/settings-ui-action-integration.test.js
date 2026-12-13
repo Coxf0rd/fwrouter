@@ -570,8 +570,8 @@ assert.match(
 );
 assert.match(
   saveSettingsItemBody,
-  /settingsTrafficPreferences\[normalized\] = selectedTraffic[\s\S]*fetchApiV2\("\/ui\/settings\/display"[\s\S]*method:\s*"PUT"[\s\S]*invalidateSettingsCaches\(\["workspace",\s*"inventory",\s*"display",\s*"rules",\s*"health"\]\)[\s\S]*await loadSettingsWorkspace\(\);/,
-  "Settings item save should keep traffic/display update and workspace refresh.",
+  /saveTrafficPreference\(normalized, selectedTraffic\)[\s\S]*invalidateSettingsCaches\(\["workspace",\s*"inventory",\s*"display",\s*"rules",\s*"health"\]\)[\s\S]*await loadSettingsWorkspace\(\);/,
+  "Settings item save should keep the row-specific traffic update and workspace refresh.",
 );
 assert.match(
   saveSettingsItemBody,
@@ -583,6 +583,142 @@ assert.doesNotMatch(
   /setPendingStateMany|setPendingScope|finally\s*\{/,
   "Settings item save should not keep manual pending lifecycle cleanup.",
 );
+
+async function trafficPreferenceCases() {
+  const keys = ["direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes"];
+  const rows = {};
+  for (const id of ["A", "B"]) {
+    rows[id] = keys.map((metric, i) => {
+      let selected = i >= 2;
+      return { dataset: { settingsTrafficChoice: id, metric }, setAttribute() {},
+        classList: { contains: () => selected, toggle: (_, value) => { selected = value; } } };
+    });
+  }
+  const mode = { value: "vpn", dataset: {} };
+  const jobs = [];
+  let duringJob;
+  const document = {
+    querySelector: selector => selector === '[data-settings-mode-for="B"]' ? mode : null,
+    dispatchEvent() {}, reloads: 0,
+    querySelectorAll: selector => selector.includes("traffic-choice") ? rows[selector.split('"')[1]] : [],
+  };
+  const writes = [], errors = [];
+  let server = { hidden_subject_ids: ["other"], system_visibility: { docker: false },
+    show_inactive: true, subject_traffic_preferences: { B: keys.slice(0, 2) } };
+  let duringPut;
+  const fetchApiV2 = async (url, opts) => {
+    if (opts.method === "PATCH") return {};
+    if (opts.method === "POST") {
+      assert.strictEqual(url, "/subjects/B/mode");
+      jobs.push(JSON.parse(opts.body).mode);
+      return { job: { job_id: "mode-1", status: "queued" } };
+    }
+    assert.strictEqual(url, "/ui/settings/display");
+    if (!opts.method) {
+      assert.strictEqual(opts.cache, "no-store");
+      return { display_settings: server };
+    }
+    assert.strictEqual(opts.method, "PUT");
+    const payload = JSON.parse(opts.body);
+    writes.push(payload);
+    if (duringPut) return duringPut();
+    server = { ...server, ...payload };
+    return { display_settings: server };
+  };
+  const window = { FwrouterUIAction: { async runAction(opts) {
+    try {
+      const response = await opts.action();
+      const id = opts.job?.(response);
+      if (id) duringJob?.();
+      await opts.refresh(response, id ? { job_id: id, status: "success" } : undefined);
+    }
+    catch (error) { errors.push(error.message); throw error; }
+  } } };
+  const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
+    bodyBetween("let settingsInventoryItems =", "let settingsInventoryRequestSeq ="),
+    'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id }));',
+    'let settingsWorkspace = {}, settingsClientsTab = "all";',
+    'const CSS = { escape: id => id }, CustomEvent = class {}, t = key => key, noop = () => {};',
+    'const el = noop, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = noop;',
+    'const renderSettingsClients = noop, loadSettingsWorkspace = () => { document.reloads++; }, normalizeTrafficPreferences = value => value;',
+    'const systemVisibilityFromSettings = settings => settings.system_visibility;',
+    'const getSettingsClientRow = id => ({ querySelectorAll: () => rows[id], querySelector: noop, classList: { add: noop } });',
+    bodyBetween("function saveTrafficPreference(", "function renderSubscriptionMeta("),
+    bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
+    saveSettingsItemBody,
+    bodyBetween("function toggleSettingsTrafficChoice(", "function toggleSettingsPower("),
+    bodyBetween("async function toggleSettingsAdminVisibility(", "function toggleSettingsSystemVisibility("),
+    'return { trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems };',
+  ].join("\n"))(document, window, fetchApiV2, rows, keys);
+
+  const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
+  pick("B", 2);
+  pick("A", 2);
+  pick("A", 0);
+  await api.saveSettingsItem("B");
+  assert.strictEqual(writes.length, 0, "One choice cannot be saved");
+  await api.saveSettingsItem("A");
+  assert.deepStrictEqual(writes[0], { subject_traffic_preferences: { A: [keys[0], keys[3]], B: keys.slice(0, 2) } });
+  assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[3]]);
+  assert.ok(!api.trafficDrafts.has("A"));
+  await api.toggleSettingsAdminVisibility({ dataset: { settingsAdminVisibility: "A" } });
+  await api.saveSettingsDisplayFromSystems({});
+  assert.deepStrictEqual(writes.slice(1), [
+    { hidden_subject_ids: ["other", "A"] }, { system_visibility: { docker: false } },
+  ]);
+  assert.deepStrictEqual(errors, []);
+
+  pick("B", 1);
+  // B changed elsewhere while A was saved. Neither a refresh nor a retry grants overwrite.
+  await api.saveSettingsItem("B");
+  await api.saveSettingsItem("B");
+  assert.strictEqual(writes.length, 3);
+  assert.deepStrictEqual(errors.splice(0), ["settings.client_list.conflict", "settings.client_list.conflict"]);
+  assert.deepStrictEqual(api.trafficDrafts.get("B"), { base: keys.slice(2), selected: [keys[1], keys[3]] });
+
+  server.subject_traffic_preferences.B = keys.slice(2);
+  mode.dataset.settingsModeDirty = "1";
+  duringPut = () => ({ display_settings: server }); // The response still contains the old B.
+  const before = document.reloads;
+  await api.saveSettingsItem("B");
+  assert.deepStrictEqual(errors, ["settings.unsaved"]);
+  assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[1], keys[3]]);
+  assert.strictEqual(document.reloads, before + 1);
+  assert.strictEqual(mode.dataset.settingsModeDirty, undefined);
+  server.subject_traffic_preferences.A = keys.slice(2);
+  duringPut = () => {
+    pick("B", 1);
+    server = { ...server, ...writes.at(-1) };
+    return { display_settings: server };
+  };
+  await api.saveSettingsItem("B");
+  assert.deepStrictEqual(jobs, ["vpn"], "A successful mode job is not replayed after an unconfirmed display write");
+  assert.deepStrictEqual(writes.at(-1), { subject_traffic_preferences: { A: keys.slice(2), B: [keys[1], keys[3]] } });
+  assert.deepStrictEqual(api.trafficDrafts.get("B"), { base: [keys[1], keys[3]], selected: [keys[3]] });
+  assert.deepStrictEqual(errors, ["settings.unsaved"]);
+
+  duringPut = null;
+  const count = writes.length;
+  pick("B", 1); // Back to the acknowledged pair, even though the server changed.
+  server.subject_traffic_preferences.B = keys.slice(0, 2);
+  await api.saveSettingsItem("B");
+  assert.ok(!api.trafficDrafts.has("B"));
+  pick("A", 0);
+  pick("A", 2); // Server A already has this pair.
+  await api.saveSettingsItem("A");
+  assert.ok(!api.trafficDrafts.has("A"));
+  assert.strictEqual(writes.length, count);
+  assert.deepStrictEqual(errors, ["settings.unsaved"]);
+
+  mode.dataset.settingsModeDirty = "1";
+  duringJob = () => { mode.value = "direct"; };
+  const reloads = document.reloads;
+  await api.saveSettingsItem("B");
+  assert.deepStrictEqual(jobs, ["vpn", "vpn"]);
+  assert.strictEqual(mode.dataset.settingsModeDirty, "1");
+  assert.strictEqual(document.reloads, reloads, "Newer mode input must survive the preceding job");
+  assert.deepStrictEqual(errors, ["settings.unsaved"]);
+}
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.
 function manualHarness() {
@@ -838,7 +974,7 @@ async function manualEditorCases() {
   assert.ok(mismatch.el("rulesRefresh").disabled);
 }
 
-const manualDeadline = setTimeout(() => assert.fail("Manual editor actions did not settle"), 5000);
-manualEditorCases().then(() => console.log("fwrouter settings UI action integration contract ok"))
+const manualDeadline = setTimeout(() => assert.fail("Settings actions did not settle"), 5000);
+Promise.all([manualEditorCases(), trafficPreferenceCases()]).then(() => console.log("fwrouter settings UI action integration contract ok"))
   .catch((error) => { console.error(error); process.exitCode = 1; })
   .finally(() => clearTimeout(manualDeadline));
