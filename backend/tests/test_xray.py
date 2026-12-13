@@ -508,6 +508,153 @@ def test_public_wrapper_deferred_staged_generation_finalizes_and_is_idempotent(m
     )
 
 
+def _seed_staged_proof_only_owner(monkeypatch, tmp_path):
+    from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, subscription
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services.core_intent import CORE_INTENT_REVISION_KEY, read_core_intent_revision
+
+    adapter, checkpoint = _seed_current_generation_for_recovery(monkeypatch, tmp_path)
+    checkpoint.unlink()
+    with db_session() as connection:
+        connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='server-1'")
+        digest, count = subscription._subscription_inventory_digest(connection)
+        assert count == 1
+        marker = {
+            "schema": 1, "status": "verified", "verified_digest": digest, "candidate_digest": digest,
+            "verified_revision": 7, "candidate_revision": 7,
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY, json.dumps(marker)),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, '1', CURRENT_TIMESTAMP)",
+            (CORE_INTENT_REVISION_KEY,),
+        )
+    monkeypatch.setattr(subscription, "get_subscription_state", lambda: {"status": "success", "last_success_at": "test"})
+    warm = bootstrap.recover_startup_xray_subscription_profiles()
+    assert bootstrap._has_completed_staged_xray_publication(warm), warm
+
+    selection = xray_subscription_service._capture_generation_auto_selection()
+    fingerprint = fingerprints.current_mihomo_input_fingerprint(selection["routing"])
+    assert fingerprint["hash"] != fingerprints.current_mihomo_input_fingerprint()["hash"]
+    xsha, msha = adapter.get_runtime_config_sha256(), fingerprints.active_config_hash()
+    assert fingerprints.write_mihomo_reconcile_fingerprint_state(
+        fingerprint=fingerprint, result={"reconcile_reason": "proof_only_legacy_admission"},
+        native_proof=mihomo_reconcile._native_udp_policy_proof(),
+        expected_active_hash=msha, expected_runtime_incarnation=fingerprints._current_runtime_incarnation(),
+    )
+    image = {"runtime_image_digest": "sha256:" + "d" * 64}
+    with db_session() as connection:
+        proof = native_proof._make_native_generation_proof(
+            "a" * 64, inventory_digest=digest, generation_revision=7,
+            xray={**image, "config_sha256": xsha, "runtime_config_sha256": xsha,
+                  "runtime_incarnation_sha256": "b" * 64},
+            mihomo={**image, "config_sha256": msha, "runtime_receipt_config_sha256": msha,
+                    "input_fingerprint_sha256": fingerprint["hash"], "runtime_incarnation_sha256": "c" * 64,
+                    "runtime_receipt_fingerprint_sha256": fingerprint["hash"]},
+            core={"core_intent_revision": read_core_intent_revision(connection),
+                  "selection_revision": selection["selection_revision"]},
+        )
+        for group in ("xray", "mihomo", "core"):
+            for name, value in proof[group].items():
+                if value is None:
+                    assert name.endswith("_sha256")
+                    proof[group][name] = "e" * 64
+        assert native_proof._valid_native_generation_proof(proof, generation=marker, inventory_digest=digest)
+        marker["native_proof"] = proof
+        connection.execute(
+            "UPDATE settings SET value_json=? WHERE key=?",
+            (json.dumps(marker), subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY),
+        )
+    return adapter, checkpoint, marker
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "marker_mismatch", "stale_runtime", "runtime_action", "receipt_flags",
+    "native_guard", "receipt_race", "checkpoint_race", "selection_race", "runtime_race",
+])
+def test_staged_startup_preserves_only_an_exact_proof_only_owner(monkeypatch, tmp_path, case):
+    from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, subscription
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path)
+    path = fingerprints._state_path()
+    if case == "marker_mismatch":
+        marker["native_proof"]["mihomo"]["runtime_receipt_fingerprint_sha256"] = "0" * 64
+        with db_session() as connection:
+            connection.execute("UPDATE settings SET value_json=? WHERE key=?",
+                               (json.dumps(marker), subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY))
+    elif case == "receipt_flags":
+        path.write_text(json.dumps({**fingerprints._load_state(), "subrule_config_guard_match": False}))
+    elif case == "runtime_action":
+        finalize = xray_subscription_service._finalize_xray_profile_publication
+
+        def changed_runtime(pending, verification):
+            pending["result_values"]["applied_transition"]["container"]["action"] = "restart"
+            return finalize(pending, verification)
+
+        monkeypatch.setattr(xray_subscription_service, "_finalize_xray_profile_publication", changed_runtime)
+
+    original = path.read_bytes()
+    reloads = adapter._runner.reload_count
+    observed = []
+    native = mihomo_reconcile._native_udp_policy_proof
+
+    def identity(name):
+        observed.append(name)
+        different = case == "stale_runtime" or (case == "runtime_race" and "native" in observed)
+        return {"incarnation_sha256": "0" * 64 if different else ("b" if name == "xray" else "c") * 64,
+                "image_digest": "sha256:" + "d" * 64, "image_reference_sha256": "e" * 64, "version_sha256": "e" * 64}
+
+    def fresh_proof():
+        if not observed:
+            return native()  # Optional semantic candidate validation before the finalizer.
+        observed.append("native")
+        if case == "native_guard":
+            return {**native(), "guarded_rules_match": False}
+        if case == "receipt_race":
+            path.write_text(json.dumps({**fingerprints._load_state(), "updated_at": "another-owner"}))
+        if case == "checkpoint_race":
+            changed = json.loads(checkpoint.read_text())
+            changed["auto_selection_after"]["selection_decision_id"] = "another-decision"
+            checkpoint.write_text(json.dumps(changed))
+        if case == "selection_race":
+            with db_session() as connection:
+                connection.execute("UPDATE routing_global_state SET active_auto_server_id=NULL WHERE id=1")
+        return native()
+
+    monkeypatch.setattr(native_proof, "_xray_runtime_identity", lambda adapter: identity("xray"))
+    monkeypatch.setattr(native_proof, "_mihomo_runtime_identity", lambda: identity("mihomo"))
+    monkeypatch.setattr(mihomo_reconcile, "_native_udp_policy_proof", fresh_proof)
+    for _ in range(2 if case == "exact" else 1):
+        observed.clear()
+        result = bootstrap.recover_startup_xray_subscription_profiles()
+        with db_session() as connection:
+            assert subscription._read_subscription_native_generation(connection)["native_proof"] == marker["native_proof"]
+        assert adapter._runner.reload_count == reloads
+        if case.endswith("_race") or case == "native_guard":
+            assert "native" in observed
+            assert result["status"] == "pending" and checkpoint.exists(), result
+            assert result["error_code"] == "MIHOMO_UDP_POLICY_RECEIPT_UNCONFIRMED"
+            assert "staged_publication_receipt" not in result
+            if case == "receipt_race":
+                assert fingerprints._load_state()["updated_at"] == "another-owner"
+            else:
+                assert path.read_bytes() == original
+            return
+        assert bootstrap._has_completed_staged_xray_publication(result), result
+        assert not checkpoint.exists() and result["final_mihomo_reconcile"]["skipped"] is True
+        if case == "exact":
+            assert observed == ["xray", "mihomo", "native", "xray", "mihomo"]
+            assert path.read_bytes() == original
+            for stage in ("xray", "transition_mihomo", "final_mihomo"):
+                assert result["generation_apply"][stage]["stage"] == "unchanged"
+        else:
+            assert fingerprints._load_state()["reconcile_reason"] == "xray_staged_generation"
+            assert fingerprints._load_state()["fingerprint_hash"] == fingerprints.current_mihomo_input_fingerprint()["hash"]
+
+
 def test_staged_publication_promotes_the_exact_claimed_inventory_generation(
     monkeypatch, tmp_path: Path,
 ) -> None:

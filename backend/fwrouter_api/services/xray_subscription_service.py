@@ -3032,10 +3032,105 @@ def _record_xray_generation_snapshot_postimage(checkpoint_path: Path) -> None:
     _atomic_write_private_checkpoint(checkpoint_path, json.dumps(data, sort_keys=True))
 
 
+def _unchanged_staged_receipt(
+    pending: dict[str, Any], checkpoint: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Pin only an existing exact proof-only receipt on a no-op auto publication."""
+    from fwrouter_api.services import native_proof
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.mihomo_reconcile_fingerprint import (
+        _load_state, current_mihomo_input_fingerprint, matching_mihomo_input_fingerprint,
+        mihomo_udp_policy_receipt_matches,
+    )
+    from fwrouter_api.services.subscription import _read_subscription_native_generation
+
+    try:
+        if (pending.get("inventory_admission") is not None
+                or checkpoint.get("phase") != "projections_cleaned"
+                or checkpoint.get("operation_mode") is not None or "supersession" in checkpoint
+                or checkpoint.get("fixed_workflow_revision") is not None
+                or checkpoint.get("fixed_routing_snapshot") is not None):
+            return None
+        values = pending["result_values"]
+        for stage in (values["applied_transition"], values["applied_final_mihomo"]):
+            if (stage.get("ok") is not True or stage.get("stage") != "unchanged"
+                    or stage.get("runtime_verified") is False
+                    or stage.get("selection_revision") not in (None, checkpoint["selection_revision"])
+                    or stage["container"].get("ok") is not True or stage["container"].get("action") != "none"):
+                return None
+        applied = values["applied_xray"]
+        details = applied.details
+        if (applied.ok is not True or details.get("stage") != "unchanged"
+                or details.get("runtime_action") != "none" or details.get("mounted_config_verified") is not True
+                or not (details["runtime_incarnation"] == checkpoint["xray_runtime_incarnation_before"]
+                        == checkpoint["xray_runtime_incarnation_after"])):
+            return None
+        selection = checkpoint["auto_selection_before"]
+        routing = selection["routing"]
+        if (routing.get("server_mode") != "auto" or not routing.get("active_auto_server_id")
+                or routing["desired_fixed_server_id"] is not None or routing["applied_fixed_server_id"] is not None
+                or routing.get("apply_state") != "clean" or routing["desired_mode"] != routing["applied_mode"]
+                or selection != checkpoint["auto_selection_after"]
+                or selection["selection_revision"] != checkpoint["selection_revision"]):
+            return None
+        with db_session() as connection:
+            generation = _read_subscription_native_generation(connection)
+            core_revision = read_core_intent_revision(connection)
+        proof = generation.get("native_proof")
+        binding = checkpoint["subscription_inventory_generation"]
+        if (generation["status"] != "verified" or generation["inventory_count"] <= 0
+                or binding != {"digest": generation["verified_digest"], "revision": generation["verified_revision"]}
+                or not native_proof._valid_native_generation_proof(
+                    proof, generation=generation, inventory_digest=generation["inventory_digest"],
+                )
+                or proof["core"]["selection_revision"] != checkpoint["selection_revision"]
+                or proof["core"]["core_intent_revision"] != core_revision):
+            return None
+        xray, mihomo = proof["xray"], proof["mihomo"]
+        staged = checkpoint["staged_generation"]
+        if not (xray["config_sha256"] == xray["runtime_config_sha256"] == staged["xray_candidate_sha256"]
+                == checkpoint["xray_mounted_config_sha256_before"] == checkpoint["xray_mounted_config_sha256_after"]
+                and mihomo["config_sha256"] == mihomo["runtime_receipt_config_sha256"]
+                == staged["mihomo_transition_sha256"] == staged["mihomo_final_sha256"]):
+            return None
+        # This is not the staged candidate's routing projection. Never substitute
+        # either digest for the other; the normal staged owner still proves its own.
+        fingerprint = current_mihomo_input_fingerprint(routing)
+        if not (fingerprint["hash"] == mihomo["input_fingerprint_sha256"]
+                == mihomo["runtime_receipt_fingerprint_sha256"]):
+            return None
+        match = matching_mihomo_input_fingerprint([fingerprint])
+        if match is None:
+            return None
+        _, receipt = match
+        if (receipt.get("reconcile_reason") != "proof_only_legacy_admission"
+                or receipt["runtime_incarnation"] != checkpoint["mihomo_runtime_incarnation"]
+                or receipt["active_config_hash"] != mihomo["config_sha256"]
+                or not mihomo_udp_policy_receipt_matches(receipt)):
+            return None
+        for recorded, identity in (
+            (xray, native_proof._xray_runtime_identity(pending["adapter"])),
+            (mihomo, native_proof._mihomo_runtime_identity()),
+        ):
+            if any(recorded["runtime_" + key] != identity[key] for key in (
+                "incarnation_sha256", "image_digest", "image_reference_sha256", "version_sha256",
+            )):
+                return None
+        if (_load_state() != receipt or _capture_generation_auto_selection() != selection
+                or json.loads(Path(pending["checkpoint_path"]).read_text(encoding="utf-8")) != checkpoint):
+            return None
+        return proof, receipt
+    except Exception:
+        # Initially unavailable evidence cannot authorize reuse. Once pinned,
+        # losing that evidence fails the publication instead of writing over it.
+        return None
+
+
 def _publish_mihomo_udp_receipt_with_owner(
     *, expected_mihomo_runtime: str, expected_mihomo_sha: str,
     reconcile_reason: str, operation_id: str, owner_matches: Any,
     routing_snapshot: dict[str, Any] | None = None,
+    read_unchanged_receipt: Any = None,
 ) -> bool:
     """Share native proof and durable receipt persistence across fenced owners."""
     from fwrouter_api.services.mihomo_reconcile import _native_udp_policy_proof
@@ -3055,6 +3150,7 @@ def _publish_mihomo_udp_receipt_with_owner(
         fingerprint_hash = str(fingerprint.get("hash") or "")
         if not fingerprint_hash or not owner_matches(fingerprint_hash):
             return False
+        pinned = read_unchanged_receipt() if read_unchanged_receipt is not None else None
         native_proof = _native_udp_policy_proof()
         if not native_proof.get("ok") or not owner_matches(fingerprint_hash):
             return False
@@ -3064,6 +3160,8 @@ def _publish_mihomo_udp_receipt_with_owner(
             and native_proof.get("guarded_rules_match") is True
         ):
             return False
+        if pinned is not None:
+            return read_unchanged_receipt() == pinned
         return bool(write_mihomo_reconcile_fingerprint_state(
             fingerprint=fingerprint,
             result={"ok": True, "reconcile_reason": reconcile_reason, "operation_id": operation_id},
@@ -3078,6 +3176,7 @@ def _publish_mihomo_udp_receipt_with_owner(
 def _publish_xray_generation_mihomo_udp_receipt(
     *, checkpoint_path: Path, verification: dict[str, Any], expected_source: str,
     expected_revision: int, expected_mihomo_runtime: str, expected_mihomo_sha: str,
+    read_unchanged_receipt: Any = None,
 ) -> bool:
     """Publish a Mihomo receipt only while this staged generation still owns runtime state."""
     from fwrouter_api.services import mihomo_config
@@ -3161,6 +3260,7 @@ def _publish_xray_generation_mihomo_udp_receipt(
             operation_id=generation_id,
             owner_matches=owned,
             routing_snapshot=routing_snapshot,
+            read_unchanged_receipt=read_unchanged_receipt,
         )
     except Exception:
         return False
@@ -3373,6 +3473,7 @@ def _finalize_xray_profile_publication(pending: dict[str, Any], verification: di
         expected_revision=expected_revision,
         expected_mihomo_runtime=expected_mihomo_runtime,
         expected_mihomo_sha=expected_mihomo_sha,
+        read_unchanged_receipt=lambda: _unchanged_staged_receipt(pending, checkpoint),
     ):
         return pending_failure("mihomo_udp_policy_receipt", "MIHOMO_UDP_POLICY_RECEIPT_UNCONFIRMED")
     if not publication_context_matches():
