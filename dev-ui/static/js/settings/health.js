@@ -104,8 +104,13 @@ export function renderHealth() {
           else if (c) caption.push(l("Актуальность не подтверждена", "Freshness unconfirmed"));
           if (k === "database" && c?.summary)
             caption.push(l("В кэше: ", "Cached: ") + esc(c.summary));
-          else if (["ok", "degraded", "failed"].includes(c?.state))
-            caption.push(l("В кэше: ", "Cached: ") + label(healthStates[c.state]));
+          else if (["ok", "degraded", "failed"].includes(c?.state)) {
+            const source = k === "vpn" ? "Mihomo" : k === "clients" ? "Xray" : null;
+            const prefix = source
+              ? l(`В кэше ${source}: `, `Cached ${source}: `)
+              : l("В кэше: ", "Cached: ");
+            caption.push(prefix + label(healthStates[c.state]));
+          }
         } else if (c?.summary) caption.push(esc(c.summary));
         return detail(
           k,

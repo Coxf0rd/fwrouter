@@ -281,11 +281,40 @@ function autoReason(s) {
         )
       : null;
 }
+export function renderServerObservation(s, failedRead) {
+  // The read-only facade observes the default Mihomo cache, not the selected VPN adapter.
+  const vpn = readOnly && (failedRead || !["VPN", "SELECTIVE", "GLOBAL"].includes(s?.routing?.mode))
+    ? null : s?.routing?.vpnState;
+  const activeId = readOnly && vpn !== "up" ? null : s?.activeServerId;
+  const active = s?.items.find((r) => r.id === activeId);
+  $("adminServerCurrent").textContent =
+    active?.name ?? (activeId ? l("Нет в инвентаре", "Not in inventory") : "—");
+  $("activeFlag").hidden = !flags.includes(active?.countryCode);
+  $("activeFlag").className =
+    "flag " + (flags.includes(active?.countryCode) ? active.countryCode : "");
+  const badge = $("adminVpnState");
+  if (readOnly) {
+    document.querySelector("[data-t=activeServer]").textContent =
+      l("Сервер в кэше Mihomo", "Cached Mihomo server");
+    badge.textContent = vpn === "up"
+      ? l("Mihomo: запущен (кэш)", "Mihomo: running (cached)")
+      : vpn === "down" ? l("Mihomo: ошибка (кэш)", "Mihomo: failed (cached)")
+        : l("Неизвестно", "Unknown");
+    badge.className = "badge neutral";
+  } else {
+    badge.textContent = vpn === "up"
+      ? l("VPN активен", "VPN active")
+      : vpn === "down" ? l("VPN не активен", "VPN inactive")
+        : l("Состояние VPN неизвестно", "VPN status unknown");
+    badge.className = "badge " + (vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
+  }
+  return active;
+}
 function renderGlobal(s) {
   const mode = readOnly && s?.routing?.mode === "GLOBAL"
     ? "GLOBAL" : routeMode(s?.routing?.mode),
     local = mode === "GLOBAL" ? ["Global", "Global"] : mode ? modes[mode] : null,
-    active = s?.items.find((r) => r.id === s.activeServerId),
+    active = renderServerObservation(s, stale),
     sel = hostSelection(s),
     source = readOnly ? s?.items.find((r) => r.id === sel.targetServerId) : active;
   $("modeTitle").textContent = local
@@ -297,24 +326,6 @@ function renderGlobal(s) {
       ? l("Заданный режим. Применение не подтверждено.",
           "Configured mode. Runtime application is unconfirmed.")
       : l(local[2], local[3]);
-  if (readOnly)
-    document.querySelector("[data-t=activeServer]").textContent =
-      l("Сервер в кэше VPN", "Cached VPN server");
-  $("adminServerCurrent").textContent =
-    active?.name ??
-    (s?.activeServerId ? l("Нет в инвентаре", "Not in inventory") : "—");
-  $("activeFlag").hidden = !flags.includes(active?.countryCode);
-  $("activeFlag").className =
-    "flag " + (flags.includes(active?.countryCode) ? active.countryCode : "");
-  const vpn = readOnly && stale ? null : s?.routing?.vpnState;
-  const vpnLabel = vpn === "up"
-    ? l("VPN активен", "VPN active")
-    : vpn === "down" ? l("VPN не активен", "VPN inactive") : null;
-  $("adminVpnState").textContent = vpnLabel
-    ? (readOnly ? l("В кэше: ", "Cached: ") : "") + vpnLabel
-    : l("Состояние VPN неизвестно", "VPN status unknown");
-  $("adminVpnState").className =
-    "badge " + (readOnly ? "neutral" : vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
   $("activeServerSource").textContent =
     [modeLabel(sel.mode), ...(source ? sourceNames(source).slice(0, 1) : [])]
       .filter(Boolean)

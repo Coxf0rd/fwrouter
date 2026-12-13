@@ -254,15 +254,35 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(empty.items, []);
     });
 
-    await t.test("a failed or empty refresh removes the previous monthly rows", async () => {
-      const { enterTraffic } = await import("../static/js/core/traffic.js");
+    await t.test("monthly failure clears rows and waits for explicit refresh, unlike other reads", async (t) => {
+      const { enterTraffic, setupTraffic } = await import("../static/js/core/traffic.js");
+      const { setupRecovery, reportRead } = await import("../static/js/core/interaction.js");
       const table = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
       const status = {};
       const elements = {
         monthlyTrafficPanel: {}, monthlyTrafficStatus: status,
         monthlyTrafficTable: table, monthlyTrafficRefresh: { setAttribute() {} },
+        trafficPeriod: {}, trafficRefresh: {}, connectionWarning: {},
+        toast: { classList: { add() {}, remove() {} }, append(node) { this.message = node.textContent; } },
       };
+      let retry, online, retries = 0;
+      const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      t.after(() => {
+        if (nav) Object.defineProperty(globalThis, "navigator", nav);
+        else delete globalThis.navigator;
+        delete window.addEventListener;
+        delete document.getElementById;
+        delete document.createElement;
+        delete document.visibilityState;
+      });
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+      window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
+      document.visibilityState = "visible";
       document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({ remove() {} });
+      t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
+      setupRecovery();
+      setupTraffic();
       const snapshot = {
         aggregation: "subject-calendar-month", complete: true,
         items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
@@ -276,12 +296,28 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await refresh, false);
       assert.equal(table.innerHTML, "");
       assert.match(status.textContent, /Не удалось загрузить/);
-      assert.equal(await enterTraffic(), true);
+      assert.equal(elements.connectionWarning.hidden, false);
+      reportRead("other", true, () => { retries++; });
+      await retry();
+      assert.equal(retries, 1);
+      online();
+      await new Promise(setImmediate); // The online listener starts retry() without returning its promise.
+      assert.equal(retries, 2);
+      reportRead("other", null);
+      assert.equal(elements.connectionWarning.hidden, false);
+      assert.equal(reads.length, 2);
+      assert.equal(elements.monthlyTrafficRefresh.disabled, false);
+      // The adapter captured its own timeout. Dismiss only the notification without a live timer.
+      t.mock.method(globalThis, "setTimeout", (close) => { close(); });
+      assert.equal(await elements.monthlyTrafficRefresh.onclick(), true);
+      assert.equal(elements.toast.message, "Получена месячная выборка");
+      assert.equal(reads.length, 3);
+      assert.equal(elements.connectionWarning.hidden, true);
       assert.match(table.innerHTML, /old-owner/);
       assert.equal(await enterTraffic(), true);
       assert.doesNotMatch(table.innerHTML, /old-owner/);
       assert.match(table.innerHTML, /нет строк/);
-      delete document.getElementById;
+      assert.equal(reads.length, 4);
     });
 
     await t.test("identity comes from inventory and client detail, never a shared name", async () => {
@@ -427,6 +463,57 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
     });
 
+    await t.test("a Mihomo observation is not the selected server or proof of a working VPN", async (t) => {
+      const { renderServerObservation } = await import("../static/js/admin/server-inventory.js");
+      const heading = {}, badge = {}, name = {}, flag = {};
+      const elements = { adminVpnState: badge, adminServerCurrent: name, activeFlag: flag };
+      document.getElementById = (id) => elements[id];
+      document.querySelector = () => heading;
+      t.after(() => { delete document.getElementById; delete document.querySelector; });
+      const snapshot = {
+        activeServerId: "a", selection: { targetServerId: "b" },
+        items: [{ id: "a", name: "cached", countryCode: "de" }, { id: "b", name: "target" }],
+      };
+      for (const [mode, vpnState, stale, expected] of [
+        ["GLOBAL", "up", false, "Mihomo: запущен (кэш)"],
+        ["GLOBAL", "up", true, "Неизвестно"],
+        ["VPN", "up", false, "Mihomo: запущен (кэш)"],
+        ["DIRECT", "up", false, "Неизвестно"],
+        ["SELECTIVE", "down", false, "Mihomo: ошибка (кэш)"],
+        ["VPN", undefined, false, "Неизвестно"],
+      ]) {
+        renderServerObservation({ ...snapshot, routing: { mode, vpnState } }, stale);
+        const shown = expected.includes("запущен");
+        assert.equal(heading.textContent, "Сервер в кэше Mihomo");
+        assert.equal(badge.textContent, expected);
+        assert.equal(badge.className, "badge neutral");
+        assert.equal(name.textContent, shown ? "cached" : "—");
+        assert.equal(flag.hidden, !shown);
+        assert.equal(flag.className.trim(), shown ? "flag de" : "flag");
+      }
+    });
+
+    await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
+      const { loadHealth } = await import("../static/js/settings/health.js");
+      const elements = {
+        healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
+        runDiagnostics: { toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
+        healthComponents: { querySelectorAll: () => [] },
+      };
+      document.getElementById = (id) => elements[id] ?? null;
+      t.after(() => { delete document.getElementById; });
+      replies.push(json({ ok: true, data: { components: {
+        vpn: { state: "ok" }, clients: { state: "failed", checkedAt: "2026-04-02T10:00:00Z" },
+      } } }));
+      assert.equal(await loadHealth(), true);
+      assert.equal(elements.healthTitle.textContent, "Неизвестно");
+      assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+      const html = elements.healthComponents.innerHTML;
+      assert.match(html, /В кэше Mihomo: Работает/);
+      assert.match(html, /В кэше Xray: Не работает/);
+      assert.doesNotMatch(html, /badge (green|error)/);
+    });
+
     await t.test("the journal window and its time column order real instants, unknowns last", async () => {
       const { eventWindow, eventTimeColumn } = await import("../static/js/settings/journal.js");
       const { orderRows } = await import("../static/js/core/table.js");
@@ -466,6 +553,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
+      "/api/v2/ui-next/api/health",
     ]);
   } finally {
     delete globalThis.document;

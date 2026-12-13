@@ -228,7 +228,8 @@ async function loadMonthlyTraffic({ manual = false } = {}) {
     // owner's rows as the result of a failed refresh.
     monthlySnapshot = null;
     monthlyFailed = true;
-    reportRead("traffic-monthly", error, () => loadMonthlyTraffic());
+    // A cache miss can make the facade read external metrics. Retry only on explicit entry or refresh.
+    reportRead("traffic-monthly", error, readOnly ? null : () => loadMonthlyTraffic());
     if (manual) notify(l("Не удалось обновить месячные данные", "Monthly data could not be refreshed"), { kind: "error" });
     return false;
   } finally {
