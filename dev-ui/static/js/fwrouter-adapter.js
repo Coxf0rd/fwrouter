@@ -26,8 +26,13 @@
           throw new Error("FWRouter data request timed out.");
         throw new Error("FWRouter data could not be loaded.");
       }
-      if (!response.ok || body?.ok === false)
-        throw new Error(`FWRouter data request failed (${response.status}).`);
+      if (!response.ok || body?.ok === false) {
+        const error = new Error(`FWRouter data request failed (${response.status}).`);
+        // The journal must discard its snapshot on loss of access. Never retain the response.
+        if (resource === "events" && !response.ok && Number.isInteger(response.status))
+          error.status = response.status;
+        throw error;
+      }
       if (body?.ok !== true || !body.data ||
           typeof body.data !== "object" || Array.isArray(body.data))
         throw new Error("FWRouter data response was invalid.");

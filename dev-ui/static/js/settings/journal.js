@@ -126,7 +126,10 @@ function renderJournalTable() {
     : !has("getEvents")
       ? l("API журнала не подключён.", "The journal API is not connected.")
       : journalBusy
-        ? l("Чтение журнала…", "Loading the journal…")
+        ? l("Чтение журнала…", "Loading the journal…") +
+          (readOnly && journalError && liveEvents
+            ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+            : "")
         : journalError ||
           (readOnly && liveEvents
             ? l(
@@ -174,10 +177,10 @@ export function renderEvents() {
 export async function loadJournal() {
   if (!has("getEvents") || journalBusy) return;
   journalBusy = true;
-  journalError = "";
+  if (!readOnly) journalError = "";
   renderJournalTable();
   try {
-    const result = requireComplete(await api.getEvents());
+    const result = requireComplete(await api.getEvents(), readOnly);
     const rows = result?.items;
     if (
       !Array.isArray(rows) ||
@@ -193,12 +196,20 @@ export async function loadJournal() {
       throw new Error(
         l("Получен более старый снимок.", "An older snapshot was received."),
       );
-    if (Number.isSafeInteger(result.revision)) revision = result.revision;
     liveEvents = readOnly ? eventWindow(rows) : rows;
+    if (Number.isSafeInteger(result.revision)) revision = result.revision;
+    journalError = "";
     reportRead("journal", null, loadJournal);
     return true;
   } catch (e) {
-    reportRead("journal", e, loadJournal);
+    reportRead("journal", e, readOnly ? null : loadJournal);
+    if (readOnly && (e?.status === 401 || e?.status === 403)) {
+      // Re-render with no rows, even when the journal is hidden or filtered.
+      liveEvents = null;
+      revision = null;
+      journalError = l("Журнал недоступен.", "Journal unavailable.");
+      return false;
+    }
     journalError =
       l("Не удалось обновить журнал: ", "Could not refresh the journal: ") +
       errorText(e) +
@@ -212,6 +223,8 @@ export async function loadJournal() {
   }
 }
 export function loadVisibleJournal() {
+  // Changing views or filters is not an explicit retry.
+  if (readOnly && journalError) return;
   if (!tools.includes(journalTab) && !liveEvents) return loadJournal();
 }
 export const isHealthTab = () => journalTab === "diagnostics";

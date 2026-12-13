@@ -181,6 +181,17 @@ test("malformed envelopes and transport errors fail closed", async () => {
   await assert.rejects(api.getHealth(), { message: "FWRouter data could not be loaded." });
   const denied = loadAdapter(async () => ({ ok: false, status: 503 }));
   await assert.rejects(denied.getHealth(), /failed \(503\)/);
+  const forbidden = loadAdapter(async () => ({
+    ok: false, status: 403, url: "private-url",
+    json() { throw new Error("private body"); },
+  }));
+  await assert.rejects(forbidden.getEvents(), (error) => {
+    assert.equal(error.status, 403);
+    assert.deepEqual(Object.keys(error), ["status"]);
+    assert.equal(error.message, "FWRouter data request failed (403).");
+    return true;
+  });
+  await assert.rejects(forbidden.getHealth(), (error) => error.status === undefined);
   for (const id of ["", ".", ".."]) await assert.rejects(api.getClientDetails(id), /invalid/);
 });
 
@@ -567,11 +578,122 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
       state.locale = "ru";
     });
+
+    await t.test("journal retries are explicit and revoked windows cannot reappear", async (t) => {
+      const { setupJournal, loadVisibleJournal } = await import("../static/js/settings/journal.js");
+      const { setupRecovery } = await import("../static/js/core/interaction.js");
+      const table = {
+        after() {}, addEventListener() {}, contains: () => false, setAttribute() {},
+      };
+      const status = {}, search = { value: "", focus() {} };
+      const refresh = {
+        classList: { toggle() {} }, toggleAttribute() {}, setAttribute() {}, removeAttribute() {},
+      };
+      const elements = {
+        adminEventsList: table, journalTableStatus: status, adminLogsRefresh: refresh,
+        adminEventsSearch: search, adminEventsLevel: { value: "" }, journalReset: {},
+        settingsSourceTabs: { querySelector: () => null }, settingsSectionTitle: {},
+        journalFilters: {}, settingsRulesPane: {}, settingsDiagnosticsPane: {},
+        settingsControlsPane: {}, contextBody: {}, connectionWarning: {},
+        toast: { classList: { add() {}, remove() {} }, append() {} },
+      };
+      let online, retry;
+      const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      t.after(() => {
+        if (nav) Object.defineProperty(globalThis, "navigator", nav);
+        else delete globalThis.navigator;
+        delete window.addEventListener;
+        delete document.getElementById;
+        delete document.createElement;
+        delete document.visibilityState;
+        state.locale = "ru";
+      });
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+      window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
+      document.visibilityState = "visible";
+      document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({ contains: () => false, addEventListener() {}, remove() {} });
+      t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
+      t.mock.method(globalThis, "setTimeout", (close) => { close(); });
+      setupRecovery();
+      setupJournal();
+
+      const row = (id) => ({ id, message: id, level: "info", category: "audit" });
+      const windowOf = (revision, ...ids) =>
+        json({ ok: true, data: { revision, complete: true, items: ids.map(row) } });
+      const manual = async (reply) => {
+        assert.equal(refresh.disabled, false);
+        replies.push(reply);
+        await refresh.onclick();
+      };
+      const noRetry = async () => {
+        const count = reads.length;
+        assert.equal(loadVisibleJournal(), undefined);
+        await retry();
+        online();
+        await new Promise(setImmediate);
+        assert.equal(reads.length, count);
+      };
+      const revoked = async () => {
+        assert.match(status.textContent, /^(Журнал недоступен|Journal unavailable)\.$/);
+        assert.doesNotMatch(table.innerHTML, /data-row-id|Нет записей|No records/);
+        search.value = "entry";
+        search.oninput();
+        elements.settingsSourceTabs.onclick({ target: {
+          closest: () => ({ dataset: { eventTab: "audit" } }),
+        } });
+        elements.journalReset.onclick();
+        assert.doesNotMatch(table.innerHTML, /data-row-id|entry/);
+        await noRetry();
+      };
+
+      replies.push(json(null, 403));
+      assert.equal(await loadVisibleJournal(), false);
+      await revoked();
+      await manual(windowOf(8, "entry-old"));
+      assert.match(table.innerHTML, /entry-old/);
+      for (const failure of [
+        json(null, 503),
+        json({ ok: true, data: { items: [] } }),
+        json({ ok: true, data: { complete: false, items: [] } }),
+        windowOf(10, "duplicate", "duplicate"),
+      ]) {
+        await manual(failure);
+        assert.match(status.textContent, /устаревшие/);
+        assert.match(table.innerHTML, /entry-old/);
+        assert.doesNotMatch(table.innerHTML, /duplicate/);
+        await noRetry();
+      }
+      let release;
+      const pending = manual(new Promise((resolve) => { release = resolve; }));
+      assert.equal(refresh.disabled, true);
+      assert.match(status.textContent, /Чтение журнала.*устаревшие/);
+      assert.match(table.innerHTML, /entry-old/);
+      release(windowOf(9, "entry-new"));
+      await pending;
+      assert.match(table.innerHTML, /entry-new/);
+      assert.doesNotMatch(table.innerHTML, /entry-old/);
+      assert.doesNotMatch(status.textContent, /устаревшие/);
+
+      state.locale = "en";
+      await manual(json(null, 401));
+      await revoked();
+      await manual(windowOf(1, "entry-restored"));
+      assert.match(table.innerHTML, /entry-restored/);
+      assert.doesNotMatch(table.innerHTML, /entry-new/);
+      await manual(json(null, 403));
+      await revoked();
+      await manual(windowOf(1));
+      assert.match(table.innerHTML, /No records/);
+      assert.match(status.textContent, /Bounded snapshot: 0/);
+      assert.equal(elements.connectionWarning.hidden, true);
+    });
     assert.deepEqual(reads, [
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
       "/api/v2/ui-next/api/health",
+      ...Array(11).fill("/api/v2/ui-next/api/events"),
     ]);
   } finally {
     delete globalThis.document;
