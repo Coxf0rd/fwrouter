@@ -1340,6 +1340,64 @@ def test_known_runtime_log_events_are_localized_in_ru_and_en() -> None:
     assert ru_events[2]["category"] == "settings"
 
 
+def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode, is_active)
+            VALUES ('docker:web', 'docker', 'docker_runtime', 'docker', 'web', 'vpn', 1),
+                   ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'vpn', 1),
+                   ('host:past', 'host', 'host_runtime', 'host', 'past', 'direct', 1),
+                   ('fwrouter:none', 'fwrouter', 'router_core', 'fwrouter', 'none', 'direct', 1)
+        """)
+        connection.execute("INSERT INTO subject_docker (subject_id) VALUES ('docker:web'), ('docker:idle')")
+        connection.execute("INSERT INTO subject_host (subject_id) VALUES ('host:past')")
+        connection.execute("""
+            INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes, direct_tx_bytes,
+                                         vpn_rx_bytes, vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes)
+            VALUES ('docker:web', '2026-03', 1, 2, 3, 4, 5, 6),
+                   ('docker:web', '2026-02', 10, 0, 0, 0, 0, 0),
+                   ('docker:idle', '2026-03', 0, 0, 0, 0, 0, 0),
+                   ('host:past', '2026-02', 0, 0, 8, 0, 0, 0)
+        """)
+
+    settings = {**get_ui_display_settings(), "system_visibility": {"docker": True, "host": True}}
+    rows = {item["subject_id"]: item for role in ("docker_runtime", "host_runtime", "router_core")
+            for item in list_ui_settings_inventory(role=role, display_settings=settings, live_observations=False)}
+    web, idle = rows["docker:web"], rows["docker:idle"]
+    assert (web["traffic_month_bytes"], web["traffic_total_bytes"]) == (21, 31)
+    assert [metric["bytes"] for metric in web["traffic_panel_metrics"]] == [3, 4]
+    assert idle["traffic_month_bytes"] == idle["traffic_total_bytes"] == 0
+    assert all(metric["available"] and metric["bytes"] == 0 for metric in idle["traffic_panel_metrics"])
+    past = rows["host:past"]
+    assert past["traffic_total_bytes"] == past["traffic_month"]["vpn_rx_total_bytes"] == 8
+    assert rows["fwrouter:none"]["traffic_total_bytes"] is None
+    for item in (past, rows["fwrouter:none"]):
+        assert item["traffic_month_bytes"] is None
+        assert all(item["traffic_month"][key] is None for key in ui_state_common.TRAFFIC_METRIC_KEYS)
+        assert all(not metric["available"] and metric["bytes"] is None for metric in item["traffic_panel_metrics"])
+    assert ui_state_common._traffic_maps()[2]["host:past"]["vpn_rx_bytes"] == 0
+
+
+def test_system_inventory_preserves_partial_external_directions_only_while_available(monkeypatch) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    monkeypatch.setattr(ui_state_common, "get_external_traffic_accounting_owner", lambda: {"connection_id": "fixture"})
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    row = {"subject_id": "docker:web", "period_month": "2026-03", "vpn_rx_bytes": 0, "vpn_tx_bytes": 7}
+    for state, expected in (("available", [0, 7]), ("stale", [None, None])):
+        snapshot = {"source_state": state, "traffic_monthly": [row]}
+        monkeypatch.setattr(ui_state_common, "get_external_traffic_monthly", lambda data=snapshot: data)
+        item = {"inventory_role": "docker_runtime", "subject_id": row["subject_id"]}
+        ui_state_common._populate_traffic(item, {}, *ui_state_common._load_traffic_maps())
+        assert item["traffic_month_bytes"] is None and item["traffic_total_bytes"] is None
+        assert [metric["bytes"] for metric in item["traffic_panel_metrics"]] == expected
+
+
 def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
