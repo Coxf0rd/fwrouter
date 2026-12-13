@@ -201,6 +201,114 @@ def test_manual_summary_uses_published_paths_without_loading_lists(monkeypatch, 
         assert overview["manual"][key] == value
 
 
+def test_manual_draft_version_checks_source_and_published_owner(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    files = get_manual_rules_texts()
+    files["active_path"].parent.mkdir(parents=True, exist_ok=True)
+    save = "/api/v2/rules/manual"
+    apply = save + "/apply"
+    with TestClient(create_app(enable_startup_tasks=False)) as client:
+        def version():
+            return client.get("/api/v2/rules/summary").json()["data"]["rules"]["manual"]["draft_version"]
+
+        def conflict(path, expected):
+            response = client.post(path, json={"expected_draft_version": expected}).json()
+            assert not response["ok"] and response["error"]["code"] == "RULES_DRAFT_CONFLICT"
+
+        for path in (save, apply):
+            for bad in (None, False, {}, 3, "", "z" * 64):
+                assert client.post(path, json={"expected_draft_version": bad}).status_code == 422
+        missing = version()
+        conflict(apply, missing)
+        files["active_path"].write_text("VPN original.example\n", encoding="utf-8")
+        conflict(save, missing)
+        assert not files["draft_path"].exists()
+        base = version()
+        saved = client.post(save, json={"text": "", "expected_draft_version": base}).json()
+        assert saved["ok"] and saved["data"]["rules"]["manual"]["draft_version"] == version() != base
+        conflict(save, base)  # Even matching text cannot substitute for the reviewed absence.
+        empty = version()
+        replacement = tmp_path / "imported-draft"
+        replacement.write_text("", encoding="utf-8")
+        with db_session() as connection:
+            connection.execute("UPDATE rules_state SET manual_draft_path = ? WHERE id = 1", (str(replacement),))
+        conflict(save, empty)
+        conflict(apply, empty)
+        invalid = client.post(save, json={"text": "invalid", "expected_draft_version": version()}).json()
+        assert invalid["error"]["code"] == "RULES_VALIDATION_FAILED"
+        assert replacement.read_text(encoding="utf-8") == "invalid"
+        assert invalid["data"]["rules"]["manual"]["draft_version"] == version()
+    with db_session() as connection:
+        assert not connection.execute("SELECT 1 FROM jobs").fetchone()
+
+
+def test_save_during_full_update_preserves_draft(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services.jobs import mark_job_running
+    from fwrouter_api.services.rules import LOCK_RULES_APPLY
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    job = create_job("rules_full_update", lock_key=LOCK_RULES_APPLY, requested_by="pytest")
+    with TestClient(create_app(enable_startup_tasks=False)) as client:
+        for status in ("queued", "running"):
+            if status == "running":
+                mark_job_running(job["job_id"])
+            reply = client.post("/api/v2/rules/manual", json={"text": "VPN blocked.example"}).json()
+            assert reply["error"]["code"] == "JOB_CONFLICT"
+            assert reply["data"]["active_job"]["status"] == status
+            assert not get_manual_rules_texts()["draft_present"]
+
+
+@pytest.mark.parametrize("change", ["new_empty", "active", "raw", "unpinned"])
+def test_queued_manual_rules_reject_changed_source(monkeypatch, tmp_path: Path, change: str) -> None:
+    from fwrouter_api.jobs.manager import JobManager
+    from fwrouter_api.services import apply_orchestrator as orchestrator, apply_orchestrator_results as results
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    manager = JobManager()
+    manager.register_handler(orchestrator.JOB_TYPE_APPLY_MUTATION, orchestrator.execute_apply_mutation)
+    monkeypatch.setattr(orchestrator, "get_default_job_manager", lambda: manager)
+    monkeypatch.setattr(manager, "start_job", manager.get_job)
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    monkeypatch.setattr(orchestrator, "prepare_manual_rules_candidate", lambda **kw: pytest.fail("stale candidate"))
+    files = get_manual_rules_texts()
+    files["active_path"].parent.mkdir(parents=True, exist_ok=True)
+    files["active_path"].write_text("DIRECT current.example\n", encoding="utf-8")
+    if change == "raw":
+        files["draft_path"].write_text("VPN reviewed.example\n", encoding="utf-8")
+    pin = get_manual_rules_texts()["draft_version"]
+    if change == "unpinned":
+        job = manager.create(orchestrator.JOB_TYPE_APPLY_MUTATION, lock_key=orchestrator.LOCK_RULES_APPLY,
+                             input_data={"intent": orchestrator.INTENT_APPLY_MANUAL_RULES, "payload": {}})
+    else:
+        body = {"run_now": False}
+        if change == "raw":
+            body["expected_draft_version"] = pin
+        with TestClient(create_app(enable_startup_tasks=False)) as client:
+            response = client.post("/api/v2/rules/manual/apply", json=body).json()
+            assert response["ok"]
+            job = response["data"]["job"]
+            assert job["input"]["payload"] == {"draft_version": pin}
+            if change == "active":
+                files["active_path"].write_text("VPN replacement.example\n", encoding="utf-8")
+            else:
+                text = "" if change == "new_empty" else "# edited\nVPN reviewed.example\n"
+                assert client.post("/api/v2/rules/manual", json={"text": text}).json()["ok"]
+
+    before = get_manual_rules_texts()
+    terminal = manager.run_job(job["job_id"])
+    assert terminal["status"] == "failed" and terminal["error_code"] == "RULES_DRAFT_CONFLICT"
+    after = get_manual_rules_texts()
+    assert after["state"] == before["state"]
+    assert after["active_text"] == before["active_text"]
+    assert after["draft_version"] == before["draft_version"]
+
+
 class _FakeRulesSourceAdapter:
     def __init__(self, *, big_vpn_payload: RulesSourcePayload) -> None:
         self._big_vpn_payload = big_vpn_payload

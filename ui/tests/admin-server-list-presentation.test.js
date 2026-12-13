@@ -389,7 +389,7 @@ assert.match(adminJs, /auto && !prefs\.vpn_auto && priority === 0 && meta\.prior
 assert.match(adminJs, /!auto && prefs\.vpn_auto && priority === 1 && meta\.priorityOrigin === "auto"\) priority = 0;/);
 assert.match(adminJs, /if \(prefs\.vpn_auto && meta\.autoEligible && !meta\.vpnAutoExcluded\) currentEffectiveCandidates\.push\(id\);/);
 assert.match(adminJs, /currentPriorities\[id\] = edits\?\.vpn_auto_priority\?\.value \?\? priority/);
-assert.match(adminJs, /const changes = changedPreferences\(id, edits, catalog\);[\s\S]*if \(!fields\.length\) continue;[\s\S]*JSON\.stringify\(\{ \.\.\.changes, requested_by: "ui", reconcile_mihomo: false \}\)/,
+assert.match(adminJs, /const changes = changedPreferences\(id, edits, catalog\);[\s\S]*if \(!fields\.length\) continue;[\s\S]*JSON\.stringify\(\{ \.\.\.changes, expected_preferences: expected, requested_by: "ui", reconcile_mihomo: false \}\)/,
   "Only changed fields may be submitted; vpn-auto-exclusive exercises exact request bodies.");
 assert.match(adminJs, /String\(server\.server_id \|\| ""\)/);
 assert.match(adminJs, /data-topology-members/);

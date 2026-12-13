@@ -2572,6 +2572,7 @@
     if (!["not_configured", "pending", "success", "failed", "idle", "clean", "active",
         "running", "queued", "applying"].includes(status) ||
         typeof manual?.draft_present !== "boolean" ||
+        typeof manual.draft_version !== "string" || !/^[0-9a-f]{64}$/.test(manual.draft_version) ||
         (manual.draft_present ? typeof manual.draft_text !== "string" : manual.draft_text !== null) ||
         (manual.active_text !== null && typeof manual.active_text !== "string") ||
         typeof validation?.valid !== "boolean" || typeof validation.normalized_text !== "string" ||
@@ -2579,6 +2580,7 @@
         !Array.isArray(validation.rules) || Boolean(validation.rules.length) !== Boolean(validation.normalized_text) ||
         (!manual.draft_text && (!validation.valid || validation.normalized_text))) return null;
     return {
+      version: manual.draft_version,
       present: manual.draft_present,
       text: manual.draft_present ? manual.draft_text : (manual.active_text ?? ""),
       active: manual.active_text ?? "",
@@ -2589,7 +2591,7 @@
   }
 
   function sameManualSource(a, b) {
-    return Boolean(a && b && a.present === b.present && a.text === b.text &&
+    return Boolean(a && b && a.version === b.version && a.present === b.present && a.text === b.text &&
       a.valid === b.valid && a.normalized === b.normalized);
   }
 
@@ -2689,7 +2691,7 @@
     } catch (_) {
       next = null;
     }
-    // A client preflight detects known conflicts, not a server-side CAS.
+    // Never rebase a reviewed edit onto the version returned by this preflight.
     if (!next) rulesEditor.issue = "unknown";
     else if (next.running) rulesEditor.issue = "running";
     else if (!sameManualSource(start.base, next)) rulesEditor.issue = "conflict";
@@ -2845,6 +2847,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              expected_draft_version: start.base.version,
               requested_by: "ui",
               run_now: true,
             }),
@@ -2864,6 +2867,7 @@
         rulesEditor.base = next;
       },
     }).catch(async (e) => {
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
       if (!rulesEditor.issue) {
         const payload = await loadRulesUpstreamStatus();
         if (payload) observeManualRules(payload.rules);
@@ -2953,7 +2957,7 @@
           return await fetchApiV2("/rules/manual", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: start.text, requested_by: "ui" }),
+            body: JSON.stringify({ text: start.text, expected_draft_version: start.base.version, requested_by: "ui" }),
           });
         } catch (e) {
           e.message = rulesActionMessage(e);
@@ -2962,7 +2966,8 @@
       },
       refresh: async (response) => confirmSave(response, true),
     }).catch(async (e) => {
-      if (e.code === "RULES_VALIDATION_FAILED") {
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
+      else if (e.code === "RULES_VALIDATION_FAILED") {
         // This API reports a saved, invalid draft as ok:false.
         try {
           await confirmSave(e.payload?.data, false);
