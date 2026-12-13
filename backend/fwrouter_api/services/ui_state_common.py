@@ -386,8 +386,6 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
             known = [value for value in (direct_value, vpn_value, blocked) if type(value) is int]
             if not known:
                 continue
-            direct = int(direct_value) if type(direct_value) is int else 0
-            vpn = int(vpn_value) if type(vpn_value) is int else 0
             total_map[subject_id] = total_map.get(subject_id, 0) + sum(known)
             month_breakdown = month_breakdown_map.setdefault(subject_id, {
                 "direct_rx_bytes": None, "direct_tx_bytes": None, "vpn_rx_bytes": None, "vpn_tx_bytes": None,
