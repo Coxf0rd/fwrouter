@@ -228,6 +228,60 @@ def test_record_traffic_samples_accounts_named_vpn_tx_and_rx_deltas(
     assert rows[0]["total_vpn_bytes"] == 1_000
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("repeat", [
+    {}, {"rx_bytes": 175}, {"counter_key": "  private-key  ", "rx_bytes": -1},
+    {"subject_id": "fwrouter:other", "path": "vpn"},
+])
+def test_native_duplicate_rejects_whole_batch_before_writes(monkeypatch, tmp_path, dry_run, repeat):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject("lan-1")
+    sample = {"subject_id": "lan-1", "path": "direct", "counter_key": "private-key", "rx_bytes": 100}
+    other = {**sample, "counter_key": "Private-key"}
+    assert record_traffic_samples([sample, other], dry_run=False)["seeded_count"] == 2
+
+    def snapshot():
+        with db_session() as conn:
+            return (
+                conn.execute("SELECT * FROM traffic_counter_snapshots ORDER BY counter_key").fetchall(),
+                conn.execute("SELECT * FROM traffic_monthly ORDER BY subject_id, period_month").fetchall(),
+                conn.execute("SELECT subject_id, last_traffic_at, last_seen_at, is_active "
+                             "FROM subjects ORDER BY subject_id").fetchall(),
+            )
+
+    before = snapshot()
+    increment = {**sample, "rx_bytes": 150}
+    batch = [{**other, "rx_bytes": 125}, increment, {**increment, **repeat}]
+    rejected = record_traffic_samples(batch, dry_run=dry_run)
+    assert rejected["ok"] is False and rejected["error_code"] == "TRAFFIC_DUPLICATE_COUNTER_KEY"
+    assert rejected["dry_run"] is dry_run and rejected["received_count"] == 3
+    assert rejected["invalid_samples"] == [{"index": 1}, {"index": 2}]
+    assert rejected["processed"] == [] and rejected["processed_count"] == 0
+    assert rejected["total_rx_delta"] == rejected["total_tx_delta"] == 0
+    assert snapshot() == before
+
+    corrected = record_traffic_samples(batch[:2], dry_run=False)
+    assert corrected["ok"] and corrected["total_rx_delta"] == 75
+    replay = record_traffic_samples(batch[:2], dry_run=False)
+    assert replay["ok"] and replay["total_rx_delta"] == 0
+    assert list_monthly_traffic(subject_id="lan-1")[0]["total_direct_bytes"] == 75
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_duplicate_script_batch_skips_cleanup_and_raw_output(monkeypatch, tmp_path, dry_run):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    sample = {"counter_key": "private-key", "subject_id": "fwrouter:synthetic", "path": "vpn"}
+    result = SimpleNamespace(ok=True, stdout=json.dumps({"counters": [sample, sample]}))
+    monkeypatch.setattr("fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run", lambda *a, **kw: result)
+    monkeypatch.setattr("fwrouter_api.services.traffic.cleanup_traffic_history",
+                        lambda **kw: pytest.fail("rejected batch must not clean up history"))
+    rejected = collect_traffic_from_script(dry_run=dry_run)
+    assert not rejected["ok"] and rejected["error_code"] == "TRAFFIC_DUPLICATE_COUNTER_KEY"
+    assert "state" not in rejected and "script_result" not in rejected and "private-key" not in json.dumps(rejected)
+
+
 def test_collect_traffic_from_script_reads_json_payload(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
