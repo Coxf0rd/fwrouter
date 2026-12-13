@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import fcntl
 import os
@@ -1479,6 +1479,152 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
         assert result["storage"]["stable_current"] == sha
         assert result["backup"]["status"] == ("SKIP" if version == "stable-c" else "NOT_CREATED")
     return invoke, shas, proof
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("no-policy", []), ("wrong-pin", []), ("unsafe-mode", []), ("missing-file", []),
+    ("backend-is-current", []), ("corrupt", ["verify"]),
+    ("replaced", ["verify", "lock"]), ("sidecar", ["verify", "lock"]),
+    ("policy", ["verify", "lock"]), ("manifest", ["verify", "lock"]),
+    ("identity", ["verify", "lock"]), ("became-unaccepted", ["lock"]),
+    ("valid", ["verify", "lock", "write", "verify", "publish"]),
+    ("changed-after-admission", ["verify", "lock", "write", "verify"]),
+    ("resuming", ["lock", "verify", "publish"]), ("updater-only", ["lock", "write", "publish"]),
+    ("same-backend", ["lock", "write", "verify", "publish"]),
+])
+def test_unaccepted_stable_forward_checks_external_backup_before_admission(
+        tmp_path, monkeypatch, case, expected) -> None:
+    # Exercise the real Stable preflight, component mutex, policy and file gates on a disposable target.
+    # Do not use the test driver: it deliberately skips recovery verification.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("test_admission", MODULE)
+    deploy = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, deploy)
+    spec.loader.exec_module(deploy)
+    paths = deploy.Paths(target_root=tmp_path, state_dir=tmp_path / "state", owner_uid=os.geteuid(),
+                         config=tmp_path / "config", test_driver=False)
+    paths.target("opt").mkdir(mode=0o755)
+    source = deploy.StableSource(tmp_path, _qualification("f" * 40))
+    installed, current = "b" * 64, "c" * 64
+    actual = current if case == "backend-is-current" else installed
+    last = {"mode": "STABLE", "acceptance": {"status": "NOT_VERIFIED"},
+            "installed_content": {"backend_sha256": installed}, "git_sha": "b" * 40}
+    identity = {"last_verified_install": last,
+                "stable_current": {"source_sha": "c" * 40, "installed_content": {"backend_sha256": current}}}
+    if case == "resuming":
+        identity["stable_admission"] = source.qualification
+    accepted = identity["stable_current"]
+    if case in {"same-backend", "became-unaccepted"}:
+        identity["stable_current"] = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": installed}}
+
+    backup = tmp_path / "external.bak"
+    backup.write_bytes(b"snapshot")
+    backup.chmod(0o644 if case == "unsafe-mode" else 0o600)
+    policy = {"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+              "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/",
+              "recovery": {"backup_path": str(backup), "backup_sha256": hashlib.sha256(b"snapshot").hexdigest(),
+                           "installed_backend_sha256": current if case == "wrong-pin" else installed}}
+    policy_path = paths.target("etc/fwrouter/deploy-acceptance.json")
+    if case != "no-policy":
+        policy_path.parent.mkdir(parents=True)
+        policy_path.write_text(json.dumps(policy))
+        policy_path.chmod(0o600)
+    if case == "missing-file":
+        backup.unlink()
+    if case == "corrupt":
+        backup.write_bytes(b"invalid")
+
+    events = []
+    mutex = deploy._configuration_component_lock
+
+    if case == "replaced":
+        verifier = deploy._verify_backend_recovery
+
+        def replace_after_verification(*args):
+            result = verifier(*args)
+            replacement = tmp_path / "replacement"
+            shutil.copyfile(backup, replacement)
+            replacement.chmod(0o600)
+            replacement.replace(backup)
+            return result
+
+        monkeypatch.setattr(deploy, "_verify_backend_recovery", replace_after_verification)
+
+    @contextmanager
+    def lock(target):
+        events.append("lock")
+        if case == "identity":
+            identity["last_verified_install"] = {**last, "acceptance": {"status": "VERIFIED"}}
+        if case == "became-unaccepted":
+            identity["stable_current"] = accepted
+        with mutex(target):
+            yield
+
+    def current_main():
+        nonlocal actual
+        if case == "manifest":
+            actual = current
+        if case == "sidecar":
+            backup.with_name(backup.name + "-wal").touch()
+        if case == "policy":
+            policy_path.write_text(json.dumps({**policy, "ui_port": 5056}))
+        return source.commit
+
+    def verify(argv, **kwargs):
+        # Stand in for the installed SQLite owner, not the updater's pin/stamp checks.
+        assert argv[0] == "fixture-python" and argv[-3] == str(backup)
+        events.append("verify")
+        failed = hashlib.sha256(backup.read_bytes()).hexdigest() != argv[-2]
+        return subprocess.CompletedProcess(argv, int(failed), "", "")
+
+    def write(_paths, record):
+        assert record["stable_admission"] == source.qualification
+        events.append("write")
+        if case == "changed-after-admission":
+            backup.write_bytes(b"changed")
+
+    class BeforePublication(Exception):
+        pass
+
+    def publish(*_):
+        events.append("publish")
+        raise BeforePublication
+
+    lifecycle = SimpleNamespace(
+        PERSISTENT_TIMERS=(), _traffic_timer_update_required=lambda _: False,
+        _preflight_timer_restore=lambda *_: None, _validate_state_dir=lambda _: None,
+        _backend_manifest=lambda _: actual, _manifest_digest=lambda manifest: manifest,
+        _verified_backend_interpreter=lambda: "fixture-python")
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: dict(identity))
+    monkeypatch.setattr(deploy, "_write_identity", write)
+    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
+    monkeypatch.setattr(deploy, "_temporary_main", lambda *_: nullcontext(source))
+    monkeypatch.setattr(deploy, "_current_main", current_main)
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, None))
+    updater_only = case == "updater-only"
+    monkeypatch.setattr(deploy, "check", lambda *_: "NOOP" if updater_only else "READY_TO_APPLY")
+    monkeypatch.setattr(deploy, "_facts", lambda *_: (updater_only, True, True))
+    monkeypatch.setattr(deploy, "_stable_updater_args", lambda *_: object())
+    monkeypatch.setattr(deploy, "_self_upgrade", publish)
+    monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: {"backend_sha256": "f" * 64})
+    monkeypatch.setattr(deploy, "_prepare_backend_retirements", lambda *_: [])
+    monkeypatch.setattr(deploy, "_strict_database_preflight", lambda *a, **kw: "canonical")
+    monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda _, raw: {**raw, "observed": True})
+    monkeypatch.setattr(deploy, "_managed_rollback_backup", lambda *_: pytest.fail("unexpected backup reservation"))
+    for name in ("_storage_preflight", "_verify_dependency_compatibility", "_find_source_commit"):
+        monkeypatch.setattr(deploy, name, lambda *_: None)
+    monkeypatch.setattr(deploy, "_run", verify)
+
+    result = {"stages": {}}
+    error = deploy.DeploymentError if case in {"unsafe-mode", "missing-file", "corrupt", "sidecar",
+                                              "changed-after-admission"} else deploy.DeploymentIncomplete
+    with pytest.raises(BeforePublication if "publish" in expected else error):
+        deploy._stable_deploy(paths, result, owner_driver=None, system_driver=None, progress=lambda _: None)
+    assert events == expected
+    if case in {"valid", "resuming"}:
+        assert result["backup"]["status"] == "REUSED"
+    if case == "no-policy":
+        assert deploy._rollback_target(identity) == identity["stable_current"]
 
 
 def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(
