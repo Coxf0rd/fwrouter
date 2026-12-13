@@ -515,7 +515,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
     });
 
     await t.test("the journal window and its time column order real instants, unknowns last", async () => {
-      const { eventWindow, eventTimeColumn } = await import("../static/js/settings/journal.js");
+      const { eventWindow, eventTimeColumn, eventTimeLabel, filterEvents } =
+        await import("../static/js/settings/journal.js");
       const { orderRows } = await import("../static/js/core/table.js");
       const rows = eventWindow([
         { id: "no-zone", category: "diagnostic", time: "2026-04-02 16:00:00" },
@@ -532,6 +533,23 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ]);
       assert.deepEqual(orderRows(rows, eventTimeColumn, "asc").map((e) => e.id),
         ["ops", "offset", "audit", "no-zone", "bad-day", "bad-iso"]);
+      assert.deepEqual(rows.map(eventTimeLabel), [
+        "02.04.26 11:00:00 UTC", "02.04.26 10:00:00 UTC", "02.04.26 09:00:00 UTC",
+        "Неизвестно", "Неизвестно", "Неизвестно",
+      ]);
+      const shifted = eventWindow([
+        { id: "offset", category: "diagnostic", time: "2026-04-03T01:15:05+03:00" },
+        { id: "utc", category: "diagnostic", time: "2026-04-02T21:15:05Z" },
+      ]);
+      assert.deepEqual(shifted.map(eventTimeLabel), ["02.04.26 22:15:05 UTC", "02.04.26 21:15:05 UTC"]);
+      for (const q of ["02.04.26 22:15:05 UTC", "2026-04-02T22:15:05.000Z"])
+        assert.deepEqual(filterEvents(shifted, "all", "", q), [shifted[0]]);
+      assert.deepEqual(filterEvents(rows, "all", "", "Неизвестно"), rows.slice(3));
+      state.locale = "en";
+      assert.equal(eventTimeLabel(rows[3]), "Unknown");
+      assert.equal(eventTimeLabel(shifted[0]), "02.04.26 22:15:05 UTC");
+      assert.deepEqual(filterEvents(rows, "all", "", "Unknown"), rows.slice(3));
+      state.locale = "ru";
     });
 
     await t.test("journal filters combine class, severity and localized search", async () => {

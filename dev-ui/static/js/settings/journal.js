@@ -72,6 +72,14 @@ export function eventWindow(rows) {
   // The facade sorts strings. Order the bounded window before the first page.
   return orderRows(events, eventTimeColumn, "desc");
 }
+export function eventTimeLabel(e) {
+  if (!readOnly)
+    return e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—");
+  // eventWindow already normalized the instant to ISO UTC. The facade supplies no server zone.
+  const iso = e.time;
+  if (iso?.length !== 24) return l("Неизвестно", "Unknown");
+  return `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(2, 4)} ${iso.slice(11, 19)} UTC`;
+}
 const journalTable = createTable({
   id: "adminEventsList",
   label: () => t("journal"),
@@ -90,7 +98,7 @@ const journalTable = createTable({
     },
   ],
   renderRow: (e) =>
-    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—"))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${readOnly && eventClasses.includes(e.category) ? `<small>${esc(t(e.category))} · </small>` : ""}${esc(message(e))}</td></tr>`,
+    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(eventTimeLabel(e))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${readOnly && eventClasses.includes(e.category) ? `<small>${esc(t(e.category))} · </small>` : ""}${esc(message(e))}</td></tr>`,
 });
 export function filterEvents(events, tab, level, query) {
   return events.filter(
@@ -99,7 +107,7 @@ export function filterEvents(events, tab, level, query) {
         (tab === "error" ? e.level === "error" : e.category === tab)) &&
       (!level || e.level === level) &&
       searchable(
-        [e.id, e.time, e.shortTime, e.category, t(e.category ?? ""),
+        [e.id, e.time, e.shortTime, readOnly ? eventTimeLabel(e) : null, e.category, t(e.category ?? ""),
           levelFor(e)[0], e.level, message(e)],
         query,
       ),
