@@ -30,6 +30,7 @@ export default {
 
   workspace: "Рабочая область",
   overview: "Обзор",
+  mainUI: "Основной интерфейс",
   settings: "Настройки",
   systemOk: "Автономный интерфейс",
   demoMode: "Демонстрационный режим",

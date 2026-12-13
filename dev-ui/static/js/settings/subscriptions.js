@@ -85,7 +85,12 @@ function summary() {
     );
   return scopeSummary(snapshot);
 }
-export function scopeSummary({ sources, vpnAutoScope, vpnAutoSourceId }) {
+const uncertainScope = ({ vpnAutoScope, vpnAutoSourceId }) =>
+  readOnly && (stale || (vpnAutoScope?.kind === "all" && vpnAutoSourceId != null));
+export function scopeSummary(data) {
+  const unknown = l("Ограничение VPN-auto неизвестно", "VPN-auto scope is unknown");
+  if (uncertainScope(data)) return unknown;
+  const { sources, vpnAutoScope, vpnAutoSourceId } = data;
   const name = vpnAutoSourceId && sources.find((r) => r.id === vpnAutoSourceId)?.name;
   if (vpnAutoScope?.kind === "subscription" || vpnAutoSourceId)
     return l("VPN-auto ограничен: ", "VPN-auto limited to: ") +
@@ -97,7 +102,7 @@ export function scopeSummary({ sources, vpnAutoScope, vpnAutoSourceId }) {
         "VPN-auto: без ограничения по источнику",
         "VPN-auto: not limited to one source",
       )
-    : l("Ограничение VPN-auto неизвестно", "VPN-auto scope is unknown");
+    : unknown;
 }
 function resultView() {
   if (!results) return "";
@@ -120,11 +125,17 @@ export function renderSubscriptions() {
   $("subscriptionsRefreshAll").disabled =
     Boolean(disabled("refreshSubscriptions")) || !snapshot?.sources.length;
   const rows = snapshot?.sources ?? [];
+  const marker = (row) => {
+    if (!readOnly) return stageBadge(row.stages?.data);
+    return !uncertainScope(snapshot) && row.id === snapshot.vpnAutoSourceId
+      ? `<span class="badge neutral">${l("Ограничение VPN-auto", "VPN-auto limit")}</span>`
+      : "";
+  };
   $("subscriptionsList").innerHTML = rows.length
     ? rows
         .map(
           (r, i) =>
-            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${Number.isInteger(r.serverCount) ? r.serverCount : "—"} · ${l("серверов", "servers")}</small>${readOnly ? "" : stageBadge(r.stages?.data)}</button>`,
+            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${Number.isInteger(r.serverCount) ? r.serverCount : "—"} · ${l("серверов", "servers")}</small>${marker(r)}</button>`,
         )
         .join("")
     : `<p class="note">${snapshot ? l("Нет сохранённых источников.", "No saved sources.") : na()}</p>`;
