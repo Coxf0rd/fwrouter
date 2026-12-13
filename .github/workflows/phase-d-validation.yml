@@ -835,8 +835,8 @@ jobs:
               value = metrics.get("startup_wall_seconds")
               if type(value) not in {int, float} or not math.isfinite(value):
                   errors.append(f"startup wall time missing: {metrics_path.name}")
-              elif value > 60:
-                  errors.append(f"startup exceeded hard 60 second budget: {metrics_path.name}")
+              elif value > 90:
+                  errors.append(f"startup exceeded hard 90 second budget: {metrics_path.name}")
               probe = metrics.get("startup_readiness_probe")
               if (metrics.get("startup_ready") is not True
                       or not isinstance(probe, dict)
@@ -874,7 +874,7 @@ jobs:
               and item["startup_wall_seconds"] < 40 for item in scale)
           result = {"schema": "fwrouter-startup-scale-repeat/v1",
                     "status": "failed" if errors else "passed",
-                    "hard_budget_seconds": 60,
+                    "hard_budget_seconds": 90,
                     "slow_startup_warning_seconds": 45,
                     "engineering_margin_goal_seconds": 40,
                     "engineering_margin_status": "demonstrated" if margin_demonstrated else "not_demonstrated",

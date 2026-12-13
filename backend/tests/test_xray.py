@@ -1534,10 +1534,12 @@ def test_profile_generation_reuses_native_validation_for_identical_transition_an
     )
 
     assert result["ok"] is True
-    assert len(local_calls) == 2
+    assert len(local_calls) == 1
     assert len(native_calls) == 1
     transition = result["native_validation"]["transition"]["validation"]
     final = result["native_validation"]["final"]["validation"]
+    assert transition["local_validation_reused"] is False
+    assert final["local_validation_reused"] is True
     assert transition["native_validation_reused"] is False
     assert final["native_validation_reused"] is True
 
@@ -1558,6 +1560,8 @@ def test_profile_generation_validates_distinct_transition_and_final_candidates_i
     assert result["ok"] is True
     assert len(local_calls) == 2
     assert len(native_calls) == 2
+    assert result["native_validation"]["transition"]["validation"]["local_validation_reused"] is False
+    assert result["native_validation"]["final"]["validation"]["local_validation_reused"] is False
     assert result["native_validation"]["transition"]["validation"]["native_validation_reused"] is False
     assert result["native_validation"]["final"]["validation"]["native_validation_reused"] is False
 
@@ -1575,9 +1579,10 @@ def test_profile_generation_ignores_unrouted_native_validator_inventory_row(
     )
 
     assert result["ok"] is True
-    assert len(local_calls) == 2
+    assert len(local_calls) == 1
     assert len(native_calls) == 1
     assert result["native_validation"]["final"]["validation"]["candidate_write_reused"] is True
+    assert result["native_validation"]["final"]["validation"]["local_validation_reused"] is True
     with db_session() as connection:
         assert connection.execute(
             "SELECT 1 FROM subjects WHERE subject_id='docker:temporary-native-validator'"
@@ -1696,6 +1701,18 @@ def test_profile_generation_does_not_reuse_failed_or_mutated_native_validation(
     assert changed["ok"] is False
     assert changed["error_code"] == "MIHOMO_STAGE_CANDIDATE_CHANGED_DURING_VALIDATION"
     assert len(changed_native_calls) == 1
+
+    stale, stale_local_calls, stale_native_calls = _run_profile_candidate_validation_case(
+        monkeypatch,
+        tmp_path / "stale-inputs",
+        old_assignments=[],
+        assignments=[assignment],
+        input_context_changes=True,
+    )
+    assert stale["ok"] is False
+    assert stale["error_code"] == "MIHOMO_STAGE_INPUTS_CHANGED_AFTER_VALIDATION"
+    assert len(stale_local_calls) == 1
+    assert len(stale_native_calls) == 1
 
 
 def test_profile_generation_preserves_specific_nested_native_validation_failure(

@@ -254,6 +254,10 @@ Historical F401/F841/star-import debt remains visible and unqualified; no growin
 The [completion report](../audits/ruff_completion_startup_2026-10-18/REPORT.md) supersedes the former nonzero maintained lint baseline without rewriting earlier receipts. Global F/E9 is enforced by the existing gate with real negative canaries. The temporary Phase D startup-comparison marker is restricted to its reviewed branch and runs nine balanced, immutable-source attempts through the existing qualified launcher. Individual startup/native/resource checks stay unchanged; the larger comparison-only job envelope is for sequential attempts, not retries or a relaxed startup gate. Diagnostic evidence does not substitute for final mandatory PR CI.
 
 
+## Current qualified startup budget — 2026-12-07
+
+The owner approved increasing the full startup/recovery hard deadline from 60 to 90 seconds. This supersedes the earlier 60-second policy below; it does not claim a measured speedup. `SLOW_STARTUP` remains strictly above 45 seconds, the engineering target remains 40 seconds, and minimal workers remain bounded at 15 seconds. The process-spawn clock, completed recovery, healthy database/service readback, native proof, memory limits and fail-closed checks are unchanged. The immutable historical startup-comparison harness retains its original 45-second contract.
+
 ## Qualified API startup/readiness policy — 2026-10-21
 
 The user approved a60-second hard deadline for full startup/recovery API workers, replacing the previous45-second ceiling. Healthy readiness observed at or below45seconds is PASS; above45and at or below60seconds is PASS plus `SLOW_STARTUP` with actual duration and owned-worker resource evidence. Unready after60seconds is TIMEOUT/FAIL with retained phase/stack/resource/cleanup diagnostics. The clock begins at process spawn and is not reset by probes, warnings or recovery. Diagnostics/disposal may finish after the deadline but cannot extend readiness or produce PASS. The40-second engineering target remains a separate advisory metric.
