@@ -628,20 +628,19 @@ def _build_modules_section(
 def _build_subjects_section(
     projection: dict[str, Any],
     reconcile_entities: list[ReconcileResult],
+    *,
+    source_failed: bool = False,
 ) -> tuple[dict[str, Any], list[DiagnosticProblem]]:
-    items = projection.get("items") if isinstance(projection.get("items"), list) else []
+    has_items = isinstance(projection.get("items"), list)
+    items = projection["items"] if has_items else []
     subject_results = [result for result in reconcile_entities if result.entity_type == "subject"]
     impact_items = [item for item in items if isinstance(item, dict) and _subject_has_user_health_impact(item)]
-    impact_ids = {
-        str(((item.get("entity") or {}).get("id") or ""))
-        for item in impact_items
-        if isinstance(item.get("entity"), dict)
-    }
     impact_items_by_id = {
         str((item.get("entity") or {}).get("id") or ""): item
         for item in impact_items
         if isinstance(item.get("entity"), dict)
     }
+    impact_ids = impact_items_by_id.keys()
     problems = [
         problem
         for item in impact_items
@@ -663,8 +662,25 @@ def _build_subjects_section(
         if bool(((item.get("observation") or {}).get("evidence") or {}).get("is_active"))
     )
     inactive_count = len(items) - active_count
-    drift_count = sum(1 for result in subject_results if result.reconcile_state == "drift")
+    drift_ids = {result.entity_id for result in subject_results if result.reconcile_state == "drift"}
+    drift_ids.update(
+        str(item["entity"]["id"])
+        for item in items
+        if (item.get("reconcile") or {}).get("state") in {"runtime_drift", "drift"}
+        and (item.get("entity") or {}).get("id")
+    )
     severities = [_subject_user_severity(item) for item in impact_items]
+    missing_results = impact_ids - {result.entity_id for result in subject_results}
+    if source_failed:
+        severities.append("failed")
+    elif not has_items or missing_results or any(
+        not (item.get("projection") or {}).get("state")
+        or (item.get("reconcile") or {}).get("state") not in {"in_sync", "not_applicable"}
+        or (item.get("observation") or {}).get("stale")
+        or (item.get("observation") or {}).get("state") in {None, "unknown"}
+        for item in impact_items
+    ):
+        severities.append("unknown")
     severities.extend(
         _reconcile_severity(result.reconcile_state)
         for result in subject_results
@@ -681,6 +697,9 @@ def _build_subjects_section(
             )
         )
     )
+    status = _max_severity(severities)
+    # Confirmed drift survives partial coverage; only complete evidence can establish zero.
+    drift_count = len(drift_ids) if drift_ids or status == "healthy" else None
     stale_unconfirmed_count = sum(
         1 for item in items
         if isinstance(item, dict)
@@ -719,7 +738,7 @@ def _build_subjects_section(
         if isinstance(label, str) and label:
             affected_entities.append({"display_name": label})
     return {
-        "status": _max_severity(severities),
+        "status": status,
         "reason": reason,
         "reason_code": primary_problem.reason_code if primary_problem else None,
         "affected_entity_count": sum(1 for problem in problems if _problem_overall_impact(problem)),
@@ -731,7 +750,7 @@ def _build_subjects_section(
         "technical_stale_count": technical_stale_count,
         "stale_unconfirmed_count": stale_unconfirmed_count,
         "total": len(items),
-        "summary": projection.get("summary") or {},
+        "summary": {**(projection.get("summary") or {}), "drift_count": drift_count},
     }, problems
 
 
@@ -1122,6 +1141,7 @@ def build_diagnostic_report(*, snapshot: StateSnapshot | None = None, include_hi
             lambda snap: _call_projection_loader(build_subject_state_projection, snapshot=snap, limit=1000),
         ),
     )
+    subject_source_failed = projection_problem is not None
     if projection_problem:
         problems.append(projection_problem)
     routing_projection, projection_problem = _safe_call(
@@ -1157,6 +1177,7 @@ def build_diagnostic_report(*, snapshot: StateSnapshot | None = None, include_hi
         reconcile_entities = reconcile.entities
     except Exception as exc:
         reconcile_entities = []
+        subject_source_failed = True
         problems.append(
             _problem(
                 entity_type="reconcile",
@@ -1177,6 +1198,7 @@ def build_diagnostic_report(*, snapshot: StateSnapshot | None = None, include_hi
     sections["subjects"], section_problems = _build_subjects_section(
         subject_projection,
         reconcile_entities,
+        source_failed=subject_source_failed,
     )
     problems.extend(section_problems)
     sections["routing"], section_problems = _build_single_section(
