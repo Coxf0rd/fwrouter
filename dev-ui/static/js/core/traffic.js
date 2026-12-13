@@ -128,8 +128,11 @@ export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, sign
     unavailable: l("недоступен", "unavailable"),
   };
   return [
-    l("Источник и актуальность строк не подтверждены.",
-      "Row source and freshness are unconfirmed."),
+    readOnly
+      ? l("Источник, актуальность и полнота данных по строкам не подтверждены.",
+          "Row source, freshness and coverage are unconfirmed.")
+      : l("Источник и актуальность строк не подтверждены.",
+          "Row source and freshness are unconfirmed."),
     l("Сигнал учёта: ", "Accounting signal: ") +
       (Object.hasOwn(signal, signalAuthority) ? signal[signalAuthority] : na()),
     lastCollectedAt
@@ -141,7 +144,11 @@ export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, sign
     Number.isSafeInteger(retentionMonths) && retentionMonths > 0
       ? l(`Хранение в системе учёта: до ${retentionMonths} мес.`,
           `Accounting retention: up to ${retentionMonths} months`) : "",
-    complete === false ? l("Показана только часть строк.", "Only part of the rows is shown.") : "",
+    complete === false
+      ? readOnly
+        ? l("Достигнут лимит выборки, возможны другие строки.", "Row limit reached. More rows may exist.")
+        : l("Показана только часть строк.", "Only part of the rows is shown.")
+      : "",
   ].filter(Boolean).join(" · ");
 }
 

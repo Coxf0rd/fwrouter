@@ -577,7 +577,7 @@
                     aria-live="polite"
                   ></div>
                   <div class="split tool-heading">
-                    <h3 data-t="currentPolicy">Текущая политика</h3>
+                    <h3 id="rulesHeading" data-t="currentPolicy">Текущая политика</h3>
                     <button class="btn" id="refreshPolicy">
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-refresh" /></svg
@@ -585,7 +585,11 @@
                     </button>
                   </div>
                   <div id="rulesPolicyView" class="tool-list"></div>
-                  <details class="tool-detail">
+                  <div id="rulesEditorLink" hidden>
+                    <a class="btn" href="/?view=settings" referrerpolicy="no-referrer" data-t="mainSettings">Открыть настройки основного интерфейса</a>
+                    <p class="note" data-t="mainRulesHint">Выберите «Правила» → «Исходные правила». Сохранение и применение выполняются там отдельно.</p>
+                  </div>
+                  <details id="rawRulesEditor" class="tool-detail">
                     <summary class="card-footer">
                       <span class="summary-title"
                         ><svg class="icon" aria-hidden="true">
