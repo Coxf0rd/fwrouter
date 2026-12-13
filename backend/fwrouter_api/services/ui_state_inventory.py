@@ -9,6 +9,7 @@ from fwrouter_api.services.external_source_observations import (
 )
 from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
+from fwrouter_api.services.subject_policy import ADMIN_MODES_BY_SUBJECT_TYPE
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
     KINDS_BY_INVENTORY_ROLE,
@@ -572,9 +573,8 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
-                            "supported_admin_modes": ["vpn", "disabled"],
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["docker"]),
                             "desired_mode_mixed": False,
-                            "mode_support_state": _xray_mode_support(row["desired_mode"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -627,6 +627,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["host"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -678,6 +679,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["fwrouter"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),

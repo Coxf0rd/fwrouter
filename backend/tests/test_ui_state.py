@@ -1350,7 +1350,7 @@ def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeyp
         connection.execute("""
             INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode, is_active)
             VALUES ('docker:web', 'docker', 'docker_runtime', 'docker', 'web', 'vpn', 1),
-                   ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'vpn', 1),
+                   ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'direct', 1),
                    ('host:past', 'host', 'host_runtime', 'host', 'past', 'direct', 1),
                    ('fwrouter:none', 'fwrouter', 'router_core', 'fwrouter', 'none', 'direct', 1)
         """)
@@ -1369,6 +1369,10 @@ def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeyp
     rows = {item["subject_id"]: item for role in ("docker_runtime", "host_runtime", "router_core")
             for item in list_ui_settings_inventory(role=role, display_settings=settings, live_observations=False)}
     web, idle = rows["docker:web"], rows["docker:idle"]
+    assert idle["desired_mode"] == "DIRECT" and "mode_support_state" not in idle
+    assert web["supported_admin_modes"] == idle["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["host:past"]["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["fwrouter:none"]["supported_admin_modes"] == ["direct"]
     assert (web["traffic_month_bytes"], web["traffic_total_bytes"]) == (21, 31)
     assert [metric["bytes"] for metric in web["traffic_panel_metrics"]] == [3, 4]
     assert idle["traffic_month_bytes"] == idle["traffic_total_bytes"] == 0
