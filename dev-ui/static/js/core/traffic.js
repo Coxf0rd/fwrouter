@@ -257,7 +257,7 @@ async function loadReport(requested = weeks, { manual = false } = {}) {
 }
 export function enterTraffic() {
   if (!snapshot || failed) loadReport(weeks);
-  if (readOnly || !monthlySnapshot || monthlyFailed) loadMonthlyTraffic();
+  if (readOnly || !monthlySnapshot || monthlyFailed) return loadMonthlyTraffic();
 }
 export function setupTraffic() {
   $("trafficPeriod").onchange = (e) => {

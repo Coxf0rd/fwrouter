@@ -136,6 +136,7 @@ export function combinedInventory(base, supplement) {
               name: readOnly ? row.name : module.name,
               moduleType: module.typeName,
               moduleStatus: module.status,
+              ...(readOnly ? { active: module.active } : {}),
               managedModule: true,
             }
           : {

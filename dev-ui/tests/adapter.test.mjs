@@ -212,7 +212,13 @@ test("read-only HTML rejects incomplete/writable bridges and strips extra capabi
 
 test("read-only views interpret the actual facade projections", async (t) => {
   globalThis.document = { documentElement: { dataset: { readOnly: "true" } } };
-  globalThis.window = { FWRouterBackend: loadAdapter(() => assert.fail("unexpected read")) };
+  const reads = [], replies = [];
+  globalThis.window = {
+    FWRouterBackend: loadAdapter(async (url) => {
+      reads.push(url);
+      return replies.shift();
+    }),
+  };
   try {
     const { state } = await import("../static/js/core/state.js");
     state.locale = "ru";
@@ -243,18 +249,56 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(empty.items, []);
     });
 
+    await t.test("a failed or empty refresh removes the previous monthly rows", async () => {
+      const { enterTraffic } = await import("../static/js/core/traffic.js");
+      const table = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
+      const status = {};
+      const elements = {
+        monthlyTrafficPanel: {}, monthlyTrafficStatus: status,
+        monthlyTrafficTable: table, monthlyTrafficRefresh: { setAttribute() {} },
+      };
+      document.getElementById = (id) => elements[id] ?? null;
+      const snapshot = {
+        aggregation: "subject-calendar-month", complete: true,
+        items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
+      };
+      const full = json({ ok: true, data: snapshot });
+      replies.push(full, json(null, 503), full, json({ ok: true, data: { ...snapshot, items: [] } }));
+      assert.equal(await enterTraffic(), true);
+      assert.match(table.innerHTML, /old-owner/);
+      const refresh = enterTraffic();
+      assert.equal(table.innerHTML, "");
+      assert.equal(await refresh, false);
+      assert.equal(table.innerHTML, "");
+      assert.match(status.textContent, /Не удалось загрузить/);
+      assert.equal(await enterTraffic(), true);
+      assert.match(table.innerHTML, /old-owner/);
+      assert.equal(await enterTraffic(), true);
+      assert.doesNotMatch(table.innerHTML, /old-owner/);
+      assert.match(table.innerHTML, /нет строк/);
+      delete document.getElementById;
+    });
+
     await t.test("identity comes from inventory and client detail, never a shared name", async () => {
       const { combinedInventory } = await import("../static/js/inventory.js");
       const { clientProfile } = await import("../static/js/settings/client-details.js");
       const { scopeSummary } = await import("../static/js/settings/subscriptions.js");
       const connection = { id: "c", name: "same", category: "connections" };
       const module = { id: "m", name: "same", category: "modules" };
-      const supplement = [{ id: "c", status: "disabled" }, { id: "m", status: "active" }];
+      const { moduleSnapshotState } = await import("../static/js/settings/modules.js");
+      const runtime = moduleSnapshotState({ enabled: false, status: "active" });
+      assert.deepEqual(runtime, { status: "active", active: true });
+      assert.deepEqual(moduleSnapshotState({ enabled: true, status: "disabled" }),
+        { status: "disabled", active: false });
+      assert.deepEqual(moduleSnapshotState({ enabled: false }),
+        { status: "unknown", active: null });
+      const supplement = [{ id: "c", status: "disabled", active: false }, { id: "m", ...runtime }];
       assert.deepEqual(combinedInventory([], supplement), []);
       assert.equal(combinedInventory([connection], [])[0].category, "connections");
       const joined = combinedInventory([connection, module], supplement);
       assert.deepEqual(joined.map((r) => [r.category, r.moduleStatus]),
         [["connections", "disabled"], ["modules", "active"]]);
+      assert.equal(joined[1].active, true);
       assert.throws(() => clientProfile({ name: "same" }, "c"));
       assert.throws(() => clientProfile(module, "c"));
       const card = clientProfile({ id: "x", name: "same", active: false, extra: "private" }, "x");
@@ -269,7 +313,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
     });
 
     await t.test("only a valid observation window can establish a current state", async () => {
-      const { serverStatus, latencyOf } = await import("../static/js/admin/server-inventory.js");
+      const { serverStatus, latencyOf, availabilityColumn } =
+        await import("../static/js/admin/server-inventory.js");
       const { checkState } = await import("../static/js/settings/health.js");
       const times = { checkedAt: "2026-04-02T10:00:00Z", freshUntil: "2026-04-02T10:01:00Z" };
       const at = Date.parse(times.checkedAt), end = Date.parse(times.freshUntil);
@@ -282,14 +327,22 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(serverStatus(row, true, at), "unknown");
       assert.equal(serverStatus({ ...row, present: false }, false, end), "removed");
       assert.equal(checkState({ ...times, state: "ok" }, at), "ok");
-      assert.equal(checkState({ ...times, state: "ok" }, end), "stale");
+      assert.equal(checkState({ ...times, state: "ok" }, end), "unknown");
+      assert.equal(checkState({ ...times, state: "ok" }, at, true), "unknown");
+      assert.equal(checkState({ ...times, state: "stale" }, at), "unknown");
       for (const bad of [{ checkedAt: times.freshUntil }, { checkedAt: null },
         { freshUntil: undefined }, { freshUntil: "tomorrow" },
         { checkedAt: "2026-02-30T10:00:00Z" }, { checkedAt: "2026-04-02T10:00:01Z" }]) {
         assert.equal(serverStatus({ check: { ...check, ...bad } }, false, at), "unknown");
         assert.equal(checkState({ ...times, ...bad, state: "ok" }, at), "unknown");
       }
-      assert.equal(latencyOf({ check: { ...check, freshUntil: undefined } }), null);
+      const unknown = { check: { ...check, freshUntil: undefined } };
+      const removed = { ...row, present: false };
+      assert.equal(latencyOf(unknown), null);
+      const { orderRows } = await import("../static/js/core/table.js");
+      assert.equal(availabilityColumn.sort(unknown), "Неизвестно");
+      assert.deepEqual(orderRows([removed, unknown], availabilityColumn, "asc"), [unknown, removed]);
+      assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
     });
 
     await t.test("journal filters combine class, severity and localized search", async () => {
@@ -307,6 +360,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
       state.locale = "ru";
     });
+    assert.deepEqual(reads, Array(4).fill("/api/v2/ui-next/api/traffic-monthly"));
   } finally {
     delete globalThis.document;
     delete globalThis.window;

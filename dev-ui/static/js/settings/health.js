@@ -34,14 +34,14 @@ function issueList(items) {
     ? `<ul class="reason-list">${items.map((o) => `<li><div class="split"><strong>${text(o?.name)}</strong>${o?.severity === "error" ? `<span class="badge error">${l("Ошибка", "Error")}</span>` : o?.severity === "warning" ? `<span class="badge warn">${l("Предупреждение", "Warning")}</span>` : ""}</div><p class="note">${text(o?.reason)}</p>${o?.result ? `<p class="note">${text(o.result)}</p>` : ""}</li>`).join("")}</ul>`
     : `<p class="note">${l("Детали не переданы.", "No details reported.")}</p>`;
 }
-export function checkState(c, now = Date.now()) {
-  if (!isObj(c) || !Object.hasOwn(healthStates, c.state)) return "unknown";
+export function checkState(c, now = Date.now(), failedRead = false) {
+  if (!readOnly && failedRead && c) return "stale";
+  if (!isObj(c) || typeof c.state !== "string" || !Object.hasOwn(healthStates, c.state))
+    return "unknown";
+  if (readOnly)
+    return !failedRead && c.state !== "stale" && observationWindow(c, now) === "current"
+      ? c.state : "unknown";
   if (c.state === "unknown" || c.state === "stale") return c.state;
-  if (readOnly) {
-    const freshness = observationWindow(c, now);
-    if (freshness === "expired") return "stale";
-    return freshness === "current" ? c.state : "unknown";
-  }
   if (
     typeof c.checkedAt !== "string" ||
     !Number.isFinite(Date.parse(c.checkedAt))
@@ -60,8 +60,9 @@ export function renderHealth() {
     clearTimeout(expiryTimer);
     if (!stale) expiryTimer = redrawOnExpiry(Object.values(components), renderHealth);
   }
+  const now = Date.now();
   const current = Object.keys(healthKeys).map((k) =>
-    stale && components[k] ? "stale" : checkState(components[k]),
+    checkState(components[k], now, stale),
   );
   const overall =
     ["failed", "degraded", "stale", "unknown"].find((k) =>
@@ -91,12 +92,16 @@ export function renderHealth() {
       .map(([k, name], i) => {
         const c = components[k];
         const caption = [
-          `${l("Проверка", "Checked")}: ${!readOnly || observationTime(c?.checkedAt) <= Date.now() ? stamp(c?.checkedAt) : na()}`,
+          `${l("Проверка", "Checked")}: ${!readOnly || observationTime(c?.checkedAt) <= now ? stamp(c?.checkedAt) : na()}`,
           `${l("Проблемы", "Issues")}: ${number(c?.issueCount)}`,
         ];
         if (Number.isInteger(c?.warningCount) && c.warningCount >= 0)
           caption.push(`${l("Предупреждения", "Warnings")}: ${c.warningCount}`);
-        if (readOnly && ["unknown", "stale"].includes(current[i])) {
+        if (readOnly && current[i] === "unknown") {
+          if (stale) caption.push(l("Обновить данные не удалось", "Refresh failed"));
+          else if (c?.state === "stale" || observationWindow(c, now) === "expired")
+            caption.push(label(healthStates.stale));
+          else if (c) caption.push(l("Актуальность не подтверждена", "Freshness unconfirmed"));
           if (k === "database" && c?.summary)
             caption.push(l("В кэше: ", "Cached: ") + esc(c.summary));
           else if (["ok", "degraded", "failed"].includes(c?.state))

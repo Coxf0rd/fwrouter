@@ -116,12 +116,16 @@ function optionFor(t) {
 function infoForKey(map, k) {
   return Object.hasOwn(map, k) ? map[k] : map.unknown;
 }
-function shownStatus(m) {
-  return m.enabled === false
+// The facade reports runtime status separately from the desired enabled flag.
+export function moduleSnapshotState(m) {
+  const status = !readOnly && m.enabled === false
     ? "disabled"
-    : infoForKey(statuses, m.status) === statuses.unknown
-      ? "unknown"
-      : m.status;
+    : typeof m.status === "string" && Object.hasOwn(statuses, m.status)
+      ? m.status : "unknown";
+  const inactive = readOnly
+    ? status === "disabled"
+    : m.enabled === false || m.available === false;
+  return { status, active: status === "active" ? true : inactive ? false : null };
 }
 function operationButton(key, access, attr = "") {
   const p = action(access);
@@ -214,14 +218,15 @@ function detailView(m, type, wasOpen) {
       ),
     )
     .join("");
-  return `<div class="stack"><div class="split"><h4>${safe(m.name)}</h4>${badgeOf(statuses, shownStatus(m))}</div><p class="note">${safe(type?.name ?? m.typeName)}${m.description || type?.description ? " · " + safe(m.description ?? type.description) : ""}</p><dl class="tool-facts">${facts(
+  return `<div class="stack"><div class="split"><h4>${safe(m.name)}</h4>${badgeOf(statuses, moduleSnapshotState(m).status)}</div><p class="note">${safe(type?.name ?? m.typeName)}${m.description || type?.description ? " · " + safe(m.description ?? type.description) : ""}</p><dl class="tool-facts">${facts(
     [
       [
         l("Регистрация", "Registration"),
         bool(true, l("Зарегистрирован", "Registered"), ""),
       ],
       [
-        l("Использование модуля", "Module enabled"),
+        readOnly ? l("Задано в настройках", "Configured state")
+          : l("Использование модуля", "Module enabled"),
         bool(m.enabled, l("Включён", "Enabled"), l("Выключен", "Disabled")),
       ],
       [
@@ -249,7 +254,7 @@ function detailView(m, type, wasOpen) {
         esc(stamp(m.lastSuccessAt)),
       ],
     ],
-  )}</dl>${m.required === false && m.enabled === false ? `<p class="note">${l("Модуль отключён и не требуется для работы FWRouter.", "The module is disabled and not required by FWRouter.")}</p>` : ""}<div class="module-actions">${controls}</div>${reasonsFor(m)}${
+  )}</dl>${!readOnly && m.required === false && m.enabled === false ? `<p class="note">${l("Модуль отключён и не требуется для работы FWRouter.", "The module is disabled and not required by FWRouter.")}</p>` : ""}<div class="module-actions">${controls}</div>${reasonsFor(m)}${
     hiddenImpact(m).length
       ? `<p class="note">${l("При отключении станут недоступны:", "Disabling affects:")} ${hiddenImpact(
           m,
@@ -632,15 +637,7 @@ export function moduleInventoryState() {
       id: m.id,
       name: m.name,
       typeName: typeFor(m.typeId)?.name ?? m.typeName,
-      status: shownStatus(m),
-      active:
-        m.enabled === false
-          ? false
-          : shownStatus(m) === "active"
-            ? true
-            : m.available === false
-              ? false
-              : null,
+      ...moduleSnapshotState(m),
     })),
     loading: reading,
     failed: !!notice && (!snapshot || needsRead),

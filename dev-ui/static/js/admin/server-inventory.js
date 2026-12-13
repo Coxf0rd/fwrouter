@@ -175,8 +175,8 @@ function pingCell(r) {
           ? "unavailable"
           : "unknown";
   const val = processing ? rawLatency(r.check) : latencyOf(r);
-  const label = val === null
-    ? readOnly ? checkTitle(r) : "—"
+  const label = readOnly ? checkTitle(r) : val === null
+    ? "—"
     : `${Math.round(val)} ${l("мс", "ms")}`;
   const checked = observationTime(c?.checkedAt) <= Date.now();
   const cached = readOnly && status === "unknown" &&
@@ -191,6 +191,7 @@ function pingCell(r) {
     status === "unknown"
       ? l("Доступность неизвестна", "Availability unknown")
       : checkTitle(r),
+    readOnly && val !== null ? Math.round(val) + l(" мс", " ms") : null,
     stale && status !== "stale" ? l("Данные устарели", "Stale data") : null,
     !readOnly || checked
       ? l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt)
@@ -437,18 +438,19 @@ function rowHtml(r) {
  <td><span class="server-select" role="button" aria-disabled="${!eligible}" tabindex="0" data-server-trigger="${key}" data-focus-key="server:${key}" title="${esc(hint)}" aria-label="${esc(r.name + " · " + hint)}">${flag(r.countryCode)}<strong>${clipped(r.name)}</strong>${waiting ? spinner(l("Ожидает применения", "Pending application")) : ""}</span><div class="tool-row-caption">${clipped(sourceNames(r).join(" · "))}</div><div class="server-row-badges">${active ? `<span class="badge green">${l("Текущий", "Current")}</span>` : ""}${(target || (active && sel.targetServerId === undefined)) && modeLabel(sel.mode) ? `<span class="badge neutral">${modeLabel(sel.mode)}</span>` : ""}</div></td>
  <td class="table-number mono">${pingCell(r)}</td><td class="server-auto-cell">${autoCell(r, key)}</td><td class="table-number ${r.auto?.enabled === false ? "priority-muted" : ""}">${priorityCell(r)}</td></tr>`;
 }
+export const availabilityColumn = {
+  key: "latency",
+  label: () => readOnly ? l("Доступность", "Availability") : t("latency"),
+  sort: readOnly ? checkTitle : latencyOf,
+  type: readOnly ? "text" : "number",
+  numeric: !readOnly,
+};
 const serverTable = createTable({
   id: "autoServerTable",
   label: () => l("VPN-серверы", "VPN servers"),
   columns: [
     { key: "server", label: () => t("server"), sort: (r) => r.name },
-    {
-      key: "latency",
-      label: () => readOnly ? l("Доступность", "Availability") : t("latency"),
-      sort: latencyOf,
-      type: "number",
-      numeric: true,
-    },
+    availabilityColumn,
     {
       key: "auto",
       label: () => l("Авто", "Auto"),
