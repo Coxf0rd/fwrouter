@@ -148,7 +148,7 @@
                 </div>
                 <h1 data-t="dashboard">Панель управления</h1>
                 <p data-t="subtitle">
-                  Управление VPN-серверами, трафиком и устройствами сети.
+                  Просмотр доступных данных FWRouter.
                 </p>
               </div>
               <button class="btn" id="refreshAll">
@@ -179,12 +179,9 @@
                 </div>
                 <div class="hero-server">
                   <span data-t="activeServer">Активный сервер</span
-                  ><i class="flag de" id="activeFlag" aria-hidden="true"></i
+                  ><i class="flag" hidden id="activeFlag" aria-hidden="true"></i
                   ><strong id="adminServerCurrent">—</strong
-                  ><span id="adminVpnState" class="badge green"
-                    ><i class="dot"></i
-                    ><span data-t="vpnActive">Нет данных</span></span
-                  >
+                  ><span id="adminVpnState" class="badge neutral">Нет данных</span>
                 </div>
                 <div class="mode-wrap">
                   <span class="tiny-label" data-t="routeMode"
@@ -196,19 +193,19 @@
                     role="group"
                     aria-label="Режим маршрутизации"
                   >
-                    <button id="adminModeDirectBtn" data-mode="DIRECT">
+                    <button id="adminModeDirectBtn" data-mode="DIRECT" disabled>
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-arrow" /></svg
                       ><span data-t="direct">Напрямую</span></button
                     ><button
                       id="adminModeSelectiveBtn"
-                      class="is-active"
+                      disabled
                       data-mode="SELECTIVE"
                     >
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-route" /></svg
                       ><span data-t="selective">Выборочно</span></button
-                    ><button id="adminModeTunnelBtn" data-mode="VPN">
+                    ><button id="adminModeTunnelBtn" data-mode="VPN" disabled>
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-shield" />
                       </svg>
@@ -217,19 +214,19 @@
                   </div>
                 </div>
                 <p class="mode-help" id="modeHelp">
-                  Трафик направляется напрямую или через VPN по правилам.
+                  Режим маршрутизации неизвестен.
                 </p>
               </div>
               <div class="hero-footer">
-                <label class="hero-field" id="adminSelectiveInline"
+                <label class="hero-field" id="adminSelectiveInline" hidden
                   ><svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-route" /></svg
                   ><span data-t="defaultRule">Маршрут по умолчанию</span
-                  ><select id="selectiveDefault">
+                  ><select id="selectiveDefault" disabled>
                     <option>DIRECT</option>
                     <option>VPN</option>
                   </select></label
-                ><i class="hero-divider" id="modeDivider"></i>
+                ><i class="hero-divider" id="modeDivider" hidden></i>
                 <div class="hero-field">
                   <svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-lock" /></svg
@@ -239,9 +236,7 @@
                 <div class="hero-source">
                   <svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-database" /></svg
-                  ><span id="activeServerSource" data-t="sourceAuto"
-                    >Источник: VPN-auto</span
-                  >
+                  ><span id="activeServerSource">—</span>
                 </div>
               </div>
             </section>
@@ -337,7 +332,7 @@
                       </svg></button
                     ><button
                       id="autolistPing"
-                      class="btn ping-trigger"
+                      class="btn ping-trigger" disabled
                       data-title="checkPing"
                       title="Проверить задержку"
                     >
@@ -375,7 +370,7 @@
                   id="serverFeedback"
                   role="status"
                 ></div>
-                <details id="demoAutoParams">
+                <details id="demoAutoParams" hidden>
                   <summary class="card-footer">
                     <span class="summary-title"
                       ><svg class="icon" aria-hidden="true">
@@ -467,7 +462,7 @@
                     <div>
                       <h2 data-t="devices">Устройства</h2>
                       <p class="card-subtitle" data-t="deviceSubtitle">
-                        Клиенты сети · трафик за последние 7 дней
+                        Устройства из инвентаря FWRouter
                       </p>
                     </div>
                   </div>
@@ -697,7 +692,7 @@
                       <div class="toolbar source-toolbar">
                         <button
                           class="btn"
-                          id="subscriptionsRefreshAll"
+                          id="subscriptionsRefreshAll" hidden
                           type="button"
                           data-t="refreshAllSources"
                         >
@@ -729,7 +724,7 @@
                         </button>
                       </div>
                     </div>
-                    <form class="source-form" id="subscriptionForm">
+                    <form class="source-form" id="subscriptionForm" hidden>
                       <label class="field"
                         ><span data-t="sourceUrl">URL подписки</span
                         ><input
@@ -770,7 +765,7 @@
                     </div>
                     <div id="subscriptionResults"></div>
                   </section>
-                  <details>
+                  <details hidden>
                     <summary class="card-footer no-inline-padding">
                       <span class="summary-title"
                         ><svg class="icon" aria-hidden="true">
@@ -878,7 +873,7 @@
                     <div>
                       <h3 data-t="inventory">Инвентарь</h3>
                       <p class="card-subtitle" data-t="deviceSubtitle">
-                        Клиенты сети · трафик за последние 7 дней
+                        Устройства из инвентаря FWRouter
                       </p>
                     </div>
                   </div>

@@ -24,19 +24,11 @@ let journalTab = "all",
   journalError = "",
   revision = null,
   demoId = initialEvents.length;
-const categories = [
-  "all",
-  "error",
-  "watchdog",
-  "routing",
-  "server",
-  "host",
-  "diagnostic",
-  "rules",
-  "diagnostics",
-  "controls",
-];
 const tools = ["rules", "diagnostics", "controls"];
+const eventClasses = readOnly
+  ? ["audit", "operational", "diagnostic"]
+  : ["watchdog", "routing", "server", "host", "diagnostic"];
+const categories = ["all", "error", ...eventClasses, ...tools];
 function demoEvent(e, index) {
   const date = new Date();
   const [h, m, s] = e[0].split(":").map(Number);
@@ -78,31 +70,25 @@ const journalTable = createTable({
     },
   ],
   renderRow: (e) =>
-    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—"))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${esc(message(e))}</td></tr>`,
+    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—"))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${readOnly && eventClasses.includes(e.category) ? `<small>${esc(t(e.category))} · </small>` : ""}${esc(message(e))}</td></tr>`,
 });
+export function filterEvents(events, tab, level, query) {
+  return events.filter(
+    (e) =>
+      (tab === "all" ||
+        (tab === "error" ? e.level === "error" : e.category === tab)) &&
+      (!level || e.level === level) &&
+      searchable(
+        [e.id, e.time, e.shortTime, e.category, t(e.category ?? ""),
+          levelFor(e)[0], e.level, message(e)],
+        query,
+      ),
+  );
+}
 function renderJournalTable() {
   const q = $("adminEventsSearch").value,
     level = $("adminEventsLevel").value;
-  const rows = (api ? (liveEvents ?? []) : demo).filter(
-    (e) =>
-      (journalTab === "all" ||
-        (journalTab === "error"
-          ? e.level === "error"
-          : e.category === journalTab)) &&
-      (!level || e.level === level) &&
-      searchable(
-        [
-          e.id,
-          e.time,
-          e.shortTime,
-          t(e.category ?? ""),
-          levelFor(e)[0],
-          e.level,
-          message(e),
-        ],
-        q,
-      ),
-  );
+  const rows = filterEvents(api ? (liveEvents ?? []) : demo, journalTab, level, q);
   $("journalReset").disabled = !q && !level && journalTab === "all";
   $("adminLogsRefresh").disabled = journalBusy || (!!api && !has("getEvents"));
   $("adminLogsRefresh").classList.toggle("table-busy-icon", journalBusy);
@@ -114,10 +100,10 @@ function renderJournalTable() {
       : journalBusy
         ? l("Чтение журнала…", "Loading the journal…")
         : journalError ||
-          (readOnly
+          (readOnly && liveEvents
             ? l(
-                "Последние доступные записи · ограниченная выборка",
-                "Most recent available entries · bounded snapshot",
+                `В ограниченной выборке записей: ${liveEvents.length}. Фильтры действуют только в ней.`,
+                `Bounded snapshot: ${liveEvents.length} entries. Filters apply to this snapshot only.`,
               )
             : "");
   journalTable.update({

@@ -10,7 +10,7 @@ import {
 } from "../core/interaction.js";
 import { $, esc, icon } from "../core/dom.js";
 import { t, tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid } from "../core/backend.js";
+import { api, has, isObj, invalid, readOnly, requireComplete } from "../core/backend.js";
 import { na, stamp } from "../core/format.js";
 import { badgeOf, facts } from "./components.js";
 import {
@@ -272,7 +272,9 @@ export function renderModules() {
     ? reasonMissing()
     : !snapshot
       ? initialMissing()
-      : `${items().length} · ${l("зарегистрировано", "registered")} / ${types().filter(optionFor).length} · ${l("доступно типов", "types available")}`;
+      : readOnly
+        ? l("Сведения по данным API", "Details reported by the API")
+        : `${items().length} · ${l("зарегистрировано", "registered")} / ${types().filter(optionFor).length} · ${l("доступно типов", "types available")}`;
   const canAdd = types().some(optionFor) && has("runModuleAction");
   $("moduleAdd").disabled = locked() || !canAdd;
   $("moduleAdd").title = !has("runModuleAction")
@@ -319,7 +321,7 @@ function sync() {
   }
 }
 async function read() {
-  const data = await api.getModules();
+  const data = requireComplete(await api.getModules(), readOnly);
   const good = (rows, needed) =>
     Array.isArray(rows) &&
     rows.every(

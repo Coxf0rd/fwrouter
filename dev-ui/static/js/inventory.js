@@ -114,14 +114,15 @@ let loaded = false;
 const byteCount = (v) =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 const address = (r) => (r.address === "—" ? null : r.address);
-function combinedInventory() {
-  const base = data(),
-    supplement = moduleInventoryState().items,
-    joined = new Map(supplement.map((m) => [m.id, m]));
+export function combinedInventory(base, supplement) {
+  // Inventory owns identity and category. A module response alone cannot
+  // distinguish a module from an external connection.
+  const joined = new Map(supplement.map((m) => [m.id, m]));
   const seen = new Set();
   const result = base.flatMap((row) => {
-    if (row.category !== modulesKey) return [row];
-    const moduleId = row.moduleId ?? row.id;
+    if (row.category !== modulesKey && !(readOnly && row.category === "connections"))
+      return [row];
+    const moduleId = readOnly ? row.id : (row.moduleId ?? row.id);
     if (moduleId && seen.has(moduleId)) return [];
     const module = joined.get(moduleId);
     if (moduleId) seen.add(moduleId);
@@ -132,7 +133,7 @@ function combinedInventory() {
         editable: false,
         ...(module
           ? {
-              name: module.name,
+              name: readOnly ? row.name : module.name,
               moduleType: module.typeName,
               moduleStatus: module.status,
               managedModule: true,
@@ -144,6 +145,7 @@ function combinedInventory() {
       },
     ];
   });
+  if (readOnly) return result;
   for (const m of supplement)
     if (!seen.has(m.id))
       result.push({
@@ -161,11 +163,12 @@ function combinedInventory() {
   return result;
 }
 const isModule = (r) => r.category === modulesKey;
+const hasModuleStatus = (r) => isModule(r) || (readOnly && r.category === "connections");
 const rowModuleStatus = (r) =>
   moduleInventoryStatus({ status: r.moduleStatus });
 const identityPrefix = (r) => (isModule(r) ? "module:" : "");
 const statusText = (r) =>
-  isModule(r) ? rowModuleStatus(r).label : t(statusKey(r));
+  hasModuleStatus(r) ? rowModuleStatus(r).label : t(statusKey(r));
 const statusKey = (r) =>
   r.active === true
     ? "deviceActive"
@@ -175,27 +178,29 @@ const statusKey = (r) =>
 const deviceColumns = (settings) => [
   { key: "device", label: () => t("device"), sort: (r) => r.name },
   { key: "address", label: () => t("address"), sort: address },
-  {
-    key: "ingress",
-    label: () => t("ingress"),
-    sort: (r) => byteCount(r.weeklyTraffic?.ingressBytes),
-    type: "number",
-    numeric: true,
-  },
-  {
-    key: "egress",
-    label: () => t("egress"),
-    sort: (r) => byteCount(r.weeklyTraffic?.egressBytes),
-    type: "number",
-    numeric: true,
-  },
-  ...(settings
+  ...(readOnly ? [] : [
+    {
+      key: "ingress",
+      label: () => t("ingress"),
+      sort: (r) => byteCount(r.weeklyTraffic?.ingressBytes),
+      type: "number",
+      numeric: true,
+    },
+    {
+      key: "egress",
+      label: () => t("egress"),
+      sort: (r) => byteCount(r.weeklyTraffic?.egressBytes),
+      type: "number",
+      numeric: true,
+    },
+  ]),
+  ...(settings || readOnly
     ? [
         {
           key: "status",
           label: () => t("status"),
           sort: (r) =>
-            isModule(r)
+            hasModuleStatus(r)
               ? !r.moduleStatus || r.moduleStatus === "unknown"
                 ? null
                 : statusText(r)
@@ -203,7 +208,10 @@ const deviceColumns = (settings) => [
                 ? null
                 : statusText(r),
         },
-        { key: "edit", label: () => t("editing") },
+        ...(settings ? [{
+          key: "edit",
+          label: () => readOnly ? l("Сведения", "Details") : t("editing"),
+        }] : []),
       ]
     : []),
 ];
@@ -219,11 +227,11 @@ function deviceRow(row, settings) {
     status = statusKey(row),
     changing = editBusy && editing?.id === row.id && !isModule(row);
   const selected =
-    isModule(row) &&
+    hasModuleStatus(row) &&
     row.managedModule &&
     selectedInventoryModuleId() === row.moduleId;
   const edit = row.managedModule
-    ? `<button type="button" class="btn icon-btn" data-inventory-module="${esc(row.moduleId)}" data-focus-key="module:${esc(row.moduleId)}" aria-pressed="${selected}" title="${esc(l("Управление модулем", "Manage module"))}" aria-label="${esc(l("Открыть модуль: ", "Open module: ") + row.name)}">${icon("sliders")}</button>`
+    ? `<button type="button" class="btn icon-btn" data-inventory-module="${esc(row.moduleId)}" data-focus-key="module:${esc(row.moduleId)}" aria-pressed="${selected}" title="${esc(readOnly ? l("Сведения", "Details") : l("Управление модулем", "Manage module"))}" aria-label="${esc(l("Открыть: ", "Open: ") + row.name)}">${icon("sliders")}</button>`
     : deviceEditable(row)
       ? `<button type="button" class="btn icon-btn" data-edit-device="${key}" data-focus-key="edit:${key}" title="${esc(feedback && !deviceReadbacks.has(row.id) ? l("Сначала обновите инвентарь", "Refresh inventory first") : t("editDevice"))}" aria-label="${esc(t("editDevice") + ": " + row.name)}" ${changing || !canEdit(row) ? "disabled" : ""}>${icon(changing ? "refresh" : "sliders")}</button>`
       : "—";
@@ -235,7 +243,12 @@ function deviceRow(row, settings) {
   const name = client
     ? `<button type="button" class="client-row-name" data-client-open="${esc(client)}" data-focus-key="client:${esc(client)}" aria-label="${esc(l("Карточка клиента: ", "Client details: ") + row.name)}">${deviceName}</button>`
     : `<strong>${deviceName}</strong>`;
-  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.ingressBytes)}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.egressBytes)}</td>${settings ? `<td>${isModule(row) ? rowModuleStatus(row).html : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`}</td><td>${edit}</td>` : ""}</tr>`;
+  const traffic = readOnly ? "" :
+    `<td class="table-number">${trafficValue(row.weeklyTraffic?.ingressBytes)}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.egressBytes)}</td>`;
+  const badge = hasModuleStatus(row)
+    ? rowModuleStatus(row).html
+    : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`;
+  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td>${traffic}${settings || readOnly ? `<td>${badge}</td>` : ""}${settings ? `<td>${edit}</td>` : ""}</tr>`;
 }
 const filters = [
   {
@@ -258,7 +271,7 @@ const filters = [
       ]),
     ],
     test: (r, v) =>
-      isModule(r)
+      hasModuleStatus(r)
         ? v === "module:" + (r.moduleStatus ?? "unknown")
         : statusKey(r) === v,
   },
@@ -289,8 +302,9 @@ const deviceTables = Object.fromEntries(
   ]),
 );
 export function renderDevices(settings = false) {
+  const modules = moduleInventoryState();
   const rows = settings
-    ? combinedInventory()
+    ? combinedInventory(data(), readOnly && modules.failed ? [] : modules.items)
     : data().filter((row) => !isModule(row) && row.active !== false);
   const current = categoryChoices[settings ? "settings" : "admin"];
   const list = rows.filter(
@@ -304,19 +318,22 @@ export function renderDevices(settings = false) {
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
-  const modules = moduleInventoryState();
+  const withModules = settings && ["all", "connections", modulesKey].includes(current);
   if (settings) {
-    $("settingsConnectionsAddHeader").hidden = current !== "connections";
-    $("moduleAdd").hidden = current !== modulesKey;
+    $("settingsConnectionsAddHeader").hidden = readOnly || current !== "connections";
+    $("moduleAdd").hidden = readOnly || current !== modulesKey;
     $("inventoryActions").hidden =
-      current !== "connections" && current !== modulesKey;
-    $("inventoryModulePanel").hidden =
-      current !== modulesKey && !(current === "all" && modules.selectedId);
+      readOnly || (current !== "connections" && current !== modulesKey);
+    const selected = modules.selectedId && list.some((r) =>
+      r.managedModule && r.moduleId === modules.selectedId);
+    $("inventoryModulePanel").hidden = readOnly
+      ? !selected
+      : current !== modulesKey && !(current === "all" && modules.selectedId);
   }
   deviceTables[settings ? "settings" : "admin"].update({
     rows: list,
     phase:
-      settings && current === modulesKey
+      !readOnly && settings && current === modulesKey
         ? modules.loading
           ? "loading"
           : modules.failed
@@ -337,7 +354,9 @@ export function renderDevices(settings = false) {
   });
   if (settings)
     $("inventoryStatus").textContent =
-      current === modulesKey ? "" : currentText();
+      readOnly && withModules && modules.failed
+        ? currentText() || l("Сведения о модулях недоступны.", "Module details unavailable.")
+        : !readOnly && current === modulesKey ? "" : currentText();
   else
     $("adminInventorySource").textContent = api
       ? currentText() || l("Инвентарь FWRouter", "FWRouter inventory")
@@ -349,7 +368,7 @@ export function renderDevices(settings = false) {
   for (const button of ["adminDevicesRefresh", "settingsClientsRefresh"]) {
     $(button).disabled =
       busy ||
-      editBusy ||
+      editBusy || (button === "settingsClientsRefresh" && modules.loading) ||
       (!!api &&
         !has("getInventory") &&
         !(button === "settingsClientsRefresh" && modules.available));
@@ -415,6 +434,7 @@ export function loadInventory(internal = false) {
     try {
       const result = requireComplete(
         await api.getInventory({ includeInactive: true }),
+        readOnly,
       );
       if (
         !Array.isArray(result?.items) ||
@@ -424,7 +444,8 @@ export function loadInventory(internal = false) {
       const ids = result.items
         .map((r) => r.id)
         .filter((id) => typeof id === "string" && id.trim());
-      if (new Set(ids).size !== ids.length) throw invalid();
+      if (new Set(ids).size !== ids.length || (readOnly && ids.length !== result.items.length))
+        throw invalid();
       if (
         Number.isSafeInteger(result.revision) &&
         revision !== null &&

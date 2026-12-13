@@ -76,6 +76,8 @@ test("adapter exposes only same-origin GET projections", async () => {
   );
   for (const [, options] of calls) {
     assert.equal(options.method, "GET");
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.redirect, "error");
     assert.equal(options.credentials, "same-origin");
     assert.equal(options.cache, "no-store");
     assert.equal(options.headers.Accept, "application/json");
@@ -166,6 +168,145 @@ test("missing adapter on read-only entry does not activate demo mode", async () 
     assert.equal(readOnly, true);
     assert.equal(api.unavailable, true);
     assert.equal(has("getInventory"), false);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("malformed envelopes and transport errors fail closed", async () => {
+  for (const body of [null, {}, { items: [] }, { ok: true }, { ok: true, data: [] }])
+    await assert.rejects(loadAdapter(async () => json(body)).getHealth(), /invalid/);
+  const api = loadAdapter(async () => { throw new Error("private diagnostic"); });
+  await assert.rejects(api.getHealth(), { message: "FWRouter data could not be loaded." });
+  const denied = loadAdapter(async () => ({ ok: false, status: 503 }));
+  await assert.rejects(denied.getHealth(), /failed \(503\)/);
+  for (const id of ["", ".", ".."]) await assert.rejects(api.getClientDetails(id), /invalid/);
+});
+
+test("read-only HTML rejects incomplete/writable bridges and strips extra capabilities", async () => {
+  globalThis.document = { documentElement: { dataset: { readOnly: "true" } } };
+  const bridge = loadAdapter(async () => json({ ok: true, data: { items: [] } }));
+  try {
+    for (const [label, candidate] of [
+      ["incomplete", { readOnly: true }],
+      ["writable", { ...bridge, readOnly: false }],
+      ["extended", { ...bridge, runHealthCheck() {}, getEgressIps() {} }],
+    ]) {
+      globalThis.window = { FWRouterBackend: candidate };
+      const { api, readOnly } = await import(`../static/js/core/backend.js?bridge=${label}`);
+      assert.equal(readOnly, true);
+      assert.equal(Object.isFrozen(api), true);
+      if (label === "extended") {
+        assert.deepEqual(Object.keys(api).sort(), Object.keys(bridge).sort());
+        assert.deepEqual(await api.getInventory(), { items: [] });
+      } else {
+        assert.deepEqual(api, { readOnly: true, unavailable: true });
+      }
+    }
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("read-only views interpret the actual facade projections", async (t) => {
+  globalThis.document = { documentElement: { dataset: { readOnly: "true" } } };
+  globalThis.window = { FWRouterBackend: loadAdapter(() => assert.fail("unexpected read")) };
+  try {
+    const { state } = await import("../static/js/core/state.js");
+    state.locale = "ru";
+    await t.test("full lists and bounded calendar rows have different contracts", async () => {
+      const { requireComplete } = await import("../static/js/core/backend.js");
+      const { monthlyBytes, monthlyStatus, validateMonthlyTraffic } =
+        await import("../static/js/core/traffic.js");
+      const servers = { items: [] };
+      assert.equal(requireComplete(servers), servers);
+      assert.throws(() => requireComplete(servers, true));
+      assert.throws(() => requireComplete({ complete: false }));
+      assert.throws(() => requireComplete({ complete: "true" }));
+      assert.equal(requireComplete({ complete: true }, true).complete, true);
+      const row = { subject_id: "a", period_month: "2026-07", total_direct_bytes: 0 };
+      const page = { items: [row], complete: false, aggregation: "subject-calendar-month" };
+      assert.equal(validateMonthlyTraffic(page), page);
+      assert.match(monthlyStatus({ ...page, signalAuthority: "authoritative" }), /часть строк/);
+      assert.match(monthlyStatus(page), /актуальность строк не подтверждены/);
+      assert.equal(monthlyBytes(0), "0 B");
+      assert.equal(monthlyBytes(null), "Нет данных");
+      for (const other of [row, { ...row, subject_id: "" }, { ...row, period_month: "2026-13" },
+        { ...row, subject_id: "b", total_vpn_bytes: -1 }])
+        assert.throws(() => validateMonthlyTraffic({ ...page, items: [row, other] }));
+      assert.throws(() => validateMonthlyTraffic({ ...page, complete: undefined }));
+      const bounded = Array.from({ length: 500 }, (_, i) => ({ ...row, subject_id: String(i) }));
+      assert.equal(validateMonthlyTraffic({ ...page, items: bounded }).complete, false);
+      const empty = validateMonthlyTraffic({ ...page, items: [], complete: true });
+      assert.deepEqual(empty.items, []);
+    });
+
+    await t.test("identity comes from inventory and client detail, never a shared name", async () => {
+      const { combinedInventory } = await import("../static/js/inventory.js");
+      const { clientProfile } = await import("../static/js/settings/client-details.js");
+      const { scopeSummary } = await import("../static/js/settings/subscriptions.js");
+      const connection = { id: "c", name: "same", category: "connections" };
+      const module = { id: "m", name: "same", category: "modules" };
+      const supplement = [{ id: "c", status: "disabled" }, { id: "m", status: "active" }];
+      assert.deepEqual(combinedInventory([], supplement), []);
+      assert.equal(combinedInventory([connection], [])[0].category, "connections");
+      const joined = combinedInventory([connection, module], supplement);
+      assert.deepEqual(joined.map((r) => [r.category, r.moduleStatus]),
+        [["connections", "disabled"], ["modules", "active"]]);
+      assert.throws(() => clientProfile({ name: "same" }, "c"));
+      assert.throws(() => clientProfile(module, "c"));
+      const card = clientProfile({ id: "x", name: "same", active: false, extra: "private" }, "x");
+      assert.equal(card.active, false);
+      assert.equal(card.egress, undefined);
+      assert.equal("extra" in card, false);
+      const sources = [{ id: "a", name: "A" }, { id: "b", name: "B" }];
+      assert.match(scopeSummary({ sources, vpnAutoScope: { kind: "all" } }), /без ограничения/);
+      assert.match(scopeSummary({ sources, vpnAutoScope: { kind: "subscription" } }), /имя источника неизвестно/);
+      assert.match(scopeSummary({ sources, vpnAutoSourceId: "b" }), /: B$/);
+      assert.match(scopeSummary({ sources }), /неизвестно/);
+    });
+
+    await t.test("only a valid observation window can establish a current state", async () => {
+      const { serverStatus, latencyOf } = await import("../static/js/admin/server-inventory.js");
+      const { checkState } = await import("../static/js/settings/health.js");
+      const times = { checkedAt: "2026-04-02T10:00:00Z", freshUntil: "2026-04-02T10:01:00Z" };
+      const at = Date.parse(times.checkedAt), end = Date.parse(times.freshUntil);
+      const check = { ...times, state: "available", latencyMs: 0 };
+      const row = { present: true, check };
+      assert.equal(serverStatus(row, false, at), "available");
+      assert.equal(serverStatus(row, false, end - 1), "available");
+      assert.equal(serverStatus(row, false, end), "unknown");
+      assert.equal(serverStatus(row, false, end + 1), "unknown");
+      assert.equal(serverStatus(row, true, at), "unknown");
+      assert.equal(serverStatus({ ...row, present: false }, false, end), "removed");
+      assert.equal(checkState({ ...times, state: "ok" }, at), "ok");
+      assert.equal(checkState({ ...times, state: "ok" }, end), "stale");
+      for (const bad of [{ checkedAt: times.freshUntil }, { checkedAt: null },
+        { freshUntil: undefined }, { freshUntil: "tomorrow" },
+        { checkedAt: "2026-02-30T10:00:00Z" }, { checkedAt: "2026-04-02T10:00:01Z" }]) {
+        assert.equal(serverStatus({ check: { ...check, ...bad } }, false, at), "unknown");
+        assert.equal(checkState({ ...times, ...bad, state: "ok" }, at), "unknown");
+      }
+      assert.equal(latencyOf({ check: { ...check, freshUntil: undefined } }), null);
+    });
+
+    await t.test("journal filters combine class, severity and localized search", async () => {
+      const { filterEvents } = await import("../static/js/settings/journal.js");
+      const events = ["audit", "operational", "diagnostic"].map((category, i) => ({
+        category, message: "FWRouter", level: i === 1 ? "error" : "info",
+      }));
+      for (const e of events) {
+        assert.deepEqual(filterEvents(events, e.category, e.level, "fwrouter"), [e]);
+        assert.deepEqual(filterEvents(events, e.category, "warning", ""), []);
+      }
+      assert.deepEqual(filterEvents(events, "error", "", "рабочие"), [events[1]]);
+      assert.deepEqual(filterEvents(events, "diagnostics", "", ""), []);
+      state.locale = "en";
+      assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
+      state.locale = "ru";
+    });
   } finally {
     delete globalThis.document;
     delete globalThis.window;

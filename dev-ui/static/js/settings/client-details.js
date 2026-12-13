@@ -1,6 +1,6 @@
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj } from "../core/backend.js";
+import { api, has, invalid, isObj, readOnly } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { na, stamp, text } from "../core/format.js";
@@ -27,7 +27,17 @@ let current = null;
 const dialog = () => $("clientDrawer");
 const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
-const profileVal = (d, r, k) => (Object.hasOwn(d ?? {}, k) ? d[k] : r[k]);
+const profileVal = (profile, row, key) =>
+  profile && (readOnly || Object.hasOwn(profile, key)) ? profile[key] : row[key];
+export function clientProfile(profile, id) {
+  if (!isObj(profile) || ((readOnly || profile.id !== undefined) && profile.id !== id))
+    throw invalid();
+  if (!readOnly) return profile;
+  const { name, address, category, active, egress } = profile;
+  if (typeof name !== "string" || !name.trim()) throw invalid();
+  // A new projection replaces the old one; omitted fields stay unknown.
+  return { id, name, address, category, active, egress };
+}
 function facts(entries) {
   return `<dl class="client-facts">${entries.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 }
@@ -159,32 +169,39 @@ export function renderClientDetails() {
     SELECTIVE: "Selective",
     VPN: "VPN",
   };
-  const category = Object.hasOwn(shortCats, row.category)
-    ? l(...shortCats[row.category])
+  const group = get("category");
+  const category = Object.hasOwn(shortCats, group)
+    ? l(...shortCats[group])
     : na();
   const normalizedMode = Object.hasOwn(routing, mode) ? routing[mode] : null;
   $("clientOverview").innerHTML = facts([
-    [l("Тип клиента", "Client type"), text(get("deviceType") ?? category)],
+    [readOnly ? l("Группа в API", "API group") : l("Тип клиента", "Client type"),
+      text(get("deviceType") ?? category)],
     [
-      l("IP-адрес", "IP address"),
+      l("Адрес", "Address"),
       text(get("address") === "—" ? null : get("address")),
     ],
     [
       l("Активность", "Activity"),
-      `<span class="badge ${activity === true ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
+      `<span class="badge ${activity === true && !profileError && !inventoryStale ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
     ],
-    [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
-    [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
-    [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
-    [l("Маршрутизация", "Routing"), text(normalizedMode)],
-    ...(normalizedMode === "Direct"
-      ? []
-      : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
+    ...(readOnly ? [
+      [l("Маршрут выхода", "Egress route"),
+        text(["DIRECT", "VPN"].includes(get("egress")) ? get("egress") : null)],
+    ] : [
+      [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
+      [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
+      [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
+      [l("Маршрутизация", "Routing"), text(normalizedMode)],
+      ...(normalizedMode === "Direct"
+        ? []
+        : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
+    ]),
   ]);
   $("clientProfileStatus").textContent = profileError
     ? l(
-        "Не удалось обновить сведения. Показаны последние доступные данные.",
-        "Could not update details. Showing the latest available data.",
+        "Сведения не обновились. Показанные данные могут быть устаревшими.",
+        "Refresh failed. Displayed details may be stale.",
       )
     : inventoryStale
       ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
@@ -208,7 +225,7 @@ export function renderClientDetails() {
     available: periodAvailable(),
   });
   const inventoryTotals =
-    api &&
+    api && !readOnly &&
     !periodAvailable() &&
     (bytes(row.weeklyTraffic?.ingressBytes) !== null ||
       bytes(row.weeklyTraffic?.egressBytes) !== null)
@@ -227,8 +244,8 @@ export function renderClientDetails() {
           "7-day inventory snapshot · breakdown and period selection unavailable.",
         )
       : l(
-          "FWRouter не предоставляет статистику трафика этого клиента.",
-          "FWRouter does not provide traffic statistics for this client.",
+          "Статистика за выбранный период для этого клиента недоступна.",
+          "Period statistics are unavailable for this client.",
         )
     : trafficError
       ? report
@@ -297,7 +314,7 @@ export function renderClientDetails() {
     .map(([k, label]) => [label, text(get(k))]);
   const extra = [
     ...idRows,
-    ...routePrefs,
+    ...(readOnly ? [] : routePrefs),
     ...(count(connections) === null
       ? []
       : [
@@ -323,20 +340,18 @@ export function renderClientDetails() {
 async function loadProfile(manual = false) {
   const entry = current;
   if (!entry || !profileAvailable() || entry.profileBusy) return;
+  const revision = entry.profileRevision;
   entry.profileBusy = true;
   renderClientDetails();
   try {
     const profile = await api.getClientDetails(entry.row.id);
-    if (
-      !isObj(profile) ||
-      (profile.id !== undefined && profile.id !== entry.row.id)
-    )
-      throw invalid();
-    entry.profile = profile;
+    if (revision !== entry.profileRevision) return;
+    entry.profile = clientProfile(profile, entry.row.id);
     entry.profileError = false;
     if (current === entry && manual)
       notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
   } catch {
+    if (revision !== entry.profileRevision) return;
     entry.profileError = true;
     if (current === entry && manual)
       notify(
@@ -400,6 +415,11 @@ async function loadPeriod(weeks, manual = false) {
 }
 export function syncClientRow(row, stale) {
   if (!current || !dialog().open) return;
+  if (readOnly && row !== current.row) {
+    current.profileRevision++;
+    current.profile = null;
+    current.profileError = false;
+  }
   if (row) current.row = row;
   current.inventoryStale = !!stale || (!row && !!current.row.id);
   renderClientDetails();
@@ -408,6 +428,7 @@ export function openClientDetails(row, trigger, stale) {
   if (dialog().open) return;
   current = {
     row,
+    profileRevision: 0,
     scrollY: window.scrollY,
     trigger,
     inventoryStale: stale,

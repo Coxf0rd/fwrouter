@@ -7,6 +7,9 @@ import {
   invalid,
   errorText,
   requireComplete,
+  observationTime,
+  observationWindow,
+  redrawOnExpiry,
   readOnly,
 } from "../core/backend.js";
 import { state, save } from "../core/state.js";
@@ -15,6 +18,7 @@ import { createTable, clipped } from "../core/table.js";
 import { modes, servers } from "../demo/data.js";
 import { stamp } from "../core/format.js";
 
+let expiryTimer;
 let snapshot = null,
   reading = false,
   running = null,
@@ -98,7 +102,15 @@ const sourceNames = (r) =>
       : [r.sourceName]),
     r.providerName,
   ].filter(id);
+export function serverStatus(row, failedRead = false, now = Date.now()) {
+  if (row.present === false) return "removed";
+  if (failedRead || observationWindow(row.check, now) !== "current")
+    return "unknown";
+  return ["available", "unavailable", "failed"].includes(row.check.state)
+    ? row.check.state : "unknown";
+}
 const checkState = (r) => {
+  if (readOnly) return serverStatus(r, stale);
   if (r.present === false) return "removed";
   const ts = Date.parse(r.check?.freshUntil);
   if (Number.isFinite(ts) && ts <= Date.now()) return "stale";
@@ -111,7 +123,7 @@ const checks = {
   failed: ["Ошибка проверки", "Check failed", "error"],
   stale: ["Устарело", "Stale", "warn"],
   removed: ["Нет в источнике", "Missing from source", "neutral"],
-  unknown: ["—", "—", "neutral"],
+  unknown: readOnly ? ["Неизвестно", "Unknown", "neutral"] : ["—", "—", "neutral"],
 };
 const rowCheckState = (r) => checkState({ ...r, check: displayedCheck(r) });
 const checkTitle = (r) => l(...checks[rowCheckState(r)]);
@@ -130,7 +142,7 @@ function pingOperation() {
 function displayedCheck(r) {
   return pingOperation()?.checks?.get(r.id) ?? r.check;
 }
-const latencyOf = (r) => {
+export const latencyOf = (r) => {
   const c = displayedCheck(r);
   return r.present !== false &&
     ["available", "stale"].includes(checkState({ ...r, check: c }))
@@ -155,7 +167,7 @@ function pingCell(r) {
   const processing =
     !!(op?.pingIds.has(r.id) && !op.checks.has(r.id)) || status === "checking";
   const level =
-    stale || status === "stale"
+    (!readOnly && stale) || status === "stale"
       ? "stale"
       : status === "available"
         ? "available"
@@ -163,7 +175,13 @@ function pingCell(r) {
           ? "unavailable"
           : "unknown";
   const val = processing ? rawLatency(r.check) : latencyOf(r);
-  const label = val === null ? "—" : `${Math.round(val)} ${l("мс", "ms")}`;
+  const label = val === null
+    ? readOnly ? checkTitle(r) : "—"
+    : `${Math.round(val)} ${l("мс", "ms")}`;
+  const checked = observationTime(c?.checkedAt) <= Date.now();
+  const cached = readOnly && status === "unknown" &&
+    ["available", "unavailable", "failed"].includes(c?.state);
+  const previous = cached && checked ? rawLatency(c) : null;
   const caption = [
     processing
       ? pingJob && !pingRunning
@@ -174,7 +192,11 @@ function pingCell(r) {
       ? l("Доступность неизвестна", "Availability unknown")
       : checkTitle(r),
     stale && status !== "stale" ? l("Данные устарели", "Stale data") : null,
-    l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt),
+    !readOnly || checked
+      ? l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt)
+      : null,
+    cached ? l("В кэше: ", "Cached: ") + l(...checks[c.state]) : null,
+    previous === null ? null : previous + l(" мс", " ms"),
     c?.reason,
     processing && val !== null
       ? l("Предыдущее измерение", "Previous measurement")
@@ -251,7 +273,7 @@ function autoReason(s) {
   return sel.autoAvailable === false
     ? sel.autoReason ||
         l("VPN-auto сейчас недоступен.", "VPN-auto is currently unavailable.")
-    : !hasAuto()
+    : !readOnly && !hasAuto()
       ? l(
           "API возврата к VPN-auto не подключён.",
           "The return to VPN-auto API is not connected.",
@@ -259,36 +281,41 @@ function autoReason(s) {
       : null;
 }
 function renderGlobal(s) {
-  const mode = routeMode(s?.routing?.mode),
-    local = mode ? modes[mode] : null,
+  const mode = readOnly && s?.routing?.mode === "GLOBAL"
+    ? "GLOBAL" : routeMode(s?.routing?.mode),
+    local = mode === "GLOBAL" ? ["Global", "Global"] : mode ? modes[mode] : null,
     active = s?.items.find((r) => r.id === s.activeServerId),
-    sel = hostSelection(s);
+    sel = hostSelection(s),
+    source = readOnly ? s?.items.find((r) => r.id === sel.targetServerId) : active;
   $("modeTitle").textContent = local
     ? l(local[0], local[1])
     : l("Режим неизвестен", "Mode unknown");
-  $("modeHelp").textContent = local
-    ? l(local[2], local[3])
-    : l(
-        "Нет подтверждённого состояния маршрутизации.",
-        "No confirmed routing state.",
-      );
+  $("modeHelp").textContent = !local
+    ? l("Нет подтверждённого состояния маршрутизации.", "No confirmed routing state.")
+    : readOnly
+      ? l("Заданный режим. Применение не подтверждено.",
+          "Configured mode. Runtime application is unconfirmed.")
+      : l(local[2], local[3]);
+  if (readOnly)
+    document.querySelector("[data-t=activeServer]").textContent =
+      l("Сервер в кэше VPN", "Cached VPN server");
   $("adminServerCurrent").textContent =
     active?.name ??
     (s?.activeServerId ? l("Нет в инвентаре", "Not in inventory") : "—");
   $("activeFlag").hidden = !flags.includes(active?.countryCode);
   $("activeFlag").className =
     "flag " + (flags.includes(active?.countryCode) ? active.countryCode : "");
-  const vpn = s?.routing?.vpnState;
-  $("adminVpnState").textContent =
-    vpn === "up"
-      ? l("VPN активен", "VPN active")
-      : vpn === "down"
-        ? l("VPN не активен", "VPN inactive")
-        : l("Состояние VPN неизвестно", "VPN status unknown");
+  const vpn = readOnly && stale ? null : s?.routing?.vpnState;
+  const vpnLabel = vpn === "up"
+    ? l("VPN активен", "VPN active")
+    : vpn === "down" ? l("VPN не активен", "VPN inactive") : null;
+  $("adminVpnState").textContent = vpnLabel
+    ? (readOnly ? l("В кэше: ", "Cached: ") : "") + vpnLabel
+    : l("Состояние VPN неизвестно", "VPN status unknown");
   $("adminVpnState").className =
-    "badge " + (vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
+    "badge " + (readOnly ? "neutral" : vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
   $("activeServerSource").textContent =
-    [modeLabel(sel.mode), ...(active ? sourceNames(active).slice(0, 1) : [])]
+    [modeLabel(sel.mode), ...(source ? sourceNames(source).slice(0, 1) : [])]
       .filter(Boolean)
       .join(" · ") ||
     l("Источник выбора не подтверждён", "Selection source unconfirmed");
@@ -390,7 +417,7 @@ function rowHtml(r) {
   const s = view(),
     sel = hostSelection(s),
     key = esc(r.id),
-    active = r.id === s?.activeServerId,
+    active = !readOnly && r.id === s?.activeServerId,
     target = r.id === sel.targetServerId;
   const local = currentOperation()?.intent,
     remote = selectionInFlight(s),
@@ -417,7 +444,7 @@ const serverTable = createTable({
     { key: "server", label: () => t("server"), sort: (r) => r.name },
     {
       key: "latency",
-      label: () => t("latency"),
+      label: () => readOnly ? l("Доступность", "Availability") : t("latency"),
       sort: latencyOf,
       type: "number",
       numeric: true,
@@ -451,10 +478,12 @@ const serverTable = createTable({
       key: "availability",
       label: () => l("Все состояния", "All statuses"),
       options: () =>
-        Object.entries(checks).map(([k, [ru, en]]) => [
-          k,
-          k === "unknown" ? l("Нет данных", "No data") : l(ru, en),
-        ]),
+        Object.entries(checks)
+          .filter(([k]) => !readOnly || !["checking", "stale"].includes(k))
+          .map(([k, [ru, en]]) => [
+            k,
+            !readOnly && k === "unknown" ? l("Нет данных", "No data") : l(ru, en),
+          ]),
       test: (r, k) => rowCheckState(r) === k,
     },
   ],
@@ -486,6 +515,8 @@ function selectionNote(s) {
       "Подтверждённой цели больше нет в инвентаре.",
       "The confirmed target is missing from the inventory.",
     );
+  if (readOnly && target)
+    return l("Назначенная VPN-цель: ", "Assigned VPN target: ") + target.name;
   if (target && s.routing?.mode === "DIRECT")
     return (
       l("VPN-цель: ", "VPN target: ") +
@@ -529,7 +560,7 @@ export function renderServerInventory() {
         ? l("Все источники", "All sources")
         : l("Охват неизвестен", "Scope unknown")) +
     (!api ? ` · ${l("Демо", "Demo")}` : "");
-  auto.classList.toggle("is-auto-active", mode === "auto");
+  auto.classList.toggle("is-auto-active", mode === "auto" && !readOnly);
   setBusy(auto, !!autoWaiting);
   auto.setAttribute("aria-pressed", mode === "auto");
   const autoDisabled =
@@ -538,12 +569,14 @@ export function renderServerInventory() {
   auto.disabled = autoDisabled;
   auto.title =
     reminder ??
-    (mode === "auto"
-      ? l("Выбором управляет VPN-auto", "VPN-auto controls selection")
-      : l("Вернуть управление VPN-auto", "Return control to VPN-auto"));
+    (readOnly
+      ? l("Выбор сервера доступен только для чтения", "Server selection is read-only")
+      : mode === "auto"
+        ? l("Выбором управляет VPN-auto", "VPN-auto controls selection")
+        : l("Вернуть управление VPN-auto", "Return control to VPN-auto"));
   $("serverAutoText").textContent =
     mode === "auto"
-      ? l("Авто активно", "Auto active")
+      ? readOnly ? l("Задан автовыбор", "Auto configured") : l("Авто активно", "Auto active")
       : l("VPN-auto", "VPN-auto");
   $("serverFeedback").textContent = [
     !api
@@ -614,6 +647,11 @@ export function renderServerInventory() {
       icon(presentation) + '<span class="ping-button-text">Ping</span>';
   }
 
+  if (readOnly) {
+    clearTimeout(expiryTimer);
+    if (s && !stale)
+      expiryTimer = redrawOnExpiry(s.items.map((row) => row.check), renderServerInventory);
+  }
   serverTable.update({
     rows: s?.items ?? [],
     phase: reading
