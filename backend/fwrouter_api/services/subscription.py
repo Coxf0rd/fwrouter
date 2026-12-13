@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -31,6 +31,16 @@ _SUBSCRIPTION_ADMISSION_ISSUER = object()
 
 
 @dataclass(frozen=True)
+class _FixedPublication:
+    """One ordinary fixed owner. Observations return to this caller, never to the public DTO."""
+
+    routing: tuple[tuple[str, Any], ...]
+    selection_revision: int
+    fences: tuple[Any, ...]
+    observed: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
 class _SubscriptionInventoryAdmission:
     """Opaque in-process capability for one guarded inventory generation."""
 
@@ -54,6 +64,9 @@ class _SubscriptionInventoryAdmission:
     proof_only_core_apply_id: str | None = None
     proof_only_core_enforcement_level: str | None = None
     proof_only_core_live_mode: str | None = None
+    refresh_refs: frozenset[str] | None = None
+    fixed: _FixedPublication | None = None
+    initial_marker: str | None = field(default=None, repr=False)
 
 
 class SubscriptionInventoryGenerationBlocked(RuntimeError):
@@ -283,12 +296,99 @@ def _write_subscription_inventory_candidate(
     )
 
 
+def _fixed_publication_owner(connection: Any, refs: frozenset[str]) -> _FixedPublication | None:
+    from fwrouter_api.db.provider_managed import list_bindings
+    from fwrouter_api.services.provider_managed import ProviderError, validate_provider_material_handoff
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+    from fwrouter_api.services.xray_generation_observation import (
+        fixed_routing_projection, legacy_core_runtime_fingerprint, legacy_core_unavailable_reason,
+    )
+    from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
+
+    row = connection.execute(
+        "SELECT r.*, datetime(r.fixed_server_until)>CURRENT_TIMESTAMP AS ttl_valid "
+        "FROM routing_global_state r JOIN modules m ON m.module_name='xray' "
+        "WHERE r.id=1 AND r.server_mode='fixed' AND m.desired_state='enabled' AND m.lifecycle_mode='managed'"
+    ).fetchone()
+    if not row or not (row["desired_fixed_server_id"] or row["applied_fixed_server_id"]):
+        return None  # Disabled/external Xray, auto and targetless direct retain their own paths.
+    target = row["desired_fixed_server_id"]
+    try:
+        handoff = validate_provider_material_handoff(connection) or {}
+    except ProviderError:
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_provider_handoff_stale"}) from None
+    if (not target or target != row["applied_fixed_server_id"] or not row["ttl_valid"]
+            or not connection.execute(
+                "SELECT 1 FROM servers WHERE server_id=? AND inventory_state='active'", (target,),
+            ).fetchone()
+            or handoff.get("select_logical") or _admission_fixed_workflow_pending(connection)
+            or legacy_core_unavailable_reason(connection) is not None):
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_publication_owner_unverified"})
+    try:
+        fence = read_selection_fence(connection)
+    except ValueError:
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_selection_unavailable"}) from None
+    latest = connection.execute(
+        "SELECT apply_id FROM apply_versions ORDER BY created_at DESC, apply_id DESC LIMIT 1",
+    ).fetchone()
+    keys = (
+        "source_ref", "enabled", "logical_server_id", "provider_id", "resource_id", "protocol",
+        "binding_revision", "current_member_id", "current_location_id", "observed_protocol", "observed_at",
+    )
+    bound = [b for b in list_bindings(connection) if b["source_ref"] in refs or b["source_ref"] == handoff.get("source_ref")]
+    if handoff and not any(b["source_ref"] == handoff["source_ref"] and b["enabled"] for b in bound):
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_provider_handoff_stale"})
+    bindings = tuple(tuple(binding[key] for key in keys) for binding in bound)
+    return _FixedPublication(
+        tuple(fixed_routing_projection(dict(row)).items()), fence["revision"],
+        (fence["decision_id"], latest["apply_id"], legacy_core_runtime_fingerprint(connection),
+         handoff.get("source_ref"), handoff.get("operation_id"), handoff.get("revision"), bindings),
+    )
+
+
+def _refresh_refs(prepared: dict[str, Any]) -> frozenset[str]:
+    items = ((prepared.get("refresh") or {}).get("batch") or {}).get("items") or []
+    return frozenset(_source_id(item["url"]) for item in items if item.get("ok") and item.get("url"))
+
+
+def _bind_refresh_owner(admission: Any, prepared: dict[str, Any]) -> Any:
+    if prepared.get("ok") is not True or (prepared.get("refresh") or {}).get("ok") is not True:
+        return admission
+    refs = _refresh_refs(prepared)
+    with db_session() as connection:
+        fixed = _fixed_publication_owner(connection, refs)
+        if fixed is not None:
+            if (not isinstance(admission, _SubscriptionInventoryAdmission)
+                    or admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_inventory_admission_missing"})
+            before = _read_subscription_native_generation(connection)
+            if (before["status"] != ("verified" if admission.optional_verified_publication else "pending")
+                    or before["candidate_digest"] != admission.digest
+                    or before["candidate_revision"] != admission.revision):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_inventory_generation_stale"})
+            return replace(admission, fixed=fixed, refresh_refs=refs, initial_marker=json.dumps(before, sort_keys=True))
+    return replace(admission, refresh_refs=refs) if isinstance(admission, _SubscriptionInventoryAdmission) else admission
+
+
+def _refresh_owner_matches(connection: Any, admission: _SubscriptionInventoryAdmission) -> bool:
+    try:
+        return (admission.refresh_refs is None
+                or _fixed_publication_owner(connection, admission.refresh_refs) == admission.fixed)
+    except (SubscriptionInventoryGenerationBlocked, ValueError):
+        return False
+
+
 def _subscription_inventory_generation_gate(
     admission: Any = None, *, require_writer_guard: bool = False,
 ) -> dict[str, Any]:
     with db_session() as connection:
         state = _read_subscription_native_generation(connection)
-    if state["status"] == "empty":
+        if isinstance(admission, _SubscriptionInventoryAdmission) and (
+            not _refresh_owner_matches(connection, admission)
+            or (admission.fixed and json.dumps(state, sort_keys=True) != admission.initial_marker)
+        ):
+            return {"ok": False, "status": state["status"], "reason": "inventory_generation_stale"}
+    if state["status"] == "empty" and admission is None:
         return {"ok": True, "status": "empty", "reason": None}
     if state["status"] == "verified":
         if admission is None:
@@ -387,6 +487,63 @@ def _claim_subscription_inventory_admission(
     )
 
 
+def _fixed_receipt(fixed: _FixedPublication) -> dict[str, Any] | None:
+    from fwrouter_api.services.mihomo_reconcile_fingerprint import (
+        current_mihomo_input_fingerprint, matching_mihomo_input_fingerprint, mihomo_udp_policy_receipt_matches,
+    )
+    try:
+        fingerprint = current_mihomo_input_fingerprint(dict(fixed.routing))
+        match = matching_mihomo_input_fingerprint([fingerprint])
+        return match[1] if match and mihomo_udp_policy_receipt_matches(match[1]) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _promote_fixed_refresh(admission: _SubscriptionInventoryAdmission) -> dict[str, Any]:
+    from fwrouter_api.services.native_proof import _valid_native_generation_proof, capture_native_generation_proof
+
+    fixed = admission.fixed
+    stale = {"ok": False, "reason": "fixed_publication_unverified"}
+    if not fixed or not fixed.observed.get("selection") or "marker" in fixed.observed:
+        return stale
+    with db_session() as connection:
+        if not _refresh_owner_matches(connection, admission):
+            return stale
+    receipt = _fixed_receipt(fixed)
+    if not receipt:
+        return stale
+    receipt_json = json.dumps(receipt, sort_keys=True)
+    captured = capture_native_generation_proof(expected_digest=admission.digest, expected_revision=admission.revision)
+    if json.dumps(_fixed_receipt(fixed), sort_keys=True) != receipt_json:
+        return stale
+    proof = captured.get("proof")
+    if captured.get("status") == "PASS":
+        if not _valid_native_generation_proof(
+            proof, generation={"verified_digest": admission.digest, "verified_revision": admission.revision},
+            inventory_digest=admission.digest,
+        ):
+            return stale
+        mihomo = proof["mihomo"]
+        if not (mihomo["input_fingerprint_sha256"] == mihomo["runtime_receipt_fingerprint_sha256"]
+                == receipt["fingerprint_hash"] and mihomo["config_sha256"]
+                == mihomo["runtime_receipt_config_sha256"] == receipt["active_config_hash"]):
+            return stale
+    elif not (admission.optional_verified_publication and captured.get("status") == "INCOMPLETE"
+              and captured.get("reason") == "native_readback_unavailable" and proof is None):
+        return stale
+
+    result = _commit_inventory_promotion(admission, proof)
+    if result.get("ok"):
+        # Publish detached expectations only after commit; the outer check never writes a marker.
+        expected = json.loads(admission.initial_marker)
+        if proof is not None:
+            expected.update(status="verified", verified_digest=admission.digest, verified_revision=admission.revision,
+                            reason=None, native_proof=proof)
+        fixed.observed.update(marker=json.dumps(expected, sort_keys=True), receipt=receipt_json,
+                              promotion=json.dumps(result, sort_keys=True))
+    return result
+
+
 def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]:
     if (
         not isinstance(admission, _SubscriptionInventoryAdmission)
@@ -394,6 +551,12 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         or not xray_writer_guard_is_held()
     ):
         return {"ok": False, "reason": "inventory_generation_admission_missing"}
+    if admission.fixed is not None:
+        return _promote_fixed_refresh(admission)
+    if admission.refresh_refs is not None:
+        with db_session() as connection:
+            if not _refresh_owner_matches(connection, admission):
+                return {"ok": False, "reason": "inventory_generation_stale"}
     from fwrouter_api.services.mihomo_reconcile_fingerprint import (
         current_mihomo_input_fingerprint, mihomo_input_unchanged,
         mihomo_udp_policy_receipt_matches,
@@ -483,8 +646,15 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         optional_result = optional_verified_noop()
         if optional_result is not None:
             return optional_result
+    return _commit_inventory_promotion(admission, native_proof)
+
+
+def _commit_inventory_promotion(admission: _SubscriptionInventoryAdmission, native_proof: dict | None) -> dict[str, Any]:
+    if admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER or not xray_writer_guard_is_held():
+        return {"ok": False, "reason": "inventory_generation_admission_missing"}
+    proof_refresh_admission = admission.requires_native_proof_refresh is True
     with db_session() as connection:
-        if (admission.proof_only_source_fingerprint is not None
+        if (admission.proof_only_source_fingerprint is not None or admission.fixed is not None
                 or admission.optional_verified_publication is True):
             # Serialize the exact-generation check and any proof+marker CAS
             # with SQLite writers.
@@ -528,6 +698,9 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
             ):
                 return {"ok": False, "reason": "legacy_admission_fence_changed"}
         current = _read_subscription_native_generation(connection)
+        if admission.fixed and (json.dumps(current, sort_keys=True) != admission.initial_marker
+                                or not _refresh_owner_matches(connection, admission)):
+            return {"ok": False, "reason": "inventory_generation_stale"}
         from fwrouter_api.services.core_intent import read_core_intent_revision
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         latest_apply_row = connection.execute(
@@ -546,6 +719,8 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
                 or not isinstance(latest_apply, dict) or latest_apply.get("status") != "applied"
                 or latest_apply.get("core_intent_revision") != proof_core.get("core_intent_revision")
                 or latest_apply_hash != proof_core.get("latest_apply_id_sha256")):
+            if admission.fixed:
+                return {"ok": False, "reason": "native_generation_receipt_stale"}
             native_proof = None
         if proof_refresh_admission and native_proof is None:
             return {"ok": False, "reason": "native_generation_receipt_stale"}
