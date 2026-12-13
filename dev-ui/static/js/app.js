@@ -37,7 +37,7 @@ import {
   loadInitialEgress,
   loadEgress,
 } from "./admin/egress.js";
-import { setupInventory, renderDevices, loadInventory } from "./inventory.js";
+import { setupInventory, renderDevices, loadInventory, loadInitialInventory } from "./inventory.js";
 import {
   setupJournal,
   renderEvents,
@@ -101,12 +101,13 @@ function render() {
 }
 function renderTools() {
   renderEgress();
+  $("proxyForm").closest("details").hidden = readOnly;
+  $("subscriptionForm").hidden = $("subscriptionsRefreshAll").hidden = readOnly;
   if (readOnly) {
     document.documentElement.classList.add("read-only-mode");
     const badge = $("readOnlyBadge");
     badge.hidden = false;
     badge.textContent = l("Только чтение", "Read-only");
-    $("proxyForm").closest("details").hidden = true;
     $("settingsProxyList").replaceChildren();
     document.querySelector("[data-t=footerDemo]").textContent = l(
       "Показаны только доступные данные FWRouter",
@@ -117,18 +118,18 @@ function renderTools() {
       ? l("Источник данных недоступен", "Data source unavailable")
       : l("Режим чтения", "Read-only mode");
     document.querySelector("[data-t=subtitle]").textContent = l(
-      "Текущее состояние сети и сервисов FWRouter.",
-      "Current FWRouter network and service state.",
+      "Снимки данных FWRouter. Время проверки указано, когда оно известно.",
+      "FWRouter snapshots. Check times are shown where available.",
     );
     document.querySelectorAll("[data-t=deviceSubtitle]").forEach((el) => {
       el.textContent = l(
-        "Трафик за неделю показан только при наличии измерений.",
-        "Weekly traffic is shown only when measurements are available.",
+        "Группы указаны по данным API. Трафик за неделю недоступен.",
+        "Groups are reported by the API. Weekly traffic is unavailable.",
       );
     });
     document.querySelector("[data-t=trafficIntro]").textContent = l(
-      "Периодный отчёт и календарные месяцы — отдельные источники данных.",
-      "Period reports and calendar-month aggregates are separate data sources.",
+      "Доступны только данные по календарным месяцам.",
+      "Only calendar-month data is supported.",
     );
   }
   if (api) {
@@ -162,6 +163,7 @@ function enterView() {
   else {
     loadInitialEgress();
     loadInitialServers();
+    if (readOnly) loadInitialInventory();
   }
 }
 document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
@@ -192,7 +194,9 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
           loadPolicy,
           loadHealth,
         ]
-      : [loadServerInventory, loadInventory, loadEgress];
+      : readOnly
+        ? [loadServerInventory, loadInventory]
+        : [loadServerInventory, loadInventory, loadEgress];
     const states = await Promise.allSettled(
       reads.map((read) => Promise.resolve().then(() => read())),
     );
@@ -201,7 +205,8 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
         (s) =>
           s.status === "rejected" ||
           s.value === false ||
-          s.value?.status === "unknown",
+          s.value?.status === "unknown" ||
+          (readOnly && s.value !== true && s.value?.status !== "success"),
       )
     )
       notify(
@@ -241,4 +246,4 @@ setupSubscriptions(loadServerInventory);
 setupModules(() => renderDevices(true));
 render();
 enterView();
-if (section === "admin") loadInventory();
+if (!readOnly && section === "admin") loadInventory();

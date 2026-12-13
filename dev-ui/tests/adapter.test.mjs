@@ -76,6 +76,8 @@ test("adapter exposes only same-origin GET projections", async () => {
   );
   for (const [, options] of calls) {
     assert.equal(options.method, "GET");
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.redirect, "error");
     assert.equal(options.credentials, "same-origin");
     assert.equal(options.cache, "no-store");
     assert.equal(options.headers.Accept, "application/json");
@@ -166,6 +168,411 @@ test("missing adapter on read-only entry does not activate demo mode", async () 
     assert.equal(readOnly, true);
     assert.equal(api.unavailable, true);
     assert.equal(has("getInventory"), false);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("malformed envelopes and transport errors fail closed", async () => {
+  for (const body of [null, {}, { items: [] }, { ok: true }, { ok: true, data: [] }])
+    await assert.rejects(loadAdapter(async () => json(body)).getHealth(), /invalid/);
+  const api = loadAdapter(async () => { throw new Error("private diagnostic"); });
+  await assert.rejects(api.getHealth(), { message: "FWRouter data could not be loaded." });
+  const denied = loadAdapter(async () => ({ ok: false, status: 503 }));
+  await assert.rejects(denied.getHealth(), /failed \(503\)/);
+  for (const id of ["", ".", ".."]) await assert.rejects(api.getClientDetails(id), /invalid/);
+});
+
+test("read-only HTML rejects incomplete/writable bridges and strips extra capabilities", async () => {
+  globalThis.document = { documentElement: { dataset: { readOnly: "true" } } };
+  const bridge = loadAdapter(async () => json({ ok: true, data: { items: [] } }));
+  try {
+    for (const [label, candidate] of [
+      ["incomplete", { readOnly: true }],
+      ["writable", { ...bridge, readOnly: false }],
+      ["extended", { ...bridge, runHealthCheck() {}, getEgressIps() {} }],
+    ]) {
+      globalThis.window = { FWRouterBackend: candidate };
+      const { api, readOnly } = await import(`../static/js/core/backend.js?bridge=${label}`);
+      assert.equal(readOnly, true);
+      assert.equal(Object.isFrozen(api), true);
+      if (label === "extended") {
+        assert.deepEqual(Object.keys(api).sort(), Object.keys(bridge).sort());
+        assert.deepEqual(await api.getInventory(), { items: [] });
+      } else {
+        assert.deepEqual(api, { readOnly: true, unavailable: true });
+      }
+    }
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("read-only views interpret the actual facade projections", async (t) => {
+  globalThis.document = { documentElement: { dataset: { readOnly: "true" } } };
+  const reads = [], replies = [];
+  globalThis.window = {
+    FWRouterBackend: loadAdapter(async (url) => {
+      reads.push(url);
+      return replies.shift();
+    }),
+  };
+  try {
+    const { state } = await import("../static/js/core/state.js");
+    state.locale = "ru";
+    await t.test("full lists and bounded calendar rows have different contracts", async () => {
+      const { requireComplete } = await import("../static/js/core/backend.js");
+      const { monthlyBytes, monthlyStatus, monthlyStamp, validateMonthlyTraffic } =
+        await import("../static/js/core/traffic.js");
+      const servers = { items: [] };
+      assert.equal(requireComplete(servers), servers);
+      assert.throws(() => requireComplete(servers, true));
+      assert.throws(() => requireComplete({ complete: false }));
+      assert.throws(() => requireComplete({ complete: "true" }));
+      assert.equal(requireComplete({ complete: true }, true).complete, true);
+      const row = { subject_id: "a", period_month: "2026-07", total_direct_bytes: 0 };
+      const page = { items: [row], complete: false, aggregation: "subject-calendar-month" };
+      assert.equal(validateMonthlyTraffic(page), page);
+      assert.match(monthlyStatus({ ...page, signalAuthority: "authoritative" }), /часть строк/);
+      assert.match(monthlyStatus(page), /актуальность строк не подтверждены/);
+      const wall = "2026-04-02 10:00:00";
+      assert.equal(monthlyStamp(wall), wall + " (пояс не указан)");
+      assert.equal(monthlyStamp("2026-04-02T13:00:00+03:00"), monthlyStamp("2026-04-02T10:00:00Z"));
+      assert.equal(monthlyStamp("2026-02-30 10:00:00"), "Нет данных");
+      assert.match(monthlyStatus({ ...page, lastCollectedAt: wall }), /не дата строк/);
+      assert.equal(monthlyBytes(0), "0 B");
+      assert.equal(monthlyBytes(null), "Нет данных");
+      for (const other of [row, { ...row, subject_id: "" }, { ...row, period_month: "2026-13" },
+        { ...row, subject_id: "b", total_vpn_bytes: -1 }])
+        assert.throws(() => validateMonthlyTraffic({ ...page, items: [row, other] }));
+      assert.throws(() => validateMonthlyTraffic({ ...page, complete: undefined }));
+      const bounded = Array.from({ length: 500 }, (_, i) => ({ ...row, subject_id: String(i) }));
+      assert.equal(validateMonthlyTraffic({ ...page, items: bounded }).complete, false);
+      const empty = validateMonthlyTraffic({ ...page, items: [], complete: true });
+      assert.deepEqual(empty.items, []);
+    });
+
+    await t.test("monthly failure clears rows and waits for explicit refresh, unlike other reads", async (t) => {
+      const { enterTraffic, setupTraffic } = await import("../static/js/core/traffic.js");
+      const { setupRecovery, reportRead } = await import("../static/js/core/interaction.js");
+      const table = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
+      const status = {};
+      const elements = {
+        monthlyTrafficPanel: {}, monthlyTrafficStatus: status,
+        monthlyTrafficTable: table, monthlyTrafficRefresh: { setAttribute() {} },
+        trafficPeriod: {}, trafficRefresh: {}, connectionWarning: {},
+        toast: { classList: { add() {}, remove() {} }, append(node) { this.message = node.textContent; } },
+      };
+      let retry, online, retries = 0;
+      const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      t.after(() => {
+        if (nav) Object.defineProperty(globalThis, "navigator", nav);
+        else delete globalThis.navigator;
+        delete window.addEventListener;
+        delete document.getElementById;
+        delete document.createElement;
+        delete document.visibilityState;
+      });
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+      window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
+      document.visibilityState = "visible";
+      document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({ remove() {} });
+      t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
+      setupRecovery();
+      setupTraffic();
+      const snapshot = {
+        aggregation: "subject-calendar-month", complete: true,
+        items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
+      };
+      const full = json({ ok: true, data: snapshot });
+      replies.push(full, json(null, 503), full, json({ ok: true, data: { ...snapshot, items: [] } }));
+      assert.equal(await enterTraffic(), true);
+      assert.match(table.innerHTML, /old-owner/);
+      const refresh = enterTraffic();
+      assert.equal(table.innerHTML, "");
+      assert.equal(await refresh, false);
+      assert.equal(table.innerHTML, "");
+      assert.match(status.textContent, /Не удалось загрузить/);
+      assert.equal(elements.connectionWarning.hidden, false);
+      reportRead("other", true, () => { retries++; });
+      await retry();
+      assert.equal(retries, 1);
+      online();
+      await new Promise(setImmediate); // The online listener starts retry() without returning its promise.
+      assert.equal(retries, 2);
+      reportRead("other", null);
+      assert.equal(elements.connectionWarning.hidden, false);
+      assert.equal(reads.length, 2);
+      assert.equal(elements.monthlyTrafficRefresh.disabled, false);
+      // The adapter captured its own timeout. Dismiss only the notification without a live timer.
+      t.mock.method(globalThis, "setTimeout", (close) => { close(); });
+      assert.equal(await elements.monthlyTrafficRefresh.onclick(), true);
+      assert.equal(elements.toast.message, "Получена месячная выборка");
+      assert.equal(reads.length, 3);
+      assert.equal(elements.connectionWarning.hidden, true);
+      assert.match(table.innerHTML, /old-owner/);
+      assert.equal(await enterTraffic(), true);
+      assert.doesNotMatch(table.innerHTML, /old-owner/);
+      assert.match(table.innerHTML, /нет строк/);
+      assert.equal(reads.length, 4);
+    });
+
+    await t.test("identity comes from inventory and client detail, never a shared name", async () => {
+      const { combinedInventory } = await import("../static/js/inventory.js");
+      const { clientProfile } = await import("../static/js/settings/client-details.js");
+      const { scopeSummary } = await import("../static/js/settings/subscriptions.js");
+      const connection = { id: "c", name: "same", category: "connections" };
+      const module = { id: "m", name: "same", category: "modules" };
+      const { moduleSnapshotState } = await import("../static/js/settings/modules.js");
+      const runtime = moduleSnapshotState({ enabled: false, status: "active" });
+      assert.deepEqual(runtime, { status: "active", active: true });
+      assert.deepEqual(moduleSnapshotState({ enabled: true, status: "disabled" }),
+        { status: "disabled", active: false });
+      assert.deepEqual(moduleSnapshotState({ enabled: false }),
+        { status: "unknown", active: null });
+      const supplement = [{ id: "c", status: "disabled", active: false }, { id: "m", ...runtime }];
+      assert.deepEqual(combinedInventory([], supplement), []);
+      assert.equal(combinedInventory([connection], [])[0].category, "connections");
+      const joined = combinedInventory([connection, module], supplement);
+      assert.deepEqual(joined.map((r) => [r.category, r.moduleStatus]),
+        [["connections", "disabled"], ["modules", "active"]]);
+      assert.equal(joined[1].active, true);
+      assert.throws(() => clientProfile({ name: "same" }, "c"));
+      assert.throws(() => clientProfile(module, "c"));
+      const card = clientProfile({ id: "x", name: "same", active: false, extra: "private" }, "x");
+      assert.equal(card.active, false);
+      assert.equal(card.egress, undefined);
+      assert.equal("extra" in card, false);
+      const sources = [{ id: "a", name: "A" }, { id: "b", name: "B" }];
+      assert.match(scopeSummary({ sources, vpnAutoScope: { kind: "all" } }), /без ограничения/);
+      assert.match(scopeSummary({ sources, vpnAutoScope: { kind: "subscription" } }), /имя источника неизвестно/);
+      assert.match(scopeSummary({ sources, vpnAutoSourceId: "b" }), /: B$/);
+      assert.match(scopeSummary({ sources }), /неизвестно/);
+    });
+
+    await t.test("the first overview read is shared and stale badges survive retries", async () => {
+      const { loadInitialInventory, loadInventory, renderDevices } =
+        await import("../static/js/inventory.js");
+      const { loadModules, moduleInventoryState } =
+        await import("../static/js/settings/modules.js");
+      // Only the element sinks used by the real inventory and module renderers.
+      const button = () => ({
+        classList: { toggle() {} }, setAttribute() {}, removeAttribute() {}, toggleAttribute() {},
+      });
+      const table = () => ({
+        before(bar) { this.bar = bar; }, after() {}, addEventListener() {},
+        contains: () => false, setAttribute() {},
+      });
+      const admin = table(), settings = table();
+      const elements = {
+        adminDevicesWrap: admin, settingsClientsWrap: settings, deviceTabs: {},
+        settingsClientTabs: {}, deviceCount: {}, adminInventorySource: { closest: button },
+        inventoryStatus: {}, inventoryActions: {}, settingsConnectionsAddHeader: {},
+        adminDevicesRefresh: button(), settingsClientsRefresh: button(),
+        inventoryModulePanel: button(), moduleDetail: { querySelectorAll: () => [] },
+        moduleSummary: {}, moduleAdd: {}, moduleFeedback: {}, moduleResumeRow: {},
+        moduleResume: {}, moduleDialog: { open: false },
+      };
+      document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({
+        dataset: {}, contains: () => false, querySelector: () => ({}),
+        addEventListener(type, handler) { this[type] = handler; },
+      });
+      const filter = (value) => settings.bar.change({ target: { dataset: { tableFilter: "status" }, value } });
+      const client = { id: "c", name: "LAN-client", category: "lan", active: true };
+      const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
+      const items = [client, module];
+      const full = json({ ok: true, data: { items, complete: true } });
+      const modules = json({ ok: true, data: {
+        items: [{ ...module, typeId: "type" }], types: [], complete: true,
+      } });
+      replies.push(full, json({ ok: true, data: { items, complete: false } }),
+        json({ ok: true, data: { items: [client, client], complete: true } }), full,
+        modules, json(null, 503), modules);
+      const first = loadInitialInventory();
+      assert.equal(loadInitialInventory(), first);
+      assert.equal(await first, true);
+      assert.equal(loadInitialInventory(), undefined);
+      assert.match(admin.innerHTML, /badge green/);
+      assert.equal(await loadInventory(), false);
+      assert.doesNotMatch(settings.innerHTML, /badge green/);
+      filter("deviceActive");
+      assert.doesNotMatch(settings.innerHTML, /LAN-client/);
+      filter("deviceUnknown");
+      assert.match(settings.innerHTML, /LAN-client/);
+      assert.equal(await loadInventory(), false);
+      const retry = loadInventory();
+      assert.doesNotMatch(admin.innerHTML, /badge green/);
+      assert.match(elements.inventoryStatus.textContent, /устаревшие/);
+      assert.equal(await retry, true);
+      assert.match(admin.innerHTML, /badge green/);
+      filter("module:active");
+      assert.equal(await loadModules(), true);
+      renderDevices(true);
+      assert.match(settings.innerHTML, /data-inventory-module="m"/);
+      assert.equal(await loadModules(), false);
+      const reread = loadModules();
+      assert.equal(moduleInventoryState().failed, true);
+      renderDevices(true);
+      assert.doesNotMatch(settings.innerHTML, /Module-M/);
+      filter("module:unknown");
+      assert.match(settings.innerHTML, /Module-M/);
+      assert.doesNotMatch(settings.innerHTML, /badge green|data-inventory-module/);
+      assert.equal(await reread, true);
+      assert.equal(moduleInventoryState().failed, false);
+      renderDevices(true);
+      filter("module:active");
+      assert.match(settings.innerHTML, /data-inventory-module="m"/);
+      delete document.getElementById;
+      delete document.createElement;
+    });
+
+    await t.test("only a valid observation window can establish a current state", async () => {
+      const { serverStatus, latencyOf, availabilityColumn } =
+        await import("../static/js/admin/server-inventory.js");
+      const { checkState } = await import("../static/js/settings/health.js");
+      const times = { checkedAt: "2026-04-02T10:00:00Z", freshUntil: "2026-04-02T10:01:00Z" };
+      const at = Date.parse(times.checkedAt), end = Date.parse(times.freshUntil);
+      const check = { ...times, state: "available", latencyMs: 0 };
+      const row = { present: true, check };
+      assert.equal(serverStatus(row, false, at), "available");
+      assert.equal(serverStatus(row, false, end - 1), "available");
+      assert.equal(serverStatus(row, false, end), "unknown");
+      assert.equal(serverStatus(row, false, end + 1), "unknown");
+      assert.equal(serverStatus(row, true, at), "unknown");
+      assert.equal(serverStatus({ ...row, present: false }, false, end), "removed");
+      assert.equal(checkState({ ...times, state: "ok" }, at), "ok");
+      assert.equal(checkState({ ...times, state: "ok" }, end), "unknown");
+      assert.equal(checkState({ ...times, state: "ok" }, at, true), "unknown");
+      assert.equal(checkState({ ...times, state: "stale" }, at), "unknown");
+      for (const bad of [{ checkedAt: times.freshUntil }, { checkedAt: null },
+        { freshUntil: undefined }, { freshUntil: "tomorrow" },
+        { checkedAt: "2026-02-30T10:00:00Z" }, { checkedAt: "2026-04-02T10:00:01Z" }]) {
+        assert.equal(serverStatus({ check: { ...check, ...bad } }, false, at), "unknown");
+        assert.equal(checkState({ ...times, ...bad, state: "ok" }, at), "unknown");
+      }
+      const unknown = { check: { ...check, freshUntil: undefined } };
+      const removed = { ...row, present: false };
+      assert.equal(latencyOf(unknown), null);
+      const { orderRows } = await import("../static/js/core/table.js");
+      assert.equal(availabilityColumn.sort(unknown), "Неизвестно");
+      assert.deepEqual(orderRows([removed, unknown], availabilityColumn, "asc"), [unknown, removed]);
+      assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
+    });
+
+    await t.test("a Mihomo observation is not the selected server or proof of a working VPN", async (t) => {
+      const { renderServerObservation } = await import("../static/js/admin/server-inventory.js");
+      const heading = {}, badge = {}, name = {}, flag = {};
+      const elements = { adminVpnState: badge, adminServerCurrent: name, activeFlag: flag };
+      document.getElementById = (id) => elements[id];
+      document.querySelector = () => heading;
+      t.after(() => { delete document.getElementById; delete document.querySelector; });
+      const snapshot = {
+        activeServerId: "a", selection: { targetServerId: "b" },
+        items: [{ id: "a", name: "cached", countryCode: "de" }, { id: "b", name: "target" }],
+      };
+      for (const [mode, vpnState, stale, expected] of [
+        ["GLOBAL", "up", false, "Mihomo: запущен (кэш)"],
+        ["GLOBAL", "up", true, "Неизвестно"],
+        ["VPN", "up", false, "Mihomo: запущен (кэш)"],
+        ["DIRECT", "up", false, "Неизвестно"],
+        ["SELECTIVE", "down", false, "Mihomo: ошибка (кэш)"],
+        ["VPN", undefined, false, "Неизвестно"],
+      ]) {
+        renderServerObservation({ ...snapshot, routing: { mode, vpnState } }, stale);
+        const shown = expected.includes("запущен");
+        assert.equal(heading.textContent, "Сервер в кэше Mihomo");
+        assert.equal(badge.textContent, expected);
+        assert.equal(badge.className, "badge neutral");
+        assert.equal(name.textContent, shown ? "cached" : "—");
+        assert.equal(flag.hidden, !shown);
+        assert.equal(flag.className.trim(), shown ? "flag de" : "flag");
+      }
+    });
+
+    await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
+      const { loadHealth } = await import("../static/js/settings/health.js");
+      const elements = {
+        healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
+        runDiagnostics: { toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
+        healthComponents: { querySelectorAll: () => [] },
+      };
+      document.getElementById = (id) => elements[id] ?? null;
+      t.after(() => { delete document.getElementById; });
+      replies.push(json({ ok: true, data: { components: {
+        vpn: { state: "ok" }, clients: { state: "failed", checkedAt: "2026-04-02T10:00:00Z" },
+      } } }));
+      assert.equal(await loadHealth(), true);
+      assert.equal(elements.healthTitle.textContent, "Неизвестно");
+      assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+      const html = elements.healthComponents.innerHTML;
+      assert.match(html, /В кэше Mihomo: Работает/);
+      assert.match(html, /В кэше Xray: Не работает/);
+      assert.doesNotMatch(html, /badge (green|error)/);
+    });
+
+    await t.test("the journal window and its time column order real instants, unknowns last", async () => {
+      const { eventWindow, eventTimeColumn, eventTimeLabel, filterEvents } =
+        await import("../static/js/settings/journal.js");
+      const { orderRows } = await import("../static/js/core/table.js");
+      const rows = eventWindow([
+        { id: "no-zone", category: "diagnostic", time: "2026-04-02 16:00:00" },
+        { id: "offset", category: "diagnostic", time: "2026-04-02T13:00:00+03:00" },
+        { id: "audit", category: "audit", time: "2026-04-02 11:00:00" },
+        { id: "ops", category: "operational", time: "2026-04-02 09:00:00" },
+        { id: "bad-day", category: "audit", time: "2026-02-30 10:00:00" },
+        { id: "bad-iso", category: "diagnostic", time: "2026-02-30T10:00:00Z" },
+      ]);
+      assert.deepEqual(rows.map((e) => [e.id, e.time]), [
+        ["audit", "2026-04-02T11:00:00.000Z"], ["offset", "2026-04-02T10:00:00.000Z"],
+        ["ops", "2026-04-02T09:00:00.000Z"], ["no-zone", null],
+        ["bad-day", null], ["bad-iso", null],
+      ]);
+      assert.deepEqual(orderRows(rows, eventTimeColumn, "asc").map((e) => e.id),
+        ["ops", "offset", "audit", "no-zone", "bad-day", "bad-iso"]);
+      assert.deepEqual(rows.map(eventTimeLabel), [
+        "02.04.26 11:00:00 UTC", "02.04.26 10:00:00 UTC", "02.04.26 09:00:00 UTC",
+        "Неизвестно", "Неизвестно", "Неизвестно",
+      ]);
+      const shifted = eventWindow([
+        { id: "offset", category: "diagnostic", time: "2026-04-03T01:15:05+03:00" },
+        { id: "utc", category: "diagnostic", time: "2026-04-02T21:15:05Z" },
+      ]);
+      assert.deepEqual(shifted.map(eventTimeLabel), ["02.04.26 22:15:05 UTC", "02.04.26 21:15:05 UTC"]);
+      for (const q of ["02.04.26 22:15:05 UTC", "2026-04-02T22:15:05.000Z"])
+        assert.deepEqual(filterEvents(shifted, "all", "", q), [shifted[0]]);
+      assert.deepEqual(filterEvents(rows, "all", "", "Неизвестно"), rows.slice(3));
+      state.locale = "en";
+      assert.equal(eventTimeLabel(rows[3]), "Unknown");
+      assert.equal(eventTimeLabel(shifted[0]), "02.04.26 22:15:05 UTC");
+      assert.deepEqual(filterEvents(rows, "all", "", "Unknown"), rows.slice(3));
+      state.locale = "ru";
+    });
+
+    await t.test("journal filters combine class, severity and localized search", async () => {
+      const { filterEvents } = await import("../static/js/settings/journal.js");
+      const events = ["audit", "operational", "diagnostic"].map((category, i) => ({
+        category, message: "FWRouter", level: i === 1 ? "error" : "info",
+      }));
+      for (const e of events) {
+        assert.deepEqual(filterEvents(events, e.category, e.level, "fwrouter"), [e]);
+        assert.deepEqual(filterEvents(events, e.category, "warning", ""), []);
+      }
+      assert.deepEqual(filterEvents(events, "error", "", "рабочие"), [events[1]]);
+      assert.deepEqual(filterEvents(events, "diagnostics", "", ""), []);
+      state.locale = "en";
+      assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
+      state.locale = "ru";
+    });
+    assert.deepEqual(reads, [
+      ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
+      ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
+      ...Array(3).fill("/api/v2/ui-next/api/modules"),
+      "/api/v2/ui-next/api/health",
+    ]);
   } finally {
     delete globalThis.document;
     delete globalThis.window;

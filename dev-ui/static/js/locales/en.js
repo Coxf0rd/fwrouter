@@ -115,6 +115,8 @@ export default {
   error: "Errors",
   watchdog: "Watchdog",
   routing: "Routes",
+  audit: "Audit",
+  operational: "Operational events",
   diagnostic: "Diagnostic events",
   rules: "Rules",
   diagnostics: "Health",

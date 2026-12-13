@@ -1,5 +1,5 @@
 import { tr as l } from "./i18n.js";
-import { api, has, isObj } from "./backend.js";
+import { api, has, isObj, observationTime, readOnly } from "./backend.js";
 import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
 import { $, esc } from "./dom.js";
@@ -109,8 +109,42 @@ export function renderTraffic() {
   renderMonthlyTraffic();
 }
 
-const monthlyBytes = (value) =>
+export const monthlyBytes = (value) =>
   Number.isSafeInteger(value) && value >= 0 ? formatBytes(value) : na();
+export function monthlyStamp(value) {
+  if (!readOnly || Number.isFinite(observationTime(value))) return stamp(value);
+  // Source ownership is absent. Validate the calendar fields only, never
+  // convert an unzoned value to browser time or assert that it denotes UTC.
+  if (typeof value === "string" &&
+      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(value) &&
+      Number.isFinite(observationTime(value.replace(" ", "T") + "Z")))
+    return value + l(" (пояс не указан)", " (zone unspecified)");
+  return na();
+}
+export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, signalAuthority }) {
+  const signal = {
+    authoritative: l("подтверждён", "authoritative"),
+    best_effort: l("оценочный", "best effort"),
+    unavailable: l("недоступен", "unavailable"),
+  };
+  return [
+    l("Источник и актуальность строк не подтверждены.",
+      "Row source and freshness are unconfirmed."),
+    l("Сигнал учёта: ", "Accounting signal: ") +
+      (Object.hasOwn(signal, signalAuthority) ? signal[signalAuthority] : na()),
+    lastCollectedAt
+      ? (readOnly
+          ? l("Последний сбор в системе учёта (не дата строк): ",
+              "Last accounting collection (not row time): ")
+          : l("Последний сбор: ", "Last collection: ")) + monthlyStamp(lastCollectedAt)
+      : "",
+    Number.isSafeInteger(retentionMonths) && retentionMonths > 0
+      ? l(`Хранение в системе учёта: до ${retentionMonths} мес.`,
+          `Accounting retention: up to ${retentionMonths} months`) : "",
+    complete === false ? l("Показана только часть строк.", "Only part of the rows is shown.") : "",
+  ].filter(Boolean).join(" · ");
+}
+
 function renderMonthlyTraffic() {
   const panel = $("monthlyTrafficPanel");
   panel.hidden = !monthlyAvailable();
@@ -124,7 +158,7 @@ function renderMonthlyTraffic() {
   );
   refresh.disabled = monthlyBusy;
   refresh.setAttribute("aria-busy", String(monthlyBusy));
-  if (!monthlySnapshot) {
+  if (monthlyBusy || !monthlySnapshot) {
     status.textContent = monthlyBusy
       ? l("Загрузка месячных данных…", "Loading monthly data…")
       : monthlyFailed
@@ -133,19 +167,10 @@ function renderMonthlyTraffic() {
     table.replaceChildren();
     return;
   }
-  const { items, complete, retentionMonths, lastCollectedAt, signalAuthority } = monthlySnapshot;
-  status.textContent = [
-    l("Календарная агрегация", "Calendar-month aggregation"),
-    Number.isInteger(retentionMonths) && retentionMonths > 0
-      ? l(`Хранение до ${retentionMonths} мес.`, `Up to ${retentionMonths} months retained`)
-      : "",
-    lastCollectedAt ? l(`Последний сбор: ${stamp(lastCollectedAt)}`, `Last collection: ${stamp(lastCollectedAt)}`) : "",
-    signalAuthority ? l(`Источник: ${signalAuthority}`, `Source: ${signalAuthority}`) : "",
-    complete === false ? l("Показана только часть строк.", "Only part of the rows is shown.") : "",
-    monthlyFailed ? l(" · не удалось обновить; показан предыдущий снимок", " · refresh failed; showing previous snapshot") : "",
-  ].filter(Boolean).join(" · ");
+  const { items } = monthlySnapshot;
+  status.textContent = monthlyStatus(monthlySnapshot);
   if (!items.length) {
-    table.innerHTML = `<p class="note">${esc(l("За сохранённые месяцы нет записей трафика.", "No traffic records are available for retained months."))}</p>`;
+    table.innerHTML = empty(l("В этой выборке нет строк.", "No rows in this snapshot."));
     return;
   }
   const labels = {
@@ -161,7 +186,31 @@ function renderMonthlyTraffic() {
   };
   const cell = (item, prefix, totalKey) =>
     `<td><strong>${esc(monthlyBytes(item[totalKey]))}</strong><small>${labels.rx}: ${esc(monthlyBytes(item[`${prefix}_rx_bytes`]))} · ${labels.tx}: ${esc(monthlyBytes(item[`${prefix}_tx_bytes`]))}</small></td>`;
-  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(stamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+}
+
+export function validateMonthlyTraffic(data) {
+  if (
+    !isObj(data) ||
+    !Array.isArray(data.items) ||
+    typeof data.complete !== "boolean" ||
+    data.aggregation !== "subject-calendar-month" ||
+    data.items.some(
+      (item) =>
+        !isObj(item) ||
+        typeof item.period_month !== "string" ||
+        !/^\d{4}-(0[1-9]|1[0-2])$/.test(item.period_month) ||
+        typeof item.subject_id !== "string" || !item.subject_id.trim() ||
+        [
+          "direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes",
+          "blocked_rx_bytes", "blocked_tx_bytes", "total_direct_bytes",
+          "total_vpn_bytes", "total_blocked_bytes",
+        ].some((key) => item[key] != null && (!Number.isSafeInteger(item[key]) || item[key] < 0)),
+    ) ||
+    new Set(data.items.map((r) => r.period_month + ":" + r.subject_id)).size !== data.items.length
+  )
+    throw new Error(l("Ответ месячной статистики неполон или некорректен.", "Monthly traffic response is incomplete or invalid."));
+  return data;
 }
 
 async function loadMonthlyTraffic({ manual = false } = {}) {
@@ -170,34 +219,17 @@ async function loadMonthlyTraffic({ manual = false } = {}) {
   monthlyFailed = false;
   renderMonthlyTraffic();
   try {
-    const data = await api.getMonthlyTraffic();
-    if (
-      !isObj(data) ||
-      !Array.isArray(data.items) ||
-      ![true, false].includes(data.complete) ||
-      data.aggregation !== "subject-calendar-month" ||
-      data.items.some(
-        (item) =>
-          !isObj(item) ||
-          typeof item.period_month !== "string" ||
-          !/^\d{4}-(0[1-9]|1[0-2])$/.test(item.period_month) ||
-          typeof item.subject_id !== "string" ||
-          [
-            "direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes",
-            "blocked_rx_bytes", "blocked_tx_bytes", "total_direct_bytes",
-            "total_vpn_bytes", "total_blocked_bytes",
-          ].some((key) => item[key] != null && (!Number.isSafeInteger(item[key]) || item[key] < 0)),
-      )
-    )
-      throw new Error(l("Ответ месячной статистики неполон или некорректен.", "Monthly traffic response is incomplete or invalid."));
-    monthlySnapshot = data;
-    monthlyFailed = false;
+    monthlySnapshot = validateMonthlyTraffic(await api.getMonthlyTraffic());
     reportRead("traffic-monthly", null);
-    if (manual) notify(l("Месячные данные обновлены", "Monthly data refreshed"));
+    if (manual) notify(l("Получена месячная выборка", "Monthly snapshot received"));
     return true;
   } catch (error) {
+    // The facade does not identify the selected owner. Never retain a previous
+    // owner's rows as the result of a failed refresh.
+    monthlySnapshot = null;
     monthlyFailed = true;
-    reportRead("traffic-monthly", error, () => loadMonthlyTraffic());
+    // A cache miss can make the facade read external metrics. Retry only on explicit entry or refresh.
+    reportRead("traffic-monthly", error, readOnly ? null : () => loadMonthlyTraffic());
     if (manual) notify(l("Не удалось обновить месячные данные", "Monthly data could not be refreshed"), { kind: "error" });
     return false;
   } finally {
@@ -241,7 +273,7 @@ async function loadReport(requested = weeks, { manual = false } = {}) {
 }
 export function enterTraffic() {
   if (!snapshot || failed) loadReport(weeks);
-  if (!monthlySnapshot || monthlyFailed) loadMonthlyTraffic();
+  if (readOnly || !monthlySnapshot || monthlyFailed) return loadMonthlyTraffic();
 }
 export function setupTraffic() {
   $("trafficPeriod").onchange = (e) => {

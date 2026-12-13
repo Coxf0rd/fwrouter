@@ -120,6 +120,8 @@ export default {
   error: "Ошибки",
   watchdog: "Watchdog",
   routing: "Маршруты",
+  audit: "Аудит",
+  operational: "Рабочие события",
   diagnostic: "События диагностики",
   rules: "Правила",
   diagnostics: "Здоровье",
