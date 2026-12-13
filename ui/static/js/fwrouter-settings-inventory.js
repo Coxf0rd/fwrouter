@@ -41,10 +41,11 @@
   }
 
   function trafficMetricBytes(client, key) {
-    const month = client && client.traffic_month && typeof client.traffic_month === "object"
-      ? client.traffic_month
-      : {};
-    return Number(month[key] || 0);
+    const month = client?.traffic_month;
+    const state = client?.traffic_state === undefined ? month?.traffic_state : client.traffic_state;
+    const value = month?.[key];
+    return (state === undefined || state === "available") && Number.isFinite(value) && value >= 0
+      ? value : null;
   }
 
   function metricPreferenceForClient(client, trafficPreferences) {
@@ -78,6 +79,7 @@
       >
         ${TRAFFIC_METRIC_KEYS.map((key) => {
           const active = selected.has(key);
+          const bytes = trafficMetricBytes(client, key);
           return `
             <button
               class="settings-client-row__traffic-item settings-client-row__traffic-choice${active ? " is-selected" : ""}"
@@ -88,7 +90,7 @@
               title="${escapeHtml(t("inventory.show_in_admin_title"))}"
             >
               <span>${escapeHtml(trafficMetricLabel(key))}</span>
-              <strong class="mono">${escapeHtml(formatTrafficBytes(trafficMetricBytes(client, key)))}</strong>
+              <strong class="mono">${escapeHtml(bytes === null ? "—" : formatTrafficBytes(bytes))}</strong>
             </button>
           `;
         }).join("")}
@@ -209,7 +211,7 @@
           client.user_name,
         ].filter(Boolean).join(" · ");
 
-    const trafficPref = metricPreferenceForClient(client, trafficPreferences);
+    const trafficPref = opts.trafficDrafts?.get(subjectId)?.selected ?? metricPreferenceForClient(client, trafficPreferences);
     const deleteAction = settingsDeleteAction(client);
     const storedMode = String(client.desired_mode || client.applied_mode || "").toLowerCase();
     const currentMode = domainCategory === "external_client" && String(client.implementation_kind || "").toLowerCase() === "xray" && storedMode === "enabled" ? "vpn" : storedMode;
