@@ -134,7 +134,7 @@ Re-entry requires current verified provider evidence where needed, VPN apply, ex
 
 ## Minimal UI/API and outcomes
 
-Settings subscription group presents provider-managed toggle, protocol control, current member, advertised alternatives, Auto/priority, provider evidence/freshness, local Health/latency and operation progress/result. Use existing tables/components; no second mini-interface or Final UI redesign. Missing alternative runtime latency is honest unknown/not-observed, not a fake ping-derived value or confirmed error.
+Settings manages the selected source's provider configuration, protocol, provider evidence and operation progress/results. Main Admin expands its single logical server via `GET /api/v2/servers/{server_id}/members` and groups members by source and location using existing Auto/priority and Health controls, not a second interface. A previously used member advertised again remains visible even when its local runtime row is inactive. The last advertised window does not prove current availability or switch eligibility; the backend checks the current binding scope. Displaying an alternative does not activate it or change Health counts. Missing local latency remains unknown.
 
 UI reads backend projection. Tab/locale/render/group reopen never triggers provider refresh implicitly. Refresh is explicit operation or permitted backend lifecycle event. Keep safe labels distinct from stable IDs and logical member distinct from effective runtime observation.
 

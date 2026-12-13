@@ -168,6 +168,33 @@ def test_revision_mismatch_clears_health_and_rebuilds_provider_group_summary() -
     assert result["health_reason"] == "health_evidence_incomplete"
 
 
+def test_readvertised_member_keeps_inactive_runtime_history_out_of_health() -> None:
+    from fwrouter_api.services import logical_topology
+
+    topology = {"active_member_id": "b", "members": [
+        {"member_id": "a", "is_active": False, "status": "healthy", "latency_ms": 12},
+        {"member_id": "b", "is_active": True, "is_effective_active": True,
+         "status": "healthy", "fresh": True, "latency_ms": 91},
+    ]}
+    advertised = {"is_provider_member": True, "provider_advertised": True,
+                  "is_active": True, "is_provider_applied": False}
+    logical_topology._merge_provider_members({"root": topology}, ["root"], provider_members={"root": [
+        dict(advertised, member_id="a"),
+        {"member_id": "b", "is_provider_member": True, "provider_advertised": False,
+         "is_provider_current": True, "is_provider_applied": True, "is_active": True},
+        dict(advertised, member_id="c"),
+    ]})
+
+    previous, current, new = topology["members"]
+    assert previous["member_id"] == "a" and previous["provider_advertised"] is True
+    assert previous["is_active"] is False and previous["is_effective_active"] is False
+    assert previous["status"] == "unknown" and previous["latency_ms"] is None
+    assert current["member_id"] == "b" and current["is_effective_active"] is True
+    assert new["member_id"] == "c" and new["provider_advertised"] is True
+    assert topology["effective_latency_ms"] == 91
+    assert topology["health"] == {"status": "usable", "usable_members": 1, "total_members": 2}
+
+
 def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provider_group(monkeypatch) -> None:
     from fwrouter_api.services import custom_servers, logical_topology, provider_admin_projection
 

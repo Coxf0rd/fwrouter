@@ -60,6 +60,46 @@ assert.match(html, /Provider server 1<small class="admin-provider-member-id">sec
 assert.match(html, /data-provider-location="us"/);
 assert.match(html, /data-provider-protocol="hysteria2"/);
 
+// A -> B, then the provider advertises A again alongside a new C.
+const render = (items) => global.FwrouterAdminAutolist.renderTopologyMembersHtml(items, false);
+const a = { ...members[0], provider_member_id: "101", location_id: "6",
+  is_provider_current: false, provider_advertised: true, is_active: false };
+const b = { ...members[1], provider_member_id: "202", location_id: "6",
+  is_provider_current: true, provider_advertised: false };
+const c = { ...a, member_id: "sub:runtime-hash-c", provider_member_id: "303",
+  provider_member_ordinal: 3, is_active: true };
+const rows = render([a, b, c]).match(/<div class="admin-provider-member-row [\s\S]*?<\/div>/g);
+assert.strictEqual(rows.length, 3);
+for (const id of ["101", "303"]) {
+  const row = rows.find((item) => item.includes(`data-provider-member="${id}"`));
+  assert.ok(row);
+  const scope = `data-provider-source="${a.provider_source_ref}" data-provider-member="${id}" data-provider-location="6" data-provider-protocol="hysteria2" data-provider-revision="8"`;
+  const controls = row.match(/<(?:input|button) [^>]*>/g);
+  assert.strictEqual(controls.length, 3);
+  for (const control of controls) assert.ok(control.includes(scope), control);
+  assert.match(row, /<input [^>]*checked[^>]*data-provider-auto/);
+  assert.match(row, /<input [^>]*value="2"[^>]*data-provider-priority/);
+  assert.match(row, /<button [^>]*data-provider-switch/);
+  assert.match(row, /No data/);
+  assert.doesNotMatch(row, /disabled|admin-provider-badge|\d+ ms/);
+}
+const current = rows.find((row) => row.includes('data-provider-member="202"'));
+assert.match(current, /<button [^>]*disabled[^>]*data-provider-switch/);
+assert.match(current, /Runtime effective/);
+assert.match(render([
+  { ...a, provider_advertised: false }, { ...a, provider_advertised: "true" },
+  { ...a, is_provider_member: false }, { ...a, is_provider_member: "true" },
+  { member_id: "ordinary-history", is_active: false },
+]), /admin-server-members__empty/);
+
+const other = { ...a, member_id: "sub:other-source", provider_source_ref: "src:" + "b".repeat(64) };
+const groups = render([a, other]).match(/<section class="admin-provider-location"[\s\S]*?<\/section>/g);
+assert.strictEqual(groups.length, 2);
+for (const member of [a, other]) {
+  const source = `data-provider-source="${member.provider_source_ref}"`;
+  assert.strictEqual(groups.filter((group) => group.includes(source)).length, 1);
+}
+
 global.FwrouterI18n.setLocale("ru");
 html = global.FwrouterAdminAutolist.renderTopologyMembersHtml([members[0]], false);
 assert.match(html, /United States/);
