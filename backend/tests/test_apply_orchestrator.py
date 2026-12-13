@@ -421,6 +421,110 @@ def _seed_clean_direct_server_mode_intent() -> None:
         connection.execute("DELETE FROM servers")
 
 
+@pytest.mark.parametrize(
+    ("rule", "default", "requires_vpn", "missing_dns"),
+    [
+        pytest.param("DIRECT 192.0.2.0/24", "direct", False, False, id="direct-only"),
+        pytest.param("VPN 198.51.100.0/24", "direct", True, False, id="vpn-cidr"),
+        pytest.param("DIRECT 192.0.2.0/24", "vpn", True, False, id="vpn-default"),
+        pytest.param("DIRECT scoped.example", "direct", False, True, id="domain-without-dns"),
+    ],
+)
+def test_core_only_selective_preflight_does_not_authorize_mode_commit(
+    monkeypatch, tmp_path, isolated_host_observations, rule, default, requires_vpn, missing_dns,
+):
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import dataplane_global, dnsmasq, external_vpn, mihomo_config_status
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET selective_default=? WHERE id=1", (default,))
+        selection = read_selection_fence(connection)
+
+    validated = validate_manual_rules(rule)
+    assert validated["valid"] is True
+    artifact = {"selective_default": default, "rules": validated["rules"]}
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", lambda: artifact)
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(mihomo_config_status, "_resolved_base_config_path", lambda: str(tmp_path / "config.yaml"))
+    monkeypatch.setattr(mihomo_config_status, "_resolved_candidate_config_path", lambda: str(tmp_path / "next.yaml"))
+    for name in ("_current_routing_drift", "_applied_manifest_routing_drift"):
+        monkeypatch.setattr(handlers, name, lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "touch_job_running", lambda job_id: None)
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+
+    validations = []
+    reconciles = []
+    reconcile = handlers._reconcile_vpn_runtime_for_apply
+
+    def observe_validation(mode, *, routing):
+        assert xray_writer_guard_is_held()
+        assert mode == routing["desired_mode"] == "selective"
+        assert routing["selective_default"] == default
+        validation = dataplane_global.validate_global_mode_request(mode, routing=routing)
+        validations.append(validation)
+        return validation
+
+    def observe_reconcile(**kwargs):
+        assert xray_writer_guard_is_held()
+        outcome = reconcile(**kwargs)
+        reconciles.append(outcome["error_code"])
+        return outcome
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Core-only refusal must not probe external VPN, apply or commit")
+
+    monkeypatch.setattr(handlers, "validate_global_mode_request", observe_validation)
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", observe_reconcile)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbidden)
+    for name in ("_run_pipeline_for_state", "_run_pipeline_for_manifest", "_commit_global_mode"):
+        monkeypatch.setattr(handlers, name, forbidden)
+
+    result = handlers._execute_set_global_mode(
+        {"job_id": "core-only-selective", "requested_by": "pytest"}, {"mode": "selective"},
+    )
+
+    (validation,) = validations
+    preflight = validation["preflight"]
+    assert preflight["selective_rules"]["rules_count"] == 1
+    assert preflight["selective_rules"]["selective_default"] == default
+    assert preflight["selective_rules"]["requires_vpn_runtime"] is requires_vpn
+    assert preflight["selective_degraded"] is requires_vpn
+    assert preflight["selective_vpn_ready"] is (not requires_vpn)
+    assert preflight["selective_vpn_policy_ready"] is False
+    assert preflight["vpn_egress_ready"] is False
+    if missing_dns:
+        assert validation["ok"] is False
+        assert validation["missing"] == [dataplane_global.MISSING_DNSMASQ_DOMAIN_SELECTIVE]
+        assert reconciles == []
+        assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
+    else:
+        assert validation["ok"] is True
+        assert reconciles == ["MODULE_NOT_FOUND"]
+        assert (result["stage"], result["code"]) == ("lifecycle", "MIHOMO_RECONCILE_FAILED")
+
+    assert result["ok"] is False
+    assert result["apply_id"] is None
+    assert result["runtime_state_unchanged"] is True
+    assert not xray_writer_guard_is_held()
+    routing = handlers.get_routing_snapshot()
+    assert routing["desired_mode"] == routing["applied_mode"] == "direct"
+    assert routing["apply_state"] == "failed"
+    assert routing["error_code"] == result["code"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == selection
+
+
 def _insert_global_direct_lan_subject(*, applied_mode: str = "global") -> None:
     from fwrouter_api.db.connection import db_session
 
@@ -504,6 +608,9 @@ def test_server_mode_mihomo_gate_keeps_any_configured_vpn_module(
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "vpn", "vpn", None),
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "global", "vpn"),
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "vpn", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "selective", "direct", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "selective", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "global", "selective"),
     ],
 )
 def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
@@ -511,7 +618,9 @@ def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
 ):
     from fwrouter_api.db.connection import db_session
     from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services.runtime_adapters import vpn_policy_requires_runtime
 
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
     _seed_clean_direct_server_mode_intent()
     if subject_mode is not None:
         _insert_global_direct_lan_subject(applied_mode=applied_mode)
@@ -524,6 +633,7 @@ def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
                        VALUES ('lan:core-only', ?, datetime('now', '+1 day'), 'pytest')""",
                     (user_override,),
                 )
+        assert vpn_policy_requires_runtime(routing) is True
     monkeypatch.setattr(
         "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
         SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),
