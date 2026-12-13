@@ -126,4 +126,21 @@ assert.match(
   "Settings external client rows should still prefer the subscription URL/path presentation.",
 );
 
+for (const render of [
+  (metrics) => global.FwrouterAdminDevices.renderAdminVlessClientsHtml([{
+    id: "metrics-client", enabled: true, traffic_panel_metrics: metrics,
+  }]),
+  (metrics) => global.FwrouterAdminDevices.renderAdminDeviceRows([{
+    subject_id: "metrics-device", traffic_panel_metrics: metrics,
+  }], (hostname) => String(hostname || "")),
+]) {
+  const unknown = render([{ bytes: null, available: false }]);
+  assert.match(unknown, /<strong class="mono">—<\/strong>/);
+  assert.doesNotMatch(unknown, /<strong class="mono">0 B<\/strong>/);
+  assert.match(render([{ bytes: 0, available: true }]), /<strong class="mono">0 B<\/strong>/);
+  assert.match(render([{ bytes: 42 }]), /<strong class="mono">42 B<\/strong>/);
+  assert.match(render([{ bytes: 42, available: false }]), /<strong class="mono">—<\/strong>/);
+  assert.match(render([]), /<strong class="mono">—<\/strong>/);
+}
+
 console.log("fwrouter admin client presentation contract ok");

@@ -290,6 +290,16 @@ def _strict_external_collector_config(
         integration_mode=integration_mode,
         refresh_mode=refresh_mode,
     )
+    if "accounting_source" in source and type(source.get("accounting_source")) is not bool:
+        field_errors["collector_config.accounting_source"] = "boolean_required"
+    if result.get("accounting_source") and (
+        integration_mode != "http_poll" or refresh_mode != "interval"
+    ):
+        field_errors["collector_config.accounting_source"] = "requires_interval_http_poll"
+    if result.get("accounting_source") and "timeout_seconds" in source:
+        timeout = source["timeout_seconds"]
+        if type(timeout) is not int or not 1 <= timeout <= 5:
+            field_errors["collector_config.timeout_seconds"] = "integer_1_to_5"
     if integration_mode == "http_poll" and not result.get("url"):
         field_errors["collector_config.url"] = "required"
     if integration_mode == "command_probe" and not result.get("script_id"):

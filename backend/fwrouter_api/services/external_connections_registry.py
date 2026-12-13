@@ -129,7 +129,48 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
     stored["system_id"] = _slugify_system_id(stored.get("system_id") or connection_id)
     stored["enabled"] = item.get("enabled", True) is not False
     _validate_external_vpn_conflict(stored)
+    accounting_config = stored.get("collector_config")
+    if isinstance(accounting_config, dict) and accounting_config.get("accounting_source"):
+        from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+        if (
+            not stored["enabled"]
+            or stored.get("connection_type") != "external_network_source"
+            or stored.get("integration_mode") != "http_poll"
+            or stored.get("refresh_mode") != "interval"
+            or not accounting_config.get("apply_traffic")
+        ):
+            raise ExternalConnectionValidationError(
+                "INVALID_TRAFFIC_ACCOUNTING_OWNER",
+                "Accounting source requires an enabled interval HTTP external network source with traffic ingestion enabled.",
+                {"collector_config.accounting_source": "invalid_owner"},
+            )
+        from fwrouter_api.adapters.metrics import accounting_endpoint
+
+        try:
+            raw = item.get("collector_config") or item.get("collector") or {}
+            config = {**accounting_config, "timeout_seconds": raw.get("timeout_seconds", 5)}
+            accounting_endpoint(str(stored.get("runtime_type") or ""), config)
+        except ValueError as exc:
+            raise ExternalConnectionValidationError(
+                "INVALID_TRAFFIC_ACCOUNTING_OWNER", str(exc),
+                {"collector_config.accounting_source": "invalid_endpoint"},
+            ) from exc
     with db_session() as connection:
+        if isinstance(accounting_config, dict) and accounting_config.get("accounting_source") is True:
+            # Serialize claim and persistence across API threads/processes.
+            connection.execute("BEGIN IMMEDIATE")
+            candidates = connection.execute(
+                "SELECT value_json FROM external_connections WHERE enabled = 1 AND connection_id != ?",
+                (connection_id,),
+            ).fetchall()
+            if any((_json_loads(row["value_json"]) or {}).get("collector_config", {}).get("accounting_source") is True
+                   for row in candidates):
+                raise ExternalConnectionValidationError(
+                    "TRAFFIC_ACCOUNTING_OWNER_CONFLICT",
+                    "Only one external connection can own traffic accounting.",
+                    {"collector_config.accounting_source": "owner_conflict"},
+                )
         connection.execute(
             """
             INSERT INTO external_connections (

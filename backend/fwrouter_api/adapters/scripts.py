@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -208,6 +209,13 @@ def default_allowlist() -> dict[str, ScriptSpec]:
             timeout_seconds=20,
             requires_root=True,
             description="Collect FWRouter traffic counters as structured JSON.",
+        ),
+        "xray_traffic_collect": ScriptSpec(
+            script_id="xray_traffic_collect",
+            argv=(sys.executable, "-m", "fwrouter_api.services.xray_native_export"),
+            timeout_seconds=15,
+            requires_root=True,
+            description="Read existing Xray per-client traffic counters without resetting or managing Xray.",
         ),
         "systemctl_status": ScriptSpec(
             script_id="systemctl_status",

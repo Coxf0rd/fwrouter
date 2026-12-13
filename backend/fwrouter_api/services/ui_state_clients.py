@@ -5,7 +5,6 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
-    TRAFFIC_METRIC_KEYS,
     _activity_state,
     _aggregate_subject_health,
     _domain_category_for_inventory_role,
@@ -14,10 +13,9 @@ from fwrouter_api.services.ui_state_common import (
     _inventory_role_for_kind,
     _latest_text,
     _localpart,
-    _panel_traffic_metrics,
+    _populate_traffic,
     _row_bool,
     _subject_health_by_subject_for_ui,
-    _subject_traffic_metric_keys,
     _subscription_client_for_group,
     _subscription_client_map,
     _subscription_client_recent,
@@ -129,7 +127,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
     for row in lan_rows:
         subject_id = str(row["subject_id"])
         effective_state = effective_state_by_subject.get(subject_id, {})
-        month_breakdown = month_breakdown_map.get(subject_id, {})
         clients.append(
             {
                 "subject_id": subject_id,
@@ -153,18 +150,12 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "is_internal": False,
                 "last_seen_at": row["last_seen_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
-                "traffic_month": month_breakdown,
-                "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
             }
         )
 
     for row in tailscale_rows:
         subject_id = str(row["subject_id"])
         effective_state = effective_state_by_subject.get(subject_id, {})
-        month_breakdown = month_breakdown_map.get(subject_id, {})
         clients.append(
             {
                 "subject_id": subject_id,
@@ -190,11 +181,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "is_internal": False,
                 "last_seen_at": row["last_seen_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
-                "traffic_month": month_breakdown,
-                "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
             }
         )
 
@@ -219,7 +205,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             or str(row["client_id"] or subject_id)
         )
         last_seen_at = subscription_client.get("last_seen_at") or row["last_seen_at"]
-        month_breakdown = month_breakdown_map.get(subject_id, {})
         group = _xray_subscription_group(row)
         if group is not None:
             group_subject_id, group_label = group
@@ -254,9 +239,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                     "enabled": False,
                     "last_seen_values": [],
                     "last_traffic_values": [],
-                    "traffic_total_bytes": 0,
-                    "traffic_month_bytes": 0,
-                    "traffic_month": {key: 0 for key in TRAFFIC_METRIC_KEYS},
                     "last_subscription_values": [],
                     "last_user_agent_values": [],
                     "member_count": 0,
@@ -267,10 +249,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             )
             bucket["subject_ids"].append(subject_id)
             bucket["member_count"] += 1
-            bucket["traffic_total_bytes"] += int(total_map.get(subject_id, 0))
-            bucket["traffic_month_bytes"] += int(month_map.get(subject_id, 0))
-            for key in TRAFFIC_METRIC_KEYS:
-                bucket["traffic_month"][key] += int(month_breakdown.get(key, 0))
             bucket["mode_source_values"].append(effective_state.get("mode_source") or "enabled")
             bucket["effective_mode_values"].append(effective_state.get("effective_mode") or row["desired_mode"] or "enabled")
             bucket["desired_mode_values"].append(row["desired_mode"] or "enabled")
@@ -327,11 +305,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                     subscription_client=subscription_client,
                 )["last_activity_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
-                "traffic_month": month_breakdown,
-                "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
                 "last_subscription_at": row["last_subscription_at"],
                 "last_user_agent": subscription_client.get("last_user_agent"),
             }
@@ -341,7 +314,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
         if _xray_opaque_subscription_label(bucket["display_name"]):
             continue
         subject_id = str(bucket["subject_id"])
-        month_breakdown = dict(bucket["traffic_month"])
         group_runtime_present = bool(bucket["is_active"])
         group_last_seen_at = _latest_text(bucket["last_seen_values"])
         group_last_traffic_at = _latest_text(bucket["last_traffic_values"])
@@ -383,11 +355,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "enabled": bool(bucket["enabled"]),
                 "last_seen_at": group_activity["last_activity_at"],
                 "last_traffic_at": group_last_traffic_at,
-                "traffic_total_bytes": int(bucket["traffic_total_bytes"]),
-                "traffic_month_bytes": int(bucket["traffic_month_bytes"]),
-                "traffic_month": month_breakdown,
-                "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
                 "last_subscription_at": _latest_text(bucket["last_subscription_values"]),
                 "last_user_agent": _latest_text(bucket["last_user_agent_values"]),
                 "member_count": int(bucket["member_count"]),
@@ -405,6 +372,8 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             str(item.get("display_name") or "").lower(),
         )
     )
+    for client in clients:
+        _populate_traffic(client, display_settings, total_map, month_map, month_breakdown_map)
     return clients
 
 

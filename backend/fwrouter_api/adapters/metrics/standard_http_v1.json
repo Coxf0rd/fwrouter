@@ -1,0 +1,1 @@
+{"schema_version":1,"source":"standard_http_v1","runtime_type":"standard_http_v1","monthly_path":"/api/v1/traffic/monthly","monthly_format":"standard_monthly_v1","snapshot_path":"/api/v1/fwrouter/traffic"}

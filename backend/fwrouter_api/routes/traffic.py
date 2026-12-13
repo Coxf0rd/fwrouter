@@ -9,9 +9,17 @@ from fwrouter_api.jobs.manager import get_default_job_manager
 from fwrouter_api.schemas import ApiResponse
 from fwrouter_api.services.jobs import JobLockConflictError
 from fwrouter_api.services.traffic import (
+    ExternalTrafficSourceUnavailable,
+    ExternalTrafficOwnerConflict,
+    get_external_traffic_accounting_owner,
+    get_external_traffic_monthly,
     get_traffic_accounting_state,
     list_monthly_traffic,
+    monthly_rows_from_snapshot,
+    _traffic_owner_identity,
 )
+from fwrouter_api.services.native_traffic_export import native_traffic_bindings, native_xray_traffic
+from fwrouter_api.services.subjects import list_subjects
 
 
 router = APIRouter()
@@ -47,17 +55,60 @@ def list_monthly_traffic_endpoint(
     subject_id: str | None = None,
     period_month: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
+    source: str = Query(default="selected", pattern="^(selected|external|legacy)$"),
 ) -> ApiResponse:
-    return ApiResponse(
-        ok=True,
-        data={
-            "traffic_monthly": list_monthly_traffic(
-                subject_id=subject_id,
-                period_month=period_month,
-                limit=limit,
-            )
-        },
+    try:
+        owner = get_external_traffic_accounting_owner() if source != "legacy" else None
+        owner_identity = _traffic_owner_identity(owner)
+        if owner and source != "legacy":
+            monthly = get_external_traffic_monthly()
+            rows = monthly_rows_from_snapshot(monthly, subject_id=subject_id, period_month=period_month, limit=limit)
+            source_meta = {key: monthly.get(key) for key in (
+                "source", "source_state", "accounting_epoch", "coverage_started_at", "period_timezone"
+            )}
+        else:
+            rows = list_monthly_traffic(subject_id=subject_id, period_month=period_month, limit=limit, source=source)
+            source_meta = {"source": "fwrouter", "source_state": "available"}
+        if source != "legacy" and _traffic_owner_identity(get_external_traffic_accounting_owner()) != owner_identity:
+            raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
+    except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable):
+        return ApiResponse(ok=False, data={"traffic_monthly": [], "source_state": "unavailable"},
+                           error={"code": "TRAFFIC_SOURCE_UNAVAILABLE", "message": "Selected traffic source is unavailable."})
+    return ApiResponse(ok=True, data={"traffic_monthly": rows, **source_meta})
+
+
+@router.get("/traffic/native-bindings", response_model=ApiResponse, summary="Export native traffic counter bindings")
+def native_traffic_bindings_endpoint() -> ApiResponse:
+    return ApiResponse(ok=True, data=native_traffic_bindings())
+
+
+@router.get("/traffic/native-xray", response_model=ApiResponse, summary="Export read-only Xray traffic counters")
+def native_xray_traffic_endpoint() -> ApiResponse:
+    bindings = native_traffic_bindings()
+    active_xray_subjects = list_subjects(
+        subject_type="explicit_external_client", is_active=True,
+        include_deleted=False, include_detail=False, limit=1,
     )
+    if not active_xray_subjects:
+        from datetime import datetime, timezone
+
+        payload = {
+            "schema_version": 1,
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "complete": True,
+            "enabled": False,
+            "inventory_revision": bindings["inventory_revision"],
+            "traffic_samples": [],
+        }
+    else:
+        payload = native_xray_traffic(inventory_revision=bindings["inventory_revision"])
+    if bindings.get("complete") is not True:
+        payload["complete"] = False
+    return ApiResponse(ok=bool(payload.get("complete")), data=payload,
+                       error=None if payload.get("complete") else {
+                           "code": "XRAY_TRAFFIC_SOURCE_INCOMPLETE",
+                           "message": "Xray traffic counters are unavailable or incomplete.",
+                       })
 
 
 @router.post(

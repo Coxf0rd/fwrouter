@@ -8,6 +8,10 @@ from typing import Any, Callable
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.subject_taxonomy import watchdog_nft_subject_counter_prefixes
+from fwrouter_api.services.traffic import (
+    MAX_ACCOUNTING_SAMPLES, ExternalTrafficOwnerConflict, _traffic_owner_identity,
+    get_external_traffic_accounting_owner,
+)
 
 
 WATCHDOG_NFT_SUBJECT_COUNTER_PREFIXES = watchdog_nft_subject_counter_prefixes()
@@ -37,9 +41,16 @@ def detect_recent_vpn_traffic_attempts(
     settings = get_settings()
     current_time = now_fn or _utc_now
     resolved_window = window_seconds or settings.watchdog_traffic_window_seconds
-    cutoff_dt = current_time() - timedelta(seconds=resolved_window)
-    cutoff = cutoff_dt.isoformat()
+    now = current_time()
+    cutoff_dt = now - timedelta(seconds=resolved_window)
 
+    def selected_owner() -> str | None:
+        try:
+            return _traffic_owner_identity(get_external_traffic_accounting_owner())
+        except ExternalTrafficOwnerConflict:
+            return None
+
+    owner = selected_owner()
     with db_session() as connection:
         rows = connection.execute(
             """
@@ -47,18 +58,22 @@ def detect_recent_vpn_traffic_attempts(
                 counter_key,
                 subject_id,
                 path,
-                rx_bytes,
-                tx_bytes,
-                collected_at,
+                CASE WHEN ? = 'native' THEN collected_at
+                     ELSE json_extract(metadata_json, '$.source_sampled_at') END AS observed_at,
                 metadata_json
             FROM traffic_counter_snapshots
             WHERE path = 'vpn'
               AND collected_at >= ?
-            ORDER BY collected_at DESC
-            LIMIT 200
+              AND COALESCE(json_extract(metadata_json, '$.accounting_owner_identity'), 'native') = ?
+            ORDER BY observed_at DESC, counter_key
+            LIMIT ?
             """,
-            (cutoff,),
+            (owner, cutoff_dt.isoformat(), owner, MAX_ACCOUNTING_SAMPLES + 1),
         ).fetchall()
+
+    # Never decide on a truncated batch or mix two accounting owners.
+    if len(rows) > MAX_ACCOUNTING_SAMPLES or owner is None or selected_owner() != owner:
+        rows = []
 
     samples: list[dict[str, Any]] = []
     ignored_samples: list[dict[str, Any]] = []
@@ -69,6 +84,9 @@ def detect_recent_vpn_traffic_attempts(
     adapter_rx_delta = 0
     adapter_tx_delta = 0
     for row in rows:
+        observed_at = _parse_timestamp(str(row["observed_at"] or ""))
+        if observed_at is None or not cutoff_dt <= observed_at <= now + timedelta(seconds=15):
+            continue
         metadata = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
         rx_delta = int(metadata.get("rx_delta") or 0)
         tx_delta = int(metadata.get("tx_delta") or 0)
@@ -76,7 +94,7 @@ def detect_recent_vpn_traffic_attempts(
         sample = {
             "counter_key": row["counter_key"],
             "subject_id": row["subject_id"],
-            "collected_at": row["collected_at"],
+            "collected_at": row["observed_at"],
             "rx_delta": rx_delta,
             "tx_delta": tx_delta,
             "activity_observed": activity_observed,
