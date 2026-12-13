@@ -10,6 +10,7 @@
     compactModeLabel: modeLabel,
     compactSourceLabel: sourceLabel,
     subjectDomainCategory,
+    settingsModeOptions,
     implementationLabel,
   } = window.FwrouterLabels;
 
@@ -256,12 +257,34 @@
     };
   }
 
+  function adminDeviceMode(value) {
+    const mode = typeof value === "string" ? value.trim().toUpperCase() : "";
+    return ["GLOBAL", "DIRECT", "VPN", "SELECTIVE", "DISABLED"].includes(mode) ? mode : "";
+  }
+
+  function adminDeviceModeOptions(device) {
+    const role = device.inventory_role;
+    if (!adminDeviceMode(device.override)
+        || (device.supported_admin_modes !== undefined && !Array.isArray(device.supported_admin_modes))
+        || !["lan_client", "external_network_source", "host_runtime", "docker_runtime", "router_core"].includes(role)) return [];
+    const choices = role === "router_core" ? ["direct"] : settingsModeOptions(device);
+    const supported = Array.isArray(device.supported_admin_modes)
+      ? device.supported_admin_modes.map(adminDeviceMode) : null;
+    // Admin can display an existing disabled policy, but the power action belongs to Settings.
+    return choices.map(adminDeviceMode).filter((mode) =>
+      mode && mode !== "DISABLED" && (!supported || supported.includes(mode)));
+  }
+
   function renderAdminDeviceRows(devices, cleanHostname) {
     const items = Array.isArray(devices) ? devices : [];
     if (!items.length) return `<div class="empty">${escapeHtml(t("admin.devices.no_active"))}</div>`;
 
     return items.map((d) => {
-      const mode = d.override ? d.override : "GLOBAL";
+      const mode = adminDeviceMode(d.override);
+      const effective = adminDeviceMode(d.effective_mode);
+      // The current policy can cancel an edit even when it isn't an allowed write target.
+      const options = adminDeviceModeOptions(d);
+      const readOnly = !options.some((value) => value !== mode);
       const label = d.name || cleanHostname(d.hostname) || d.ip || "";
       const hasMac = !!(d.mac && d.mac.length);
       const domainCategory = subjectDomainCategory(d);
@@ -309,20 +332,18 @@
 
             <div class="muted settings-client-row__foot">
               ${escapeHtml(t("admin.devices.policy_line", {
-                policy: modeLabel(d.desired_mode || mode),
-                current: modeLabel(d.effective_mode || mode),
-                source: sourceLabel(d.mode_source || "GLOBAL"),
+                policy: mode ? modeLabel(mode) : "—",
+                current: effective ? modeLabel(effective) : "—",
+                source: d.mode_source ? sourceLabel(d.mode_source) : "—",
               }))}
             </div>
 
             <div class="device-actions">
               ${nameControl}
 
-              <select class="input" data-admin-device="${escapeHtml(subjectId)}" data-initial-value="${escapeHtml(mode)}">
-                <option value="GLOBAL" ${mode === "GLOBAL" ? "selected" : ""}>Global</option>
-                <option value="DIRECT" ${mode === "DIRECT" ? "selected" : ""}>Direct</option>
-                <option value="VPN" ${mode === "VPN" ? "selected" : ""}>VPN</option>
-                <option value="SELECTIVE" ${mode === "SELECTIVE" ? "selected" : ""}>Selective</option>
+              <select class="input" data-admin-device="${escapeHtml(subjectId)}" data-initial-value="${mode}"${readOnly ? " disabled" : ""}>
+                ${options.includes(mode) ? "" : `<option value="${mode}" selected${readOnly ? " disabled" : ""}>${mode ? escapeHtml(modeLabel(mode)) : "—"}</option>`}
+                ${options.map((value) => `<option value="${value}"${value === mode ? " selected" : ""}>${escapeHtml(modeLabel(value))}</option>`).join("")}
               </select>
 
               <button class="btn" type="button" data-admin-save-device="${escapeHtml(subjectId)}" disabled>${escapeHtml(t("inventory.save"))}</button>
@@ -334,6 +355,8 @@
   }
 
   window.FwrouterAdminDevices = {
+    adminDeviceMode,
+    adminDeviceModeOptions,
     splitDevices,
     renderAdminDeviceRows,
     renderAdminVlessClientsHtml,

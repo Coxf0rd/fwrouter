@@ -20,6 +20,8 @@
     compactSourceLabel: sourceLabel,
   } = window.FwrouterLabels;
   const {
+    adminDeviceMode,
+    adminDeviceModeOptions,
     splitDevices,
     renderAdminDeviceRows,
     renderAdminVlessClientsHtml,
@@ -1168,10 +1170,12 @@
           mac: String(item.mac_address || ""),
           hostname: String(item.hostname || ""),
           name: String(item.display_name || item.alias || item.ip_address || ""),
-          override: String(item.committed_desired_mode || item.desired_mode || "GLOBAL"),
-          effective_mode: String(item.effective_mode || item.applied_mode || item.desired_mode || "GLOBAL"),
-          mode_source: String(item.mode_source || "GLOBAL"),
-          desired_mode: String(item.committed_desired_mode || item.desired_mode || "GLOBAL"),
+          alias: adminDeviceAlias(item.alias),
+          override: adminDeviceMode(item.committed_desired_mode === undefined
+            ? item.desired_mode : item.committed_desired_mode),
+          effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
+          mode_source: item.mode_source,
+          supported_admin_modes: item.supported_admin_modes,
           active: Boolean(item.is_active),
           subject_type: String(item.implementation_kind || ""),
           traffic_total_bytes: Number(item.traffic_total_bytes || 0),
@@ -1201,6 +1205,7 @@
       clearDynamicStatus("adminDevicesState");
       syncAdminDeviceTabs();
       renderAdminDevices();
+      return adminDevicesData;
     } catch (e) {
       setText("adminDevicesState", t("status.error_prefix", { message: actionMessage(e) }));
     }
@@ -1314,42 +1319,57 @@
     return document.querySelector(`[data-admin-device-row="${CSS.escape(String(subjectId || ""))}"]`);
   }
 
-  function syncAdminDeviceSaveState(subjectId) {
+  function adminDeviceAlias(value) {
+    return value === null ? "" : typeof value === "string" ? value.trim() : undefined;
+  }
+
+  function uniqueAdminDevice(devices, subjectId) {
+    const matches = devices?.filter((item) => item.id === subjectId);
+    return matches?.length === 1 ? matches[0] : null;
+  }
+
+  function adminDeviceEdits(subjectId, device = uniqueAdminDevice(adminDevicesData, subjectId)) {
     const row = getAdminDeviceRow(subjectId);
-    if (!row) return;
+    if (!row || !device) return null;
+    const key = CSS.escape(subjectId);
+    const aliasInput = row.querySelector(`[data-admin-alias-for="${key}"]`);
+    const control = row.querySelector(`[data-admin-device="${key}"]`);
+    const modeSelect = control?.disabled ? null : control;
+    const saveButton = row.querySelector(`[data-admin-save-device="${key}"]`);
+    const alias = aliasInput?.value.trim();
+    const aliasDirty = aliasInput && !aliasInput.disabled && device.alias !== undefined
+      && aliasInput.dataset.editedValue === alias && aliasInput.dataset.initialValue !== undefined
+      && alias !== aliasInput.dataset.initialValue.trim() && alias !== device.alias;
+    const mode = modeSelect?.value;
+    const modeDirty = modeSelect && modeSelect.selectedOptions?.[0]?.disabled === false
+      && modeSelect.dataset.editedValue === mode && modeSelect.dataset.initialValue === device.override
+      && mode !== device.override && adminDeviceModeOptions(device).includes(mode);
+    return { row, device, aliasInput, modeSelect, saveButton, alias, mode, aliasDirty, modeDirty };
+  }
 
-    const aliasInput = row.querySelector(`[data-admin-alias-for="${CSS.escape(String(subjectId || ""))}"]`);
-    const modeSelect = row.querySelector(`[data-admin-device="${CSS.escape(String(subjectId || ""))}"]`);
-    const saveButton = row.querySelector(`[data-admin-save-device="${CSS.escape(String(subjectId || ""))}"]`);
-    if (!saveButton) return;
-
-    const aliasDirty = Boolean(aliasInput) && String(aliasInput.value || "").trim() !== String(aliasInput.dataset.initialValue || "").trim();
-    const modeDirty = Boolean(modeSelect) && String(modeSelect.value || "").toUpperCase() !== String(modeSelect.dataset.initialValue || "").toUpperCase();
-    const isDirty = aliasDirty || modeDirty;
-
+  function syncAdminDeviceSaveState(subjectId, device) {
+    const edits = adminDeviceEdits(subjectId, device);
+    if (!edits?.saveButton) return;
+    const { saveButton, aliasDirty, modeDirty } = edits;
+    const isDirty = Boolean(aliasDirty || modeDirty);
     saveButton.disabled = !isDirty;
     saveButton.classList.toggle("is-dirty", isDirty);
   }
 
   function syncAllAdminDeviceSaveStates() {
-    adminDevicesData.forEach((item) => syncAdminDeviceSaveState(item.id));
+    adminDevicesData.forEach((item) => syncAdminDeviceSaveState(item.id, item));
   }
 
   async function saveAdminDevice(subjectId, triggerNode) {
     const normalized = String(subjectId || "").trim();
     if (!normalized) return;
-    const match = adminDevicesData.find((item) => String(item.id || "") === normalized);
-    const row = getAdminDeviceRow(normalized);
-    const aliasInput = row?.querySelector(`[data-admin-alias-for="${CSS.escape(normalized)}"]`) || null;
-    const modeSelect = row?.querySelector(`[data-admin-device="${CSS.escape(normalized)}"]`) || null;
-    const saveButton = row?.querySelector(`[data-admin-save-device="${CSS.escape(normalized)}"]`) || null;
-    const alias = aliasInput ? String(aliasInput.value || "").trim() : "";
-    const mode = String(modeSelect?.value || match?.override || "GLOBAL").toUpperCase();
-
-    if (!subjectId) {
+    const edits = adminDeviceEdits(normalized);
+    if (!edits?.saveButton || (triggerNode && triggerNode !== edits.saveButton)) {
       setText("adminDevicesState", t("status.error_prefix", { message: t("admin.error.device_not_found") }));
       return;
     }
+    const { row, device, aliasInput, modeSelect, saveButton, alias, mode, aliasDirty, modeDirty } = edits;
+    if (!aliasDirty && !modeDirty) return;
 
     clearDynamicStatus("adminDevicesState");
     await window.FwrouterUIAction.runAction({
@@ -1363,19 +1383,28 @@
       successMessage: "status.ok",
       failedMessage: "status.error_prefix",
       action: async () => {
-        if (aliasInput) {
-          await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
+        if (aliasDirty) {
+          const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ alias: alias || null }),
           });
+          dataStore?.invalidate?.(["settingsInventory"]);
+          if (saved.subject?.subject_id !== normalized || adminDeviceAlias(saved.subject.alias) !== alias) {
+            throw new Error(t("state.apply_unconfirmed"));
+          }
+          // A subsequent mode job can fail independently. Don't replay an acknowledged rename.
+          aliasInput.dataset.initialValue = alias;
+          device.alias = alias;
+          device.name = alias || saved.subject.display_name || device.hostname || device.ip;
+          if (!modeDirty) return saved;
         }
 
         return fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/mode`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            mode: mode === "GLOBAL" ? "global" : String(mode).toLowerCase(),
+            mode: mode.toLowerCase(),
             actor_scope: "admin",
             requested_by: "ui",
             run_now: false,
@@ -1385,31 +1414,19 @@
       job: (action) => action?.job?.job_id,
       refresh: async () => {
         dataStore?.invalidate?.(["settingsInventory", "settingsDisplay"]);
-        await loadAdminDevices(true);
-        const settled = adminDevicesData.find((item) => String(item.id || "") === normalized);
-        const settledAlias = String(settled?.name || "").trim();
-        const settledPolicy = String(settled?.override || settled?.desired_mode || "").toUpperCase();
-        const modeAppliedFast = settledPolicy === mode;
-        const aliasAppliedFast = !aliasInput || settledAlias === alias;
-        if (!(modeAppliedFast && aliasAppliedFast)) {
-          await waitForAppliedState(
-            () => loadAdminDevices(true),
-            () => {
-              const updated = adminDevicesData.find((item) => String(item.id || "") === normalized);
-              const savedAlias = String(updated?.name || "").trim();
-              const savedMode = String(updated?.override || updated?.desired_mode || updated?.effective_mode || "").toUpperCase();
-              return savedMode === mode && (!aliasInput || savedAlias === alias);
-            },
-            { timeoutMs: 30000 }
-          );
-        }
+        let fresh;
+        await waitForAppliedState(
+          async () => { fresh = uniqueAdminDevice(await loadAdminDevices(true), normalized); },
+          () => Boolean(fresh) && (!aliasDirty || fresh.alias === alias) && (!modeDirty || fresh.override === mode),
+          { timeoutMs: 30000 }
+        );
         clearDynamicStatus("adminDevicesState");
         const freshRow = getAdminDeviceRow(normalized);
         const freshModeSelect = freshRow?.querySelector(`[data-admin-device="${CSS.escape(normalized)}"]`) || null;
         const freshSaveButton = freshRow?.querySelector(`[data-admin-save-device="${CSS.escape(normalized)}"]`) || null;
         return { resultTarget: freshRow || freshSaveButton || freshModeSelect || row || saveButton || modeSelect };
       },
-    }).catch(() => {});
+    }).catch(() => syncAdminDeviceSaveState(normalized));
   }
 
   function getAdminVlessClientRow(clientId) {
@@ -1644,12 +1661,14 @@
     document.addEventListener("input", (ev) => {
       const aliasInput = ev.target.closest("input[data-admin-alias-for]");
       if (!aliasInput) return;
+      aliasInput.dataset.editedValue = aliasInput.value.trim();
       syncAdminDeviceSaveState(aliasInput.dataset.adminAliasFor || "");
     });
 
     document.addEventListener("change", (ev) => {
       const modeSelect = ev.target.closest("select[data-admin-device]");
       if (!modeSelect) return;
+      modeSelect.dataset.editedValue = modeSelect.value;
       syncAdminDeviceSaveState(modeSelect.dataset.adminDevice || "");
     });
 

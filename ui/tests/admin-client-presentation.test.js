@@ -28,12 +28,10 @@ global.FwrouterUI = {
     return String(value || "");
   },
 };
-global.FwrouterLabels = {
-  compactModeLabel: (value) => String(value || ""),
-  compactSourceLabel: (value) => String(value || ""),
-  subjectDomainCategory: (item) => String(item?.inventory_role || ""),
-  implementationLabel: (value) => String(value?.implementation_kind || value || ""),
-};
+vm.runInThisContext(
+  fs.readFileSync(path.join(root, "static/js/fwrouter-labels.js"), "utf8"),
+  { filename: "static/js/fwrouter-labels.js" },
+);
 
 vm.runInThisContext(
   fs.readFileSync(path.join(root, "static/js/fwrouter-settings-events.js"), "utf8"),
@@ -44,6 +42,32 @@ vm.runInThisContext(
   fs.readFileSync(path.join(root, "static/js/fwrouter-admin-devices.js"), "utf8"),
   { filename: "static/js/fwrouter-admin-devices.js" },
 );
+
+function modeControl(inventory_role, override, supported_admin_modes) {
+  const device = { id: "sample", name: "Sample", inventory_role, override, supported_admin_modes };
+  const markup = FwrouterAdminDevices.renderAdminDeviceRows([device], String);
+  const [, attributes, body] = markup.match(/<select ([^>]+)>([\s\S]*?)<\/select>/);
+  const choices = [...body.matchAll(/<option value="([^"]*)"([^>]*)>/g)];
+  const selected = choices.filter(([, , flags]) => flags.includes("selected"));
+  assert.strictEqual(selected.length, 1, "Never rely on the browser's first-option default");
+  assert.ok(attributes.includes(`data-initial-value="${selected[0][1]}"`));
+  const targets = FwrouterAdminDevices.adminDeviceModeOptions(device);
+  const enabled = choices.filter(([, , flags]) => !flags.includes("disabled")).map(([, value]) => value);
+  const cancelOnly = enabled.filter((value) => !targets.includes(value));
+  assert.deepStrictEqual(enabled, [...cancelOnly, ...targets]);
+  return [selected[0][1], attributes.includes(" disabled"), targets, cancelOnly];
+}
+
+for (const role of ["lan_client", "external_network_source"]) {
+  assert.deepStrictEqual(modeControl(role, "disabled"), ["DISABLED", false, ["GLOBAL", "DIRECT", "SELECTIVE", "VPN"], ["DISABLED"]]);
+}
+assert.deepStrictEqual(modeControl("host_runtime", "DIRECT"), ["DIRECT", false, ["DIRECT", "VPN"], []]);
+assert.deepStrictEqual(modeControl("docker_runtime", "DIRECT", ["vpn", "disabled"]), ["DIRECT", false, ["VPN"], ["DIRECT"]]);
+assert.deepStrictEqual(modeControl("router_core", "DIRECT"), ["DIRECT", true, ["DIRECT"], []]);
+assert.deepStrictEqual(modeControl("lan_client", "VPN", []), ["VPN", true, [], []]);
+for (const mode of [undefined, "", "NEW_POLICY"]) {
+  assert.deepStrictEqual(modeControl("lan_client", mode), ["", true, [], []]);
+}
 
 const adminHtml = global.FwrouterAdminDevices.renderAdminVlessClientsHtml([{
   id: "client-1",
