@@ -4,7 +4,7 @@ import json
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from time import perf_counter
@@ -354,6 +354,14 @@ def _refresh_refs(prepared: dict[str, Any]) -> frozenset[str]:
 def _bind_refresh_owner(admission: Any, prepared: dict[str, Any]) -> Any:
     if prepared.get("ok") is not True or (prepared.get("refresh") or {}).get("ok") is not True:
         return admission
+    refresh = prepared["refresh"]
+    if refresh.get("stage") == "source_deleted":
+        # Preparation runs unlocked. Never publish a newer writer's inventory for this DELETE.
+        if (not isinstance(admission, _SubscriptionInventoryAdmission)
+                or admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER
+                or admission.optional_verified_publication
+                or refresh.get("_delete_generation") != (admission.digest, admission.revision)):
+            raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_generation_stale"})
     refs = _refresh_refs(prepared)
     with db_session() as connection:
         fixed = _fixed_publication_owner(connection, refs)
@@ -1514,7 +1522,7 @@ def delete_subscription_source_intent(
     source_url = str(match.get("url") or "")
     source_id = _source_id(source_url)
     from fwrouter_api.services.vpn_auto_selection_state import (
-        advance_selection_revision, read_selection_fence, selection_pool_signature,
+        read_selection_fence, read_selection_revision, selection_pool_signature,
     )
     with db_session() as connection:
         pool_before = selection_pool_signature(connection)
@@ -1562,7 +1570,7 @@ def delete_subscription_source_intent(
             "active_override_count": active_xray_overrides,
         }
 
-    remaining = [item for item in sources if _source_id(str(item.get("url") or "")) != source_ref]
+    remaining = [item for item in sources if _source_id(item["url"]) != normalized_ref]
     if not sources and legacy_primary_url:
         remaining = []
     next_primary = next((str(item.get("url") or "").strip() for item in remaining if item.get("enabled", True)), None)
@@ -1572,6 +1580,17 @@ def delete_subscription_source_intent(
     next_registry = dict(registry)
     next_registry["items"] = remaining
     next_metadata["subscriptions"] = next_registry
+    remaining_servers_by_url: dict[str, list[Any]] = {}
+    remaining_servers: dict[str, Any] = {}
+    for source in remaining:
+        parsed_servers = [
+            server for payload in source.get("servers") or []
+            if (server := _server_from_metadata(payload)) is not None
+        ]
+        remaining_servers_by_url[source["url"]] = parsed_servers
+        for server in parsed_servers:
+            remaining_servers.setdefault(server.server_id, server)
+
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     with xray_writer_guard(timeout_seconds=5.0):
         checkpoint_gate = _subscription_inventory_checkpoint_write_gate()
@@ -1656,11 +1675,15 @@ def delete_subscription_source_intent(
                 context=create_event_context(entity_id=source_ref),
                 details={"source_ref": source_ref, "intent": "delete"}, connection=connection,
             )
-            resulting_revision = expected_fence["revision"]
-            if selection_pool_signature(connection) != pool_before:
-                resulting_revision = advance_selection_revision(connection)
-                if resulting_revision is None:
-                    raise RuntimeError("VPN_AUTO_SELECTION_REVISION_CONFLICT")
+            inventory = _upsert_subscription_servers(
+                list(remaining_servers.values()), servers_by_url=remaining_servers_by_url,
+                expected_selection_revision=expected_fence["revision"],
+                delete_transaction=(connection, pool_before),
+            )
+            resulting_revision = read_selection_revision(connection)
+            marker = _read_subscription_native_generation(connection)
+            if marker["status"] != "pending":
+                raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_generation_missing"})
     return {
         "ok": True,
         "source_ref": source_ref,
@@ -1671,6 +1694,8 @@ def delete_subscription_source_intent(
         "remaining_source_refs": [_source_id(str(item.get("url") or "")) for item in remaining if item.get("url")],
         "current_auto_server_id": current_auto if str(routing.get("server_mode") or "auto").lower() == "auto" else None,
         "selection_revision": resulting_revision,
+        "inventory": inventory,
+        "_delete_generation": (marker["candidate_digest"], marker["candidate_revision"]),
     }
 
 
@@ -1788,6 +1813,7 @@ def _upsert_subscription_servers(
     expected_selection_revision: int | None = None,
     expected_subscription_state_fingerprint: str | None = None,
     provider_handoffs: list[dict[str, Any]] | None = None,
+    delete_transaction: tuple[Any, str] | None = None,
 ) -> dict[str, Any]:
     """Store parsed subscription servers and source memberships."""
 
@@ -1805,7 +1831,9 @@ def _upsert_subscription_servers(
             "last_good_retained": True,
         })
 
-    with db_session() as connection:
+    # DELETE already owns the writer and must compare against the pool before removing memberships.
+    session = db_session() if delete_transaction is None else nullcontext(delete_transaction[0])
+    with session as connection:
         from fwrouter_api.services.vpn_auto_selection_state import (
             advance_selection_revision, selection_pool_signature,
         )
@@ -1831,7 +1859,7 @@ def _upsert_subscription_servers(
             }
             if subscription_state_fingerprint(current_state) != expected_subscription_state_fingerprint:
                 raise RuntimeError("SUBSCRIPTION_STATE_SNAPSHOT_STALE")
-        pool_before = selection_pool_signature(connection)
+        pool_before = selection_pool_signature(connection) if delete_transaction is None else delete_transaction[1]
         prior_memberships_by_source: dict[str, set[str]] = {}
         for source_url in source_map:
             source_id = _source_id(source_url)
@@ -2103,12 +2131,15 @@ def _upsert_subscription_servers(
                 tuple(sorted(seen_ids)),
             ).rowcount
         if selection_pool_signature(connection) != pool_before:
-            advance_selection_revision(connection)
+            if advance_selection_revision(connection) is None:
+                raise RuntimeError("VPN_AUTO_SELECTION_REVISION_CONFLICT")
         from fwrouter_api.services.provider_managed import adopt_provider_inventory_revision
         adopt_provider_inventory_revision(connection)
-        # Persist the native-generation admission marker in the same SQLite
-        # transaction as the inventory and source-membership mutation.
-        _write_subscription_inventory_candidate(connection)
+        # A registry removal requires publication even if the inventory digest is unchanged.
+        if delete_transaction is not None:
+            _write_subscription_inventory_candidate(connection, force_pending=True)
+        else:
+            _write_subscription_inventory_candidate(connection)
 
     return {
         "seen_count": len(seen_ids),
