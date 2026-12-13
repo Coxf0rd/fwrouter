@@ -150,12 +150,16 @@ assert.match(user, /function isVpnAutoMember\(server\) \{[\s\S]*server\?\.auto_e
 // Real Admin event handlers and renderer; synthetic inventory, clock and PATCH responses.
 const nextTurn = () => new Promise(setImmediate);
 const server = (server_id, prefs = {}, attrs = {}) => ({
-  server_id, inventory_state: "active", kind: "vpn_server",
+  server_id, inventory_state: "active", kind: "vpn_server", preferences_version_supported: true,
   preferences: { vpn_auto: false, global_list: true, vpn_auto_priority: 0, vpn_auto_priority_origin: "legacy", ...prefs },
   ...attrs,
 });
-const patch = (id, fields) => ["/servers/" + encodeURIComponent(id) + "/preferences",
-  { ...fields, requested_by: "ui", reconcile_mihomo: false }];
+const autoBase = (vpn_auto, vpn_auto_priority, vpn_auto_priority_origin = "legacy") =>
+  ({ vpn_auto, vpn_auto_priority, vpn_auto_priority_origin });
+const patch = (id, fields, expected = "global_list" in fields
+  ? { global_list: !fields.global_list } : autoBase(false, 0)) =>
+  ["/servers/" + encodeURIComponent(id) + "/preferences",
+    { ...fields, expected_preferences: expected, requested_by: "ui", reconcile_mihomo: false }];
 async function editor(rows, initialError = false) {
   const app = { rows, inputs: [], reads: [], writes: [], invalidated: [], storage: { timeout_ms: 900 }, initialError };
   const listeners = {};
@@ -200,6 +204,13 @@ async function editor(rows, initialError = false) {
         app.writes.push([url, body]);
         const row = app.rows.find((item) => patch(item.server_id, {})[0] === url);
         await app.beforeWrite?.(row, body);
+        const prefs = row.preferences;
+        if (body.vpn_auto && !prefs.vpn_auto && prefs.vpn_auto_priority === 0 && prefs.vpn_auto_priority_origin !== "manual") {
+          Object.assign(prefs, { vpn_auto_priority: 1, vpn_auto_priority_origin: "auto" });
+        }
+        if (body.vpn_auto === false && prefs.vpn_auto_priority === 1 && prefs.vpn_auto_priority_origin === "auto") {
+          prefs.vpn_auto_priority = 0;
+        }
         for (const field of ["vpn_auto", "global_list", "vpn_auto_priority"]) {
           if (field in body) row.preferences[field] = body[field];
         }
@@ -277,7 +288,7 @@ for (const enabled of [false, true]) {
       kind: undefined, selectable: false, vpn_auto_excluded: true, auto_eligible: false,
     }),
     server("root", {}, { provider_admin_group: true, vpn_auto_excluded: true }),
-    server("provider", { vpn_auto_priority_origin: "provider_managed" }, { kind: "provider_vpn" }),
+    server("provider", { vpn_auto_priority_origin: "provider_managed" }, { kind: "provider_vpn", preferences_version_supported: undefined }),
     server("old", {}, { inventory_state: "inactive", provider_managed_legacy: true }),
     server("internal", {}, { provider_internal_member: true }), server("virtual:group"),
   ]);
@@ -290,7 +301,7 @@ for (const enabled of [false, true]) {
   await app.flush();
   assert.strictEqual(app.view.currentCandidates.includes("ordinary-a"), enabled);
   assert.ok(!app.view.currentEffectiveCandidates.includes("ordinary-a"));
-  assert.deepStrictEqual(app.writes, [patch("ordinary-a", { vpn_auto: enabled })],
+  assert.deepStrictEqual(app.writes, [patch("ordinary-a", { vpn_auto: enabled }, autoBase(!enabled, 1))],
     "Changing configured Auto writes only Core membership without a provider request, probe, or runtime apply.");
 }
 
@@ -323,7 +334,7 @@ for (const enabled of [false, true]) {
   app.beforeWrite = null;
   app.edit("priority", "a", 0);
   await app.flush();
-  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto: true }), patch("a", { vpn_auto_priority: 0 })]);
+  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto: true }), patch("a", { vpn_auto_priority: 0 }, autoBase(true, 1, "auto"))]);
   app.edit("candidate", "a", false);
   await app.flush();
   app.edit("candidate", "a", true);
@@ -393,7 +404,7 @@ for (const enabled of [false, true]) {
   saving.resolve();
   await done;
   assert.ok(!app.timer && !app.control("candidate", "a").disabled && app.control("candidate", "a").checked);
-  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto_priority: 1 })]);
+  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto_priority: 1 }, autoBase(true, 0, "manual"))]);
   app.edit("candidate", "a", false);
   assert.strictEqual(app.control("priority", "a").value, "1", "Confirmed manual one survives Auto-off");
 }
@@ -417,7 +428,7 @@ for (const invalid of ["", "-", "20"]) {
   app.edit("priority", "a", 3, "input");
   app.edit("priority", "a", 3);
   await app.flush();
-  assert.deepStrictEqual(app.writes, [patch("b", { global_list: false }), patch("a", { vpn_auto_priority: 3 })]);
+  assert.deepStrictEqual(app.writes, [patch("b", { global_list: false }), patch("a", { vpn_auto_priority: 3 }, autoBase(true, -1))]);
   assert.ok(!app.timer);
 }
 
@@ -436,7 +447,7 @@ for (const phase of ["pre-read", "discard", "patch"]) {
   await done;
   assert.ok(!app.timer && app.nodes.autolistPreferences.hidden && !app.control("candidate", "a").disabled);
   assert.strictEqual(app.control("priority", "a").value, phase === "patch" ? "2" : "-1");
-  assert.deepStrictEqual(app.writes, phase === "patch" ? [patch("a", { vpn_auto_priority: 2 })]
+  assert.deepStrictEqual(app.writes, phase === "patch" ? [patch("a", { vpn_auto_priority: 2 }, autoBase(true, -1))]
     : phase === "pre-read" ? [patch("b", { global_list: false })] : []);
 }
 
@@ -472,7 +483,7 @@ for (const drift of [{ vpn_auto_priority: 4 }, { vpn_auto_priority_origin: "manu
   app.beforeWrite = null;
   await app.nodes.autolistRetry.click();
   const hide = { global_list: false };
-  assert.deepStrictEqual(app.writes, [patch("a", hide), patch("b", hide), patch("a", { vpn_auto_priority: 2 }), patch("b", hide)]);
+  assert.deepStrictEqual(app.writes, [patch("a", hide), patch("b", hide), patch("a", { vpn_auto_priority: 2 }, autoBase(true, -1)), patch("b", hide)]);
 }
 
 {
@@ -516,6 +527,75 @@ for (const failure of ["readback", "server_id", "nested"]) {
   assert.ok(app.control("visible", "a").checked && app.control("candidate", "a").checked);
   await app.flush();
   assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto: true })]);
+}
+
+{
+  const old = server("old");
+  delete old.preferences_version_supported;
+  const app = await editor([old, server("new")]);
+  assert.ok(app.control("candidate", "old").disabled && app.control("visible", "old").disabled);
+  assert.strictEqual(Number(app.nodes.autoTimeout.value), 900);
+  app.edit("visible", "new", false);
+  delete app.rows[1].preferences_version_supported;
+  await app.flush();
+  assert.ok(!app.timer && !app.writes.length);
+}
+
+for (const stage of ["pre-read", "patch", "post-read"]) {
+  const row = server("a", autoBase(true, 1, "auto"));
+  const app = await editor([row]);
+  app.edit("visible", "a", false);
+  app.edit("candidate", "a", false);
+  const changeOrigin = () => { row.preferences.vpn_auto_priority_origin = "manual"; };
+  if (stage === "pre-read") changeOrigin();
+  if (stage === "patch") app.beforeWrite = () => {
+    changeOrigin();
+    const code = "SERVER_PREFERENCES_CONFLICT";
+    throw Object.assign(new Error("conflict"), { status: 200, code,
+      payload: { ok: false, error: { code }, data: { server_preferences: {
+        ok: false, changed: false, conflict_group: "vpn_auto",
+      } } } });
+  };
+  if (stage === "post-read") app.alterReply = changeOrigin;
+  await app.flush();
+  assert.deepStrictEqual(app.writes, stage === "pre-read" ? [] : [
+    patch("a", { global_list: false, vpn_auto: false }, { global_list: true, ...autoBase(true, 1, "auto") }),
+  ]);
+  assert.match(app.nodes.autolistPreferenceMessage.textContent, /changed or is unavailable/);
+  assert.ok(!app.timer && !app.nodes.autolistDiscard.hidden);
+  assert.ok(!app.control("candidate", "a").checked && !app.control("visible", "a").checked);
+  if (stage !== "post-read") assert.strictEqual(row.preferences.global_list, true);
+}
+
+{
+  const row = server("a");
+  const app = await editor([row]);
+  app.edit("candidate", "a", true);
+  row.preferences.global_list = false;
+  await app.flush();
+  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto: true })]);
+  assert.ok(!app.timer && !app.control("visible", "a").checked);
+  assert.strictEqual(app.control("priority", "a").value, "1");
+}
+
+{
+  const row = server("a", autoBase(true, 1, "auto"));
+  const app = await editor([row]);
+  app.edit("priority", "a", 1, "input");
+  await app.flush();
+  assert.deepStrictEqual(app.writes, [patch("a", { vpn_auto_priority: 1 }, autoBase(true, 1, "auto"))]);
+  app.edit("candidate", "a", false);
+  assert.strictEqual(app.control("priority", "a").value, "1");
+}
+
+{
+  const row = server("a", autoBase(true, 2, "manual"));
+  const app = await editor([row]);
+  app.edit("priority", "a", 1);
+  Object.assign(row.preferences, autoBase(true, 1, "auto"));
+  await app.flush();
+  assert.match(app.nodes.autolistPreferenceMessage.textContent, /Priority.*changed or is unavailable/);
+  assert.ok(!app.timer && !app.writes.length);
 }
 
 console.log("FWRouter exclusive VPN-auto subscription UI contract ok");

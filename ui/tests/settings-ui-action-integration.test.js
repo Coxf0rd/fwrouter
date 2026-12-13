@@ -640,6 +640,7 @@ function rulesReply(draft, active = "VPN active.example\n", normalized = draft |
   return { rules: {
     state: { status: "pending" },
     manual: { draft_present: draft !== null, draft_text: draft, active_text: active,
+      draft_version: (draft === null ? "a" : draft ? "b" : "c").repeat(64),
       draft_validation: { valid, errors: valid ? [] : [{ code: "INVALID" }],
         normalized_text: normalized, rules: normalized ? [{}] : [] } },
   } };
@@ -651,7 +652,9 @@ async function manualEditorCases() {
   const absent = rulesReply(null, null);
   const old = rulesReply(null);
   delete old.rules.manual.draft_present;
-  for (const reply of [old, { rules: {} }, new Error("offline")]) {
+  const unversioned = rulesReply("VPN saved.example\n");
+  delete unversioned.rules.manual.draft_version;
+  for (const reply of [old, unversioned, { rules: {} }, new Error("offline")]) {
     const h = manualHarness();
     h.replies.push(reply);
     await h.loadRules();
@@ -682,7 +685,7 @@ async function manualEditorCases() {
     }
     await h.refreshRules();
     assert.deepStrictEqual(h.posts().map(([path, opts]) => [path, JSON.parse(opts.body)]),
-      [["/rules/manual/apply", { requested_by: "ui", run_now: true }]]);
+      [["/rules/manual/apply", { requested_by: "ui", run_now: true, expected_draft_version: manual.draft_version }]]);
     assert.strictEqual(h.el("rulesRefresh").disabled, false);
     assert.strictEqual(h.el("rulesText").value, manual.draft_text);
   }
@@ -692,7 +695,8 @@ async function manualEditorCases() {
   await create.loadRules();
   assert.ok(create.el("rulesRefresh").disabled && !create.el("rulesSave").disabled);
   await create.saveRules();
-  assert.deepStrictEqual(JSON.parse(create.posts()[0][1].body), { text: "", requested_by: "ui" });
+  assert.deepStrictEqual(JSON.parse(create.posts()[0][1].body),
+    { text: "", requested_by: "ui", expected_draft_version: absent.rules.manual.draft_version });
   assert.strictEqual(create.el("rulesRefresh").disabled, false);
 
   const stale = manualHarness();
@@ -704,6 +708,31 @@ async function manualEditorCases() {
   assert.strictEqual(stale.posts().length, 0);
   assert.strictEqual(stale.el("rulesText").value, "local");
   assert.match(stale.el("rulesDraftInfo").value, /conflict/);
+
+  const changedOwner = manualHarness();
+  const moved = rulesReply(existing.rules.manual.draft_text);
+  moved.rules.manual.draft_version = "d".repeat(64);
+  changedOwner.replies.push(existing, moved);
+  await changedOwner.loadRules();
+  await changedOwner.refreshRules();
+  assert.strictEqual(changedOwner.posts().length, 0);
+  assert.match(changedOwner.el("rulesDraftInfo").value, /conflict/);
+
+  for (const kind of ["saveRules", "refreshRules"]) {
+    const race = manualHarness();
+    const code = "RULES_DRAFT_CONFLICT";
+    race.replies.push(existing, existing, Object.assign(new Error("conflict"), {
+      code, payload: { ok: false, data: {}, error: { code } },
+    }));
+    await race.loadRules();
+    if (kind === "saveRules") race.type("local");
+    await race[kind]();
+    await race[kind]();
+    assert.strictEqual(race.posts().length, 1);
+    assert.strictEqual(JSON.parse(race.posts()[0][1].body).expected_draft_version, existing.rules.manual.draft_version);
+    assert.strictEqual(race.el("rulesText").value, kind === "saveRules" ? "local" : existing.rules.manual.draft_text);
+    assert.match(race.el("rulesDraftInfo").value, /conflict/);
+  }
 
   const h = manualHarness();
   h.replies.push(existing, existing, empty);

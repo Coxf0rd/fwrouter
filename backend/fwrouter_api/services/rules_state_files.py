@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -19,15 +21,28 @@ def _ensure_seed_files(paths: dict[str, Path]) -> None:
             rules_service.atomic_write_text(path, "")
 
 
+class ManualDraftConflict(RuntimeError):
+    code = "RULES_DRAFT_CONFLICT"
+    message = "Manual rules changed or the saved draft is missing. Reload before retrying."
+
+
 def _read_manual_pair(state: dict[str, Any]) -> dict[str, Any]:
-    try:
-        draft = Path(state["manual_draft_path"]).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        draft = None
+    def read(path: str) -> str | None:
+        try:
+            return Path(path).read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            return None
+
+    draft = read(state["manual_draft_path"])
+    active = read(state["manual_active_path"])
+    # Bind the configured owners and raw editor source, not its normalized rules.
+    source = [str(state["manual_draft_path"]), str(state["manual_active_path"]),
+              draft, active if draft is None else None]
     return {
+        "draft_version": hashlib.sha256(json.dumps(source, ensure_ascii=False).encode("utf-8")).hexdigest(),
         "draft_present": draft is not None,
-        "draft_text": draft if draft is not None else "",
-        "active_text": _read_text_if_exists(Path(state["manual_active_path"])) or "",
+        "draft_text": (draft or "").replace("\r\n", "\n").replace("\r", "\n"),
+        "active_text": (active or "").replace("\r\n", "\n").replace("\r", "\n"),
     }
 
 

@@ -845,7 +845,7 @@
         throw new Error(t("state.apply_unconfirmed"));
       }
       catalog.set(id, {
-        id, editable, preferences: prefs,
+        id, editable: editable && server.preferences_version_supported === true, preferences: prefs,
         label: String(server.provider_managed_legacy ? (server.server_name || id)
           : (server.provider_group_label || server.server_name || id)),
         kind: String(server.kind || ""),
@@ -1034,11 +1034,14 @@
         if (!typing) input.value = String(meta.preferences[field]);
         if (!edits[field]) return;
         value = null; // Withdraw the draft, never PATCH a fallback or the previous digit.
-      } else if (value === currentPriorities[id] && (edits[field] || !meta.prioritySubmitted)) return;
+      } else if (value === currentPriorities[id] && edits[field]) return;
     }
-    const base = edits[field]?.base || meta.preferences;
-    // A return to the original value can be a new edit while the first PATCH is in flight.
-    if (value === null || (!savingPreferences && !preferenceIssue && value === base[field])) delete edits[field];
+    const previous = edits[field];
+    const base = previous?.confirmed || previous?.base || meta.preferences;
+    // A typed priority also declares manual origin; an equal digit need not be a no-op.
+    const unchanged = value === base[field] &&
+      (field !== "vpn_auto_priority" || base.vpn_auto_priority_origin === "manual");
+    if (value === null || (!savingPreferences && !preferenceIssue && unchanged)) delete edits[field];
     else edits[field] = { base, value };
     if (Object.keys(edits).length) preferenceEdits.set(id, edits);
     else preferenceEdits.delete(id);
@@ -1051,14 +1054,40 @@
     else scheduleAutolistSave();
   }
 
-  function matchesPreference(prefs, field, value, auto, origin = "manual") {
-    return prefs?.[field] === value && (field !== "vpn_auto_priority"
-      || (prefs.vpn_auto === auto && prefs.vpn_auto_priority_origin === origin));
+  function preferenceGroup(field, prefs) {
+    if (field === "global_list") return { global_list: prefs.global_list };
+    return {
+      vpn_auto: prefs.vpn_auto,
+      vpn_auto_priority: prefs.vpn_auto_priority,
+      vpn_auto_priority_origin: prefs.vpn_auto_priority_origin,
+    };
   }
 
-  function matchesIntent(meta, field, { base, value }) {
-    const origin = value === base[field] ? base.vpn_auto_priority_origin : "manual";
-    return meta?.editable && matchesPreference(meta.preferences, field, value, base.vpn_auto, origin);
+  function preferenceTarget(field, { base, value }) {
+    const target = preferenceGroup(field, base);
+    target[field] = value;
+    if (field === "vpn_auto_priority") {
+      target.vpn_auto_priority_origin = "manual";
+    } else if (field === "vpn_auto") {
+      if (value && !base.vpn_auto && base.vpn_auto_priority === 0 && base.vpn_auto_priority_origin !== "manual") {
+        target.vpn_auto_priority = 1;
+        target.vpn_auto_priority_origin = "auto";
+      } else if (!value && base.vpn_auto_priority === 1 && base.vpn_auto_priority_origin === "auto") {
+        target.vpn_auto_priority = 0;
+      }
+    }
+    return target;
+  }
+
+  function matchesPreference(prefs, group) {
+    return Object.entries(group).every(([key, value]) => prefs?.[key] === value);
+  }
+
+  function preferenceConflict(id, field, meta) {
+    return {
+      key: "admin.autolist.conflict", server: meta?.label || autolistServerMeta.get(id)?.label || id,
+      field: { vpn_auto: "auto", global_list: "visible", vpn_auto_priority: "priority" }[field],
+    };
   }
 
   function changedPreferences(id, edits, catalog) {
@@ -1066,17 +1095,13 @@
     const prefs = meta?.preferences;
     const changes = {};
     for (const [field, edit] of Object.entries(edits)) {
-      if (matchesIntent(meta, field, edit)) continue;
-      const { base, value } = edit;
-      if (!canEditPreference(meta, field)
-          || !matchesPreference(prefs, field, base[field], base.vpn_auto, base.vpn_auto_priority_origin)) {
-        preferenceIssue = {
-          key: "admin.autolist.conflict", server: meta?.label || autolistServerMeta.get(id)?.label || id,
-          field: { vpn_auto: "auto", global_list: "visible", vpn_auto_priority: "priority" }[field],
-        };
+      if (meta?.editable && matchesPreference(prefs, preferenceTarget(field, edit))) continue;
+      if (edit.confirmed || !canEditPreference(meta, field)
+          || !matchesPreference(prefs, preferenceGroup(field, edit.base))) {
+        preferenceIssue = preferenceConflict(id, field, meta);
         return null;
       }
-      changes[field] = value;
+      changes[field] = edit.value;
     }
     return changes;
   }
@@ -1085,6 +1110,7 @@
     if (savingPreferences) return;
     clearTimeout(autolistSaveTimer);
     const batch = [...preferenceEdits];
+    let failedId = null;
     ++catalogRead;
     savingPreferences = true;
     preferenceIssue = null;
@@ -1096,7 +1122,10 @@
         for (const [id, edits] of batch) {
           const meta = catalog.get(id);
           for (const [field, edit] of Object.entries(edits)) {
-            if (preferenceEdits.get(id)?.[field] === edit && matchesIntent(meta, field, edit)) edit.base = meta.preferences;
+            const target = preferenceTarget(field, edit);
+            if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
+              edit.confirmed = target;
+            }
           }
         }
       }
@@ -1119,24 +1148,34 @@
         const row = autolistServerMeta.get(id);
         if (row && "vpn_auto_priority" in changes) row.prioritySubmitted = true;
         try {
+          const expected = {};
+          for (const field of fields) Object.assign(expected, preferenceGroup(field, edits[field].base));
           const result = await fetchApiV2(`/servers/${encodeURIComponent(id)}/preferences`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...changes, requested_by: "ui", reconcile_mihomo: false }),
+            body: JSON.stringify({ ...changes, expected_preferences: expected, requested_by: "ui", reconcile_mihomo: false }),
           });
           const saved = result?.server_preferences;
           const prefs = saved?.server?.preferences;
           if (saved?.ok !== true || saved.server_id !== id || saved.server?.server_id !== id
-              || !fields.every((field) => matchesPreference(prefs, field, changes[field], changes.vpn_auto ?? true))) {
+              || !fields.every((field) => matchesPreference(prefs, preferenceTarget(field, edits[field])))) {
             throw new Error(t("state.apply_unconfirmed"));
           }
           // Rebase only acknowledged fields. Do not lose edits made during the request.
           for (const field of fields) {
             const edit = preferenceEdits.get(id)?.[field];
-            if (edit) edit.base = prefs;
+            if (!edit) continue;
+            const target = preferenceTarget(field, edits[field]);
+            if (edit === edits[field]) edit.confirmed = target;
+            else edit.base = target;
           }
-        } catch {
-          preferenceIssue = { key: "admin.autolist.save_failed" };
+        } catch (error) {
+          failedId = id;
+          const group = error?.payload?.data?.server_preferences?.conflict_group;
+          const field = group === "global_list" ? group : fields.find((key) => key !== "global_list");
+          preferenceIssue = error?.code === "SERVER_PREFERENCES_CONFLICT" && field
+            ? preferenceConflict(id, field, catalog.get(id))
+            : { key: "admin.autolist.save_failed" };
           break;
         }
       }
@@ -1145,6 +1184,7 @@
         catalog = await loadAutolistHistoryPingData(true);
       }
       for (const [id, edits] of preferenceEdits) {
+        if (id === failedId) continue;
         const remaining = changedPreferences(id, edits, catalog);
         if (!remaining) continue;
         for (const field of Object.keys(edits)) if (!(field in remaining)) delete edits[field];
@@ -1152,7 +1192,7 @@
       }
       acceptAutolist(catalog);
     } catch {
-      preferenceIssue = { key: "admin.autolist.save_failed" };
+      preferenceIssue ||= { key: "admin.autolist.save_failed" };
     } finally {
       savingPreferences = false;
       scheduleAutolistSave();

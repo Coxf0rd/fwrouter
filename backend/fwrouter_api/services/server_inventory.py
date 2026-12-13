@@ -58,6 +58,7 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
         "last_seen_at": row["last_seen_at"],
         "missing_since": row["missing_since"],
         "updated_at": row["updated_at"],
+        "preferences_version_supported": True,
         "preferences": {
             "vpn_auto": bool(row["vpn_auto"]) if row["vpn_auto"] is not None else False,
             "vpn_auto_priority": int(row["vpn_auto_priority"] or 0),
