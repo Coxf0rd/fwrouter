@@ -174,6 +174,7 @@ export function combinedInventory(base, supplement) {
   return result;
 }
 const isModule = (r) => r.category === modulesKey;
+const hasClientCard = (r) => !isModule(r) && r.category !== "connections";
 const hasModuleStatus = (r) => isModule(r) || (readOnly && r.category === "connections");
 const rowModuleStatus = (r) =>
   moduleInventoryStatus({ status: r.moduleStatus });
@@ -247,7 +248,7 @@ function deviceRow(row, settings) {
       ? `<button type="button" class="btn icon-btn" data-edit-device="${key}" data-focus-key="edit:${key}" title="${esc(feedback && !deviceReadbacks.has(row.id) ? l("Сначала обновите инвентарь", "Refresh inventory first") : t("editDevice"))}" aria-label="${esc(t("editDevice") + ": " + row.name)}" ${changing || !canEdit(row) ? "disabled" : ""}>${icon(changing ? "refresh" : "sliders")}</button>`
       : "—";
   const client =
-    settings && !isModule(row) && row.category !== "connections"
+    (settings || readOnly) && hasClientCard(row)
       ? clientKey(row)
       : null;
   const deviceName = `${clipped(row.name)}${row.moduleType ? `<small class="inventory-module-type">${clipped(row.moduleType)}</small>` : ""}`;
@@ -399,8 +400,10 @@ export function renderDevices(settings = false) {
       busy || (button === "settingsClientsRefresh" && modules.loading),
     );
   }
-  if (settings)
+  if (settings || readOnly)
     table.onclick = (e) => {
+      const opener = e.target.closest("[data-client-open]");
+      if (!settings && !opener) return;
       const moduleButton = e.target.closest("[data-inventory-module]");
       if (moduleButton) {
         selectModuleFromInventory(moduleButton.dataset.inventoryModule);
@@ -412,18 +415,18 @@ export function renderDevices(settings = false) {
         if (row && canEdit(row) && !editBusy) openEditor(row, b);
         return;
       }
-      const opener = e.target.closest("[data-client-open]");
       if (!opener && e.target.closest("button,input,select,a,summary")) return;
       const tr = e.target.closest("[data-client-row]");
       if (!tr) return;
       const row = list.find(
-        (r) => !isModule(r) && clientKey(r) === tr.dataset.clientRow,
+        (r) => hasClientCard(r) && clientKey(r) === tr.dataset.clientRow,
       );
       if (row)
         openClientDetails(
           row,
           opener ?? tr.querySelector("[data-client-open]"),
           !!feedback && !!loaded,
+          !settings,
         );
     };
 }

@@ -24,6 +24,8 @@ import {
 import { state } from "../core/state.js";
 
 let current = null;
+// A revoked inventory clears current before the dialog's close event.
+let returnToOverview = false;
 const dialog = () => $("clientDrawer");
 const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
@@ -451,8 +453,9 @@ export function clearClientDetails() {
   $("clientExtras").innerHTML = "";
   $("clientProfileStatus").textContent = "";
 }
-export function openClientDetails(row, trigger, stale) {
+export function openClientDetails(row, trigger, stale, fromOverview = false) {
   if (dialog().open || readDenied("inventory")) return;
+  returnToOverview = fromOverview;
   current = {
     row: visibleRow(row),
     profileRevision: 0,
@@ -489,12 +492,12 @@ export function setupClientDetails() {
     if (entry?.trigger?.isConnected)
       entry.trigger.focus({ preventScroll: true });
     else {
-      const replacement = [
-        ...$("settingsClientsWrap").querySelectorAll("[data-client-open]"),
-      ].find(
-        (el) => el.dataset.clientOpen === entry?.trigger?.dataset.clientOpen,
-      );
-      (replacement ?? $("settingsClientsRefresh")).focus({
+      const table = $(returnToOverview ? "adminDevicesWrap" : "settingsClientsWrap");
+      const refresh = $(returnToOverview ? "adminDevicesRefresh" : "settingsClientsRefresh");
+      const key = entry?.trigger?.dataset.clientOpen;
+      const replacement = key && [...table.querySelectorAll("[data-client-open]")]
+        .find((el) => el.dataset.clientOpen === key);
+      (replacement || refresh).focus({
         preventScroll: true,
       });
     }
