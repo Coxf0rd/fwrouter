@@ -35,6 +35,7 @@ export default {
   serverCount: "servers available",
   workspace: "Workspace",
   overview: "Overview",
+  mainUI: "Main interface",
   settings: "Settings",
   systemOk: "Standalone interface",
   demoMode: "Demo mode",

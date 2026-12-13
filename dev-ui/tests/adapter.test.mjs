@@ -29,6 +29,11 @@ const json = (body, status = 200) => ({
   json: async () => body,
 });
 
+test("the read-only UI links back to the local primary UI without a referrer", async () => {
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /<a [^>]*href="\/" referrerpolicy="no-referrer" data-t="mainUI"/);
+});
+
 test("adapter exposes only same-origin GET projections", async () => {
   const calls = [];
   const api = loadAdapter(async (url, options) => {
@@ -447,7 +452,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const { setupRecovery } = await import("../static/js/core/interaction.js");
       const { loadServerInventory, loadInitialServers, renderServerInventory } =
         await import("../static/js/admin/server-inventory.js");
-      const { loadSubscriptions, renderSubscriptions } =
+      const { loadSubscriptions, renderSubscriptions, setupSubscriptions } =
         await import("../static/js/settings/subscriptions.js");
       const { loadPolicy, loadInitialPolicy, renderPolicy } =
         await import("../static/js/settings/rules.js");
@@ -534,6 +539,31 @@ test("read-only views interpret the actual facade projections", async (t) => {
       await exercise("subscriptions", loadSubscriptions, renderSubscriptions, {
         sources: [{ id: "s", name: "private-subscription" }], vpnAutoSourceId: "s",
       }, () => contains("subscriptionsList", "subscriptionDetail", "subscriptionsSummary"));
+      setupSubscriptions();
+      const list = el("subscriptionsList"), scope = el("subscriptionsSummary");
+      list.querySelector = () => null;
+      const a = { id: "ref-a", name: "Twin" }, b = { id: "ref-b", name: "Twin", enabled: false };
+      const restricted = { sources: [a, b], vpnAutoSourceId: b.id, vpnAutoScope: { kind: "subscription" } };
+      replies.push(ok(restricted), json(null, 503), ok({ ...restricted, sources: [b, a] }),
+        ok({ ...restricted, vpnAutoScope: { kind: "all" } }), ok({ ...restricted, sources: [a] }));
+      const marked = () => list.innerHTML.split("</button>").filter(Boolean).map((s) => s.includes("Ограничение VPN-auto"));
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /data-source="0" aria-pressed="true"/);
+      assert.doesNotMatch(list.innerHTML, /ref-a|ref-b/);
+      assert.deepEqual(marked(), [false, true]);
+      list.onclick({ target: { closest: () => ({ dataset: { source: "1" } }) } });
+      assert.match(list.innerHTML, /data-source="1" aria-pressed="true"/);
+      assert.deepEqual(marked(), [false, true]);
+      await loadSubscriptions();
+      assert.match(scope.textContent, /неизвестно/);
+      assert.doesNotMatch(list.innerHTML, /Ограничение VPN-auto/);
+      await loadSubscriptions();
+      assert.deepEqual(marked(), [true, false]);
+      await loadSubscriptions();
+      assert.match(scope.textContent, /неизвестно/);
+      assert.doesNotMatch(list.innerHTML, /Ограничение VPN-auto/);
+      await loadSubscriptions();
+      assert.doesNotMatch(list.innerHTML, /Ограничение VPN-auto/);
       await exercise("rules", loadPolicy, renderPolicy, {
         groups: { manual: { source: "private-source" } },
         refilter: { source: "private-filter" }, rawRules: "private-raw",
@@ -902,7 +932,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       replies.push(json(null, 403));
       assert.equal(await loadVisibleJournal(), false);
       await revoked();
-      await manual(windowOf(8, "entry-old"));
+      await manual(windowOf(8, "entry-old", ...Array.from({ length: 30 }, (_, i) => "other-" + i)));
+      assert.match(status.textContent, /В выборке: 31\. По фильтрам: 31/);
+      search.value = "not-in-window";
+      search.oninput();
+      assert.match(status.textContent, /В выборке: 31\. По фильтрам: 0/);
+      search.value = "entry-";
+      search.oninput();
       assert.match(table.innerHTML, /entry-old/);
       for (const failure of [
         json(null, 503),
@@ -912,6 +948,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ]) {
         await manual(failure);
         assert.match(status.textContent, /устаревшие/);
+        assert.match(status.textContent, /В выборке: 31\. По фильтрам: 1/);
         assert.match(table.innerHTML, /entry-old/);
         assert.doesNotMatch(table.innerHTML, /duplicate/);
         await noRetry();
@@ -920,6 +957,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const pending = manual(new Promise((resolve) => { release = resolve; }));
       assert.equal(refresh.disabled, true);
       assert.match(status.textContent, /Чтение журнала.*устаревшие/);
+      assert.match(status.textContent, /В выборке: 31\. По фильтрам: 1/);
       assert.match(table.innerHTML, /entry-old/);
       release(windowOf(9, "entry-new"));
       await pending;
@@ -937,15 +975,17 @@ test("read-only views interpret the actual facade projections", async (t) => {
       await revoked();
       await manual(windowOf(1));
       assert.match(table.innerHTML, /No records/);
-      assert.match(status.textContent, /Bounded snapshot: 0/);
+      assert.match(status.textContent, /Bounded snapshot: 0\. Matching entries: 0/);
       assert.equal(elements.connectionWarning.hidden, true);
     });
     assert.deepEqual(reads, [
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
-      ...["servers", "subscriptions", "rules", "modules"].flatMap((key) =>
-        Array(6).fill("/api/v2/ui-next/api/" + key)),
+      ...Array(6).fill("/api/v2/ui-next/api/servers"),
+      ...Array(11).fill("/api/v2/ui-next/api/subscriptions"),
+      ...Array(6).fill("/api/v2/ui-next/api/rules"),
+      ...Array(6).fill("/api/v2/ui-next/api/modules"),
       ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(9).fill("/api/v2/ui-next/api/health"),

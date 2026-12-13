@@ -122,7 +122,7 @@ function renderJournalTable() {
   $("adminLogsRefresh").disabled = journalBusy || (!!api && !has("getEvents"));
   $("adminLogsRefresh").classList.toggle("table-busy-icon", journalBusy);
   showPending($("adminLogsRefresh"), journalBusy);
-  $("journalTableStatus").textContent = !api
+  const status = !api
     ? l("Демонстрационный журнал", "Demo journal")
     : !has("getEvents")
       ? l("API журнала не подключён.", "The journal API is not connected.")
@@ -131,13 +131,14 @@ function renderJournalTable() {
           (readOnly && journalError && liveEvents
             ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
             : "")
-        : journalError ||
-          (readOnly && liveEvents
-            ? l(
-                `В ограниченной выборке записей: ${liveEvents.length}. Фильтры действуют только в ней.`,
-                `Bounded snapshot: ${liveEvents.length} entries. Filters apply to this snapshot only.`,
-              )
-            : "");
+        : journalError;
+  const counts = readOnly && liveEvents
+    ? l(
+        `В выборке: ${liveEvents.length}. По фильтрам: ${rows.length}. Поиск только в этой выборке.`,
+        `Bounded snapshot: ${liveEvents.length}. Matching entries: ${rows.length}. Search covers this snapshot only.`,
+      )
+    : "";
+  $("journalTableStatus").textContent = [status, counts].filter(Boolean).join(" · ");
   journalTable.update({
     rows,
     phase: journalBusy
