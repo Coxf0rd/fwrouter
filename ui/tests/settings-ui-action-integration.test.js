@@ -584,4 +584,232 @@ assert.doesNotMatch(
   "Settings item save should not keep manual pending lifecycle cleanup.",
 );
 
-console.log("fwrouter settings UI action integration contract ok");
+// Run the actual Settings callbacks with controllable reads and UI action teardown.
+function manualHarness() {
+  const nodes = {};
+  const el = (id) => nodes[id] ||= { value: "", disabled: false };
+  const requests = [];
+  const replies = [];
+  const listeners = {};
+  const document = { documentElement: { dataset: { view: "settings" } },
+    addEventListener(name, callback) { listeners[name] = callback; } };
+  const window = {
+    addEventListener: document.addEventListener,
+    confirm: () => true,
+    FwrouterUIAction: {
+      async runAction(options) {
+        try {
+          const result = await options.action();
+          await options.refresh(result);
+        } finally {
+          options.disable.forEach((node) => { node.disabled = false; });
+        }
+      },
+    },
+  };
+  const fetchApiV2 = async (path, opts) => {
+    requests.push([path, opts]);
+    const reply = await replies.shift();
+    if (reply instanceof Error) throw reply;
+    if (typeof reply === "function") return reply();
+    return reply;
+  };
+  const code = bodyBetween("const rulesEditor =", "async function saveVpnSubscriptionUrl()") +
+    bodyBetween("async function refreshSettingsOnReturn()", "function renderProxyList()");
+  const actions = new Function("el", "document", "window", "fetchApiV2", [
+    'const t = key => key, setText = (id, value) => { el(id).value = value; };',
+    'const settingsReadCache = {rules:{}}, READ_CACHE_TTL_MS = {rules:0}, settingsTab = "rules";',
+    'let settingsAutoRefreshBusy = false, settingsAutoRefreshLastAt = 0, lastRulesPolicyPayload = null;',
+    'const AUTO_REFRESH_MIN_INTERVAL_MS = 0, settingsHasPendingUi = () => false, isJournalTab = () => false;',
+    'const noop = () => {}, clearDynamicStatus = noop, renderRulesStatus = noop, renderRulesPolicy = noop;',
+    'const loadRoutingPolicyProjection = async () => ({}), loadSettingsWorkspace = noop;',
+    'const cacheFresh = () => false, rulesActionMessage = e => e.message;',
+    'const setCachePayload = (entry, payload) => { entry.payload = payload; };',
+    'const invalidateSettingsCaches = () => { settingsReadCache.rules = {}; };',
+    code,
+    'bindSettingsRefreshOnReturn();',
+    'return {loadRules, saveRules, refreshRules, updateAllRules, reloadManualRules, manualEdited, renderRulesPayload};',
+  ].join("\n"))(el, document, window, fetchApiV2);
+  return { ...actions, el, window, document, replies, requests, listeners,
+    type(text) { el("rulesText").value = text; actions.manualEdited(); },
+    posts() { return requests.filter(([, opts]) => opts.method === "POST"); },
+  };
+}
+
+function rulesReply(draft, active = "VPN active.example\n", normalized = draft || "", valid = true) {
+  return { rules: {
+    state: { status: "pending" },
+    manual: { draft_present: draft !== null, draft_text: draft, active_text: active,
+      draft_validation: { valid, errors: valid ? [] : [{ code: "INVALID" }],
+        normalized_text: normalized, rules: normalized ? [{}] : [] } },
+  } };
+}
+
+async function manualEditorCases() {
+  const existing = rulesReply("VPN saved.example\n");
+  const empty = rulesReply("");
+  const absent = rulesReply(null, null);
+  const old = rulesReply(null);
+  delete old.rules.manual.draft_present;
+  for (const reply of [old, { rules: {} }, new Error("offline")]) {
+    const h = manualHarness();
+    h.replies.push(reply);
+    await h.loadRules();
+    h.type("DIRECT mine.example");
+    await h.saveRules();
+    await h.refreshRules();
+    assert.ok(h.el("rulesRefresh").disabled && h.el("rulesSave").disabled);
+    assert.strictEqual(h.requests.length, 1);
+  }
+
+  for (const reply of [empty, existing, rulesReply("# only a comment", null, ""),
+      rulesReply("VPN saved.example", null, "VPN saved.example\n")]) {
+    const h = manualHarness();
+    const manual = reply.rules.manual;
+    const applied = rulesReply(manual.draft_text, manual.draft_validation.normalized_text || null,
+      manual.draft_validation.normalized_text);
+    applied.rules.state = { status: "success", last_apply_job_id: "job1" };
+    h.replies.push(reply, reply, { job: { job_id: "job1" } }, applied);
+    await h.loadRules();
+    assert.strictEqual(h.el("rulesText").value, manual.draft_text);
+    assert.strictEqual(h.el("rulesRefresh").disabled, false);
+    if (!manual.draft_validation.normalized_text) {
+      assert.match(h.el("rulesDraftInfo").value, /empty|clear/);
+      h.window.confirm = () => false;
+      await h.refreshRules();
+      assert.strictEqual(h.requests.length, 1);
+      h.window.confirm = () => true;
+    }
+    await h.refreshRules();
+    assert.deepStrictEqual(h.posts().map(([path, opts]) => [path, JSON.parse(opts.body)]),
+      [["/rules/manual/apply", { requested_by: "ui", run_now: true }]]);
+    assert.strictEqual(h.el("rulesRefresh").disabled, false);
+    assert.strictEqual(h.el("rulesText").value, manual.draft_text);
+  }
+
+  const create = manualHarness();
+  create.replies.push(absent, absent, empty, empty);
+  await create.loadRules();
+  assert.ok(create.el("rulesRefresh").disabled && !create.el("rulesSave").disabled);
+  await create.saveRules();
+  assert.deepStrictEqual(JSON.parse(create.posts()[0][1].body), { text: "", requested_by: "ui" });
+  assert.strictEqual(create.el("rulesRefresh").disabled, false);
+
+  const stale = manualHarness();
+  stale.replies.push(rulesReply(null), absent);
+  await stale.loadRules();
+  assert.strictEqual(stale.el("rulesText").value, "VPN active.example\n");
+  stale.type("local");
+  await stale.saveRules();
+  assert.strictEqual(stale.posts().length, 0);
+  assert.strictEqual(stale.el("rulesText").value, "local");
+  assert.match(stale.el("rulesDraftInfo").value, /conflict/);
+
+  const h = manualHarness();
+  h.replies.push(existing, existing, empty);
+  await h.loadRules();
+  h.type("unsaved");
+  h.document.activeElement = h.el("rulesText");
+  await h.listeners.focus();
+  h.renderRulesPayload(empty);
+  await h.listeners.pageshow();
+  assert.strictEqual(h.el("rulesText").value, "unsaved");
+  assert.ok(h.el("rulesRefresh").disabled && h.el("rulesSave").disabled);
+  h.window.confirm = () => { h.type("new input"); return true; };
+  h.replies.push(existing);
+  await h.reloadManualRules();
+  assert.strictEqual(h.el("rulesText").value, "new input");
+
+  const late = manualHarness();
+  let resolveFirst;
+  late.replies.push(new Promise((resolve) => { resolveFirst = resolve; }), empty);
+  const first = late.loadRules();
+  await late.loadRules({ force: true });
+  resolveFirst(existing);
+  await first;
+  assert.strictEqual(late.el("rulesText").value, "");
+  assert.match(late.el("rulesDraftInfo").value, /empty/);
+  late.replies.push(existing);
+  await late.refreshRules();
+  assert.strictEqual(late.posts().length, 0);
+  assert.ok(late.el("rulesRefresh").disabled);
+
+  const delayed = manualHarness();
+  let resolveRead;
+  delayed.replies.push(new Promise((resolve) => { resolveRead = resolve; }));
+  const read = delayed.loadRules();
+  delayed.type("before first read");
+  resolveRead(existing);
+  await read;
+  assert.strictEqual(delayed.el("rulesText").value, "before first read");
+  assert.ok(delayed.el("rulesSave").disabled);
+
+  const reload = manualHarness();
+  let resolveReload;
+  reload.replies.push(empty, new Promise((resolve) => { resolveReload = resolve; }));
+  await reload.loadRules();
+  const loading = reload.reloadManualRules();
+  reload.type("typed during reload");
+  resolveReload(existing);
+  await loading;
+  assert.strictEqual(reload.el("rulesText").value, "typed during reload");
+  assert.ok(reload.el("rulesRefresh").disabled);
+
+  const invalid = manualHarness();
+  const bad = rulesReply("bad", null, "", false);
+  const failure = Object.assign(new Error("invalid"), { code: "RULES_VALIDATION_FAILED",
+    payload: { ok: false, data: bad } });
+  invalid.replies.push(existing, existing, failure, bad);
+  await invalid.loadRules();
+  invalid.type("bad");
+  await invalid.saveRules();
+  assert.match(invalid.el("rulesDraftInfo").value, /invalid/);
+  assert.ok(invalid.el("rulesRefresh").disabled);
+  invalid.type("fix");
+  assert.strictEqual(invalid.el("rulesSave").disabled, false);
+
+  const concurrent = manualHarness();
+  let finishSave;
+  const saved = new Promise((resolve) => { finishSave = resolve; });
+  let notifyPost;
+  const posted = new Promise((resolve) => { notifyPost = resolve; });
+  concurrent.replies.push(existing, existing, () => { notifyPost(); return saved; }, empty);
+  await concurrent.loadRules();
+  concurrent.type("");
+  const saving = concurrent.saveRules();
+  await posted;
+  await concurrent.refreshRules();
+  await concurrent.reloadManualRules();
+  await concurrent.updateAllRules();
+  assert.strictEqual(concurrent.requests.length, 3);
+  concurrent.type("newer");
+  finishSave(empty);
+  await saving;
+  assert.strictEqual(concurrent.el("rulesText").value, "newer");
+  assert.ok(concurrent.el("rulesRefresh").disabled && !concurrent.el("rulesSave").disabled);
+
+  const job = manualHarness();
+  const running = rulesReply("VPN saved.example\n");
+  running.rules.state.status = "running";
+  job.replies.push(running);
+  await job.loadRules();
+  job.type("edits");
+  await job.saveRules();
+  await job.updateAllRules();
+  assert.strictEqual(job.requests.length, 1);
+  assert.ok(job.el("rulesRefresh").disabled && job.el("rulesSave").disabled);
+
+  const mismatch = manualHarness();
+  const wrong = rulesReply("", "VPN still-active.example\n");
+  wrong.rules.state = { status: "success", last_apply_job_id: "job2" };
+  mismatch.replies.push(empty, empty, { job: { job_id: "job2" } }, wrong);
+  await mismatch.loadRules();
+  await mismatch.refreshRules();
+  assert.match(mismatch.el("rulesDraftInfo").value, /unverified/);
+  assert.ok(mismatch.el("rulesRefresh").disabled);
+}
+
+const manualDeadline = setTimeout(() => assert.fail("Manual editor actions did not settle"), 5000);
+manualEditorCases().then(() => console.log("fwrouter settings UI action integration contract ok"))
+  .catch((error) => { console.error(error); process.exitCode = 1; })
+  .finally(() => clearTimeout(manualDeadline));

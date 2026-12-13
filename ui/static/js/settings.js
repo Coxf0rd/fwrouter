@@ -2437,8 +2437,8 @@
         const rulesCache = settingsReadCache.rules;
         if (rulesCache.payload?.policyPayload === payload) {
           rulesCache.payload = { ...rulesCache.payload, policyPayload: nextPayload };
+          renderRulesPolicy(nextPayload);
         }
-        renderRulesPolicy(nextPayload);
       }).catch(() => {});
     }
     return payload;
@@ -2561,11 +2561,150 @@
     return rulesValidationMessage(error) || lastRulesValidationMessage || actionMessage(error);
   }
 
+  // Only fresh summaries and confirmed saves own the editor. Cached and
+  // policy-only renders can update status but never write into the textarea.
+  const rulesEditor = { base: null, issue: "", revision: 0, busy: "", reading: null };
+
+  function manualSnapshot(rules) {
+    const manual = rules?.manual;
+    const validation = manual?.draft_validation;
+    const status = rules?.state?.status;
+    if (!["not_configured", "pending", "success", "failed", "idle", "clean", "active",
+        "running", "queued", "applying"].includes(status) ||
+        typeof manual?.draft_present !== "boolean" ||
+        (manual.draft_present ? typeof manual.draft_text !== "string" : manual.draft_text !== null) ||
+        (manual.active_text !== null && typeof manual.active_text !== "string") ||
+        typeof validation?.valid !== "boolean" || typeof validation.normalized_text !== "string" ||
+        !Array.isArray(validation.errors) || validation.valid !== (validation.errors.length === 0) ||
+        !Array.isArray(validation.rules) || Boolean(validation.rules.length) !== Boolean(validation.normalized_text) ||
+        (!manual.draft_text && (!validation.valid || validation.normalized_text))) return null;
+    return {
+      present: manual.draft_present,
+      text: manual.draft_present ? manual.draft_text : (manual.active_text ?? ""),
+      active: manual.active_text ?? "",
+      valid: validation.valid,
+      normalized: validation.normalized_text,
+      running: ["running", "queued", "applying"].includes(status),
+    };
+  }
+
+  function sameManualSource(a, b) {
+    return Boolean(a && b && a.present === b.present && a.text === b.text &&
+      a.valid === b.valid && a.normalized === b.normalized);
+  }
+
+  function manualEdited() {
+    rulesEditor.revision += 1;
+    syncRulesEditor();
+  }
+
+  function manualDirty() {
+    return rulesEditor.base
+      ? el("rulesText").value !== rulesEditor.base.text
+      : rulesEditor.revision > 0;
+  }
+
+  function syncRulesEditor() {
+    if (!el("rulesText")) return;
+    const { base, issue, busy, reading } = rulesEditor;
+    const pending = Boolean(busy) || reading === settingsReadCache.rules;
+    const blocked = pending || !base || Boolean(issue) || base.running;
+    const dirty = manualDirty();
+    el("rulesSave").disabled = blocked || (base.present && !dirty);
+    el("rulesRefresh").disabled = blocked || !base.present || dirty || !base.valid;
+    el("rulesReload").disabled = pending;
+    el("rulesRefreshAll").disabled = pending || Boolean(base?.running) || issue === "running";
+    const label = issue || (!base ? "unknown" : base.running ? "running" : dirty ? "dirty"
+      : !base.present ? "absent" : !base.valid ? "invalid" : !base.text ? "empty"
+      : !base.normalized ? "clear" : "draft");
+    setText("rulesDraftInfo", t("settings.rules.editor." + label));
+  }
+
+  function observeManualRules(rules) {
+    const next = manualSnapshot(rules);
+    const input = el("rulesText");
+    if (!next) rulesEditor.issue = "unknown";
+    else if (!rulesEditor.issue) {
+      if (sameManualSource(rulesEditor.base, next)) {
+        rulesEditor.base = next;
+      } else if (rulesEditor.base || manualDirty() || document.activeElement === input) {
+        rulesEditor.issue = "conflict";
+      } else {
+        rulesEditor.base = next;
+        input.value = next.text;
+      }
+    }
+    syncRulesEditor();
+  }
+
+  function beginRulesAction(kind, button) {
+    syncRulesEditor();
+    if (el(button).disabled) return null;
+    rulesEditor.busy = kind;
+    syncRulesEditor();
+    return { base: rulesEditor.base, revision: rulesEditor.revision, text: el("rulesText").value,
+      cache: settingsReadCache.rules };
+  }
+
+  function finishRulesAction() {
+    rulesEditor.busy = "";
+    syncRulesEditor();
+  }
+
+  function editorUnchanged(start) {
+    return start.cache === settingsReadCache.rules && start.revision === rulesEditor.revision &&
+      start.text === el("rulesText").value;
+  }
+
+  async function reloadManualRules() {
+    const start = beginRulesAction("reload", "rulesReload");
+    if (!start) return;
+    try {
+      const result = await fetchApiV2("/rules/summary", { cache: "no-store" });
+      const next = manualSnapshot(result.rules);
+      if (!next) {
+        rulesEditor.issue = "unknown";
+        return;
+      }
+      if (!editorUnchanged(start)) return;
+      if (manualDirty() && !window.confirm(t("settings.rules.editor.discard"))) return;
+      if (!editorUnchanged(start)) return;
+      invalidateSettingsCaches(["rules"]);
+      rulesEditor.base = next;
+      rulesEditor.issue = "";
+      el("rulesText").value = next.text;
+      renderRulesStatus(result.rules, lastRulesPolicyPayload || {});
+      clearDynamicStatus("rulesState");
+    } catch (_) {
+      rulesEditor.issue = "unknown";
+    } finally {
+      finishRulesAction();
+    }
+  }
+
+  async function checkManualSource(start) {
+    let next;
+    try {
+      next = manualSnapshot((await fetchApiV2("/rules/summary", { cache: "no-store" })).rules);
+    } catch (_) {
+      next = null;
+    }
+    // A client preflight detects known conflicts, not a server-side CAS.
+    if (!next) rulesEditor.issue = "unknown";
+    else if (next.running) rulesEditor.issue = "running";
+    else if (!sameManualSource(start.base, next)) rulesEditor.issue = "conflict";
+    else if (editorUnchanged(start)) return;
+    throw new Error(t("settings.rules.editor." + (rulesEditor.issue || "dirty")));
+  }
+
+  function requireRulesReadback(ok) {
+    if (ok) return;
+    rulesEditor.issue = "unverified";
+    throw new Error(t("settings.rules.editor.unverified"));
+  }
+
   function renderRulesPayload(payload) {
     const rules = payload?.rules || {};
-    if (el("rulesText")) {
-      el("rulesText").value = String(rules?.manual?.draft_text || rules?.manual?.active_text || "");
-    }
     if (payload?.policyPayload) renderRulesPolicy(payload.policyPayload);
     renderRulesStatus(rules, payload?.policyPayload || {});
   }
@@ -2573,6 +2712,7 @@
   async function refreshRulesPolicyPayload(rules, cacheEntry) {
     try {
       const policyPayload = await loadRoutingPolicyProjection(rules || {});
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return null;
       const payload = { rules: rules || {}, policyPayload };
       setCachePayload(cacheEntry, payload);
       if (settingsTab === "rules") {
@@ -2581,7 +2721,7 @@
       }
       return payload;
     } catch (e) {
-      if (settingsTab === "rules") {
+      if (cacheEntry === settingsReadCache.rules && settingsTab === "rules" && !rulesEditor.busy) {
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
       }
       return null;
@@ -2596,6 +2736,7 @@
     rulesPolicyRefreshTimer = window.setTimeout(() => {
       rulesPolicyRefreshTimer = null;
       if (settingsTab !== "rules") return;
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return;
       if (cacheEntry.promise) return;
       cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
         cacheEntry.promise = null;
@@ -2609,7 +2750,7 @@
   }
 
   function ensureRulesPolicyDetailsLoaded() {
-    if (settingsTab !== "rules" || rulesPolicyDetailsLoaded()) return;
+    if (settingsTab !== "rules" || rulesEditor.busy || rulesPolicyDetailsLoaded()) return;
     const cacheEntry = settingsReadCache.rules;
     if (cacheEntry.promise) return;
     const rules = cacheEntry.payload?.rules || lastRulesStatusPayload || {};
@@ -2619,7 +2760,7 @@
     });
   }
 
-  async function fetchRulesPayload({ renderSummary, summaryOnly } = {}) {
+  async function fetchRulesPayload({ summaryOnly }) {
     const j = await fetchApiV2("/rules/summary", { cache: "no-store" });
     const rules = j.rules || {};
     const summaryPolicyPayload = {
@@ -2628,9 +2769,6 @@
       routing: {},
       reconcile: {},
     };
-    if (renderSummary) {
-      renderRulesPayload({ rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload });
-    }
     if (summaryOnly) return { rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload };
     const policyPayload = await loadRoutingPolicyProjection(rules);
     return { rules, policyPayload };
@@ -2638,51 +2776,58 @@
 
   async function loadRules(options) {
     const opts = options || {};
+    if (rulesEditor.busy && !opts.force) return null;
+    // A forced read supersedes both pending summary and policy-only requests.
+    if (opts.force) settingsReadCache.rules = { payload: null, loadedAt: 0, promise: null };
     const cacheEntry = settingsReadCache.rules;
     clearDynamicStatus("rulesState");
 
-    if (!opts.force && cacheEntry.payload) {
+    if (cacheEntry.payload) {
       renderRulesPayload(cacheEntry.payload);
-      clearDynamicStatus("rulesState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.rules)) return cacheEntry.payload;
-      if (cacheEntry.promise) return cacheEntry.promise;
       setText("rulesState", t("status.refreshing"));
     }
-
-    if (!opts.force && cacheEntry.promise) return cacheEntry.promise;
+    if (cacheEntry.promise) return cacheEntry.promise;
 
     const summaryOnly = !opts.force && !cacheEntry.payload;
-    cacheEntry.promise = fetchRulesPayload({ renderSummary: !cacheEntry.payload, summaryOnly })
+    rulesEditor.reading = cacheEntry;
+    syncRulesEditor();
+    cacheEntry.promise = fetchRulesPayload({ summaryOnly })
       .then((payload) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
         setCachePayload(cacheEntry, payload);
+        if (!rulesEditor.busy || rulesEditor.busy === "full") observeManualRules(payload.rules);
         renderRulesPayload(payload);
         clearDynamicStatus("rulesState");
         return payload;
       })
       .catch((e) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
+        rulesEditor.issue = "unknown";
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
         return null;
       })
       .finally(() => {
         cacheEntry.promise = null;
+        if (rulesEditor.reading === cacheEntry) {
+          rulesEditor.reading = null;
+          syncRulesEditor();
+        }
       });
     return cacheEntry.promise;
   }
 
   async function loadRulesUpstreamStatus() {
-    try {
-      const payload = await fetchRulesPayload({ renderSummary: true });
-      setCachePayload(settingsReadCache.rules, payload);
-      renderRulesPayload(payload);
-      return lastRulesStatusPayload;
-    } catch (e) {
-      setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-
-      return null;
-    }
+    return loadRules({ force: true });
   }
 
   async function refreshRules() {
+    const start = beginRulesAction("apply", "rulesRefresh");
+    if (!start) return;
+    if (!start.base.normalized && !window.confirm(t("settings.rules.editor.confirm"))) {
+      finishRulesAction();
+      return;
+    }
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.apply",
       button: el("rulesRefresh"),
@@ -2695,6 +2840,7 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual/apply", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2708,18 +2854,27 @@
           throw e;
         }
       },
-      refresh: async () => {
+      refresh: async (response) => {
         invalidateSettingsCaches(["rules", "health"]);
-        await loadRules({ force: true });
+        const payload = await loadRules({ force: true });
+        const next = manualSnapshot(payload?.rules);
+        const state = payload?.rules?.state;
+        requireRulesReadback(sameManualSource(start.base, next) && next.active === start.base.normalized &&
+          state.status === "success" && response.job?.job_id && state.last_apply_job_id === response.job.job_id);
+        rulesEditor.base = next;
       },
     }).catch(async (e) => {
-      await loadRulesUpstreamStatus();
-      renderRulesStatus(e?.payload?.data?.rules || {});
+      if (!rulesEditor.issue) {
+        const payload = await loadRulesUpstreamStatus();
+        if (payload) observeManualRules(payload.rules);
+        renderRulesStatus(e?.payload?.data?.rules || payload?.rules || {});
+      }
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function updateAllRules() {
+    if (!beginRulesAction("full", "rulesRefreshAll")) return;
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.full_update",
       button: el("rulesRefreshAll"),
@@ -2763,10 +2918,25 @@
     }).catch(async (e) => {
       await loadRulesUpstreamStatus();
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function saveRules() {
+    const start = beginRulesAction("save", "rulesSave");
+    if (!start) return;
+
+    async function confirmSave(response, valid) {
+      clearDynamicStatus("rulesState");
+      invalidateSettingsCaches(["rules", "health"]);
+      const saved = manualSnapshot(response?.rules);
+      const payload = await loadRulesUpstreamStatus();
+      const next = manualSnapshot(payload?.rules);
+      requireRulesReadback(saved?.present && saved.text === start.text && saved.valid === valid &&
+        sameManualSource(saved, next));
+      // Leave any newer input alone. Dirtiness is relative to what was saved.
+      rulesEditor.base = next;
+    }
+
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.save",
       button: el("rulesSave"),
@@ -2779,24 +2949,30 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: el("rulesText")?.value || "", requested_by: "ui" }),
+            body: JSON.stringify({ text: start.text, requested_by: "ui" }),
           });
         } catch (e) {
           e.message = rulesActionMessage(e);
           throw e;
         }
       },
-      refresh: async () => {
-        clearDynamicStatus("rulesState");
-        invalidateSettingsCaches(["rules", "health"]);
-        await loadRulesUpstreamStatus();
-      },
-    }).catch((e) => {
-      renderRulesStatus(e?.payload?.data?.rules || {});
-    });
+      refresh: async (response) => confirmSave(response, true),
+    }).catch(async (e) => {
+      if (e.code === "RULES_VALIDATION_FAILED") {
+        // This API reports a saved, invalid draft as ok:false.
+        try {
+          await confirmSave(e.payload?.data, false);
+        } catch (error) {
+          setText("rulesState", t("status.error_prefix", { message: error.message }));
+        }
+      } else if (!rulesEditor.issue && editorUnchanged(start)) {
+        rulesEditor.issue = "unknown";
+      }
+    }).finally(finishRulesAction);
   }
 
   async function saveVpnSubscriptionUrl() {
@@ -3947,7 +4123,7 @@
 
     el("adminLogsRefresh")?.addEventListener("click", () => {
       if (settingsTab === "rules") {
-        loadRules({ force: true });
+        if (!rulesEditor.busy) loadRules({ force: true });
         return;
       }
       if (settingsTab === "diagnostics") {
@@ -4078,6 +4254,8 @@
       });
     });
 
+    el("rulesText")?.addEventListener("input", manualEdited);
+    el("rulesReload")?.addEventListener("click", reloadManualRules);
     el("rulesRefresh")?.addEventListener("click", refreshRules);
     el("rulesRefreshAll")?.addEventListener("click", updateAllRules);
     el("rulesSave")?.addEventListener("click", saveRules);
@@ -4412,6 +4590,7 @@
         loadDiagnostics();
       }
     } else if (settingsTab === "rules") {
+      syncRulesEditor();
       if (lastRulesPolicyPayload) renderRulesPolicy(lastRulesPolicyPayload);
       if (lastRulesStatusPayload) renderRulesContext(lastRulesStatusPayload);
     } else {

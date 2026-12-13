@@ -19,8 +19,21 @@ def _ensure_seed_files(paths: dict[str, Path]) -> None:
             rules_service.atomic_write_text(path, "")
 
 
-def get_manual_rules_texts() -> dict[str, Any]:
-    state = get_rules_state()
+def _read_manual_pair(state: dict[str, Any]) -> dict[str, Any]:
+    try:
+        draft = Path(state["manual_draft_path"]).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        draft = None
+    return {
+        "draft_present": draft is not None,
+        "draft_text": draft if draft is not None else "",
+        "active_text": _read_text_if_exists(Path(state["manual_active_path"])) or "",
+    }
+
+
+def get_manual_rules_texts(*, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    if state is None:
+        state = get_rules_state()
     paths = {key: Path(value) for key, value in state.items() if key.endswith("_path")}
 
     return {
@@ -33,8 +46,7 @@ def get_manual_rules_texts() -> dict[str, Any]:
         "effective_json_path": paths["effective_json_path"],
         "effective_text_path": paths["effective_text_path"],
         "metadata_path": paths["metadata_path"],
-        "draft_text": _read_text_if_exists(paths["manual_draft_path"]) or "",
-        "active_text": _read_text_if_exists(paths["manual_active_path"]) or "",
+        **_read_manual_pair(state),
         "static_direct_text": _read_text_if_exists(paths["static_direct_path"]) or "",
         "big_direct_text": _read_text_if_exists(paths["big_direct_path"]) or "",
         "big_vpn_text": _read_text_if_exists(paths["big_vpn_path"]) or "",
