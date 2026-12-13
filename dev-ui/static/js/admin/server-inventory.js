@@ -11,6 +11,8 @@ import {
   observationWindow,
   redrawOnExpiry,
   readOnly,
+  readDenied,
+  recordRead,
 } from "../core/backend.js";
 import { state, save } from "../core/state.js";
 import { touch, announce, notify } from "../core/activity.js";
@@ -703,7 +705,7 @@ async function readSnapshot() {
     );
   if (Number.isSafeInteger(result.revision)) revision = result.revision;
   snapshot = result;
-  reportRead("servers", null, loadServerInventory);
+  recordRead("servers", null, loadServerInventory);
   stale = false;
   loadError = false;
   for (const key of priorityDrafts.keys())
@@ -720,8 +722,14 @@ export async function loadServerInventory() {
     await read();
     return true;
   } catch (e) {
-    reportRead("servers", e, loadServerInventory);
     loadError = true;
+    if (recordRead("servers", e, loadServerInventory)) {
+      snapshot = null;
+      revision = null;
+      stale = false;
+      feedback = l("Сведения о серверах недоступны.", "Server data unavailable.");
+      return false;
+    }
     stale = !!snapshot;
     feedback =
       l("Не удалось обновить серверы: ", "Could not refresh servers: ") +
@@ -736,7 +744,7 @@ export async function loadServerInventory() {
   }
 }
 export function loadInitialServers() {
-  if (!snapshot && !busy()) loadServerInventory();
+  if (!snapshot && !busy() && !readDenied("servers")) loadServerInventory();
 }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function resultState(result) {

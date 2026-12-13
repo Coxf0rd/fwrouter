@@ -29,7 +29,7 @@
       if (!response.ok || body?.ok === false) {
         const error = new Error(`FWRouter data request failed (${response.status}).`);
         // These views discard snapshots on loss of access. Never retain the response.
-        if ((resource === "events" || resource === "health") &&
+        if (resource !== "traffic-monthly" &&
             !response.ok && Number.isInteger(response.status))
           error.status = response.status;
         throw error;

@@ -3,17 +3,18 @@ import {
   openClientDetails,
   openedClientId,
   syncClientRow,
+  clearClientDetails,
 } from "./settings/client-details.js";
 import {
   watchForm,
   showPending,
   showFieldError,
   discardIfDirty,
-  reportRead,
 } from "./core/interaction.js";
 import { notify, raiseToasts } from "./core/activity.js";
 import {
   loadModules,
+  clearModuleSelection,
   moduleInventoryState,
   moduleInventoryStatus,
   selectModuleFromInventory,
@@ -31,6 +32,8 @@ import {
   errorText,
   requireComplete,
   readOnly,
+  readDenied,
+  recordRead,
 } from "./core/backend.js";
 import { na, formatBytes } from "./core/format.js";
 import { cats, shortCats, clients, demoWeeklyTraffic } from "./demo/data.js";
@@ -305,7 +308,7 @@ const deviceTables = Object.fromEntries(
       onRender: settings
         ? undefined
         : ({ count }) =>
-            ($("deviceCount").textContent = t("shown") + " " + count),
+            ($("deviceCount").textContent = t("shown") + " " + (readDenied("inventory") ? "—" : count)),
     }),
   ]),
 );
@@ -325,7 +328,7 @@ export function renderDevices(settings = false) {
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : l(...shortCats[k])}<span class="seg__count">${rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : l(...shortCats[k])}<span class="seg__count">${readDenied("inventory") ? "—" : rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
@@ -434,7 +437,7 @@ function renderBoth() {
   }
 }
 export function loadInitialInventory() {
-  if (!loaded && !feedback) return loadInventory();
+  if (!loaded && !feedback && !readDenied("inventory")) return loadInventory();
 }
 export function loadInventory(internal = false) {
   if (!has("getInventory") || (editBusy && !internal))
@@ -484,10 +487,18 @@ export function loadInventory(internal = false) {
       }));
       loaded = true;
       feedback = "";
-      reportRead("inventory", null, loadInventory);
+      recordRead("inventory", null, loadInventory);
       return true;
     } catch (e) {
-      reportRead("inventory", e, loadInventory);
+      if (recordRead("inventory", e, loadInventory)) {
+        rows = null;
+        loaded = false;
+        revision = null;
+        feedback = l("Инвентарь недоступен.", "Inventory unavailable.");
+        clearClientDetails();
+        clearModuleSelection();
+        return false;
+      }
       feedback =
         l("Не удалось считать устройства: ", "Could not load devices: ") +
         errorText(e) +
@@ -634,7 +645,8 @@ export function setupInventory() {
       categoryChoices[settings ? "settings" : "admin"] = k;
       deviceTables[settings ? "settings" : "admin"].firstPage();
       renderDevices(settings);
-      if (settings && (k === modulesKey || k === "all")) loadModules();
+      if (settings && (k === modulesKey || k === "all") && !readDenied("modules"))
+        loadModules();
       $(id).querySelector(`[data-cat="${k}"]`)?.focus();
     };
   for (const id of ["settingsClientsRefresh", "adminDevicesRefresh"])

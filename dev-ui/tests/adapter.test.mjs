@@ -188,7 +188,7 @@ test("malformed envelopes and transport errors fail closed", async () => {
   for (const [name, get] of Object.entries(forbidden)) {
     if (typeof get !== "function") continue;
     await assert.rejects(get(name === "getClientDetails" ? "example" : undefined), (error) => {
-      const withStatus = name === "getEvents" || name === "getHealth";
+      const withStatus = name !== "getMonthlyTraffic";
       assert.equal(error.status, withStatus ? 403 : undefined);
       assert.deepEqual(Object.keys(error), withStatus ? ["status"] : []);
       assert.equal(error.message, "FWRouter data request failed (403).");
@@ -367,7 +367,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(scopeSummary({ sources }), /неизвестно/);
     });
 
-    await t.test("the first overview read is shared and stale badges survive retries", async () => {
+    await t.test("shared inventory, stale retries and per-resource access loss", async (t) => {
       const { loadInitialInventory, loadInventory, renderDevices } =
         await import("../static/js/inventory.js");
       const { loadModules, moduleInventoryState } =
@@ -440,8 +440,158 @@ test("read-only views interpret the actual facade projections", async (t) => {
       renderDevices(true);
       filter("module:active");
       assert.match(settings.innerHTML, /data-inventory-module="m"/);
-      delete document.getElementById;
-      delete document.createElement;
+
+      // Reuse the same table hosts: createTable keeps them once mounted.
+      const { readDenied } = await import("../static/js/core/backend.js");
+      const { setupRecovery } = await import("../static/js/core/interaction.js");
+      const { loadServerInventory, loadInitialServers, renderServerInventory } =
+        await import("../static/js/admin/server-inventory.js");
+      const { loadSubscriptions, renderSubscriptions } =
+        await import("../static/js/settings/subscriptions.js");
+      const { loadPolicy, loadInitialPolicy, renderPolicy } =
+        await import("../static/js/settings/rules.js");
+      const { selectModuleFromInventory } = await import("../static/js/settings/modules.js");
+      const { setupClientDetails, openClientDetails, syncClientRow, renderClientDetails } =
+        await import("../static/js/settings/client-details.js");
+      const node = () => ({
+        ...button(), ...table(), dataset: {}, value: "", innerHTML: "", textContent: "",
+        classList: { toggle() {}, add() {}, remove() {} },
+        append() {}, remove() {}, focus() {}, replaceChildren() {},
+        querySelectorAll: () => [], querySelector: () => ({}),
+      });
+      const el = (id) => elements[id] ??= node();
+      const drawer = el("clientDrawer");
+      drawer.showModal = () => { drawer.open = true; };
+      drawer.addEventListener = (_, close) => { drawer.close = () => { drawer.open = false; close(); }; };
+      elements.moduleDetail.replaceChildren = () => {};
+      elements.settingsClientsRefresh.focus = () => {};
+      settings.querySelectorAll = () => [];
+      document.getElementById = el;
+      document.querySelectorAll = () => [];
+      document.querySelector = node;
+      document.createElement = node;
+      const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      t.after(() => {
+        if (nav) Object.defineProperty(globalThis, "navigator", nav);
+        else delete globalThis.navigator;
+        delete window.addEventListener;
+        delete document.querySelectorAll;
+        delete document.querySelector;
+        delete document.getElementById;
+        delete document.createElement;
+      });
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+      const online = [];
+      window.addEventListener = (name, fn) => { if (name === "online") online.push(fn); };
+      let retry;
+      t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
+      t.mock.method(globalThis, "setTimeout", (fn) => { fn(); });
+      setupRecovery();
+      setupClientDetails();
+      const settle = () => new Promise(setImmediate);
+      const noRetry = async (initial) => {
+        const before = reads.length;
+        initial?.();
+        await retry();
+        online.forEach((fn) => fn());
+        await settle();
+        assert.equal(reads.length, before);
+      };
+      const ok = (data) => json({ ok: true, data });
+      const exercise = async (key, read, render, data, visible, initial) => {
+        const run = async (response, denied) => {
+          replies.push(response);
+          const result = await read();
+          assert.equal(result?.status ?? result, key === "subscriptions"
+            ? (denied ? "unknown" : "success") : !denied);
+          render();
+          assert.equal(readDenied(key), denied);
+          assert.equal(visible(), !denied, key);
+          if (denied) await noRetry(initial);
+        };
+        await run(json(null, 403), true);
+        await run(ok({ ...data, revision: 10 }), false);
+        await run(json(null, 401), true);
+        await run(json(null, 503), true);
+        await run(ok({}), true);
+        await run(ok({ ...data, revision: 1 }), false);
+      };
+      const contains = (...ids) => ids.some((id) =>
+        /private-/.test(el(id).textContent + el(id).innerHTML + el(id).value));
+      await exercise("servers", loadServerInventory, renderServerInventory, {
+        items: [{ id: "s", name: "private-server", countryCode: "de", sourceName: "private-source" }],
+        selection: { mode: "manual", targetServerId: "s" }, activeServerId: "s",
+        routing: { mode: "VPN", vpnState: "up" },
+        vpnAuto: { scope: { kind: "subscription", name: "private-scope" } },
+      }, () => contains("autoServerTable", "adminServerCurrent", "activeServerSource", "serverFeedback", "serverScope"),
+      loadInitialServers);
+      await exercise("subscriptions", loadSubscriptions, renderSubscriptions, {
+        sources: [{ id: "s", name: "private-subscription" }], vpnAutoSourceId: "s",
+      }, () => contains("subscriptionsList", "subscriptionDetail", "subscriptionsSummary"));
+      await exercise("rules", loadPolicy, renderPolicy, {
+        groups: { manual: { source: "private-source" } },
+        refilter: { source: "private-filter" }, rawRules: "private-raw",
+      }, () => contains("refilterFacts", "rulesPolicyView", "rulesText"), loadInitialPolicy);
+      filter("");
+      selectModuleFromInventory("m");
+      assert.match(elements.moduleDetail.innerHTML, /Module-M/);
+      await exercise("modules", loadModules, () => renderDevices(true), {
+        items: [{ ...module, typeId: "type" }], types: [], complete: true,
+      }, () => /data-inventory-module/.test(settings.innerHTML));
+      assert.equal(moduleInventoryState().selectedId, null);
+      assert.equal(elements.moduleDetail.innerHTML, "");
+      assert.match(settings.innerHTML, /LAN-client/);
+
+      const profile = { id: "c", name: "private-card", address: "private-address" };
+      const refresh = el("clientProfileRefresh").onclick;
+      const hidden = () => {
+        renderClientDetails();
+        assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
+        assert.doesNotMatch(el("clientDetailName").textContent, /LAN-client/);
+        assert.match(el("clientProfileStatus").textContent, /недоступны/);
+        assert.match(settings.innerHTML, /LAN-client/);
+      };
+      replies.push(ok(profile), json(null, 403));
+      openClientDetails(client);
+      await settle();
+      assert.equal(el("clientDetailName").textContent, profile.name);
+      await refresh();
+      syncClientRow({ ...client, address: "private-fallback" });
+      hidden();
+      drawer.close();
+      replies.push(ok({ id: "b", name: "other" }));
+      openClientDetails({ ...client, id: "b" });
+      await settle();
+      assert.equal(el("clientDetailName").textContent, "other");
+      drawer.close();
+      await noRetry(() => openClientDetails(client));
+      hidden();
+      for (const response of [json(null, 503), ok({ ...profile, id: "b" })]) {
+        replies.push(response);
+        await refresh();
+        hidden();
+        await noRetry();
+      }
+      replies.push(ok(profile));
+      await refresh();
+      assert.equal(el("clientDetailName").textContent, profile.name);
+
+      selectModuleFromInventory("m");
+      let release;
+      replies.push(new Promise((resolve) => { release = resolve; }));
+      const pending = refresh();
+      await exercise("inventory", loadInventory, () => {
+        renderDevices();
+        renderDevices(true);
+        assert.equal(moduleInventoryState().selectedId, null);
+        assert.equal(moduleInventoryState().items.length, 1);
+      }, { items, complete: true }, () => /LAN-client|Module-M/.test(admin.innerHTML + settings.innerHTML),
+      loadInitialInventory);
+      release(ok(profile));
+      await pending;
+      assert.equal(drawer.open, false);
+      assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
+      assert.equal(elements.moduleDetail.innerHTML, "");
     });
 
     await t.test("only a valid observation window can establish a current state", async () => {
@@ -765,6 +915,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
+      ...["servers", "subscriptions", "rules", "modules"].flatMap((key) =>
+        Array(6).fill("/api/v2/ui-next/api/" + key)),
+      ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
+      ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(9).fill("/api/v2/ui-next/api/health"),
       ...Array(11).fill("/api/v2/ui-next/api/events"),
     ]);
