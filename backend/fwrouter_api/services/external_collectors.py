@@ -8,15 +8,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
+from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_connections_registry import get_external_connection
 from fwrouter_api.services.logs import write_technical_log
 from fwrouter_api.services.traffic import (
+    MAX_ACCOUNTING_SAMPLES,
     _EXTERNAL_ACCOUNTING_CAPABILITY,
     _traffic_owner_identity,
     get_external_traffic_accounting_owner,
@@ -102,37 +104,19 @@ def _read_local_accounting_json(url: str, timeout_seconds: int) -> dict[str, Any
             or not parsed.path.startswith("/") or parsed.path.startswith("//")
             or ".." in parsed.path or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 5):
         raise ValueError("Accounting endpoint must use bounded loopback HTTP.")
-    request = Request(url, headers={"accept": "application/json", "user-agent": "FWRouterTraffic/1.0"})
-    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
-    with opener.open(request, timeout=timeout_seconds) as response:
-        raw = response.read(MAX_ACCOUNTING_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_ACCOUNTING_RESPONSE_BYTES:
-            raise ValueError("Accounting source response is too large.")
-        if response.status >= 400:
-            raise ValueError(f"Accounting source returned HTTP {response.status}.")
+    raw = read_metrics_response(url, timeout=timeout_seconds, limit=MAX_ACCOUNTING_RESPONSE_BYTES)
     return _safe_json_loads(raw.decode("utf-8"))
-
-
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Reject redirects for the fixed local accounting endpoint."""
-
-    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
-        raise ValueError("Accounting source redirects are not allowed.")
-
-    http_error_301 = http_error_302
-    http_error_303 = http_error_302
-    http_error_307 = http_error_302
-    http_error_308 = http_error_302
 
 
 def _read_file_json(path_value: str) -> dict[str, Any]:
     path = Path(path_value).expanduser().resolve()
     if not path.is_relative_to(ALLOWED_FILE_ROOT):
         raise ValueError(f"Collector file must be inside {ALLOWED_FILE_ROOT}.")
-    raw = path.read_text(encoding="utf-8")[: MAX_COLLECTOR_RESPONSE_BYTES + 1]
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_COLLECTOR_RESPONSE_BYTES + 1)
     if len(raw) > MAX_COLLECTOR_RESPONSE_BYTES:
         raise ValueError("Collector file is too large.")
-    return _safe_json_loads(raw)
+    return _safe_json_loads(raw.decode("utf-8"))
 
 
 def _run_command_json(script_id: str, *, extra_args: list[str], timeout_seconds: int) -> dict[str, Any]:
@@ -155,12 +139,7 @@ def _payload_samples(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _validate_accounting_snapshot(system: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
     config = _collector_config(system)
-    from fwrouter_api.adapters.metrics import select_metrics_adapter
-    adapter = select_metrics_adapter(str(system.get("runtime_type") or ""))
-    url = urlsplit(str(config.get("url") or ""))
-    if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}
-            or url.username or url.password or url.path not in {"", "/", adapter.get("snapshot_path")} or url.query or url.fragment):
-        raise ValueError("Accounting source must use a loopback HTTP base URL.")
+    adapter, _, _ = accounting_endpoint(str(system.get("runtime_type") or ""), config)
     if payload.get("schema_version") != 1 or payload.get("source") != adapter["source"] or payload.get("source_complete") is not True:
         raise ValueError("Accounting source snapshot is incomplete or unsupported.")
     if str(payload.get("status") or "").lower() != "ok":
@@ -178,21 +157,17 @@ def _validate_accounting_snapshot(system: dict[str, Any], payload: dict[str, Any
     interval = max(30, int(config.get("interval_seconds") or 300))
     if inventory_revision < 0 or age > max(120, interval * 2) or age < -15:
         raise ValueError("Accounting source snapshot is stale or future-dated.")
-    from fwrouter_api.services.native_traffic_export import native_traffic_bindings
-    from fwrouter_api.services.subjects import list_subjects
+    from fwrouter_api.services.native_traffic_export import active_xray_subject_ids, native_traffic_bindings
 
     bindings_payload = native_traffic_bindings()
     if bindings_payload.get("complete") is not True or inventory_revision != bindings_payload.get("inventory_revision"):
         raise ValueError("Accounting source inventory is partial or changed during collection.")
     expected = {item["counter_key"]: item for item in bindings_payload.get("bindings", [])}
-    xray_subjects = {
-        str(subject.get("subject_id")) for subject in list_subjects(
-            subject_type="explicit_external_client", is_active=True, include_deleted=False,
-            include_detail=False, limit=500,
-        )
-    }
+    xray_subjects = active_xray_subject_ids()
+    if xray_subjects is None:
+        raise ValueError("Xray inventory is incomplete.")
     samples = payload.get("traffic_samples")
-    if not isinstance(samples, list) or len(samples) > 4096:
+    if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:
         raise ValueError("Accounting source traffic_samples is invalid.")
     validated = []
     seen: set[str] = set()
@@ -284,9 +259,7 @@ def run_external_connection_collector(
         timeout_seconds = int(config.get("timeout_seconds") or 5)
         if integration_mode == "http_poll":
             if bool(config.get("accounting_source")):
-                from fwrouter_api.adapters.metrics import select_metrics_adapter
-                base = urlsplit(str(config.get("url") or ""))
-                adapter = select_metrics_adapter(str(system.get("runtime_type") or ""))
+                adapter, base, timeout_seconds = accounting_endpoint(str(system.get("runtime_type") or ""), config)
                 endpoint = base._replace(path=adapter["snapshot_path"])
                 payload = _read_local_accounting_json(endpoint.geturl(), timeout_seconds)
             else:
@@ -343,7 +316,7 @@ def run_external_connection_collector(
             _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY if is_owner else None,
             _expected_owner_identity=captured_owner_identity,
         )
-        if is_owner and not traffic_result.get("ok"):
+        if not traffic_result.get("ok"):
             return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_INGEST_FAILED", "connection_id": resolved_connection_id,
                     "traffic_result": traffic_result}
 

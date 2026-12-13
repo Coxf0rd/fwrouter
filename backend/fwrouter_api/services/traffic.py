@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode
+
+from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.db.connection import db_session
@@ -21,6 +23,7 @@ TRAFFIC_HISTORY_RETENTION_MONTHS = 12
 LOG_DEDUPLICATION_COOLDOWN_SECONDS = 86400
 _TRAFFIC_ACCOUNTING_LOCK = RLock()
 _EXTERNAL_ACCOUNTING_CAPABILITY = object()
+MAX_ACCOUNTING_SAMPLES = 4096
 
 
 class ExternalTrafficSourceUnavailable(RuntimeError):
@@ -29,12 +32,6 @@ class ExternalTrafficSourceUnavailable(RuntimeError):
 
 class ExternalTrafficOwnerConflict(RuntimeError):
     pass
-
-
-class _RejectTrafficRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str,
-                         headers: Any, newurl: str) -> None:
-        raise ValueError("Metrics source redirects are not allowed.")
 
 
 def _traffic_owner_identity(owner: dict[str, Any] | None) -> str:
@@ -74,16 +71,24 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
         raise ExternalTrafficSourceUnavailable("No external metrics source is configured.")
     identity = _traffic_owner_identity(owner)
     cache_key = "traffic.external_monthly." + identity
+    def load() -> tuple[float, dict[str, Any]]:
+        payload = _load_external_traffic_monthly(owner)
+        return time.monotonic(), payload
+
+    # Keep one bounded entry per owner. Force refresh after 15s without
+    # discarding the last successful read when a refresh fails.
+    cached = peek_live_probe_cache(cache_key)
+    refresh = cached is not None and time.monotonic() - cached[0] >= 15
     try:
-        result = get_live_probe_cache(cache_key, ttl_seconds=15.0, loader=lambda: _load_external_traffic_monthly(owner))
+        _, result = get_live_probe_cache(
+            cache_key, ttl_seconds=120.0, loader=load, force_refresh=refresh,
+        )
     except Exception as exc:
         if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
             raise ExternalTrafficSourceUnavailable("Metrics source selection changed.") from exc
         cached = peek_live_probe_cache(cache_key)
-        if allow_stale and isinstance(cached, dict):
-            stale = dict(cached)
-            stale["source_state"] = "stale"
-            return stale
+        if allow_stale and cached is not None:
+            return {**cached[1], "source_state": "stale"}
         raise ExternalTrafficSourceUnavailable("Selected external metrics source is unavailable.") from exc
     if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
         raise ExternalTrafficSourceUnavailable("Metrics source selection changed.")
@@ -91,23 +96,12 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
 
 
 def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[str, Any]:
-    from fwrouter_api.adapters.metrics import select_metrics_adapter
     owner = owner or get_external_traffic_accounting_owner()
     if not owner:
         raise ValueError("No external traffic source is configured.")
     config = owner.get("collector_config") if isinstance(owner.get("collector_config"), dict) else {}
-    adapter = select_metrics_adapter(str(owner.get("runtime_type") or ""))
-    parsed = urlsplit(str(config.get("url") or ""))
-    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
-            or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or parsed.path not in {"", "/", adapter.get("snapshot_path")}):
-        raise ValueError("Metrics source must use a loopback HTTP endpoint.")
-    timeout = config.get("timeout_seconds", 5)
-    if type(timeout) is not int or timeout < 1 or timeout > 5:
-        raise ValueError("Metrics source timeout is outside the allowed bound.")
-    origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-    opener = build_opener(ProxyHandler({}), _RejectTrafficRedirect())
-    started = __import__("time").monotonic()
+    adapter, parsed, timeout = accounting_endpoint(str(owner.get("runtime_type") or ""), config)
+    started = time.monotonic()
     rows: list[dict[str, Any]] = []
     identity = sampled = epoch = None
     coverage_started = period_timezone = None
@@ -116,19 +110,16 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
     total_bytes = 0
     row_keys: set[tuple[str, str]] = set()
     for _page in range(20):
-        remaining = 5.0 - (__import__("time").monotonic() - started)
+        remaining = 5.0 - (time.monotonic() - started)
         if remaining <= 0:
             raise ValueError("Metrics source total time budget exceeded.")
         params = f"limit=500&offset={offset}"
         if snapshot_id:
-            from urllib.parse import urlencode
             params += "&" + urlencode({"snapshot_id": snapshot_id})
-        url = origin + adapter["monthly_path"] + "?" + params
-        request = Request(url, headers={"accept": "application/json", "user-agent": "FWRouterMetrics/1.0"})
-        with opener.open(request, timeout=min(timeout, max(1, remaining))) as response:
-            raw = response.read(5 * 1024 * 1024 - total_bytes + 1)
-            if response.status >= 400:
-                raise ValueError("Metrics source returned an HTTP error.")
+        url = parsed._replace(path=adapter["monthly_path"], query=params).geturl()
+        raw = read_metrics_response(
+            url, timeout=min(timeout, remaining), limit=5 * 1024 * 1024 - total_bytes,
+        )
         total_bytes += len(raw)
         if total_bytes > 5 * 1024 * 1024:
             raise ValueError("Metrics source response exceeds total size bound.")
@@ -193,7 +184,7 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
         offset = next_offset
     else:
         raise ValueError("Metrics source exceeded page bound.")
-    if __import__("time").monotonic() - started > 5.0:
+    if time.monotonic() - started > 5.0:
         raise ValueError("Metrics source total time budget exceeded.")
     payload["traffic_monthly"] = rows
     payload["accounting_epoch"] = epoch

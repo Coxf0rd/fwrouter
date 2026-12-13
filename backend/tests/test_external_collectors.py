@@ -146,19 +146,12 @@ def test_generic_monthly_reader_paginates_variable_pages_and_preserves_nulls(mon
                                "total_vpn_bytes": 0, "total_blocked_bytes": 0}]},
     ]
 
-    class Response:
-        status = 200
-        def __init__(self, value): self.value = json.dumps(value).encode()
-        def __enter__(self): return self
-        def __exit__(self, *_args): return None
-        def read(self, size): return self.value[:size]
+    def read_page(url, *, timeout, limit):
+        calls.append((url, timeout))
+        assert 0 < timeout <= 5 and 0 < limit <= 5 * 1024 * 1024
+        return json.dumps(pages.pop(0)).encode()
 
-    class Opener:
-        def open(self, request, timeout):
-            calls.append((request.full_url, timeout))
-            return Response(pages.pop(0))
-
-    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+    monkeypatch.setattr(traffic, "read_metrics_response", read_page)
     owner = {"connection_id": "conn", "runtime_type": "minis_metrics", "collector_config": {
         "url": "http://127.0.0.1:9393", "timeout_seconds": 5}}
     payload = traffic._load_external_traffic_monthly(owner)
@@ -182,15 +175,7 @@ def test_generic_monthly_reader_rejects_mixed_snapshot_pages(monkeypatch):
                       "next_offset": 1 if snapshot == "snap-1" else None,
                       "traffic_monthly": [{"subject_id": snapshot, "period_month": "2026-12"}]})
 
-    class Response:
-        status = 200
-        def __init__(self, value): self.value = json.dumps(value).encode()
-        def __enter__(self): return self
-        def __exit__(self, *_args): return None
-        def read(self, size): return self.value[:size]
-    class Opener:
-        def open(self, *_args, **_kwargs): return Response(pages.pop(0))
-    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+    monkeypatch.setattr(traffic, "read_metrics_response", lambda *a, **k: json.dumps(pages.pop(0)).encode())
     with pytest.raises(ValueError, match="mixed snapshots"):
         traffic._load_external_traffic_monthly({"connection_id": "conn", "runtime_type": "minis_metrics",
             "collector_config": {"url": "http://127.0.0.1:9393", "timeout_seconds": 5}})
@@ -205,14 +190,7 @@ def _healthy_monthly(*, source="minis_metrics"):
 
 def _serve_monthly(monkeypatch, payload):
     from fwrouter_api.services import traffic
-    class Response:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *_args): pass
-        def read(self, size): return json.dumps(payload).encode()[:size]
-    class Opener:
-        def open(self, *_args, **_kwargs): return Response()
-    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+    monkeypatch.setattr(traffic, "read_metrics_response", lambda *a, **k: json.dumps(payload).encode())
 
 
 @pytest.mark.parametrize("kind", ["oversize", "count", "symlink", "unsupported_format"])
@@ -253,8 +231,8 @@ def test_source_switch_never_returns_previous_source_cache(monkeypatch, failed):
     from fwrouter_api.services import traffic
     owner = [{"connection_id": "one", "runtime_type": "minis_metrics", "collector_config": {"url": "http://127.0.0.1:9393"}}]
     monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: owner[0])
-    monkeypatch.setattr(traffic, "get_live_probe_cache", lambda key, *, ttl_seconds, loader: loader())
-    monkeypatch.setattr(traffic, "peek_live_probe_cache", lambda key: _healthy_monthly())
+    monkeypatch.setattr(traffic, "get_live_probe_cache", lambda key, *, loader, **kw: loader())
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", lambda key: (0, _healthy_monthly()))
     def change(_previous):
         owner[0] = {"connection_id": "two", "runtime_type": "standard_http_v1", "collector_config": {"url": "http://127.0.0.1:9394"}}
         if failed: raise OSError("fixture offline")
@@ -393,17 +371,18 @@ def test_selected_monthly_source_does_not_fall_back_to_legacy_rows(monkeypatch, 
 def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> None:
     from fwrouter_api.services import external_collectors
     from fwrouter_api.services import native_traffic_export
-    from fwrouter_api.services import subjects
 
     monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
         "complete": True,
         "inventory_revision": 7,
         "bindings": [{"counter_key": "cnt_lan_1_direct_rx", "subject_id": "lan-1", "path": "direct", "direction": "rx"}],
     })
-    monkeypatch.setattr(subjects, "list_subjects", lambda **kwargs: [])
-    system = {"collector_config": {"url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic", "interval_seconds": 30}}
+    monkeypatch.setattr(native_traffic_export, "active_xray_subject_ids", set)
+    system = {"runtime_type": "minis_metrics",
+              "collector_config": {"url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic", "interval_seconds": 30}}
     payload = {
         "schema_version": 1,
+        "source": "minis_metrics",
         "snapshot_id": "s1",
         "sampled_at": datetime.now(timezone.utc).isoformat(),
         "inventory_revision": 7,
@@ -413,12 +392,8 @@ def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> No
             {"counter_key": "cnt_foreign_vpn_rx", "subject_id": "foreign", "path": "vpn", "rx_bytes": 1, "tx_bytes": 0},
         ],
     }
-    try:
+    with pytest.raises(ValueError, match="invalid counter identity"):
         external_collectors._validate_accounting_snapshot(system, payload)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("foreign subject/counter mapping must be rejected")
 
 
 def test_hidden_accounting_owner_remains_in_collector_schedule(monkeypatch, tmp_path) -> None:
@@ -438,20 +413,15 @@ def test_hidden_accounting_owner_remains_in_collector_schedule(monkeypatch, tmp_
 
 def test_accounting_snapshot_reader_uses_bounded_two_mib_response_limit(monkeypatch) -> None:
     from fwrouter_api.services import external_collectors
-
     observed = []
-    class Response:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *_args): return None
-        def read(self, size):
-            observed.append(size)
-            return b"{}"
-    class Opener:
-        def open(self, *_args, **_kwargs): return Response()
-    monkeypatch.setattr(external_collectors, "build_opener", lambda *_handlers: Opener())
+
+    def read(url, *, timeout, limit):
+        observed.append((url, timeout, limit))
+        return b"{}"
+
+    monkeypatch.setattr(external_collectors, "read_metrics_response", read)
     assert external_collectors._read_local_accounting_json("http://127.0.0.1/test", 5) == {}
-    assert observed == [2 * 1024 * 1024 + 1]
+    assert observed == [("http://127.0.0.1/test", 5, 2 * 1024 * 1024)]
 
 
 def test_ui_traffic_maps_expose_unavailable_external_source(monkeypatch, tmp_path) -> None:
@@ -562,7 +532,7 @@ def test_accounting_urls_are_rejected_before_fetch(monkeypatch):
 
     def no_fetch(*args, **kwargs):
         raise AssertionError("Invalid accounting URL reached HTTP opener")
-    monkeypatch.setattr(external_collectors, "build_opener", no_fetch)
+    monkeypatch.setattr(external_collectors, "read_metrics_response", no_fetch)
     for url in ("http://192.0.2.1/counters", "https://127.0.0.1/counters", "http://user:secret@127.0.0.1/counters",
                 "http://localhost/counters", "http://127.0.0.1/counters?query=1", "http://127.0.0.1/counters#fragment"):
         with pytest.raises(ValueError, match="loopback"):
@@ -880,7 +850,6 @@ def test_subject_deactivated_after_validation_is_not_reactivated_by_metrics(monk
 
 
 def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeypatch, tmp_path):
-    from types import SimpleNamespace
     from fwrouter_api.services import xray_native_export as reader
 
     config = tmp_path / "xray-fixture.json"
@@ -894,12 +863,15 @@ def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeyp
     calls = []
     def command(argv, **kwargs):
         calls.append(argv)
-        if argv[1] == "inspect": return SimpleNamespace(returncode=0, stdout="fixture-start-epoch\n")
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"stat": [
-            {"name": "user>>>fixture@example.test>>>traffic>>>downlink", "value": 12},
-            {"name": "user>>>fixture@example.test>>>traffic>>>uplink", "value": 7},
-        ]}))
-    monkeypatch.setattr(reader.subprocess, "run", command)
+        if argv[1] == "inspect":
+            return b"fixture-start-epoch\n"
+        return json.dumps({"stat": counters}).encode()
+
+    counters = [
+        {"name": "user>>>fixture@example.test>>>traffic>>>downlink", "value": 12},
+        {"name": "user>>>fixture@example.test>>>traffic>>>uplink", "value": 7},
+    ]
+    monkeypatch.setattr(reader, "_command_output", command)
     result = reader._read_runtime()
     assert result["complete"] is True
     assert result["traffic_samples"] == [{"counter_key": "xray:subject:client:stable", "subject_id": "client:stable",
@@ -909,3 +881,210 @@ def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeyp
     assert "--reset=false" in calls[1]
     assert "fixture-credential" not in json.dumps(result)
     assert "fixture@example.test" not in json.dumps(result)
+    del counters[1]["value"]
+    assert reader._read_runtime()["traffic_samples"][0]["tx_bytes"] == 0
+    counters.pop()
+    missing = reader._read_runtime()
+    assert missing["complete"] is False and missing["traffic_samples"] == []
+    monkeypatch.setattr(reader, "MAX_OUTPUT_BYTES", 16)
+    assert reader._read_runtime()["complete"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("runtime_type", "missing_adapter"), ("url", "http://192.0.2.1"),
+    ("url", "http://127.0.0.1:9393/other"), ("url", "http://127.0.0.1:99999"),
+    ("timeout_seconds", 6), ("timeout_seconds", 0), ("timeout_seconds", True),
+])
+def test_accounting_owner_rejects_unreadable_configuration_before_save(field, value):
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+    from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+    _owner()
+    existing = get_external_connection("minis-metrics")
+    if field == "runtime_type":
+        existing[field] = value
+    else:
+        existing["collector_config"][field] = value
+    with pytest.raises(ExternalConnectionValidationError, match=".+"):
+        upsert_external_connection_record(existing)
+    saved = get_external_connection("minis-metrics")
+    assert saved["runtime_type"] == "minis_metrics"
+    assert saved["collector_config"]["timeout_seconds"] == 5
+    assert saved["collector_config"]["url"] == "http://127.0.0.1:9393/api/v1/fwrouter/traffic"
+
+
+def test_rejected_nonowner_does_not_report_success_or_heartbeat(monkeypatch):
+    from fwrouter_api.jobs.extended_handlers import _compact_traffic_result
+    from fwrouter_api.services import external_connections_registry
+
+    _owner()
+    other = _connection()
+    other["collector_config"]["apply_traffic"] = True
+    monkeypatch.setattr(external_collectors, "get_external_connection", lambda _: other)
+    monkeypatch.setattr(external_collectors, "_run_command_json", lambda *a, **k: {"traffic_samples": [{}]})
+    seen = []
+    monkeypatch.setattr(external_connections_registry, "mark_external_connection_seen", seen.append)
+    result = external_collectors.run_external_connection_collector("tailscale-test", dry_run=False)
+    assert not result["ok"] and not seen
+    assert result["traffic_result"]["error_code"] == "EXTERNAL_TRAFFIC_ACCOUNTING_OWNS_SOURCE"
+    skipped = _compact_traffic_result(collect_traffic_from_script())
+    assert skipped["skipped"] and skipped["reason"] == "external_accounting_source_owns_traffic"
+
+
+def test_monthly_stale_fallback_is_bounded_and_never_renews_on_failure(monkeypatch):
+    from types import SimpleNamespace
+    from fwrouter_api.services import traffic, live_probe_cache
+
+    now = [1000.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(traffic, "time", clock)
+    monkeypatch.setattr(live_probe_cache, "monotonic", clock.monotonic)
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: {"connection_id": "a"})
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", lambda _: {"source_state": "available"})
+    assert traffic.get_external_traffic_monthly()["source_state"] == "available"
+
+    def offline(_):
+        raise OSError("offline")
+
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", offline)
+    now[0] += 16
+    assert traffic.get_external_traffic_monthly()["source_state"] == "stale"
+    with pytest.raises(ExternalTrafficSourceUnavailable):
+        traffic.get_external_traffic_monthly(allow_stale=False)
+    now[0] += 105
+    with pytest.raises(ExternalTrafficSourceUnavailable):
+        traffic.get_external_traffic_monthly()
+
+
+def test_monthly_totals_are_independent_across_subjects_and_months(monkeypatch):
+    from fwrouter_api.services import ui_state_common as ui
+
+    monkeypatch.setattr(ui, "get_external_traffic_accounting_owner", lambda: {"connection_id": "a"})
+    monkeypatch.setattr(ui, "_month_key", lambda: "2026-12")
+    complete = {"subject_id": "one", "period_month": "2026-12", "total_vpn_bytes": 4,
+                "total_direct_bytes": 0, "total_blocked_bytes": 0}
+    rows = [complete, {**complete, "subject_id": "two", "period_month": "2026-11"},
+            {"subject_id": "one", "period_month": "2026-11"},
+            {"subject_id": "three", "period_month": "2026-12", "vpn_rx_bytes": 0}]
+    monkeypatch.setattr(ui, "get_external_traffic_monthly", lambda: {"traffic_monthly": rows})
+    maps = ui._load_traffic_maps()
+
+    def project(subject_id):
+        item = {"subject_id": subject_id}
+        ui._populate_traffic(item, {}, *maps)
+        return item
+
+    assert project("one")["traffic_month_bytes"] == 4 and project("one")["traffic_total_bytes"] is None
+    assert project("two")["traffic_month_bytes"] is None and project("two")["traffic_total_bytes"] == 4
+    assert project("three")["traffic_month"]["vpn_rx_bytes"] == 0
+    assert project("missing")["traffic_month_bytes"] is None
+    rows.clear()
+    maps = ui._load_traffic_maps()
+    assert project("one")["traffic_total_bytes"] is None and not project("one")["traffic_available"]
+
+
+@pytest.mark.parametrize("count", [500, 501])
+def test_native_inventory_pages_do_not_drop_boundary_subjects(count, monkeypatch):
+    from fwrouter_api.services import native_traffic_export as native
+
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (subject_id, subject_type, stable_key, display_name,
+               desired_mode, runtime_state, is_active)
+               VALUES (?, 'explicit_external_client', ?, ?, 'enabled', 'active', 1)""",
+            [(f"xray:{i:04d}", f"id-{i}", f"client {i}") for i in range(count)],
+        )
+    assert native.active_xray_subject_ids() == {f"xray:{i:04d}" for i in range(count)}
+    subjects = [{"subject_id": f"lan-{i:04d}", "subject_type": "lan",
+                 "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": "192.0.2.1"}}}
+                for i in range(count)]
+
+    def page(*, after_subject_id, limit, **kwargs):
+        return [s for s in subjects if s["subject_id"] > after_subject_id][:limit]
+
+    monkeypatch.setattr(native, "list_subjects_with_effective_state", page)
+    bindings = native.native_traffic_bindings()
+    assert bindings["complete"] is True and len(bindings["bindings"]) == count * 4
+
+
+def test_metrics_http_enforces_total_time_and_stream_size_without_network(monkeypatch):
+    import asyncio
+    from fwrouter_api.adapters import metrics
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        def stream(self, *args, **kwargs):
+            return self
+
+        def raise_for_status(self):
+            pass
+
+        async def aiter_raw(self):
+            yield b"1234"
+            await asyncio.sleep(10)
+
+    def fake_client(**kwargs):
+        assert not kwargs["trust_env"] and not kwargs["follow_redirects"]
+        return Response()
+
+    monkeypatch.setattr(metrics.httpx, "AsyncClient", fake_client)
+    with pytest.raises(ValueError, match="too large"):
+        metrics.read_metrics_response("http://127.0.0.1/", timeout=1, limit=3)
+    with pytest.raises(ValueError, match="time budget"):
+        metrics.read_metrics_response("http://127.0.0.1/", timeout=0.01, limit=4)
+
+
+def test_file_collector_enforces_byte_limit_before_decoding(monkeypatch, tmp_path):
+    monkeypatch.setattr(external_collectors, "ALLOWED_FILE_ROOT", tmp_path)
+    monkeypatch.setattr(external_collectors, "MAX_COLLECTOR_RESPONSE_BYTES", 12)
+    path = tmp_path / "test.json"
+    path.write_text('{"k":"ééé"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="too large"):
+        external_collectors._read_file_json(str(path))
+
+
+def test_xray_command_output_stops_at_bound_and_reaps_process(monkeypatch):
+    from io import BytesIO
+    from fwrouter_api.services import xray_native_export as reader
+
+    class Process:
+        stdout = BytesIO(b"0123456789")
+        killed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.killed = True
+
+    proc = Process()
+    monkeypatch.setattr(reader.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(reader.select, "select", lambda *a: ([proc.stdout], [], []))
+    monkeypatch.setattr(reader, "MAX_OUTPUT_BYTES", 4)
+    with pytest.raises(ValueError, match="too large"):
+        reader._command_output(["unused"], timeout=1)
+    assert proc.killed and proc.stdout.tell() == 5
+
+
+def test_new_owner_cadence_fits_watchdog_without_overriding_explicit_values():
+    from fwrouter_api.services.ui_display_settings_common import _normalize_external_collector_config
+
+    def interval(**config):
+        return _normalize_external_collector_config(
+            config, integration_mode="http_poll", refresh_mode="interval",
+        )["interval_seconds"]
+
+    assert interval(accounting_source=True) == 60
+    assert interval(accounting_source=True, interval_seconds=90) == 90
+    assert interval() == 300

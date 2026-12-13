@@ -145,6 +145,17 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 "Accounting source requires an enabled interval HTTP external network source with traffic ingestion enabled.",
                 {"collector_config.accounting_source": "invalid_owner"},
             )
+        from fwrouter_api.adapters.metrics import accounting_endpoint
+
+        try:
+            raw = item.get("collector_config") or item.get("collector") or {}
+            config = {**accounting_config, "timeout_seconds": raw.get("timeout_seconds", 5)}
+            accounting_endpoint(str(stored.get("runtime_type") or ""), config)
+        except ValueError as exc:
+            raise ExternalConnectionValidationError(
+                "INVALID_TRAFFIC_ACCOUNTING_OWNER", str(exc),
+                {"collector_config.accounting_source": "invalid_endpoint"},
+            ) from exc
     with db_session() as connection:
         if isinstance(accounting_config, dict) and accounting_config.get("accounting_source") is True:
             # Serialize claim and persistence across API threads/processes.

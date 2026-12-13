@@ -642,6 +642,7 @@ def list_subjects_with_effective_state(
     is_active: bool | None = None,
     include_deleted: bool = False,
     limit: int = 100,
+    after_subject_id: str | None = None,
     runtime_enforcement: dict[str, Any] | None = None,
     bypass_state: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -665,6 +666,7 @@ def list_subjects_with_effective_state(
         include_deleted=include_deleted,
         include_detail=True,
         limit=limit,
+        **({"after_subject_id": after_subject_id} if after_subject_id is not None else {}),
     )
     subject_ids = [str(subject["subject_id"]) for subject in subjects]
     user_overrides = _load_active_user_overrides(subject_ids)

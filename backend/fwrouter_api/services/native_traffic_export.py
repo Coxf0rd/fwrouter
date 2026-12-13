@@ -10,6 +10,33 @@ from fwrouter_api.services.dataplane_nft_sets import _safe_set_suffix
 from fwrouter_api.services.subject_taxonomy import subject_needs_transparent_policy
 from fwrouter_api.services.subjects import list_subjects
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
+from fwrouter_api.services.traffic import MAX_ACCOUNTING_SAMPLES
+
+
+def _active_subjects(*, xray: bool = False) -> list[dict[str, Any]] | None:
+    """Scan 500-row pages; reject an oversized or non-advancing inventory."""
+    result = []
+    cursor = ""
+    while True:
+        params = dict(is_active=True, include_deleted=False, limit=500, after_subject_id=cursor)
+        if xray:
+            page = list_subjects(subject_type="explicit_external_client", include_detail=False, **params)
+        else:
+            page = list_subjects_with_effective_state(**params)
+        result.extend(page)
+        if len(result) > MAX_ACCOUNTING_SAMPLES:
+            return None
+        if len(page) < 500:
+            return result
+        next_cursor = str(page[-1]["subject_id"])
+        if next_cursor <= cursor:
+            return None
+        cursor = next_cursor
+
+
+def active_xray_subject_ids() -> set[str] | None:
+    subjects = _active_subjects(xray=True)
+    return None if subjects is None else {str(item["subject_id"]) for item in subjects}
 
 
 def native_traffic_bindings() -> dict[str, Any]:
@@ -17,9 +44,9 @@ def native_traffic_bindings() -> dict[str, Any]:
         revision = read_core_intent_revision(connection)
     bindings = []
     keys_seen: dict[str, str] = {}
-    subjects = list_subjects_with_effective_state(is_active=True, include_deleted=False, limit=500)
-    complete = len(subjects) < 500
-    for subject in subjects:
+    subjects = _active_subjects()
+    complete = subjects is not None
+    for subject in subjects or []:
         subject_id = str(subject.get("subject_id") or "")
         subject_type = str(subject.get("subject_type") or "")
         if not subject_id or not subject_needs_transparent_policy(subject_type):
@@ -34,6 +61,9 @@ def native_traffic_bindings() -> dict[str, Any]:
         slug = _safe_set_suffix(subject_id)
         if not slug:
             continue
+        if len(bindings) + 4 > MAX_ACCOUNTING_SAMPLES:
+            complete = False
+            break
         for path in ("direct", "vpn"):
             for direction in ("rx", "tx"):
                 key = f"nft:counter:cnt_{slug}_{path}_{direction}"
@@ -46,6 +76,8 @@ def native_traffic_bindings() -> dict[str, Any]:
                     "path": path,
                     "direction": direction,
                 })
+    with db_session() as connection:
+        complete = complete and read_core_intent_revision(connection) == revision
     bindings.sort(key=lambda item: (item["counter_key"], item["subject_id"]))
     return {
         "schema_version": 1,
@@ -86,16 +118,12 @@ def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
             "inventory_revision": inventory_revision,
             "traffic_samples": [],
         }
-    known = {
-        str(item.get("subject_id")) for item in list_subjects(
-            subject_type="explicit_external_client", is_active=True,
-            include_deleted=False, include_detail=False, limit=500,
-        )
-    }
-    if len(known) >= 500:
+    known = active_xray_subject_ids()
+    if known is None:
+        known = set()
         payload["complete"] = False
     samples = payload.get("traffic_samples")
-    if not isinstance(samples, list) or len(samples) > 500:
+    if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:
         payload["complete"] = False
         samples = []
     sanitized = []

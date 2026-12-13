@@ -87,7 +87,7 @@ def native_xray_traffic_endpoint() -> ApiResponse:
     bindings = native_traffic_bindings()
     active_xray_subjects = list_subjects(
         subject_type="explicit_external_client", is_active=True,
-        include_deleted=False, include_detail=False, limit=500,
+        include_deleted=False, include_detail=False, limit=1,
     )
     if not active_xray_subjects:
         from datetime import datetime, timezone
@@ -102,8 +102,6 @@ def native_xray_traffic_endpoint() -> ApiResponse:
         }
     else:
         payload = native_xray_traffic(inventory_revision=bindings["inventory_revision"])
-    if len(active_xray_subjects) >= 500:
-        payload["complete"] = False
     if bindings.get("complete") is not True:
         payload["complete"] = False
     return ApiResponse(ok=bool(payload.get("complete")), data=payload,

@@ -5,7 +5,7 @@ from fwrouter_api.db.connection import initialize_database
 
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 import pytest
@@ -281,6 +281,56 @@ def _insert_vpn_counter_snapshot(
                 json.dumps(metadata),
             ),
         )
+
+
+def test_detect_recent_vpn_traffic_attempts_uses_whole_selected_batch(monkeypatch, tmp_path):
+    from fwrouter_api.services import watchdog_traffic_signal as signal
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject("lan-batch")
+    now = datetime(2026, 12, 1, 0, 3, tzinfo=timezone.utc)
+    owner = {"connection_id": "metrics", "runtime_type": "minis_metrics"}
+    identity = signal._traffic_owner_identity(owner)
+    monkeypatch.setattr(signal, "get_external_traffic_accounting_owner", lambda: owner)
+    sampled = (now - timedelta(seconds=20)).isoformat()
+
+    def insert(key, metadata):
+        _insert_vpn_counter_snapshot(
+            counter_key=f"nft:counter:cnt_lan_{key}_vpn_tx", subject_id="lan-batch",
+            collected_at=now.isoformat(), rx_delta=0, tx_delta=1, metadata_extra=metadata,
+        )
+
+    insert("native", {})
+    insert("old", {"accounting_owner_identity": "previous", "source_sampled_at": sampled})
+    insert("delayed", {"accounting_owner_identity": identity,
+                       "source_sampled_at": (now - timedelta(seconds=91)).isoformat()})
+
+    def read():
+        return signal.detect_recent_vpn_traffic_attempts(window_seconds=75, now_fn=lambda: now)
+
+    assert read()["safe_for_watchdog_auto"] is False
+    metadata = json.dumps({"source": "nftables", "tx_delta": 1, "accounting_owner_identity": identity,
+                           "source_sampled_at": sampled})
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO traffic_counter_snapshots
+               (counter_key, subject_id, path, rx_bytes, tx_bytes, collected_at, metadata_json)
+               VALUES (?, 'lan-batch', 'vpn', 0, 1, ?, ?)""",
+            [(f"nft:counter:cnt_lan_{i}_vpn_tx", now.isoformat(), metadata) for i in range(202)],
+        )
+    result = read()
+    assert result["latest_samples_count"] == 202
+    assert result["authoritative_tx_delta"] == 202
+    assert result["last_collected_age_seconds"] == 20
+    assert result["safe_for_watchdog_auto"] is True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(signal, "MAX_ACCOUNTING_SAMPLES", 200)
+        assert read()["safe_for_watchdog_auto"] is False
+    versions = iter([owner, None])
+    monkeypatch.setattr(signal, "get_external_traffic_accounting_owner", lambda: next(versions))
+    assert read()["safe_for_watchdog_auto"] is False
 
 
 def test_detect_recent_vpn_traffic_attempts_uses_deltas(monkeypatch, tmp_path: Path) -> None:

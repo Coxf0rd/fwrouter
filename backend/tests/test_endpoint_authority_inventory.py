@@ -6,6 +6,7 @@ routes hidden with ``include_in_schema=False`` must still appear here.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 import json
@@ -21,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-REVIEWED_AUTHORITY_SHA256 = "6d1ea76d1109a38c3bc7a59f135549c67f5f9500e70400f38454fc7dae3dc4de"
+REVIEWED_AUTHORITY_SHA256 = "29f03630c2fd8992f01b452481980139640a670f6d612f062f0dfae15d611254"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",
@@ -243,7 +244,9 @@ def _validate_inventory_document(document: dict[str, Any]) -> None:
     contracts = {item.get("id") for item in document.get("admission_contracts", [])}
     if None in contracts or len(contracts) != len(document.get("admission_contracts", [])):
         raise InventoryError("admission contracts have missing or duplicate identities")
-    for row in routes:
+    for index, row in enumerate(routes):
+        if row.get("order") != index:
+            raise InventoryError("route registration order differs from inventory position")
         if set(row) != {
             "order", "path", "methods", "handler", "handler_source_sha256",
             "include_in_schema", "route_kind", "authority_class", "admission_contract", "dependencies",
@@ -330,6 +333,47 @@ def _assert_protected_authority_bindings(routes: list[dict[str, Any]]) -> None:
         raise InventoryError(f"protected route missing from inventory: {sorted(missing)!r}")
 
 
+def _assert_native_traffic_readonly_bindings(routes: list[dict[str, Any]]) -> None:
+    """Keep the new native traffic exports on the reviewed read-only boundary."""
+    from fwrouter_api.routes import traffic
+
+    bindings = {
+        ("/api/v2/traffic/native-bindings", "fwrouter_api.routes.traffic:native_traffic_bindings_endpoint"):
+            {"ApiResponse", "native_traffic_bindings"},
+        ("/api/v2/traffic/native-xray", "fwrouter_api.routes.traffic:native_xray_traffic_endpoint"):
+            {"ApiResponse", "bool", "get", "isoformat", "list_subjects", "native_traffic_bindings",
+             "native_xray_traffic", "now"},
+    }
+    found: set[tuple[str, str]] = set()
+    for row in routes:
+        key = (row["path"], row["handler"])
+        if key not in bindings:
+            continue
+        if (row["methods"], row["authority_class"], row["admission_contract"],
+                row["application_dependencies"], row["dependencies"]) != (
+                ["GET"], "trusted_host_uncredentialed", "trusted_host_transport_only", [], []):
+            raise InventoryError(f"native traffic route authority/read-only binding changed: {key[0]}")
+
+        # Pin the complete direct-call boundary: these handlers may read native
+        # counters and subject inventory, but may not acquire a lifecycle/job
+        # manager or invoke an intent-writing operation.
+        source = inspect.getsource(getattr(traffic, key[1].rsplit(":", 1)[1]))
+        parsed = ast.parse(source)
+        function = next(node for node in parsed.body if isinstance(node, ast.FunctionDef))
+        calls = {
+            node.func.id if isinstance(node.func, ast.Name)
+            else node.func.attr if isinstance(node.func, ast.Attribute)
+            else "<dynamic>"
+            for statement in function.body for node in ast.walk(statement) if isinstance(node, ast.Call)
+        }
+        if calls != bindings[key]:
+            raise InventoryError(f"native traffic handler call boundary changed: {key[0]}")
+        found.add(key)
+    missing = set(bindings) - found
+    if missing:
+        raise InventoryError(f"native traffic route missing from inventory: {sorted(missing)!r}")
+
+
 def _schema_operations(app: Any) -> set[tuple[str, str]]:
     schema = app.openapi()
     operations: set[tuple[str, str]] = set()
@@ -384,6 +428,7 @@ def test_actual_app_routes_match_reviewed_authority_inventory() -> None:
     _assert_authority_projection(document)
     _assert_route_snapshot(actual_routes, document["routes"])
     _assert_protected_authority_bindings(document["routes"])
+    _assert_native_traffic_readonly_bindings(document["routes"])
     # Newer FastAPI versions expose deferred include metadata. Older supported
     # versions eagerly copy APIRoutes, in which case the flattened route list,
     # registration order and main.py content digest remain the comparable
