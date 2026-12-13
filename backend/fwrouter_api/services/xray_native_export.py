@@ -77,7 +77,9 @@ def _read_runtime() -> dict[str, Any]:
     if len(api_server) > 160 or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", api_server):
         return _failure()
 
-    users: list[tuple[str, str]] = []
+    policy = config.get("policy")
+    levels = policy.get("levels") if isinstance(policy, dict) else None
+    users: list[tuple[str, str, bool]] = []
     for inbound in config.get("inbounds", []):
         if not isinstance(inbound, dict) or inbound.get("protocol") != "vless":
             continue
@@ -91,22 +93,32 @@ def _read_runtime() -> dict[str, Any]:
                 continue
             binding = client.get("fwrouterBinding")
             subject_id = str(binding.get("subject_id") or "") if isinstance(binding, dict) else ""
-            users.append((email, subject_id or f"xray:{client_id}"))
+            level = levels.get(str(client.get("level", 0))) if isinstance(levels, dict) else None
+            paired = (isinstance(level, dict) and level.get("statsUserUplink") is True
+                      and level.get("statsUserDownlink") is True)
+            users.append((email, subject_id or f"xray:{client_id}", paired))
     if not users:
         return {**_failure(enabled=True), "complete": True, "traffic_samples": []}
+    if len({email for email, _, _ in users}) != len(users):
+        return _failure(enabled=True)
 
     try:
-        epoch = _command_output(
-            ["/usr/bin/docker", "inspect", "-f", "{{.State.StartedAt}}", CONTAINER_NAME], timeout=5,
-        ).decode("utf-8").strip()
-        if not epoch or epoch == "0001-01-01T00:00:00Z":
+        inspect = ["/usr/bin/docker", "inspect", "-f", "{{.State.StartedAt}}", CONTAINER_NAME]
+        epoch = _command_output(inspect, timeout=3).decode("utf-8").strip()
+        started = datetime.fromisoformat(epoch.replace("Z", "+00:00"))
+        if started.tzinfo is None or started.year == 1:
             return _failure(enabled=True)
         query = _command_output(
             ["/usr/bin/docker", "exec", CONTAINER_NAME, "xray", "api", "statsquery",
-             f"--server={api_server}", "--pattern=user>>>", "--reset=false"], timeout=8,
+             f"--server={api_server}", "--pattern=user>>>", "--reset=false"], timeout=7,
         )
+        if _command_output(inspect, timeout=3).decode("utf-8").strip() != epoch:
+            return _failure(enabled=True)
         stats_payload = json.loads(query)
-        stats = stats_payload.get("stat", stats_payload.get("stats")) if isinstance(stats_payload, dict) else None
+        # Xray 26.2.6 serializes a successful empty QueryStatsResponse as {}.
+        if not isinstance(stats_payload, dict) or set(stats_payload) not in (set(), {"stat"}, {"stats"}):
+            return _failure(enabled=True)
+        stats = stats_payload.get("stat", stats_payload.get("stats", []))
         if not isinstance(stats, list):
             return _failure(enabled=True)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -114,30 +126,32 @@ def _read_runtime() -> dict[str, Any]:
 
     values: dict[str, int] = {}
     for item in stats:
-        if not isinstance(item, dict) or not str(item.get("name") or "").startswith("user>>>"):
-            continue
-        # A present protobuf counter may omit its default zero value. An
-        # absent counter, by contrast, was never observed.
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"user>>>.+>>>traffic>>>(uplink|downlink)", name):
+            return _failure(enabled=True)
+        # A registered protobuf counter may omit its default zero value.
         raw = item.get("value", 0)
         if type(raw) is not int and not (isinstance(raw, str) and re.fullmatch(r"[0-9]{1,19}", raw)):
             return _failure(enabled=True)
         value = int(raw)
-        if value < 0 or value >= 2**63 or item["name"] in values:
+        if value < 0 or value >= 2**63 or name in values:
             return _failure(enabled=True)
-        values[item["name"]] = value
+        values[name] = value
 
     samples = []
-    for email, subject_id in users:
+    for email, subject_id, paired in users:
         down = f"user>>>{email}>>>traffic>>>downlink"
         up = f"user>>>{email}>>>traffic>>>uplink"
-        if down not in values or up not in values:
+        # v26.2.6 app/dispatcher/default.go registers both at first dispatch.
+        # Only a fully enabled, still unregistered pair starts at zero.
+        if (down in values) != (up in values) or (down not in values and not paired):
             return _failure(enabled=True)
         samples.append({
             "counter_key": f"xray:subject:{subject_id}",
             "subject_id": subject_id,
             "path": "vpn",
-            "rx_bytes": values[down],
-            "tx_bytes": values[up],
+            "rx_bytes": values.get(down, 0),
+            "tx_bytes": values.get(up, 0),
             "counter_epoch": epoch,
         })
     return {

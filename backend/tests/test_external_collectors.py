@@ -849,6 +849,80 @@ def test_subject_deactivated_after_validation_is_not_reactivated_by_metrics(monk
         assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
 
 
+def test_xray_lazy_pairs_and_partial_reads_preserve_existing_baselines(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fwrouter_api.services import native_traffic_export as native, xray_native_export as reader
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _owner()
+    names = ("active", "idle")
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (subject_id, subject_type, stable_key, display_name,
+               desired_mode, runtime_state, is_active)
+               VALUES (?, 'explicit_external_client', ?, ?, 'enabled', 'active', 1)""",
+            [(f"xray:{name}", name, name) for name in names],
+        )
+    policy = {"statsUserUplink": True, "statsUserDownlink": True}
+    config = {"policy": {"levels": {"0": policy}}, "inbounds": [
+        {"protocol": "vless", "settings": {"clients": [{"email": n, "id": n} for n in names]}},
+    ]}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr(reader, "CONFIG_PATH", path)
+    epochs = [b"2026-01-01T00:00:00Z"] * 2
+    counters = [{"name": "user>>>active>>>traffic>>>uplink", "value": 20},
+                {"name": "user>>>active>>>traffic>>>downlink", "value": 10}]
+
+    def command(argv, **kwargs):
+        if argv[1] == "inspect":
+            epochs.reverse()
+            return epochs[0]
+        return json.dumps({"stat": counters} if counters else {}).encode()
+
+    def run(*args, **kwargs):
+        return SimpleNamespace(ok=True, stdout=json.dumps(reader._read_runtime()))
+
+    def snapshot(*args, **kwargs):
+        revision = native.native_traffic_bindings()["inventory_revision"]
+        exported = native.native_xray_traffic(inventory_revision=revision)
+        return {**exported, "source": "minis_metrics", "status": "ok", "source_complete": exported["complete"],
+                "snapshot_id": "fixture", "sampled_at": exported["collected_at"]}
+
+    monkeypatch.setattr(reader, "_command_output", command)
+    monkeypatch.setattr(native, "list_subjects_with_effective_state", lambda **kwargs: [])  # No transparent bindings.
+    monkeypatch.setattr(native, "DEFAULT_SCRIPT_RUNNER", SimpleNamespace(run=run))
+    monkeypatch.setattr(external_collectors, "_read_local_accounting_json", snapshot)
+
+    def collect():
+        return external_collectors.run_external_connection_collector("minis-metrics", dry_run=False)
+
+    def baselines():
+        with db_session() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT subject_id, rx_bytes, tx_bytes, collected_at FROM traffic_counter_snapshots ORDER BY subject_id"
+            )]
+
+    assert collect()["ok"]
+    first = baselines()
+    assert [row[:3] for row in first] == [("xray:active", 10, 20), ("xray:idle", 0, 0)]
+    counters.pop()
+    assert collect()["error_code"] == "EXTERNAL_ACCOUNTING_SNAPSHOT_INVALID"
+    assert baselines() == first
+    counters.clear()
+    assert not collect()["ok"]  # Previously registered counters cannot disappear within the same epoch.
+    assert baselines() == first
+    epochs[0] = b"2026-01-02T00:00:00Z"
+    assert not reader._read_runtime()["complete"]  # Restart during a read.
+    epochs[:] = [b"2026-01-02T00:00:00Z"] * 2
+    assert collect()["ok"]
+    assert [row[1:3] for row in baselines()] == [(0, 0), (0, 0)]
+    policy["statsUserDownlink"] = False
+    path.write_text(json.dumps(config))
+    assert not reader._read_runtime()["complete"]
+
+
 def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeypatch, tmp_path):
     from fwrouter_api.services import xray_native_export as reader
 
@@ -864,7 +938,7 @@ def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeyp
     def command(argv, **kwargs):
         calls.append(argv)
         if argv[1] == "inspect":
-            return b"fixture-start-epoch\n"
+            return b"2026-01-01T00:00:00Z\n"
         return json.dumps({"stat": counters}).encode()
 
     counters = [
@@ -875,8 +949,8 @@ def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeyp
     result = reader._read_runtime()
     assert result["complete"] is True
     assert result["traffic_samples"] == [{"counter_key": "xray:subject:client:stable", "subject_id": "client:stable",
-           "path": "vpn", "rx_bytes": 12, "tx_bytes": 7, "counter_epoch": "fixture-start-epoch"}]
-    assert [argv[1] for argv in calls] == ["inspect", "exec"]
+           "path": "vpn", "rx_bytes": 12, "tx_bytes": 7, "counter_epoch": "2026-01-01T00:00:00Z"}]
+    assert [argv[1] for argv in calls] == ["inspect", "exec", "inspect"]
     assert calls[1][2:6] == ["fwrouter-fixture", "xray", "api", "statsquery"]
     assert "--reset=false" in calls[1]
     assert "fixture-credential" not in json.dumps(result)

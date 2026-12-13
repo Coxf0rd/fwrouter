@@ -989,6 +989,13 @@ def _record_traffic_samples_unlocked(
                 previous = previous_by_key.get(sample.counter_key)
                 if not previous or previous.get("metadata", {}).get("accounting_owner_identity", "native") != _traffic_owner_identity(accounting_owner):
                     continue
+                # A lazy Xray pair can be absent before first use, not after
+                # positive traffic within the same container lifetime.
+                if (_is_xray_stats_sample(sample) and sample.rx_bytes == sample.tx_bytes == 0
+                        and (previous["rx_bytes"] or previous["tx_bytes"])
+                        and sample.metadata.get("counter_epoch")
+                        and sample.metadata["counter_epoch"] == previous["metadata"].get("counter_epoch")):
+                    return {"ok": False, "error_code": "XRAY_COUNTERS_DISAPPEARED", "processed_count": 0, "collector": collector}
                 try:
                     incoming = datetime.fromisoformat(str(sample.metadata.get("sampled_at") or "").replace("Z", "+00:00"))
                     prior = datetime.fromisoformat(str(previous.get("metadata", {}).get("source_sampled_at") or previous["collected_at"]).replace("Z", "+00:00"))
