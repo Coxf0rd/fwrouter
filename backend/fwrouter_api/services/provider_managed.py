@@ -1026,6 +1026,27 @@ def public_binding_configuration(conn: Any, binding: dict[str, Any]) -> dict[str
             "supported_protocols": list(SUPPORTED_PROTOCOLS.get(binding["provider_id"], ()))}
 
 
+def _save_member_switch_policy(conn: Any, binding: dict[str, Any], requested: bool | None) -> dict[str, Any]:
+    old_value = bool(binding.get("allow_automatic_member_switch", False))
+    new_value = old_value if requested is None else bool(requested)
+    if old_value == new_value:
+        return public_binding_configuration(conn, binding)
+    source_ref = binding["source_ref"]
+    conn.execute(
+        "UPDATE provider_bindings SET allow_automatic_member_switch=?, updated_at=? WHERE source_ref=?",
+        (int(new_value), time.time(), source_ref),
+    )
+    from fwrouter_api.services.events import write_audit_event
+    write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
+        action="provider_automatic_member_switch_policy_changed",
+        event_code="subscription.provider_auto_switch_policy_changed",
+        entity_type="subscription", entity_id=source_ref,
+        previous_value={"allow_automatic_member_switch": old_value},
+        new_value={"allow_automatic_member_switch": new_value},
+        connection=conn)
+    return public_binding_configuration(conn, store.get_binding(conn, source_ref))
+
+
 def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
                                 provider_id: str | None = None, api_key: Any = None,
                                 resource_id: int | None = None, protocol: str | None = None,
@@ -1051,22 +1072,7 @@ def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
             if policy_only:
                 if previous is None:
                     raise ProviderError("PROVIDER_BINDING_NOT_FOUND")
-                old_value = bool(previous.get("allow_automatic_member_switch", False))
-                new_value = bool(allow_automatic_member_switch)
-                if old_value != new_value:
-                    conn.execute(
-                        "UPDATE provider_bindings SET allow_automatic_member_switch=?, updated_at=? WHERE source_ref=?",
-                        (int(new_value), time.time(), source_ref),
-                    )
-                    from fwrouter_api.services.events import write_audit_event
-                    write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
-                        action="provider_automatic_member_switch_policy_changed",
-                        event_code="subscription.provider_auto_switch_policy_changed",
-                        entity_type="subscription", entity_id=source_ref,
-                        previous_value={"allow_automatic_member_switch": old_value},
-                        new_value={"allow_automatic_member_switch": new_value},
-                        connection=conn)
-                return public_binding_configuration(conn, store.get_binding(conn, source_ref))
+                return _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
             provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
             if provider not in SUPPORTED_PROTOCOLS:
                 raise ProviderError("PROVIDER_NOT_CONFIGURED")
@@ -1074,23 +1080,23 @@ def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
             if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
                 raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
             chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))
-            binding = store.save_binding(conn, source_ref, provider, chosen_resource,
-                (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
-                selected_protocol, enabled if enabled is not None else bool((previous or {}).get("enabled", False)))
-            if allow_automatic_member_switch is not None:
-                conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
-                             (int(bool(allow_automatic_member_switch)), source_ref))
-                binding = store.get_binding(conn, source_ref)
+            selected_enabled = enabled if enabled is not None else bool((previous or {}).get("enabled", False))
             effective_before = (
                 bool((previous or {}).get("enabled")),
                 str((previous or {}).get("provider_id") or ""),
                 str((previous or {}).get("resource_id") or ""),
                 str((previous or {}).get("protocol") or ""),
             )
-            effective_after = (
-                bool(binding.get("enabled")), str(binding.get("provider_id") or ""),
-                str(binding.get("resource_id") or ""), str(binding.get("protocol") or ""),
-            )
+            effective_after = (selected_enabled, provider, chosen_resource, selected_protocol)
+            # A supplied key always replaces the credential, even when the selection is unchanged.
+            if previous is not None and api_key is None and effective_before == effective_after:
+                return _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
+            store.save_binding(conn, source_ref, provider, chosen_resource,
+                (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
+                selected_protocol, selected_enabled)
+            if allow_automatic_member_switch is not None:
+                conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
+                             (int(bool(allow_automatic_member_switch)), source_ref))
             if effective_before != effective_after:
                 advance_selection_revision(conn)
             account_changed = api_key is not None or bool(previous and (previous["provider_id"] != provider or previous["resource_id"] != chosen_resource))
