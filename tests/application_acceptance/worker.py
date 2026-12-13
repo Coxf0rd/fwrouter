@@ -3295,8 +3295,11 @@ def _install_acceptance_xray_generation_rollback_observer() -> None:
 
     def observed_publish(*, expected_mihomo_runtime: str, expected_mihomo_sha: str,
                          reconcile_reason: str, operation_id: str, owner_matches: Any,
-                         routing_snapshot: dict[str, Any] | None = None) -> bool:
+                         routing_snapshot: dict[str, Any] | None = None,
+                         read_staged_profile: Any = None) -> bool:
         routing_arguments = {"routing_snapshot": routing_snapshot} if routing_snapshot is not None else {}
+        if read_staged_profile is not None:
+            routing_arguments["read_staged_profile"] = read_staged_profile
         if not getattr(local, "rollback", False) or reconcile_reason != "xray_generation_rollback":
             return original_publish(
                 expected_mihomo_runtime=expected_mihomo_runtime,

@@ -10005,13 +10005,17 @@ class StartupResourceObservationContract(unittest.TestCase):
 
 class SharedReceiptObserverContractTests(unittest.TestCase):
     def test_actual_observer_forwards_routing_context_and_owner_proof(self):
+        from itertools import product
+
         source = Path(__file__).parents[1] / "application_acceptance" / "worker.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         function = next(node for node in ast.walk(tree)
                         if isinstance(node, ast.FunctionDef) and node.name == "observed_publish")
-        for rollback in (False, True):
-            for routing in (None, {"server_mode": "fixed", "desired_fixed_server_id": "synthetic"}):
-                with self.subTest(rollback=rollback, routing=routing):
+        reader = mock.Mock(side_effect=AssertionError("observer must not read the staged profile"))
+        routings = (None, {"server_mode": "fixed", "desired_fixed_server_id": "synthetic"})
+        for rollback, routing in product((False, True), routings):
+            for profile in ({}, {"read_staged_profile": None}, {"read_staged_profile": reader}):
+                with self.subTest(rollback=rollback, routing=routing, profile=profile):
                     calls, events, owner_calls = [], [], []
                     def owner(fingerprint):
                         owner_calls.append(fingerprint)
@@ -10027,10 +10031,17 @@ class SharedReceiptObserverContractTests(unittest.TestCase):
                         expected_mihomo_runtime="synthetic-incarnation", expected_mihomo_sha="a" * 64,
                         reconcile_reason="xray_generation_rollback" if rollback else "xray_staged_generation",
                         operation_id="synthetic-operation", owner_matches=owner, routing_snapshot=routing,
+                        **profile,
                     )
                     self.assertTrue(result)
                     self.assertEqual(1, len(calls))
                     self.assertEqual(routing, calls[0].get("routing_snapshot"))
+                    if profile.get("read_staged_profile") is None:
+                        self.assertNotIn("read_staged_profile", calls[0])
+                    else:
+                        self.assertIs(reader, calls[0]["read_staged_profile"])
+                    reader.assert_not_called()
+                    self.assertNotIn("read_staged_profile", json.dumps(events))
                     self.assertEqual(["proof-digest"], owner_calls)
                     if rollback:
                         self.assertEqual(1, events[0][1]["owner_callback_count"])
