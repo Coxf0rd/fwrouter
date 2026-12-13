@@ -10,6 +10,7 @@ from fwrouter_api.db import provider_managed as store
 from fwrouter_api.db.connection import get_schema_path
 from fwrouter_api.services import provider_managed as service
 from fwrouter_api.services.provider_adapters import provider_adapter
+from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 from fwrouter_api.routes.subscription import ProviderConfigurationRequest, provider_configuration_endpoint
 
 
@@ -61,6 +62,104 @@ def test_write_only_key_and_replacement_are_scoped(db):
     provider_adapter('stealthsurf', source_ref='a', client_factory=factory)
     provider_adapter('stealthsurf', source_ref='b', client_factory=factory)
     assert [key for key,_ in clients] == ['replacement-a','secret-b']
+
+
+def _saved_provider(db, monkeypatch, *, enabled=True, resource_id=11):
+    ref = 'src:' + 'a' * 64
+    service.save_provider_configuration(ref, enabled=enabled)
+    dto = service.save_provider_configuration(ref, api_key='fixture-a', resource_id=resource_id, protocol='hysteria2')
+    if enabled and resource_id is not None:
+        store.record_config(db, ref, dto['binding_revision'], {'server_id': 901, 'location_id': 6, 'protocol': 'hysteria2'}, observed_at=90)
+        store.record_applied(db, ref, revision=dto['binding_revision'], member_id=901, protocol='hysteria2', applied_at=100)
+    service.save_provider_configuration('other', enabled=True, api_key='fixture-b', resource_id=11)
+    events, clears = [], []
+    monkeypatch.setattr('fwrouter_api.services.events.write_audit_event',
+                        lambda **kw: events.append({k: v for k, v in kw.items() if k != 'connection'}))
+    monkeypatch.setattr('fwrouter_api.services.live_probe_cache.clear_live_probe_cache', lambda: clears.append(True))
+    monkeypatch.setattr(service, 'provider_adapter', lambda *a, **kw: pytest.fail('save must not call provider'))
+    return dto, events, clears
+
+
+@pytest.mark.parametrize('enabled,resource_id,payload', [
+    (True, 11, {'provider_id': 'stealthsurf', 'resource_id': 11}),
+    (True, 11, {'provider_id': 'stealthsurf'}),
+    (True, None, {'provider_id': 'stealthsurf'}),
+    (False, 11, {'enabled': False}),
+    (True, 11, {'enabled': True, 'provider_id': 'stealthsurf', 'resource_id': 11,
+                'protocol': 'hysteria2', 'allow_automatic_member_switch': False}),
+])
+def test_repeated_configuration_is_read_only(db, monkeypatch, enabled, resource_id, payload):
+    dto, events, clears = _saved_provider(db, monkeypatch, enabled=enabled, resource_id=resource_id)
+    before = store.list_bindings(db)
+    selection, writes = read_selection_revision(db), db.total_changes
+
+    response = provider_configuration_endpoint(dto['source_ref'], ProviderConfigurationRequest(**payload))
+
+    assert response.ok and response.data['binding'] == dto
+    assert store.list_bindings(db) == before
+    assert read_selection_revision(db) == selection and db.total_changes == writes
+    assert events == clears == []
+
+
+def test_full_configuration_policy_change_is_local_and_repeatable(db, monkeypatch):
+    dto, events, clears = _saved_provider(db, monkeypatch)
+    ref = dto['source_ref']
+    before = store.get_binding(db, ref)
+    selection, writes = read_selection_revision(db), db.total_changes
+    request = ProviderConfigurationRequest(enabled=True, provider_id='stealthsurf', resource_id=11,
+        protocol='hysteria2', allow_automatic_member_switch=True, expected_revision=dto['binding_revision'])
+
+    for payload in (request, request, ProviderConfigurationRequest(provider_id='stealthsurf', resource_id=11)):
+        response = provider_configuration_endpoint(ref, payload)
+        assert response.ok and response.data['binding'] == {**dto, 'allow_automatic_member_switch': True}
+
+    after = store.get_binding(db, ref)
+    assert after == {**before, 'allow_automatic_member_switch': 1, 'updated_at': after['updated_at']}
+    assert db.total_changes == writes + 1 and read_selection_revision(db) == selection
+    assert clears == [] and len(events) == 1
+    assert events[0]['event_code'] == 'subscription.provider_auto_switch_policy_changed'
+    assert events[0]['previous_value'] == {'allow_automatic_member_switch': False}
+    assert events[0]['new_value'] == {'allow_automatic_member_switch': True}
+
+
+@pytest.mark.parametrize('payload,code', [
+    ({'provider_id': 'stealthsurf', 'resource_id': 11, 'expected_revision': 1}, 'PROVIDER_BINDING_REVISION_CONFLICT'),
+    ({'resource_id': True}, 'PROVIDER_BINDING_REQUIRED'),
+    ({'protocol': 'invalid'}, 'PROVIDER_PROTOCOL_UNSUPPORTED'),
+    ({'provider_id': 'invalid'}, 'PROVIDER_NOT_CONFIGURED'),
+])
+def test_repeated_configuration_cannot_skip_validation(db, monkeypatch, payload, code):
+    dto, events, clears = _saved_provider(db, monkeypatch)
+    writes = db.total_changes
+    response = provider_configuration_endpoint(dto['source_ref'], ProviderConfigurationRequest(**payload))
+    assert not response.ok and response.error['code'] == code
+    assert db.total_changes == writes and events == clears == []
+
+
+@pytest.mark.parametrize('payload,current,selection_delta', [
+    ({'resource_id': 22, 'allow_automatic_member_switch': True}, None, 1),
+    ({'enabled': False}, '901', 1),
+    ({'protocol': 'vless'}, '901', 1),
+    ({'api_key': 'fixture-a', 'resource_id': 11}, None, 0),
+])
+def test_configuration_change_or_key_replacement(db, monkeypatch, payload, current, selection_delta):
+    dto, events, clears = _saved_provider(db, monkeypatch)
+    ref = dto['source_ref']
+    other = store.get_binding(db, 'other')
+    selection = read_selection_revision(db)
+    updated = service.save_provider_configuration(ref, expected_revision=dto['binding_revision'], **payload)
+    binding = store.get_binding(db, ref)
+    assert updated['binding_revision'] == dto['binding_revision'] + 1
+    assert binding['applied_revision'] == dto['binding_revision'] and binding['applied_member_id'] == '901'
+    assert binding['current_member_id'] == current
+    for field in ('enabled', 'resource_id', 'protocol', 'allow_automatic_member_switch'):
+        assert updated[field] == payload.get(field, dto[field])
+    assert read_selection_revision(db) == selection + selection_delta
+    assert store.get_binding(db, 'other') == other
+    assert clears == [True] and len(events) == 1
+    assert events[0]['event_code'] == 'subscription.provider_configuration_changed'
+    assert events[0]['details']['credential_replaced'] is ('api_key' in payload)
+    assert 'fixture-' not in json.dumps([events, updated])
 
 
 def test_automatic_member_switch_policy_is_local_persistent_and_revision_neutral(db, monkeypatch):
