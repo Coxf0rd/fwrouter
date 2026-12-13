@@ -10,6 +10,17 @@ Provider bindings, credentials, member observations and applied state are keyed 
 
 Provider adapters own service API operations; protocol-specific adapters own parse/validate/normalize. Core knows neither StealthSurf endpoints nor protocol parsing. Only the common pipeline writes canonical DB/domain state. Use existing source identity, selector/candidate service, jobs, writer guard, Health, events and apply/readback; do not introduce parallel subsystems. Xray/Mihomo contain no provider-specific branches. Module extraction remains a later stage.
 
+### Current entry points
+
+Paths below are relative to `backend/fwrouter_api/`.
+
+- `routes/subscription.py` delegates local binding saves and explicit provider-backed discovery to `services/provider_managed.py`. In `services/`, `provider_jobs.py`, `selector.py` and `provider_recovery.py` call `execute_provider_operation()`; `subscription.py` calls `fetch_provider_subscription()` for provider-backed refresh.
+- `services/provider_adapters.py::provider_adapter()` is the production factory used by `provider_managed.py` and `provider_recovery.py`. It selects the credential by `source_ref` and passes it and the source-scoped binding revision to `adapters/stealthsurf.py::StealthSurfClient`. The standalone `ProviderRegistry` is not the runtime composition path.
+- `adapters/stealthsurf_protocols.py` handles provider material. `adapters/subscription.py` parses subscription payloads; `services/subscription.py` and `services/subscription_pipeline.py` own source inventory, last-good retention and publication. Discovery cannot assert runtime eligibility, local Health or applied state.
+- `services/runtime_adapters.py` determines runtime applicability. External accounting snapshots in `services/external_collectors.py` and traffic reads in `services/traffic.py` are separate from provider status and selection.
+
+**Pending release qualification:** resubmitting an unchanged existing binding without a key must preserve its binding and selection revisions and applied state. Audit a policy-only change separately; treat any valid supplied key as a replacement.
+
 ## Authenticated API baseline and evidence limits
 
 The [authenticated audit](/srv/fwrouter/knowledge/audits/stealthsurf_api_2026-10-01/REPORT.md), [sanitized observations](/srv/fwrouter/knowledge/audits/stealthsurf_api_2026-10-01/observed_responses.json) and [fixtures](/srv/fwrouter/backend/tests/fixtures/stealthsurf_api/2026-10-01/README.md) are the observed baseline, not universal account capabilities.
@@ -134,7 +145,7 @@ Re-entry requires current verified provider evidence where needed, VPN apply, ex
 
 ## Minimal UI/API and outcomes
 
-Settings manages the selected source's provider configuration, protocol, provider evidence and operation progress/results. Main Admin expands its single logical server via `GET /api/v2/servers/{server_id}/members` and groups members by source and location using existing Auto/priority and Health controls, not a second interface. A previously used member advertised again remains visible even when its local runtime row is inactive. The last advertised window does not prove current availability or switch eligibility; the backend checks the current binding scope. Displaying an alternative does not activate it or change Health counts. Missing local latency remains unknown.
+Settings manages the selected source's provider configuration, protocol, provider evidence and operation progress/results. Main Admin expands its single logical server via `GET /api/v2/servers/{server_id}/members` and groups members by source and location using existing Auto/priority and Health controls, not a second interface. Under the pending rediscovery contract, a previously used member advertised again must remain visible even when its local runtime row is inactive. The last advertised window does not prove current availability or switch eligibility; the backend checks the current binding scope. Displaying an alternative does not activate it or change Health counts. Missing local latency remains unknown.
 
 UI reads backend projection. Tab/locale/render/group reopen never triggers provider refresh implicitly. Refresh is explicit operation or permitted backend lifecycle event. Keep safe labels distinct from stable IDs and logical member distinct from effective runtime observation.
 
