@@ -257,6 +257,32 @@ def _discovery_fixture(db, monkeypatch):
     return ref, revision, clears, local, project
 
 
+@pytest.mark.parametrize('payload', [{}, {'enabled': True, 'resource_id': 11, 'protocol': 'hysteria2'}])
+def test_switch_policy_refreshes_warm_settings_without_flushing_health(db, monkeypatch, payload):
+    from fwrouter_api.services import live_probe_cache, ui_state_summary
+
+    ref, revision, clears, _, project = _discovery_fixture(db, monkeypatch)
+    selection = read_selection_revision(db)
+    monkeypatch.setattr(live_probe_cache, 'monotonic', lambda: 100.0)
+    monkeypatch.setattr(ui_state_summary, 'get_ui_display_snapshot', lambda: {'etag': 'same', 'display_settings': {}})
+    monkeypatch.setattr(ui_state_summary, 'read_client_list_settings', lambda: {'etag': 'same'})
+    monkeypatch.setattr(ui_state_summary, '_build_ui_settings_workspace', lambda *, display_settings: project())
+    adapter = object()
+    health = live_probe_cache.get_readonly_mihomo_health(adapter, loader=lambda: {'ok': True})
+    workspace = ui_state_summary.get_ui_settings_workspace
+    before = workspace()
+    assert before['allow_automatic_member_switch'] is False and workspace() is before
+
+    service.save_provider_configuration(ref, allow_automatic_member_switch=True, **payload)
+    after = workspace()
+    assert after['allow_automatic_member_switch'] is True
+    assert after['binding_revision'] == after['applied_revision'] == revision
+    assert read_selection_revision(db) == selection
+    service.save_provider_configuration(ref, allow_automatic_member_switch=True, **payload)
+    assert workspace() is after
+    assert not clears and live_probe_cache.peek_readonly_mihomo_health(adapter) is health
+
+
 def test_same_resource_discovery_preserves_applied_health(db, monkeypatch):
     ref, _, clears, _, project = _discovery_fixture(db, monkeypatch)
     before, selection = store.get_binding(db, ref), read_selection_revision(db)
