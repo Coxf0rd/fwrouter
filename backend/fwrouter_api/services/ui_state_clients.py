@@ -22,6 +22,7 @@ from fwrouter_api.services.ui_state_common import (
     _subscription_client_map,
     _subscription_client_recent,
     _traffic_maps,
+    _traffic_source_meta,
     _xray_group_mode,
     _xray_internal,
     _xray_legacy_subscription_shadow,
@@ -35,6 +36,7 @@ from fwrouter_api.services.ui_state_settings import get_ui_display_settings
 def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     total_map, month_map, month_breakdown_map = _traffic_maps()
+    traffic_source_meta = _traffic_source_meta(month_breakdown_map)
     subscription_map = _subscription_client_map()
     effective_state_by_subject = _effective_state_by_subject_for_ui()
     health_by_subject = _subject_health_by_subject_for_ui()
@@ -153,11 +155,11 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "is_internal": False,
                 "last_seen_at": row["last_seen_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
+                "traffic_total_bytes": (int(total_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
+                "traffic_month_bytes": (int(month_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
                 "traffic_month": month_breakdown,
                 "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
             }
         )
 
@@ -190,11 +192,11 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "is_internal": False,
                 "last_seen_at": row["last_seen_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
+                "traffic_total_bytes": (int(total_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
+                "traffic_month_bytes": (int(month_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
                 "traffic_month": month_breakdown,
                 "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
             }
         )
 
@@ -327,11 +329,11 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                     subscription_client=subscription_client,
                 )["last_activity_at"],
                 "last_traffic_at": row["last_traffic_at"],
-                "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-                "traffic_month_bytes": int(month_map.get(subject_id, 0)),
+                "traffic_total_bytes": (int(total_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
+                "traffic_month_bytes": (int(month_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
                 "traffic_month": month_breakdown,
                 "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
                 "last_subscription_at": row["last_subscription_at"],
                 "last_user_agent": subscription_client.get("last_user_agent"),
             }
@@ -387,7 +389,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "traffic_month_bytes": int(bucket["traffic_month_bytes"]),
                 "traffic_month": month_breakdown,
                 "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+                "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
                 "last_subscription_at": _latest_text(bucket["last_subscription_values"]),
                 "last_user_agent": _latest_text(bucket["last_user_agent_values"]),
                 "member_count": int(bucket["member_count"]),
@@ -405,6 +407,11 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             str(item.get("display_name") or "").lower(),
         )
     )
+    for client in clients:
+        client.update(traffic_source_meta)
+        if traffic_source_meta.get("traffic_available") is False:
+            client["traffic_total_bytes"] = None
+            client["traffic_month_bytes"] = None
     return clients
 
 

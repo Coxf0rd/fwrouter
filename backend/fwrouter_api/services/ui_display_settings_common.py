@@ -20,7 +20,7 @@ EXTERNAL_REFRESH_MODES = {"on_change", "manual", "interval"}
 DEFAULT_EXTERNAL_COLLECTOR_INTERVAL_SECONDS = 300
 EXTERNAL_CONNECTION_TYPES = {"external_management", "external_vpn_module", "external_network_source", "display_only"}
 EXTERNAL_LOCATIONS = {"docker", "host", "ip", "manual"}
-EXTERNAL_COLLECTOR_BASE_KEYS = {"interval_seconds", "timeout_seconds", "apply_traffic", "trigger"}
+EXTERNAL_COLLECTOR_BASE_KEYS = {"interval_seconds", "timeout_seconds", "apply_traffic", "trigger", "accounting_source"}
 EXTERNAL_COLLECTOR_MODE_KEYS = {
     "api_push": set(),
     "http_poll": {"url", "status_url", "data_url"},
@@ -264,6 +264,7 @@ def _normalize_external_collector_config(
         timeout = result["timeout_seconds"]
     result["timeout_seconds"] = max(1, min(timeout, 60))
     result["apply_traffic"] = bool(source.get("apply_traffic", False))
+    result["accounting_source"] = source.get("accounting_source") is True
 
     if integration_mode == "http_poll":
         url = str(source.get("url") or source.get("status_url") or source.get("data_url") or "").strip()

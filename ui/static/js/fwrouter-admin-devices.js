@@ -13,6 +13,12 @@
     implementationLabel,
   } = window.FwrouterLabels;
 
+  function formatObservedTraffic(item) {
+    if (item?.available === false || typeof item?.bytes !== "number"
+        || !Number.isFinite(item.bytes) || item.bytes < 0) return "—";
+    return formatTrafficBytes(item.bytes);
+  }
+
   function renderTrafficMetricPair(metrics) {
     const items = Array.isArray(metrics) ? metrics : [];
     if (!items.length) {
@@ -20,7 +26,7 @@
         <div class="device-row__traffic-grid">
           <div class="device-row__traffic-item">
             <span class="device-row__traffic-label">${escapeHtml(t("traffic.generic"))}</span>
-            <strong class="mono">0 B</strong>
+            <strong class="mono">—</strong>
           </div>
         </div>
       `;
@@ -31,7 +37,7 @@
         ${items.map((item) => `
           <div class="device-row__traffic-item">
             <span class="device-row__traffic-label">${escapeHtml(trafficMetricLabel(item))}</span>
-            <strong class="mono">${escapeHtml(formatTrafficBytes(item?.bytes || 0))}</strong>
+            <strong class="mono">${escapeHtml(formatObservedTraffic(item))}</strong>
           </div>
         `).join("")}
       </div>

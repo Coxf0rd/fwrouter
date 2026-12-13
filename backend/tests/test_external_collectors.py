@@ -1,6 +1,21 @@
 from __future__ import annotations
 
 from fwrouter_api.services import external_collectors
+import json
+from datetime import datetime, timedelta, timezone
+import pytest
+from fwrouter_api.adapters.metrics import MetricsAdapterError, discover_metrics_adapters, select_metrics_adapter
+from _test_support import configure_test_state_dir
+from fwrouter_api.db.connection import db_session, initialize_database
+from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+from fwrouter_api.services.traffic import (
+    ExternalTrafficSourceUnavailable,
+    _EXTERNAL_ACCOUNTING_CAPABILITY,
+    collect_traffic_from_script,
+    list_monthly_traffic,
+    get_traffic_accounting_state,
+    record_traffic_samples,
+)
 
 
 def _connection(*, refresh_mode: str = "interval") -> dict[str, object]:
@@ -72,3 +87,825 @@ def test_skipped_push_collector_does_not_mark_seen(monkeypatch) -> None:
     assert result["ok"] is True
     assert result["skipped"] is True
     assert marked == []
+
+
+def test_source_installed_descriptor_selects_without_core_registry_edit(monkeypatch, tmp_path):
+    descriptor = tmp_path / "custom_metrics.json"
+    descriptor.write_text(json.dumps({
+        "schema_version": 1, "source": "custom_metrics", "runtime_type": "custom_metrics",
+        "monthly_path": "/v1/monthly", "snapshot_path": "/v1/snapshot", "monthly_format": "standard_monthly_v1",
+    }))
+    monkeypatch.setattr("fwrouter_api.adapters.metrics.DESCRIPTOR_DIR", tmp_path)
+    assert select_metrics_adapter("custom_metrics")["source"] == "custom_metrics"
+    from fwrouter_api.services import traffic
+    payload = _healthy_monthly(source="custom_metrics")
+    _serve_monthly(monkeypatch, payload)
+    result = traffic._load_external_traffic_monthly({"connection_id": "custom", "runtime_type": "custom_metrics",
+                "collector_config": {"url": "http://127.0.0.1:9394", "timeout_seconds": 5}})
+    assert result["source"] == "custom_metrics"
+
+
+def test_descriptor_rejects_bad_path_and_duplicate_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr("fwrouter_api.adapters.metrics.DESCRIPTOR_DIR", tmp_path)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"schema_version": 1, "source": "bad", "runtime_type": "bad",
+                               "monthly_path": "http://example.test/x", "monthly_format": "standard_monthly_v1"}))
+    with pytest.raises(MetricsAdapterError):
+        discover_metrics_adapters()
+    bad.unlink()
+    base = {"schema_version": 1, "monthly_path": "/monthly", "snapshot_path": "/snapshot", "monthly_format": "standard_monthly_v1"}
+    for i, source in enumerate(("one", "two")):
+        (tmp_path / f"{i}.json").write_text(json.dumps({**base, "source": source, "runtime_type": "same"}))
+    with pytest.raises(MetricsAdapterError):
+        select_metrics_adapter("same")
+
+
+def test_unknown_adapter_fails_closed():
+    with pytest.raises(MetricsAdapterError):
+        select_metrics_adapter("unregistered")
+
+
+def test_generic_monthly_reader_paginates_variable_pages_and_preserves_nulls(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from fwrouter_api.services import traffic
+
+    calls = []
+    sampled_at = datetime.now(timezone.utc).isoformat()
+    pages = [
+        {"schema_version": 1, "source": "minis_metrics", "period_timezone": "UTC",
+         "accounting_epoch": "epoch-1", "snapshot_id": "snap-1", "sampled_at": sampled_at,
+         "coverage_started_at": "2026-12-01T00:00:00+00:00", "source_complete": True,
+         "status": "ok", "page_complete": False, "next_offset": 1,
+         "traffic_monthly": [{"subject_id": "lan:1", "period_month": "2026-12", "total_direct_bytes": None,
+                               "total_vpn_bytes": 0, "total_blocked_bytes": None}]},
+        {"schema_version": 1, "source": "minis_metrics", "period_timezone": "UTC",
+         "accounting_epoch": "epoch-1", "snapshot_id": "snap-1", "sampled_at": sampled_at,
+         "coverage_started_at": "2026-12-01T00:00:00+00:00", "source_complete": True,
+         "status": "ok", "page_complete": True, "next_offset": None,
+         "traffic_monthly": [{"subject_id": "lan:2", "period_month": "2026-12", "total_direct_bytes": 0,
+                               "total_vpn_bytes": 0, "total_blocked_bytes": 0}]},
+    ]
+
+    class Response:
+        status = 200
+        def __init__(self, value): self.value = json.dumps(value).encode()
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def read(self, size): return self.value[:size]
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append((request.full_url, timeout))
+            return Response(pages.pop(0))
+
+    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+    owner = {"connection_id": "conn", "runtime_type": "minis_metrics", "collector_config": {
+        "url": "http://127.0.0.1:9393", "timeout_seconds": 5}}
+    payload = traffic._load_external_traffic_monthly(owner)
+    assert len(payload["traffic_monthly"]) == 2
+    assert payload["traffic_monthly"][0]["total_direct_bytes"] is None
+    assert parse_qs(urlsplit(calls[0][0]).query) == {"limit": ["500"], "offset": ["0"]}
+    assert parse_qs(urlsplit(calls[1][0]).query)["offset"] == ["1"]
+    assert parse_qs(urlsplit(calls[1][0]).query)["snapshot_id"] == ["snap-1"]
+
+
+def test_generic_monthly_reader_rejects_mixed_snapshot_pages(monkeypatch):
+    from fwrouter_api.services import traffic
+
+    pages = []
+    sampled_at = datetime.now(timezone.utc).isoformat()
+    for snapshot in ("snap-1", "snap-2"):
+        pages.append({"schema_version": 1, "source": "minis_metrics", "period_timezone": "UTC",
+                      "accounting_epoch": "epoch-1", "snapshot_id": snapshot,
+                      "sampled_at": sampled_at, "coverage_started_at": "2026-12-01T00:00:00+00:00",
+                      "source_complete": True, "status": "ok", "page_complete": snapshot == "snap-2",
+                      "next_offset": 1 if snapshot == "snap-1" else None,
+                      "traffic_monthly": [{"subject_id": snapshot, "period_month": "2026-12"}]})
+
+    class Response:
+        status = 200
+        def __init__(self, value): self.value = json.dumps(value).encode()
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def read(self, size): return self.value[:size]
+    class Opener:
+        def open(self, *_args, **_kwargs): return Response(pages.pop(0))
+    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+    with pytest.raises(ValueError, match="mixed snapshots"):
+        traffic._load_external_traffic_monthly({"connection_id": "conn", "runtime_type": "minis_metrics",
+            "collector_config": {"url": "http://127.0.0.1:9393", "timeout_seconds": 5}})
+
+
+def _healthy_monthly(*, source="minis_metrics"):
+    now = datetime.now(timezone.utc).isoformat()
+    return {"schema_version": 1, "source": source, "period_timezone": "UTC", "accounting_epoch": "epoch",
+            "coverage_started_at": now, "sampled_at": now, "snapshot_id": "snapshot", "source_complete": True,
+            "status": "ok", "page_complete": True, "next_offset": None, "traffic_monthly": []}
+
+
+def _serve_monthly(monkeypatch, payload):
+    from fwrouter_api.services import traffic
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+        def read(self, size): return json.dumps(payload).encode()[:size]
+    class Opener:
+        def open(self, *_args, **_kwargs): return Response()
+    monkeypatch.setattr(traffic, "build_opener", lambda *_handlers: Opener())
+
+
+@pytest.mark.parametrize("kind", ["oversize", "count", "symlink", "unsupported_format"])
+def test_descriptor_catalog_resource_and_format_bounds(monkeypatch, tmp_path, kind):
+    from fwrouter_api.adapters import metrics
+    monkeypatch.setattr(metrics, "DESCRIPTOR_DIR", tmp_path)
+    if kind == "oversize":
+        (tmp_path / "big.json").write_bytes(b" " * (metrics.MAX_DESCRIPTOR_BYTES + 1))
+    elif kind == "count":
+        for index in range(metrics.MAX_DESCRIPTOR_FILES + 1):
+            (tmp_path / f"{index}.json").write_text("{}")
+    elif kind == "symlink":
+        (tmp_path / "descriptor.txt").write_text("{}")
+        (tmp_path / "linked.json").symlink_to(tmp_path / "descriptor.txt")
+    else:
+        (tmp_path / "external.json").write_text(json.dumps({"schema_version": 1, "source": "external",
+            "runtime_type": "external", "monthly_format": "external_http", "monthly_path": "/monthly"}))
+    with pytest.raises(MetricsAdapterError):
+        discover_metrics_adapters()
+
+
+@pytest.mark.parametrize("sampled_at", ["old", "future", "invalid", "naive"])
+def test_monthly_reader_rejects_noncurrent_timestamps(monkeypatch, sampled_at):
+    from fwrouter_api.services import traffic
+    payload = _healthy_monthly()
+    now = datetime.now(timezone.utc)
+    payload["sampled_at"] = {"old": (now - timedelta(days=1)).isoformat(),
+                             "future": (now + timedelta(days=1)).isoformat(),
+                             "invalid": "not-a-date", "naive": now.replace(tzinfo=None).isoformat()}[sampled_at]
+    _serve_monthly(monkeypatch, payload)
+    with pytest.raises(ValueError, match="timestamp"):
+        traffic._load_external_traffic_monthly({"connection_id": "conn", "runtime_type": "minis_metrics",
+            "collector_config": {"url": "http://127.0.0.1:9393", "timeout_seconds": 5}})
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_source_switch_never_returns_previous_source_cache(monkeypatch, failed):
+    from fwrouter_api.services import traffic
+    owner = [{"connection_id": "one", "runtime_type": "minis_metrics", "collector_config": {"url": "http://127.0.0.1:9393"}}]
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: owner[0])
+    monkeypatch.setattr(traffic, "get_live_probe_cache", lambda key, *, ttl_seconds, loader: loader())
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", lambda key: _healthy_monthly())
+    def change(_previous):
+        owner[0] = {"connection_id": "two", "runtime_type": "standard_http_v1", "collector_config": {"url": "http://127.0.0.1:9394"}}
+        if failed: raise OSError("fixture offline")
+        return _healthy_monthly()
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", change)
+    with pytest.raises(traffic.ExternalTrafficSourceUnavailable, match="selection changed"):
+        traffic.get_external_traffic_monthly()
+
+
+def _owner(connection_id: str = "minis-metrics") -> None:
+    upsert_external_connection_record({
+        "connection_id": connection_id,
+        "system_id": connection_id,
+        "label": "Minis metrics",
+        "connection_type": "external_network_source",
+        "runtime_type": "minis_metrics",
+        "location": "host",
+        "integration_mode": "http_poll",
+        "refresh_mode": "interval",
+        "enabled": True,
+        "collector_config": {
+            "url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic",
+            "interval_seconds": 30,
+            "timeout_seconds": 5,
+            "apply_traffic": True,
+            "accounting_source": True,
+        },
+    })
+
+
+def _seed_subject(subject_id: str = "lan-1") -> None:
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, stable_key, display_name,
+               desired_mode, runtime_state, is_active)
+               VALUES (?, 'lan', ?, ?, 'global', 'active', 1)""",
+            (subject_id, subject_id, subject_id),
+        )
+
+
+def test_selected_external_owner_blocks_native_commit_without_fallback(monkeypatch, tmp_path) -> None:
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    assert get_traffic_accounting_state()["safe_for_watchdog_auto"] is False
+
+    native = record_traffic_samples(
+        [{"counter_key": "lan-1:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 100, "tx_bytes": 0}],
+        collector="systemd_timer",
+        dry_run=False,
+    )
+    assert native["ok"] is False
+    assert native["error_code"] == "EXTERNAL_TRAFFIC_ACCOUNTING_OWNS_SOURCE"
+    assert collect_traffic_from_script(collector="systemd_timer")["skipped"] is True
+    with db_session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traffic_counter_snapshots").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_native_vpn_binding_retains_existing_watchdog_dataplane_classification(monkeypatch, tmp_path) -> None:
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    from fwrouter_api.services import native_traffic_export
+    from fwrouter_api.services.watchdog_traffic_signal import _watchdog_traffic_sample_kind
+
+    monkeypatch.setattr(native_traffic_export, "read_core_intent_revision", lambda _connection: 7)
+    monkeypatch.setattr(native_traffic_export, "list_subjects_with_effective_state", lambda **kwargs: [{
+        "subject_id": "lan-1",
+        "subject_type": "lan",
+        "is_active": True,
+        "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": "192.0.2.10", "family": "ipv4"}},
+    }])
+    exported = native_traffic_export.native_traffic_bindings()
+    exported_sample = {
+        "counter_key": next(item["counter_key"] for item in exported["bindings"] if item["path"] == "vpn" and item["direction"] == "tx"),
+        "metadata": {"source": "nftables", "scope": "client"},
+    }
+    assert _watchdog_traffic_sample_kind(exported_sample) == "dataplane"
+
+
+def test_external_owner_snapshot_updates_baseline_but_not_legacy_monthly(monkeypatch, tmp_path) -> None:
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    sampled_at = datetime.now(timezone.utc).isoformat()
+
+    result = record_traffic_samples(
+        [{
+            "counter_key": "cnt_lan_1_direct_rx",
+            "subject_id": "lan-1",
+            "path": "direct",
+            "rx_bytes": 456,
+            "tx_bytes": 0,
+            "metadata": {"sampled_at": sampled_at, "accounting_epoch": "snapshot-1"},
+        }],
+        collector="external_connection:minis-metrics",
+        dry_run=False,
+        _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY,
+    )
+    assert result["ok"] is True
+    assert result["processed_count"] == 1
+    with db_session() as connection:
+        snapshot = connection.execute(
+            "SELECT rx_bytes, metadata_json FROM traffic_counter_snapshots WHERE counter_key = ?",
+            ("cnt_lan_1_direct_rx",),
+        ).fetchone()
+        assert snapshot["rx_bytes"] == 456
+        assert json.loads(snapshot["metadata_json"])["accounting_source"] == "external"
+        assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_selected_monthly_source_does_not_fall_back_to_legacy_rows(monkeypatch, tmp_path) -> None:
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            ("lan-1", "2026-12", 9999),
+        )
+
+    import fwrouter_api.services.traffic as traffic
+
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", lambda: (_ for _ in ()).throw(OSError("offline")))
+    try:
+        list_monthly_traffic()
+    except ExternalTrafficSourceUnavailable:
+        pass
+    else:
+        raise AssertionError("selected source must not fall back to legacy monthly rows")
+
+
+def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> None:
+    from fwrouter_api.services import external_collectors
+    from fwrouter_api.services import native_traffic_export
+    from fwrouter_api.services import subjects
+
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+        "complete": True,
+        "inventory_revision": 7,
+        "bindings": [{"counter_key": "cnt_lan_1_direct_rx", "subject_id": "lan-1", "path": "direct", "direction": "rx"}],
+    })
+    monkeypatch.setattr(subjects, "list_subjects", lambda **kwargs: [])
+    system = {"collector_config": {"url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic", "interval_seconds": 30}}
+    payload = {
+        "schema_version": 1,
+        "snapshot_id": "s1",
+        "sampled_at": datetime.now(timezone.utc).isoformat(),
+        "inventory_revision": 7,
+        "source_complete": True,
+        "status": "ok",
+        "traffic_samples": [
+            {"counter_key": "cnt_foreign_vpn_rx", "subject_id": "foreign", "path": "vpn", "rx_bytes": 1, "tx_bytes": 0},
+        ],
+    }
+    try:
+        external_collectors._validate_accounting_snapshot(system, payload)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("foreign subject/counter mapping must be rejected")
+
+
+def test_hidden_accounting_owner_remains_in_collector_schedule(monkeypatch, tmp_path) -> None:
+    import json
+    from fwrouter_api.services.external_collectors import _load_interval_external_systems
+    from fwrouter_api.services.ui_display_settings import UI_DISPLAY_SETTINGS_KEY
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _owner()
+    with db_session() as connection:
+        connection.execute("INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                           (UI_DISPLAY_SETTINGS_KEY, json.dumps({"system_visibility": {"minis-metrics": False}})))
+    selected = _load_interval_external_systems()
+    assert [item["connection_id"] for item in selected] == ["minis-metrics"]
+
+
+def test_accounting_snapshot_reader_uses_bounded_two_mib_response_limit(monkeypatch) -> None:
+    from fwrouter_api.services import external_collectors
+
+    observed = []
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+        def read(self, size):
+            observed.append(size)
+            return b"{}"
+    class Opener:
+        def open(self, *_args, **_kwargs): return Response()
+    monkeypatch.setattr(external_collectors, "build_opener", lambda *_handlers: Opener())
+    assert external_collectors._read_local_accounting_json("http://127.0.0.1/test", 5) == {}
+    assert observed == [2 * 1024 * 1024 + 1]
+
+
+def test_ui_traffic_maps_expose_unavailable_external_source(monkeypatch, tmp_path) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import initialize_database
+    from fwrouter_api.services import ui_state_common
+    from fwrouter_api.services.traffic import ExternalTrafficSourceUnavailable
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(ui_state_common, "get_external_traffic_accounting_owner", lambda: {"connection_id": "owner"})
+    monkeypatch.setattr(ui_state_common, "get_external_traffic_monthly",
+                        lambda: (_ for _ in ()).throw(ExternalTrafficSourceUnavailable("offline")))
+    _total, _month, breakdown = ui_state_common._load_traffic_maps()
+    meta = ui_state_common._traffic_source_meta(breakdown)
+    assert meta["traffic_available"] is False
+    assert meta["traffic_state"] == "unavailable"
+
+
+def test_native_export_routes_serialize_flat_data(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from fwrouter_api.routes import traffic as routes
+    from fwrouter_api.services import native_traffic_export
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(native_traffic_export, "read_core_intent_revision", lambda _db: 7)
+    monkeypatch.setattr(native_traffic_export, "list_subjects_with_effective_state", lambda **kwargs: [{
+        "subject_id": "lan:fixture", "subject_type": "lan", "is_active": True,
+        "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": "192.0.2.10", "family": "ipv4"}},
+    }])
+    monkeypatch.setattr(routes, "list_subjects", lambda **kwargs: [])
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v2")
+    with TestClient(app) as client:
+        bindings = client.get("/api/v2/traffic/native-bindings").json()
+        xray = client.get("/api/v2/traffic/native-xray").json()
+    assert bindings["data"]["schema_version"] == 1
+    assert len(bindings["data"]["bindings"]) == 4
+    assert all(row["counter_key"].startswith("nft:counter:cnt_") for row in bindings["data"]["bindings"])
+    assert xray["data"]["enabled"] is False
+    assert xray["data"]["complete"] is True
+    assert xray["data"]["inventory_revision"] == 7
+
+
+def test_ui_unknown_metrics_stay_null_but_observed_zero_is_available():
+    from fwrouter_api.services.ui_state_common import _panel_traffic_metrics
+
+    settings = {"subject_traffic_preferences": {"lan:1": ["direct_rx_bytes", "vpn_rx_bytes"]}}
+    metrics = _panel_traffic_metrics("lan:1", {"direct_rx_bytes": 0, "vpn_rx_bytes": None}, settings,
+                                    source_meta={"traffic_source": "custom", "traffic_state": "available"})
+    assert metrics[0]["bytes"] == 0 and metrics[0]["available"] is True
+    assert metrics[1]["bytes"] is None and metrics[1]["available"] is False
+    missing = _panel_traffic_metrics("lan:1", {}, settings,
+                                    source_meta={"traffic_source": "custom", "traffic_state": "unavailable"})
+    assert all(item["bytes"] is None and item["available"] is False for item in missing)
+
+
+def test_counter_epoch_reset_is_distinct_from_snapshot_identity(monkeypatch, tmp_path):
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    now = datetime.now(timezone.utc)
+    results = []
+    for i, (raw, epoch) in enumerate([(100, "counter-A"), (110, "counter-A"), (3, "counter-B")]):
+        results.append(record_traffic_samples([{
+            "counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": raw, "tx_bytes": 0,
+            "metadata": {"sampled_at": (now + timedelta(seconds=i)).isoformat(), "counter_epoch": epoch,
+                         "accounting_epoch": f"snapshot-{i}"},
+        }], collector="external_connection:minis-metrics", dry_run=False,
+            _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY))
+    assert all(item["ok"] for item in results)
+    assert results[1]["total_rx_delta"] == 10
+    assert results[2]["total_rx_delta"] == 3
+    with db_session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_concurrent_accounting_owner_claims_have_one_winner(monkeypatch, tmp_path):
+    from threading import Barrier, Thread
+    from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    gate = Barrier(2)
+    results = []
+    def claim(name):
+        try:
+            gate.wait(timeout=3)
+            _owner(name)
+            results.append("ok")
+        except ExternalConnectionValidationError as exc:
+            results.append(exc.code)
+        except Exception as exc:
+            results.append(type(exc).__name__)
+    threads = [Thread(target=claim, args=(f"owner-{i}",)) for i in range(2)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join(timeout=5)
+    assert not any(thread.is_alive() for thread in threads)
+    assert sorted(results) == ["TRAFFIC_ACCOUNTING_OWNER_CONFLICT", "ok"]
+
+
+def test_accounting_urls_are_rejected_before_fetch(monkeypatch):
+    import pytest
+    from fwrouter_api.services import external_collectors
+
+    def no_fetch(*args, **kwargs):
+        raise AssertionError("Invalid accounting URL reached HTTP opener")
+    monkeypatch.setattr(external_collectors, "build_opener", no_fetch)
+    for url in ("http://192.0.2.1/counters", "https://127.0.0.1/counters", "http://user:secret@127.0.0.1/counters",
+                "http://localhost/counters", "http://127.0.0.1/counters?query=1", "http://127.0.0.1/counters#fragment"):
+        with pytest.raises(ValueError, match="loopback"):
+            external_collectors._read_local_accounting_json(url, 5)
+
+
+def test_owner_heartbeat_does_not_make_old_source_snapshots_authoritative(monkeypatch, tmp_path):
+    from fwrouter_api.services.external_connections_registry import get_external_connection, mark_external_connection_seen
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    mark_external_connection_seen("minis-metrics")
+    assert get_traffic_accounting_state()["safe_for_watchdog_auto"] is False
+    result = record_traffic_samples([{
+        "counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 1, "tx_bytes": 0,
+        "metadata": {"sampled_at": datetime.now(timezone.utc).isoformat(), "counter_epoch": "counter-A"},
+    }], collector="external_connection:minis-metrics", dry_run=False,
+        _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert result["ok"]
+    assert get_traffic_accounting_state()["safe_for_watchdog_auto"] is True
+    owner = get_external_connection("minis-metrics")
+    owner["collector_config"]["url"] = "http://127.0.0.1:9394"
+    upsert_external_connection_record(owner)
+    assert get_traffic_accounting_state()["safe_for_watchdog_auto"] is False
+
+
+def test_source_switch_seeds_baseline_even_when_counter_epoch_matches(monkeypatch, tmp_path):
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    now = datetime.now(timezone.utc)
+    def ingest(raw, when):
+        return record_traffic_samples([{
+            "counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": raw, "tx_bytes": 0,
+            "metadata": {"sampled_at": when.isoformat(), "counter_epoch": "non-global-epoch"},
+        }], collector="external_connection:minis-metrics", dry_run=False,
+            _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert ingest(100, now)["ok"]
+    owner = get_external_connection("minis-metrics")
+    owner["collector_config"]["url"] = "http://127.0.0.1:9394"
+    upsert_external_connection_record(owner)
+    changed = ingest(1000, now + timedelta(seconds=1))
+    following = ingest(1007, now + timedelta(seconds=2))
+    assert changed["ok"] and changed["total_rx_delta"] == 0
+    assert changed["processed"][0]["delta_kind"] == "source_baseline_seeded"
+    assert following["ok"] and following["total_rx_delta"] == 7
+    assert get_traffic_accounting_state()["last_fresh_sample_at"] == (now + timedelta(seconds=2)).isoformat()
+
+
+def test_first_external_xray_snapshot_does_not_invent_current_activity(monkeypatch, tmp_path):
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject("xray:fixture")
+    _owner()
+    result = record_traffic_samples([{
+        "counter_key": "xray:subject:xray:fixture", "subject_id": "xray:fixture", "path": "vpn", "rx_bytes": 9000, "tx_bytes": 12000,
+        "metadata": {"source": "xray_api", "sampled_at": datetime.now(timezone.utc).isoformat(), "counter_epoch": "proc-A"},
+    }], collector="external_connection:minis-metrics", dry_run=False,
+        _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert result["ok"]
+    assert result["total_rx_delta"] == 0 and result["total_tx_delta"] == 0
+
+
+def test_inflight_collector_rejects_changed_or_removed_owner(monkeypatch, tmp_path):
+    from fwrouter_api.services import external_collectors
+    from fwrouter_api.services.external_connections_registry import get_external_connection, delete_external_connection_record
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    for change in ("url", "runtime", "disabled", "deleted"):
+        delete_external_connection_record("minis-metrics")
+        _owner()
+        def fetched(*args, **kwargs):
+            previous = get_external_connection("minis-metrics")
+            if change == "deleted":
+                delete_external_connection_record("minis-metrics")
+            else:
+                if change == "url": previous["collector_config"]["url"] = "http://127.0.0.1:9394"
+                elif change == "runtime": previous["runtime_type"] = "standard_http_v1"
+                else:
+                    previous["enabled"] = False
+                    previous["collector_config"]["accounting_source"] = False
+                upsert_external_connection_record(previous)
+            return {"traffic_samples": [{"counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 100, "tx_bytes": 0}]}
+        monkeypatch.setattr(external_collectors, "_read_local_accounting_json", fetched)
+        result = external_collectors.run_external_connection_collector("minis-metrics", dry_run=False)
+        assert result["ok"] is False and result["error_code"] == "TRAFFIC_ACCOUNTING_SOURCE_CHANGED"
+        with db_session() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM traffic_counter_snapshots").fetchone()[0] == 0
+            assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_ui_source_switch_does_not_cache_one_source_under_another(monkeypatch):
+    from fwrouter_api.services import ui_state_common as ui
+
+    owner = [{"connection_id": "source-a", "runtime_type": "standard_http_v1", "collector_config": {}}]
+    monkeypatch.setattr(ui, "get_external_traffic_accounting_owner", lambda: owner[0])
+    monkeypatch.setattr(ui, "_load_traffic_maps", lambda: ({"which": owner[0]["connection_id"]}, {}, {}))
+    cached = {}
+    def interrupted_cache(key, *, ttl_seconds, loader):
+        owner[0] = {"connection_id": "source-b", "runtime_type": "standard_http_v1", "collector_config": {}}
+        result = loader()
+        cached[key] = result
+        return result
+    monkeypatch.setattr(ui, "get_live_probe_cache", interrupted_cache)
+    result = ui._traffic_maps()
+    assert result[0] == {}
+    assert ui._traffic_source_meta(result[2])["traffic_state"] == "unavailable"
+    assert not cached
+    owner[0] = {"connection_id": "source-a", "runtime_type": "standard_http_v1", "collector_config": {}}
+    monkeypatch.setattr(ui, "get_live_probe_cache", lambda key, *, ttl_seconds, loader: loader())
+    assert ui._traffic_maps()[0] == {"which": "source-a"}
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_monthly_endpoint_binds_rows_and_provenance_to_one_source(monkeypatch, switch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from fwrouter_api.routes import traffic as routes
+
+    owner = [{"connection_id": "source-a", "runtime_type": "standard_http_v1", "collector_config": {}}]
+    calls = []
+    monkeypatch.setattr(routes, "get_external_traffic_accounting_owner", lambda: owner[0])
+    def monthly():
+        calls.append("one snapshot")
+        if switch: owner[0] = {"connection_id": "source-b", "runtime_type": "standard_http_v1", "collector_config": {}}
+        return {"source": "source-a", "source_state": "available", "accounting_epoch": "epoch-a",
+                "traffic_monthly": [{"subject_id": "lan:1", "period_month": "2026-12", "total_direct_bytes": 42}]}
+    monkeypatch.setattr(routes, "get_external_traffic_monthly", monthly)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v2")
+    with TestClient(app) as client:
+        result = client.get("/api/v2/traffic/monthly").json()
+    assert len(calls) == 1
+    if switch:
+        assert result["ok"] is False and result["data"]["traffic_monthly"] == []
+        assert result["data"]["source_state"] == "unavailable"
+    else:
+        assert result["ok"] is True
+        assert result["data"]["source"] == "source-a"
+        assert result["data"]["accounting_epoch"] == "epoch-a"
+        assert result["data"]["traffic_monthly"][0]["total_direct_bytes"] == 42
+
+
+def test_watchdog_safety_rechecks_owner_after_reading_snapshot(monkeypatch, tmp_path):
+    from copy import deepcopy
+    from fwrouter_api.services import traffic
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    result = record_traffic_samples([{
+        "counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 1, "tx_bytes": 0,
+        "metadata": {"sampled_at": datetime.now(timezone.utc).isoformat(), "counter_epoch": "counter-A"},
+    }], collector="external_connection:minis-metrics", dry_run=False,
+        _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert result["ok"]
+    old = get_external_connection("minis-metrics")
+    changed = deepcopy(old)
+    changed["collector_config"]["url"] = "http://127.0.0.1:9394"
+    versions = iter([old, changed])
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: next(versions))
+    state = get_traffic_accounting_state()
+    assert state["source_changed"] is True
+    assert state["safe_for_watchdog_auto"] is False
+    assert state["default_use_script"] is False
+
+
+def test_return_to_native_seeds_baseline_and_requires_native_freshness(monkeypatch, tmp_path):
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    sample = {"counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 100, "tx_bytes": 0,
+              "metadata": {"sampled_at": datetime.now(timezone.utc).isoformat(), "counter_epoch": "counter-A"}}
+    assert record_traffic_samples([sample], collector="external_connection:minis-metrics", dry_run=False,
+                                 _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)["ok"]
+    owner = get_external_connection("minis-metrics")
+    owner["collector_config"]["accounting_source"] = False
+    upsert_external_connection_record(owner)
+    assert get_traffic_accounting_state()["safe_for_watchdog_auto"] is False
+    sample["rx_bytes"] = 200
+    first = record_traffic_samples([sample], collector="systemd_timer", dry_run=False)
+    sample["rx_bytes"] = 207
+    next_sample = record_traffic_samples([sample], collector="systemd_timer", dry_run=False)
+    assert first["ok"] and first["total_rx_delta"] == 0
+    assert next_sample["ok"] and next_sample["total_rx_delta"] == 7
+    with db_session() as connection:
+        assert connection.execute("SELECT direct_rx_bytes FROM traffic_monthly WHERE subject_id='lan-1'").fetchone()[0] == 7
+
+
+def test_new_source_seeds_older_fresh_sample_but_same_source_replay_is_rejected(monkeypatch, tmp_path):
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    sample = {"counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 50, "tx_bytes": 0,
+              "metadata": {"counter_epoch": "epoch-A"}}
+    assert record_traffic_samples([sample], collector="systemd_timer", dry_run=False)["ok"]
+    with db_session() as connection:
+        previous = datetime.fromisoformat(connection.execute("SELECT collected_at FROM traffic_counter_snapshots").fetchone()[0])
+    _owner()
+    older_fresh = previous - timedelta(seconds=30)
+    sample["metadata"]["sampled_at"] = older_fresh.isoformat()
+    sample["rx_bytes"] = 80
+    switched = record_traffic_samples([sample], collector="external_connection:minis-metrics", dry_run=False,
+                                     _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert switched["ok"] and switched["total_rx_delta"] == 0
+    replay = record_traffic_samples([sample], collector="external_connection:minis-metrics", dry_run=False,
+                                   _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert replay["ok"] is False and replay["processed_count"] == 0
+    sample["metadata"]["sampled_at"] = (older_fresh + timedelta(seconds=1)).isoformat()
+    sample["rx_bytes"] = 87
+    following = record_traffic_samples([sample], collector="external_connection:minis-metrics", dry_run=False,
+                                      _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert following["ok"] and following["total_rx_delta"] == 7
+
+
+def test_selected_owner_batch_is_atomic_on_stale_counter_or_removed_subject(monkeypatch, tmp_path):
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _seed_subject("lan-2")
+    _owner()
+    now = datetime.now(timezone.utc)
+    def sample(subject, raw, when):
+        return {"counter_key": "fixture:" + subject, "subject_id": subject, "path": "direct", "rx_bytes": raw, "tx_bytes": 0,
+                "metadata": {"sampled_at": when.isoformat(), "counter_epoch": "epoch-A"}}
+    def ingest(rows):
+        return record_traffic_samples(rows, collector="external_connection:minis-metrics", dry_run=False,
+                                      _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert ingest([sample("lan-1", 100, now), sample("lan-2", 100, now)])["ok"]
+    stale = ingest([sample("lan-1", 150, now + timedelta(seconds=1)), sample("lan-2", 150, now)])
+    assert stale["ok"] is False and stale["processed_count"] == 0
+    missing = ingest([sample("lan-1", 150, now + timedelta(seconds=2)), sample("removed", 150, now + timedelta(seconds=2))])
+    assert missing["ok"] is False and missing["processed_count"] == 0
+    with db_session() as connection:
+        assert [row[0] for row in connection.execute("SELECT rx_bytes FROM traffic_counter_snapshots ORDER BY counter_key")] == [100, 100]
+        assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_selected_owner_rejects_changed_inventory_revision_before_writes(monkeypatch, tmp_path):
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    with db_session() as connection:
+        changed_revision = read_core_intent_revision(connection) + 1
+    result = record_traffic_samples([{
+        "counter_key": "fixture:direct", "subject_id": "lan-1", "path": "direct", "rx_bytes": 100, "tx_bytes": 0,
+        "metadata": {"sampled_at": datetime.now(timezone.utc).isoformat(), "counter_epoch": "epoch-A", "inventory_revision": changed_revision},
+    }], collector="external_connection:minis-metrics", dry_run=False,
+        _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert result["ok"] is False and result["error_code"] == "TRAFFIC_INVENTORY_CHANGED"
+    with db_session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM traffic_counter_snapshots").fetchone()[0] == 0
+
+
+def test_native_aggregate_missing_member_stays_zero_while_external_stays_unknown():
+    from fwrouter_api.services.ui_state_common import _sum_month_breakdowns, _panel_traffic_metrics
+
+    native = {"one": {"vpn_rx_bytes": 5}}
+    assert _sum_month_breakdowns(["one", "missing"], native)["vpn_rx_bytes"] == 5
+    assert _sum_month_breakdowns([], native)["vpn_rx_bytes"] == 0
+    external = {**native, "_traffic_source_meta": {"traffic_source": "fwrouter", "traffic_external": True, "traffic_state": "available"}}
+    assert _sum_month_breakdowns(["one", "missing"], external)["vpn_rx_bytes"] is None
+    assert _sum_month_breakdowns(["one"], external)["vpn_rx_bytes"] == 5
+    native_panel = _panel_traffic_metrics("missing", {}, {}, source_meta={"traffic_source": "fwrouter", "traffic_state": "available"})
+    assert all(item["bytes"] == 0 and item["available"] is True for item in native_panel)
+    external_panel = _panel_traffic_metrics("missing", {}, {}, source_meta=external["_traffic_source_meta"])
+    assert all(item["bytes"] is None and item["available"] is False for item in external_panel)
+
+
+def test_subject_deactivated_after_validation_is_not_reactivated_by_metrics(monkeypatch, tmp_path):
+    from fwrouter_api.services import native_traffic_export, external_collectors
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_subject()
+    _owner()
+    with db_session() as connection:
+        revision = read_core_intent_revision(connection)
+    key = "nft:counter:cnt_fixture_direct_rx"
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+        "complete": True, "inventory_revision": revision, "bindings": [
+            {"counter_key": key, "subject_id": "lan-1", "path": "direct", "direction": "rx"}]})
+    payload = {"schema_version": 1, "source": "minis_metrics", "snapshot_id": "fixture", "inventory_revision": revision,
+               "sampled_at": datetime.now(timezone.utc).isoformat(), "source_complete": True, "status": "ok",
+               "traffic_samples": [{"counter_key": key, "subject_id": "lan-1", "path": "direct", "rx_bytes": 100, "tx_bytes": 0,
+                                    "metadata": {"counter_epoch": "epoch-A"}}]}
+    validated = external_collectors._validate_accounting_snapshot(get_external_connection("minis-metrics"), payload)
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET is_active=0 WHERE subject_id='lan-1'")
+        assert read_core_intent_revision(connection) == revision
+    result = record_traffic_samples(validated, collector="external_connection:minis-metrics", dry_run=False,
+                                   _accounting_owner_capability=_EXTERNAL_ACCOUNTING_CAPABILITY)
+    assert result["ok"] is False and result["error_code"] == "TRAFFIC_SUBJECT_INVENTORY_CHANGED"
+    with db_session() as connection:
+        subject = connection.execute("SELECT is_active,last_seen_at,last_traffic_at FROM subjects WHERE subject_id='lan-1'").fetchone()
+        assert tuple(subject) == (0, None, None)
+        assert connection.execute("SELECT COUNT(*) FROM traffic_counter_snapshots").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
+
+
+def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fwrouter_api.services import xray_native_export as reader
+
+    config = tmp_path / "xray-fixture.json"
+    config.write_text(json.dumps({"api": {"tag": "control"}, "inbounds": [
+        {"tag": "control", "listen": "127.0.0.1", "port": 10085},
+        {"protocol": "vless", "settings": {"clients": [{"email": "fixture@example.test", "id": "fixture-credential",
+          "fwrouterBinding": {"subject_id": "client:stable"}}]}},
+    ]}))
+    monkeypatch.setattr(reader, "CONFIG_PATH", config)
+    monkeypatch.setattr(reader, "CONTAINER_NAME", "fwrouter-fixture")
+    calls = []
+    def command(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "inspect": return SimpleNamespace(returncode=0, stdout="fixture-start-epoch\n")
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"stat": [
+            {"name": "user>>>fixture@example.test>>>traffic>>>downlink", "value": 12},
+            {"name": "user>>>fixture@example.test>>>traffic>>>uplink", "value": 7},
+        ]}))
+    monkeypatch.setattr(reader.subprocess, "run", command)
+    result = reader._read_runtime()
+    assert result["complete"] is True
+    assert result["traffic_samples"] == [{"counter_key": "xray:subject:client:stable", "subject_id": "client:stable",
+           "path": "vpn", "rx_bytes": 12, "tx_bytes": 7, "counter_epoch": "fixture-start-epoch"}]
+    assert [argv[1] for argv in calls] == ["inspect", "exec"]
+    assert calls[1][2:6] == ["fwrouter-fixture", "xray", "api", "statsquery"]
+    assert "--reset=false" in calls[1]
+    assert "fixture-credential" not in json.dumps(result)
+    assert "fixture@example.test" not in json.dumps(result)

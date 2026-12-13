@@ -33,6 +33,7 @@ from fwrouter_api.services.ui_state_common import (
     _subscription_client_recent,
     _subscription_group_token,
     _traffic_maps,
+    _traffic_source_meta,
     _xray_group_mode,
     _xray_internal,
     _xray_legacy_subscription_shadow,
@@ -78,6 +79,7 @@ def list_ui_settings_inventory(
     health_by_subject = _subject_health_by_subject_for_ui(blocking=live_observations)
     health_cache_pending = not live_observations and not health_by_subject
     total_map, month_map, month_breakdown_map = _traffic_maps()
+    traffic_source_meta = _traffic_source_meta(month_breakdown_map)
     subscription_map = _subscription_client_map()
     if normalized_role != "all":
         include_client_kinds = bool(selected_kinds & {"lan", "external_network_client", "explicit_external_client", "tailscale", "tailscale_node", "xray"})
@@ -91,11 +93,12 @@ def list_ui_settings_inventory(
     def traffic_payload(subject_id: str) -> dict[str, Any]:
         month_breakdown = month_breakdown_map.get(subject_id, {})
         return {
-            "traffic_total_bytes": int(total_map.get(subject_id, 0)),
-            "traffic_month_bytes": int(month_map.get(subject_id, 0)),
+            **traffic_source_meta,
+            "traffic_total_bytes": (int(total_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
+            "traffic_month_bytes": (int(month_map.get(subject_id, 0)) if traffic_source_meta.get("traffic_available", True) else None),
             "traffic_month": month_breakdown,
             "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
         }
 
     def subject_health(subject_id: str, *, desired_mode: Any, is_active: Any) -> dict[str, Any]:
@@ -553,7 +556,7 @@ def list_ui_settings_inventory(
                             "traffic_month_bytes": int(bucket["traffic_month_bytes"]),
                             "traffic_month": month_breakdown,
                             "traffic_panel_metric_keys": _subject_traffic_metric_keys(subject_id, display_settings),
-                            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings),
+                            "traffic_panel_metrics": _panel_traffic_metrics(subject_id, month_breakdown, display_settings, source_meta=traffic_source_meta),
                             "member_count": int(bucket["member_count"]),
                             "is_aggregate": True,
                             "aggregate_kind": "xray_subscription",
@@ -790,4 +793,9 @@ def list_ui_settings_inventory(
         filtered.append(item)
         if len(filtered) >= limit:
             break
+    for item in filtered:
+        item.update(traffic_source_meta)
+        if traffic_source_meta.get("traffic_available") is False:
+            item["traffic_total_bytes"] = None
+            item["traffic_month_bytes"] = None
     return filtered
