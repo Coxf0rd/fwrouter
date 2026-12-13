@@ -3,12 +3,11 @@ import {
   showPending,
   showFieldError,
   restoreFocus,
-  reportRead,
 } from "../core/interaction.js";
 import { notify } from "../core/activity.js";
 import { $, esc, icon } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj, errorText, readOnly } from "../core/backend.js";
+import { api, has, invalid, isObj, errorText, readOnly, recordRead } from "../core/backend.js";
 import { na, stamp } from "../core/format.js";
 import { facts } from "./components.js";
 
@@ -304,13 +303,16 @@ async function execute(action, opts = {}) {
     refreshed = true;
     stale = false;
     feedback = "";
-    reportRead("subscriptions", null, loadSubscriptions);
+    recordRead("subscriptions", null, loadSubscriptions);
   } catch (e) {
+    if (recordRead("subscriptions", e, loadSubscriptions)) {
+      snapshot = null;
+      selected = null;
+    }
     stale = !!snapshot;
     feedback =
       l("Не удалось обновить источники", "Could not refresh sources") +
       (stale ? " · " + l("данные устарели", "stale data") : "");
-    reportRead("subscriptions", e, loadSubscriptions);
   }
   const confirmed =
     refreshed &&

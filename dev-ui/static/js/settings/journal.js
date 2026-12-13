@@ -9,6 +9,7 @@ import {
   errorText,
   requireComplete,
   readOnly,
+  readDenied,
   observationTime,
 } from "../core/backend.js";
 import { createTable, orderRows, searchable } from "../core/table.js";
@@ -243,8 +244,9 @@ export function setupJournal() {
     renderEvents();
     if (journalTab === "diagnostics") loadInitialHealth();
     else if (journalTab === "rules") loadInitialPolicy();
-    else if (journalTab === "controls") loadSubscriptions();
-    else loadVisibleJournal();
+    else if (journalTab === "controls") {
+      if (!readDenied("subscriptions")) loadSubscriptions();
+    } else loadVisibleJournal();
     $("settingsSourceTabs")
       .querySelector(`[data-event-tab="${journalTab}"]`)
       ?.focus();

@@ -1,8 +1,8 @@
 import { notify } from "../core/activity.js";
-import { reportRead, showPending } from "../core/interaction.js";
+import { showPending } from "../core/interaction.js";
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid, errorText } from "../core/backend.js";
+import { api, has, isObj, invalid, errorText, readDenied, recordRead } from "../core/backend.js";
 import { na, absent, stamp, text, number } from "../core/format.js";
 import { label, badgeOf, facts, detail, updateDetails } from "./components.js";
 let policy = null,
@@ -183,11 +183,15 @@ export async function loadPolicy() {
     if (!isObj(data?.groups)) throw invalid();
     policy = data;
     policyLoaded = true;
-    reportRead("rules", null, loadPolicy);
+    recordRead("rules", null, loadPolicy);
     return true;
   } catch (e) {
-    policyError = errorText(e);
-    reportRead("rules", e, loadPolicy);
+    if (recordRead("rules", e, loadPolicy)) {
+      policyError = l("Сведения недоступны.", "Details unavailable.");
+      policy = null;
+      policyLoaded = false;
+      rawDirty = false;
+    } else policyError = errorText(e);
     return false;
   } finally {
     policyBusy = false;
@@ -344,7 +348,7 @@ async function rawAction(method) {
   }
 }
 export function loadInitialPolicy() {
-  if (!policyLoaded) loadPolicy();
+  if (!policyLoaded && !readDenied("rules")) loadPolicy();
 }
 export function setupRules() {
   $("refreshPolicy").onclick = async () => {

@@ -10,7 +10,7 @@ import {
 } from "../core/interaction.js";
 import { $, esc, icon } from "../core/dom.js";
 import { t, tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid, readOnly, requireComplete } from "../core/backend.js";
+import { api, has, isObj, invalid, readOnly, requireComplete, recordRead } from "../core/backend.js";
 import { na, stamp } from "../core/format.js";
 import { badgeOf, facts } from "./components.js";
 import {
@@ -356,10 +356,13 @@ export async function loadModules() {
   try {
     await read();
     needsRead = false;
-    reportRead("modules", null, loadModules);
+    recordRead("modules", null, loadModules);
     return true;
   } catch (e) {
-    reportRead("modules", e, loadModules);
+    if (recordRead("modules", e, loadModules)) {
+      snapshot = null;
+      selection = null;
+    }
     needsRead = readOnly || !!snapshot;
     notice =
       publicError(
@@ -648,6 +651,10 @@ export function moduleInventoryState() {
 export function moduleInventoryStatus(m) {
   const status = infoForKey(statuses, m.status);
   return { label: l(status[0], status[1]), html: badgeOf(statuses, m.status) };
+}
+export function clearModuleSelection() {
+  selection = null;
+  renderModules();
 }
 export function selectModuleFromInventory(moduleId) {
   if (!itemFor(moduleId)) return;

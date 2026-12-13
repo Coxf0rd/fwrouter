@@ -1,5 +1,6 @@
 // The host may supply its existing API bridge before app.js loads.
 import { tr } from "./i18n.js";
+import { reportRead } from "./interaction.js";
 // The entry point, not the bridge, determines whether this page can write.
 const readers = [
   "getServerInventory", "getInventory", "getSubscriptions", "getModules",
@@ -36,6 +37,19 @@ export const invalid = () =>
     ),
   );
 export const isObj = (o) => !!o && typeof o === "object" && !Array.isArray(o);
+
+// Only an accepted response can lift a denial. Client cards handle online
+// recovery themselves and do not register a global retry.
+const deniedReads = new Set();
+export const readDenied = (key) => deniedReads.has(key);
+export function recordRead(key, error, retry) {
+  if (error === null) deniedReads.delete(key);
+  else if (readOnly && (error?.status === 401 || error?.status === 403))
+    deniedReads.add(key);
+  const denied = readDenied(key);
+  if (retry) reportRead(key, error, denied ? null : retry);
+  return denied;
+}
 
 // Local sorting/pagination must never silently treat a partial response as a full snapshot.
 export function requireComplete(snapshot, explicit = false) {

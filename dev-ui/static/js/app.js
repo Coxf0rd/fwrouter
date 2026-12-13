@@ -28,7 +28,7 @@ import {
 import { $ } from "./core/dom.js";
 import { t, tr as l } from "./core/i18n.js";
 import { state } from "./core/state.js";
-import { api, readOnly } from "./core/backend.js";
+import { api, readOnly, readDenied } from "./core/backend.js";
 import { touch, announce, renderUpdated } from "./core/activity.js";
 import { setupRouting, renderRouting } from "./admin/routing.js";
 import {
@@ -156,8 +156,8 @@ function enterView() {
   if (previous !== next)
     window.scrollTo({ top: viewScroll[next], behavior: "instant" });
   if (section === "settings") {
-    loadInventory();
-    loadModules();
+    if (!readDenied("inventory")) loadInventory();
+    if (!readDenied("modules")) loadModules();
     loadVisibleJournal();
   } else if (section === "statistics") enterTraffic();
   else {

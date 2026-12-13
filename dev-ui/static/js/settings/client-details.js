@@ -1,6 +1,6 @@
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj, readOnly } from "../core/backend.js";
+import { api, has, invalid, isObj, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { na, stamp, text } from "../core/format.js";
@@ -27,6 +27,8 @@ let current = null;
 const dialog = () => $("clientDrawer");
 const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
+const profileKey = (row) => "client/" + row.id;
+const visibleRow = (row) => readDenied(profileKey(row)) ? { id: row.id } : row;
 const profileVal = (profile, row, key) =>
   profile && (readOnly || Object.hasOwn(profile, key)) ? profile[key] : row[key];
 export function clientProfile(profile, id) {
@@ -138,9 +140,10 @@ export function renderClientDetails() {
     trafficError,
     report,
   } = current;
+  const denied = readDenied(profileKey(row));
   const get = (k) => profileVal(profile, row, k);
   const getTime = (k) => esc(stamp(get(k)));
-  $("clientDetailName").textContent = get("name") || row.name;
+  $("clientDetailName").textContent = denied ? na() : get("name") || row.name;
   $("clientDetailLabel").textContent = l("Карточка клиента", "Client details");
   $("clientClose").title = l("Закрыть", "Close");
   $("clientClose").setAttribute("aria-label", $("clientClose").title);
@@ -198,16 +201,18 @@ export function renderClientDetails() {
         : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
     ]),
   ]);
-  $("clientProfileStatus").textContent = profileError
-    ? l(
-        "Сведения не обновились. Показанные данные могут быть устаревшими.",
-        "Refresh failed. Displayed details may be stale.",
-      )
-    : inventoryStale
-      ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
-      : profileBusy && !profile
-        ? l("Загрузка сведений…", "Loading details…")
-        : "";
+  $("clientProfileStatus").textContent = denied
+    ? l("Сведения о клиенте недоступны.", "Client details unavailable.")
+    : profileError
+      ? l(
+          "Сведения не обновились. Показанные данные могут быть устаревшими.",
+          "Refresh failed. Displayed details may be stale.",
+        )
+      : inventoryStale
+        ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
+        : profileBusy && !profile
+          ? l("Загрузка сведений…", "Loading details…")
+          : "";
   const refresh = $("clientProfileRefresh");
   refresh.title = l(
     "Обновить сведения об устройстве",
@@ -340,17 +345,31 @@ export function renderClientDetails() {
 async function loadProfile(manual = false) {
   const entry = current;
   if (!entry || !profileAvailable() || entry.profileBusy) return;
+  const key = profileKey(entry.row);
+  if (!manual && readDenied(key)) return;
   const revision = entry.profileRevision;
   entry.profileBusy = true;
   renderClientDetails();
   try {
     const profile = await api.getClientDetails(entry.row.id);
-    if (revision !== entry.profileRevision) return;
+    if (current !== entry || !dialog().open || revision !== entry.profileRevision) return;
     entry.profile = clientProfile(profile, entry.row.id);
+    recordRead(key, null);
     entry.profileError = false;
     if (current === entry && manual)
       notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
-  } catch {
+  } catch (e) {
+    // A row refresh may race the denial. Revoke this ID even if the drawer changed.
+    if (recordRead(key, e)) {
+      if (current?.row.id === entry.row.id) {
+        current.profileRevision++;
+        current.profile = null;
+        current.row = visibleRow(current.row);
+        current.profileError = false;
+        if (current !== entry) renderClientDetails();
+      }
+      return;
+    }
     if (revision !== entry.profileRevision) return;
     entry.profileError = true;
     if (current === entry && manual)
@@ -420,14 +439,22 @@ export function syncClientRow(row, stale) {
     current.profile = null;
     current.profileError = false;
   }
-  if (row) current.row = row;
+  if (row) current.row = visibleRow(row);
   current.inventoryStale = !!stale || (!row && !!current.row.id);
   renderClientDetails();
 }
+export function clearClientDetails() {
+  current = null;
+  if (dialog().open) dialog().close();
+  $("clientDetailName").textContent = "";
+  $("clientOverview").innerHTML = "";
+  $("clientExtras").innerHTML = "";
+  $("clientProfileStatus").textContent = "";
+}
 export function openClientDetails(row, trigger, stale) {
-  if (dialog().open) return;
+  if (dialog().open || readDenied("inventory")) return;
   current = {
-    row,
+    row: visibleRow(row),
     profileRevision: 0,
     scrollY: window.scrollY,
     trigger,
@@ -455,7 +482,8 @@ export function setupClientDetails() {
   dialog().addEventListener("close", () => {
     const entry = current;
     if (dialog().open) return;
-    current = null;
+    if (readOnly) clearClientDetails();
+    else current = null;
     if (entry && window.scrollY !== entry.scrollY)
       window.scrollTo({ top: entry.scrollY, behavior: "instant" });
     if (entry?.trigger?.isConnected)
