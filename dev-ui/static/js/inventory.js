@@ -96,9 +96,11 @@ const currentText = () =>
       )
     : !has("getInventory")
       ? l("API инвентаря не подключён", "Inventory API is not connected")
-      : busy
-        ? l("Загрузка инвентаря…", "Loading inventory…")
-        : feedback || (!loaded ? na() : "");
+      : readOnly && feedback
+        ? feedback
+        : busy
+          ? l("Загрузка инвентаря…", "Loading inventory…")
+          : feedback || (!loaded ? na() : "");
 function deviceEditable(row) {
   return (
     !readOnly && row.editable !== false && (!api || (row.id && has("updateInventoryDevice")))
@@ -114,6 +116,10 @@ let loaded = false;
 const byteCount = (v) =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 const address = (r) => (r.address === "—" ? null : r.address);
+// Keep identities for a failed read, not activity or a link to cached module details.
+const cachedRow = (row) => ({
+  ...row, active: null, status: "unknown", moduleStatus: "unknown", managedModule: false,
+});
 export function combinedInventory(base, supplement) {
   // Inventory owns identity and category. A module response alone cannot
   // distinguish a module from an external connection.
@@ -126,6 +132,7 @@ export function combinedInventory(base, supplement) {
     if (moduleId && seen.has(moduleId)) return [];
     const module = joined.get(moduleId);
     if (moduleId) seen.add(moduleId);
+    if (readOnly && !module) return [cachedRow(row)];
     return [
       {
         ...row,
@@ -304,9 +311,12 @@ const deviceTables = Object.fromEntries(
 );
 export function renderDevices(settings = false) {
   const modules = moduleInventoryState();
-  const rows = settings
-    ? combinedInventory(data(), readOnly && modules.failed ? [] : modules.items)
+  const base = settings
+    ? data()
     : data().filter((row) => !isModule(row) && row.active !== false);
+  const rows = readOnly && feedback
+    ? base.map(cachedRow)
+    : settings ? combinedInventory(base, modules.items) : base;
   const current = categoryChoices[settings ? "settings" : "admin"];
   const list = rows.filter(
     (row) => current === "all" || row.category === current,
@@ -418,18 +428,20 @@ function renderBoth() {
   renderDevices();
   renderDevices(true);
   const opened = openedClientId();
-  if (opened !== undefined)
-    syncClientRow(
-      opened === null ? undefined : data().find((row) => row.id === opened),
-      !!feedback && !!loaded,
-    );
+  if (opened !== undefined) {
+    const row = opened === null ? undefined : data().find((r) => r.id === opened);
+    syncClientRow(readOnly && feedback && row ? cachedRow(row) : row, !!feedback && loaded);
+  }
+}
+export function loadInitialInventory() {
+  if (!loaded && !feedback) return loadInventory();
 }
 export function loadInventory(internal = false) {
   if (!has("getInventory") || (editBusy && !internal))
     return Promise.resolve(false);
   if (readTask) return readTask;
   busy = true;
-  feedback = "";
+  if (!readOnly) feedback = "";
   renderBoth();
   readTask = (async () => {
     try {
@@ -471,6 +483,7 @@ export function loadInventory(internal = false) {
         ),
       }));
       loaded = true;
+      feedback = "";
       reportRead("inventory", null, loadInventory);
       return true;
     } catch (e) {

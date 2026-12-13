@@ -271,7 +271,7 @@ function detailView(m, type, wasOpen) {
 }
 export function renderModules() {
   const restore = restoreFocus($("moduleDetail"));
-  const m = selectedModule(),
+  const m = readOnly && needsRead ? null : selectedModule(),
     type = selectedType();
   $("moduleSummary").textContent = !has("getModules")
     ? reasonMissing()
@@ -360,7 +360,7 @@ export async function loadModules() {
     return true;
   } catch (e) {
     reportRead("modules", e, loadModules);
-    needsRead = !!snapshot;
+    needsRead = readOnly || !!snapshot;
     notice =
       publicError(
         e,
@@ -633,14 +633,14 @@ export function selectedInventoryModuleId() {
 }
 export function moduleInventoryState() {
   return {
-    items: items().map((m) => ({
+    items: readOnly && needsRead ? [] : items().map((m) => ({
       id: m.id,
       name: m.name,
       typeName: typeFor(m.typeId)?.name ?? m.typeName,
       ...moduleSnapshotState(m),
     })),
     loading: reading,
-    failed: !!notice && (!snapshot || needsRead),
+    failed: readOnly ? needsRead : !!notice && (!snapshot || needsRead),
     available: has("getModules"),
     selectedId: selectedModule()?.id ?? null,
   };

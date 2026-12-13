@@ -1,5 +1,5 @@
 import { tr as l } from "./i18n.js";
-import { api, has, isObj, readOnly } from "./backend.js";
+import { api, has, isObj, observationTime, readOnly } from "./backend.js";
 import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
 import { $, esc } from "./dom.js";
@@ -111,6 +111,16 @@ export function renderTraffic() {
 
 export const monthlyBytes = (value) =>
   Number.isSafeInteger(value) && value >= 0 ? formatBytes(value) : na();
+export function monthlyStamp(value) {
+  if (!readOnly || Number.isFinite(observationTime(value))) return stamp(value);
+  // Source ownership is absent. Validate the calendar fields only, never
+  // convert an unzoned value to browser time or assert that it denotes UTC.
+  if (typeof value === "string" &&
+      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(value) &&
+      Number.isFinite(observationTime(value.replace(" ", "T") + "Z")))
+    return value + l(" (пояс не указан)", " (zone unspecified)");
+  return na();
+}
 export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, signalAuthority }) {
   const signal = {
     authoritative: l("подтверждён", "authoritative"),
@@ -122,7 +132,12 @@ export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, sign
       "Row source and freshness are unconfirmed."),
     l("Сигнал учёта: ", "Accounting signal: ") +
       (Object.hasOwn(signal, signalAuthority) ? signal[signalAuthority] : na()),
-    lastCollectedAt ? l("Последний сбор: ", "Last collection: ") + stamp(lastCollectedAt) : "",
+    lastCollectedAt
+      ? (readOnly
+          ? l("Последний сбор в системе учёта (не дата строк): ",
+              "Last accounting collection (not row time): ")
+          : l("Последний сбор: ", "Last collection: ")) + monthlyStamp(lastCollectedAt)
+      : "",
     Number.isSafeInteger(retentionMonths) && retentionMonths > 0
       ? l(`Хранение в системе учёта: до ${retentionMonths} мес.`,
           `Accounting retention: up to ${retentionMonths} months`) : "",
@@ -171,7 +186,7 @@ function renderMonthlyTraffic() {
   };
   const cell = (item, prefix, totalKey) =>
     `<td><strong>${esc(monthlyBytes(item[totalKey]))}</strong><small>${labels.rx}: ${esc(monthlyBytes(item[`${prefix}_rx_bytes`]))} · ${labels.tx}: ${esc(monthlyBytes(item[`${prefix}_tx_bytes`]))}</small></td>`;
-  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(stamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
 }
 
 export function validateMonthlyTraffic(data) {

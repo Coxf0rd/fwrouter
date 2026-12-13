@@ -9,8 +9,9 @@ import {
   errorText,
   requireComplete,
   readOnly,
+  observationTime,
 } from "../core/backend.js";
-import { createTable, searchable } from "../core/table.js";
+import { createTable, orderRows, searchable } from "../core/table.js";
 import { stamp } from "../core/format.js";
 import { subscribeToActivity, notify } from "../core/activity.js";
 import { initialEvents } from "../demo/data.js";
@@ -52,11 +53,30 @@ const levels = {
 };
 const levelFor = (e) =>
   Object.hasOwn(levels, e.level) ? levels[e.level] : ["—", "neutral", null];
+export const eventTimeColumn = {
+  key: "time", label: () => t("time"), sort: (e) => e.time, type: "date",
+};
+export function eventWindow(rows) {
+  // Only audit and operational events are known to originate in SQLite UTC.
+  // Diagnostic events can also come from a technical log with no time zone.
+  const events = rows.map(({ id, category, level, message, time }) => {
+    if (["audit", "operational"].includes(category) && typeof time === "string" &&
+        /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time))
+      time = time.replace(" ", "T") + "Z";
+    const instant = observationTime(time);
+    return {
+      id, category, level, message,
+      time: Number.isFinite(instant) ? new Date(instant).toISOString() : null,
+    };
+  });
+  // The facade sorts strings. Order the bounded window before the first page.
+  return orderRows(events, eventTimeColumn, "desc");
+}
 const journalTable = createTable({
   id: "adminEventsList",
   label: () => t("journal"),
   columns: [
-    { key: "time", label: () => t("time"), sort: (e) => e.time, type: "date" },
+    eventTimeColumn,
     {
       key: "level",
       label: () => t("level"),
@@ -166,7 +186,7 @@ export async function loadJournal() {
         l("Получен более старый снимок.", "An older snapshot was received."),
       );
     if (Number.isSafeInteger(result.revision)) revision = result.revision;
-    liveEvents = rows;
+    liveEvents = readOnly ? eventWindow(rows) : rows;
     reportRead("journal", null, loadJournal);
     return true;
   } catch (e) {

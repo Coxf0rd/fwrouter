@@ -224,7 +224,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
     state.locale = "ru";
     await t.test("full lists and bounded calendar rows have different contracts", async () => {
       const { requireComplete } = await import("../static/js/core/backend.js");
-      const { monthlyBytes, monthlyStatus, validateMonthlyTraffic } =
+      const { monthlyBytes, monthlyStatus, monthlyStamp, validateMonthlyTraffic } =
         await import("../static/js/core/traffic.js");
       const servers = { items: [] };
       assert.equal(requireComplete(servers), servers);
@@ -237,6 +237,11 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(validateMonthlyTraffic(page), page);
       assert.match(monthlyStatus({ ...page, signalAuthority: "authoritative" }), /часть строк/);
       assert.match(monthlyStatus(page), /актуальность строк не подтверждены/);
+      const wall = "2026-04-02 10:00:00";
+      assert.equal(monthlyStamp(wall), wall + " (пояс не указан)");
+      assert.equal(monthlyStamp("2026-04-02T13:00:00+03:00"), monthlyStamp("2026-04-02T10:00:00Z"));
+      assert.equal(monthlyStamp("2026-02-30 10:00:00"), "Нет данных");
+      assert.match(monthlyStatus({ ...page, lastCollectedAt: wall }), /не дата строк/);
       assert.equal(monthlyBytes(0), "0 B");
       assert.equal(monthlyBytes(null), "Нет данных");
       for (const other of [row, { ...row, subject_id: "" }, { ...row, period_month: "2026-13" },
@@ -312,6 +317,83 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(scopeSummary({ sources }), /неизвестно/);
     });
 
+    await t.test("the first overview read is shared and stale badges survive retries", async () => {
+      const { loadInitialInventory, loadInventory, renderDevices } =
+        await import("../static/js/inventory.js");
+      const { loadModules, moduleInventoryState } =
+        await import("../static/js/settings/modules.js");
+      // Only the element sinks used by the real inventory and module renderers.
+      const button = () => ({
+        classList: { toggle() {} }, setAttribute() {}, removeAttribute() {}, toggleAttribute() {},
+      });
+      const table = () => ({
+        before(bar) { this.bar = bar; }, after() {}, addEventListener() {},
+        contains: () => false, setAttribute() {},
+      });
+      const admin = table(), settings = table();
+      const elements = {
+        adminDevicesWrap: admin, settingsClientsWrap: settings, deviceTabs: {},
+        settingsClientTabs: {}, deviceCount: {}, adminInventorySource: { closest: button },
+        inventoryStatus: {}, inventoryActions: {}, settingsConnectionsAddHeader: {},
+        adminDevicesRefresh: button(), settingsClientsRefresh: button(),
+        inventoryModulePanel: button(), moduleDetail: { querySelectorAll: () => [] },
+        moduleSummary: {}, moduleAdd: {}, moduleFeedback: {}, moduleResumeRow: {},
+        moduleResume: {}, moduleDialog: { open: false },
+      };
+      document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({
+        dataset: {}, contains: () => false, querySelector: () => ({}),
+        addEventListener(type, handler) { this[type] = handler; },
+      });
+      const filter = (value) => settings.bar.change({ target: { dataset: { tableFilter: "status" }, value } });
+      const client = { id: "c", name: "LAN-client", category: "lan", active: true };
+      const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
+      const items = [client, module];
+      const full = json({ ok: true, data: { items, complete: true } });
+      const modules = json({ ok: true, data: {
+        items: [{ ...module, typeId: "type" }], types: [], complete: true,
+      } });
+      replies.push(full, json({ ok: true, data: { items, complete: false } }),
+        json({ ok: true, data: { items: [client, client], complete: true } }), full,
+        modules, json(null, 503), modules);
+      const first = loadInitialInventory();
+      assert.equal(loadInitialInventory(), first);
+      assert.equal(await first, true);
+      assert.equal(loadInitialInventory(), undefined);
+      assert.match(admin.innerHTML, /badge green/);
+      assert.equal(await loadInventory(), false);
+      assert.doesNotMatch(settings.innerHTML, /badge green/);
+      filter("deviceActive");
+      assert.doesNotMatch(settings.innerHTML, /LAN-client/);
+      filter("deviceUnknown");
+      assert.match(settings.innerHTML, /LAN-client/);
+      assert.equal(await loadInventory(), false);
+      const retry = loadInventory();
+      assert.doesNotMatch(admin.innerHTML, /badge green/);
+      assert.match(elements.inventoryStatus.textContent, /устаревшие/);
+      assert.equal(await retry, true);
+      assert.match(admin.innerHTML, /badge green/);
+      filter("module:active");
+      assert.equal(await loadModules(), true);
+      renderDevices(true);
+      assert.match(settings.innerHTML, /data-inventory-module="m"/);
+      assert.equal(await loadModules(), false);
+      const reread = loadModules();
+      assert.equal(moduleInventoryState().failed, true);
+      renderDevices(true);
+      assert.doesNotMatch(settings.innerHTML, /Module-M/);
+      filter("module:unknown");
+      assert.match(settings.innerHTML, /Module-M/);
+      assert.doesNotMatch(settings.innerHTML, /badge green|data-inventory-module/);
+      assert.equal(await reread, true);
+      assert.equal(moduleInventoryState().failed, false);
+      renderDevices(true);
+      filter("module:active");
+      assert.match(settings.innerHTML, /data-inventory-module="m"/);
+      delete document.getElementById;
+      delete document.createElement;
+    });
+
     await t.test("only a valid observation window can establish a current state", async () => {
       const { serverStatus, latencyOf, availabilityColumn } =
         await import("../static/js/admin/server-inventory.js");
@@ -345,6 +427,26 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
     });
 
+    await t.test("the journal window and its time column order real instants, unknowns last", async () => {
+      const { eventWindow, eventTimeColumn } = await import("../static/js/settings/journal.js");
+      const { orderRows } = await import("../static/js/core/table.js");
+      const rows = eventWindow([
+        { id: "no-zone", category: "diagnostic", time: "2026-04-02 16:00:00" },
+        { id: "offset", category: "diagnostic", time: "2026-04-02T13:00:00+03:00" },
+        { id: "audit", category: "audit", time: "2026-04-02 11:00:00" },
+        { id: "ops", category: "operational", time: "2026-04-02 09:00:00" },
+        { id: "bad-day", category: "audit", time: "2026-02-30 10:00:00" },
+        { id: "bad-iso", category: "diagnostic", time: "2026-02-30T10:00:00Z" },
+      ]);
+      assert.deepEqual(rows.map((e) => [e.id, e.time]), [
+        ["audit", "2026-04-02T11:00:00.000Z"], ["offset", "2026-04-02T10:00:00.000Z"],
+        ["ops", "2026-04-02T09:00:00.000Z"], ["no-zone", null],
+        ["bad-day", null], ["bad-iso", null],
+      ]);
+      assert.deepEqual(orderRows(rows, eventTimeColumn, "asc").map((e) => e.id),
+        ["ops", "offset", "audit", "no-zone", "bad-day", "bad-iso"]);
+    });
+
     await t.test("journal filters combine class, severity and localized search", async () => {
       const { filterEvents } = await import("../static/js/settings/journal.js");
       const events = ["audit", "operational", "diagnostic"].map((category, i) => ({
@@ -360,7 +462,11 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
       state.locale = "ru";
     });
-    assert.deepEqual(reads, Array(4).fill("/api/v2/ui-next/api/traffic-monthly"));
+    assert.deepEqual(reads, [
+      ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
+      ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
+      ...Array(3).fill("/api/v2/ui-next/api/modules"),
+    ]);
   } finally {
     delete globalThis.document;
     delete globalThis.window;

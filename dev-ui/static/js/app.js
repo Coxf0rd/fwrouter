@@ -37,7 +37,7 @@ import {
   loadInitialEgress,
   loadEgress,
 } from "./admin/egress.js";
-import { setupInventory, renderDevices, loadInventory } from "./inventory.js";
+import { setupInventory, renderDevices, loadInventory, loadInitialInventory } from "./inventory.js";
 import {
   setupJournal,
   renderEvents,
@@ -163,6 +163,7 @@ function enterView() {
   else {
     loadInitialEgress();
     loadInitialServers();
+    if (readOnly) loadInitialInventory();
   }
 }
 document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
@@ -245,4 +246,4 @@ setupSubscriptions(loadServerInventory);
 setupModules(() => renderDevices(true));
 render();
 enterView();
-if (section === "admin") loadInventory();
+if (!readOnly && section === "admin") loadInventory();
