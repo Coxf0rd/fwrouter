@@ -11,7 +11,6 @@ from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
-    DEFAULT_TRAFFIC_PANEL_KEYS,
     KINDS_BY_INVENTORY_ROLE,
     _active_user_override_modes,
     _activity_state,
@@ -38,7 +37,6 @@ from fwrouter_api.services.ui_state_common import (
     _xray_service_subject,
     _xray_subscription_group,
 )
-from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.ui_state_settings import get_ui_display_settings
 
 
@@ -584,14 +582,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": not _row_bool(row, "is_active"),
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 
@@ -644,14 +634,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": not _row_bool(row, "is_active"),
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 
@@ -703,14 +685,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": False,
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 
