@@ -6345,7 +6345,11 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
     if last.get("mode") == "STABLE":
         result["acceptance"] = {"status": "VERIFIED" if _installed_stable_accepted(identity) else "NOT_VERIFIED"}
     operation = identity.get("operation") or {}
-    if operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
+    recovery = identity.get("stable_admission")
+    if operation.get("kind") == "self_upgrade" and operation.get("status") == "PENDING":
+        _stage(result, "Updater", "INCOMPLETE", "updater transition pending" if recovery else
+               "rerun --self-upgrade with the original pins and the same configured source")
+    elif operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
         try:
             verified = all(hashlib.sha256(_read_stable_source_file(paths.target(path), paths.owner_uid))
                            .hexdigest() == operation[key] for path, key in (
@@ -6357,7 +6361,6 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
             _stage(result, "Updater", "PASS" if verified else "FAIL",
                    "installed updater and wrapper match the completed transition" if verified
                    else "installed updater or wrapper differs from the completed transition")
-    recovery = identity.get("stable_admission")
     dev_recovery = identity.get("dev_admission")
     configured = None
     lifecycle = None
