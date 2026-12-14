@@ -27,6 +27,11 @@ The core `backend` + `host` install is expected to work without installing or en
 
 ## Install and Update
 
+**Already installed?** [Choose a deployment mode](installer/README.md#choose-a-deployment-mode)
+before changing the host. A Git checkout or commit does not deploy FWRouter.
+
+### Fresh installation
+
 Create the standard source checkout on a Debian/Ubuntu-like host. Keep it
 root-controlled and clean; the local deploy command accepts a self-contained
 standard checkout, not a linked worktree:
@@ -53,8 +58,10 @@ sudo /srv/fwrouter/installer/install.sh --component mihomo
 sudo /srv/fwrouter/installer/install.sh --component xray
 ```
 
-For the repeatable local update workflow, install the deploy component from
-this checkout and select it explicitly:
+### Legacy D1 configured source
+
+Only for a separately approved D1 setup on a prepared host, install the deploy
+component from this checkout and select it explicitly:
 
 ```bash
 sudo /srv/fwrouter/installer/install.sh --deploy --component deploy
@@ -71,10 +78,9 @@ afterward. When installed files and the full runtime health gate pass, it
 reports `NOOP`; if it reports an unhealthy state, stop and resolve that
 condition before trying another deployment path.
 
-For an ordinary update, update the local Git checkout yourself, select the
-reviewed revision, then refresh the installed deploy component if its source
-bytes changed. The installed command checks that its module and wrapper match
-the selected checkout, so refresh them before selecting that checkout:
+For an authorized D1 source change, update the local checkout to the reviewed
+revision. The installed command checks its module and wrapper against the
+selected checkout, so refresh them before selection if their bytes changed:
 
 ```bash
 sudo git -C /srv/fwrouter fetch origin
@@ -112,16 +118,16 @@ Develop in this git repository:
 cd /srv/fwrouter
 ```
 
-Use `fwrouter-deploy` above for ordinary updates from this local checkout.
-The source installer remains available for initial setup and explicit
-component-focused cases. For example, deploy all components on a prepared
-host with:
+For installed systems, [choose a deployment mode](installer/README.md#choose-a-deployment-mode).
+The examples below are for initial setup or separately authorized manual
+maintenance, not follow-up steps after a commit or alternatives to a blocked
+update. For example, install all components on a prepared host with:
 
 ```bash
 sudo /srv/fwrouter/installer/install.sh --all
 ```
 
-For focused changes, deploy only the affected component:
+Example of a separately approved legacy backend replacement and restart:
 
 ```bash
 sudo /srv/fwrouter/installer/install.sh --component backend

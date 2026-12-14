@@ -100,6 +100,24 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     status = str(value.get("status", "INCOMPLETE"))
     mode = str(value.get("mode", "UNKNOWN")).upper()
     lines = [f"FWRouter Deployment — {mode}"] if heading else []
+    outcome = value.get("result", value.get("status"))
+    if not verbose and mode in {"DEV", "STABLE"} and outcome in {"FAILED", "INCOMPLETE"}:
+        checks = (*value.get("stages", {}).items(), *value.get("health", {}).items())
+        issue = next((name for state in ("FAIL", "INCOMPLETE") for name, row in checks if row["status"] == state), None)
+        if issue in {"API", "UI", "Xray", "Mihomo", "DNS", "Gateway", "Runtime"}:
+            action = "check the service readiness reported below"
+        elif issue in {"Rollback database", "DEV rollback database"}:
+            action = "compare the backup identity with the return target"
+        elif issue == "CI":
+            action = "compare the Release Acceptance evidence with the selected SHA"
+        elif issue in {"Source", "Preflight", "Install", "Storage", "Database", "Backup", "Lifecycle", "Timers",
+                       "Acceptance", "Identity", "Updater", "Native proof", "Runtime images", "Health",
+                       "Recovery", "Stable recovery", "Stable rollback"}:
+            action = "review this check in the report below"
+        else:
+            action = None
+        lines.append(f"First reported issue: {issue}. Next: {action}." if action else
+                     "Next: review the result and diagnostics in this report.")
     for name, row in value.get("stages", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     for name, row in value.get("health", {}).items():
