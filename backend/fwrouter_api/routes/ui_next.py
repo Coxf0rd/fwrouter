@@ -22,6 +22,11 @@ from fwrouter_api.services.modules import fetch_modules
 from fwrouter_api.services.ordinary_event_read_model import project_recent_event_summary
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_ROLE_EXPLICIT_CLIENT,
+    RUNTIME_ROLE_VPN_DATAPLANE,
+    default_health_cache_applicable,
+)
 from fwrouter_api.services.server_state import get_routing_global_state
 from fwrouter_api.services.live_probe_cache import (
     peek_live_probe_cache,
@@ -139,6 +144,16 @@ def _inventory_items() -> list[dict[str, Any]]:
     return _inventory_payload()["items"]
 
 
+def _peek_default_health(role: str) -> Any:
+    if role == RUNTIME_ROLE_VPN_DATAPLANE:
+        value = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+    elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
+        value = peek_live_probe_cache("state_snapshot.xray_health")
+    else:
+        return None
+    return value if value is not None and default_health_cache_applicable(role) else None
+
+
 def _server_inventory() -> dict[str, Any]:
     servers = list_servers(limit=1000, observe_runtime=False)
     routing = get_routing_global_state(expire_ttl=False) or {}
@@ -194,7 +209,7 @@ def _server_inventory() -> dict[str, Any]:
     active_server_id = None
     vpn_state = None
     if mode != "DIRECT":
-        runtime_health = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+        runtime_health = _peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE)
         health_state, cached_id = _mihomo_health_fields(runtime_health)
         health_state = str(getattr(health_state, "value", health_state) or "").lower()
         if health_state == "running":
@@ -330,8 +345,8 @@ def _health() -> dict[str, Any]:
     # The general system projection starts adapter/dataplane probes on cache
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
-    xray = _cached_health_projection(peek_live_probe_cache("state_snapshot.xray_health"))
-    vpn = _cached_mihomo_health_projection(peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER))
+    xray = _cached_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
+    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),

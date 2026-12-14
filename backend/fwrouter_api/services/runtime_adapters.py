@@ -14,7 +14,7 @@ from fwrouter_api.services.external_vpn import (
     active_external_vpn_module_for_replacement_target,
     build_external_vpn_contour,
 )
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.modules import get_module_state
 
 
@@ -505,6 +505,48 @@ def is_managed_mihomo_health_registration(
         and registration.resolver is _managed_mihomo_vpn_dataplane_adapter
         and registration.operations_factory is _managed_mihomo_operations
     )
+
+
+def default_health_cache_applicable(role: str) -> bool:
+    """Reject ambiguous default evidence without resolving adapters or probing a replacement."""
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+
+    if role == RUNTIME_ROLE_VPN_DATAPLANE:
+        target, module_name = "mihomo", "vpn"
+        external_id, external_resolver = "external_vpn_module", _external_vpn_dataplane_adapter
+        cache_key = "external_vpn.active_module.mihomo"
+    elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
+        target, module_name = "xray", "xray"
+        external_id, external_resolver = "external_explicit_client_runtime", _external_explicit_client_runtime_adapter
+        cache_key = "runtime_adapters.external_explicit_client_runtime"
+    else:
+        return False
+
+    for registration in registered_runtime_adapters(role):
+        if (registration.adapter_id == external_id and registration.resolver is external_resolver
+                and registration.operations_factory is _no_runtime_operations):
+            if any(_normalize_token(item.get("connection_type")) == "external_vpn_module"
+                   and (_normalize_token(item.get("replacement_target")) or "mihomo") == target
+                   for item in list_external_connections(enabled_only=True)):
+                return False
+            if peek_live_probe_cache(cache_key) is not None:
+                return False
+            continue
+
+        # An earlier custom registration might win, even under a built-in ID.
+        if role == RUNTIME_ROLE_VPN_DATAPLANE:
+            if not (is_managed_mihomo_health_registration(registration)
+                    and RUNTIME_CAPABILITY_HEALTH in registration.capabilities):
+                return False
+        elif not (registration.adapter_id == "xray"
+                  and registration.resolver is _managed_xray_explicit_client_runtime_adapter
+                  and registration.operations_factory is _no_runtime_operations
+                  and RUNTIME_CAPABILITY_EXPLICIT_CLIENTS in registration.capabilities):
+            return False
+        module = _module_state(module_name)
+        return bool(module and module.get("lifecycle_mode") == "managed" and module.get("desired_state") == "enabled"
+                    and (role == RUNTIME_ROLE_VPN_DATAPLANE or module.get("runtime_state") in {"running", "degraded"}))
+    return False
 
 
 def runtime_role_for_replacement_target(target: str) -> str | None:
