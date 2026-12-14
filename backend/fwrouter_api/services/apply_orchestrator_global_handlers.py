@@ -224,7 +224,33 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             )
 
     routing = get_routing_snapshot()
-    drift = _current_routing_drift(routing=routing)
+    recheck_policy = payload.get("check_policy_readiness") is True
+    if recheck_policy:
+        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
+        from fwrouter_api.services.provider_recovery import emergency_override
+
+        if routing.get("desired_mode") != mode or emergency_override():
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]),
+                requested_by=requested_by, stage="fence", code="ROUTING_INTENT_STALE",
+                message="Routing intent changed before the policy recheck; apply was not started.",
+            )
+        # The queued job carries only a reason to recheck, never authority to
+        # apply or a readiness verdict from before acquiring the writer guard.
+        clear_live_probe_cache_matching(
+            lambda key: key in {"dataplane_global.applied_manifest", "dataplane_global.effective_rules_artifact"}
+            or key.startswith("dataplane_global.mihomo_health.")
+        )
+        drift = _current_routing_drift(routing=routing, check_policy_readiness=True)
+        policy = drift["policy_readiness_drift"]
+        if policy.get("detected") is True and not isinstance(policy.get("current_ready"), bool):
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]),
+                requested_by=requested_by, stage="preflight", code="SELECTIVE_ENFORCEMENT_NOT_READY",
+                message="Selective VPN policy readiness is unavailable; apply was not started.",
+            )
+    else:
+        drift = _current_routing_drift(routing=routing)
     artifact_drift = _applied_manifest_routing_drift(routing=routing)
     if (
         str(routing.get("applied_mode")) == mode
@@ -320,7 +346,8 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             _persist_global_error(code=result["code"], message=result["message"])
             return result
 
-    precompiled_profile = load_precompiled_global_mode_profile(mode, routing=routing)
+    # Precompiled profiles can retain a previous policy decision in global_preflight.
+    precompiled_profile = None if recheck_policy else load_precompiled_global_mode_profile(mode, routing=routing)
     affected_subjects: list[str]
     subjects: list[dict[str, Any]]
     if precompiled_profile is not None:
