@@ -540,6 +540,7 @@ def test_monthly_projection_uses_one_snapshot_and_only_safe_subject_names(monkey
         (("success", "vpn", True), (("effective", "success", "vpn"),), "vpn", "saved", 1),
         (("failed", "direct", True), (("effective", "active", "direct"),), "direct", "saved", 1),
         (("pending", "vpn", True), (("effective", "active", "vpn"),), "vpn", "saved", 1),
+        (("running", "direct", True), (("effective", "active", "direct"),), "direct", "saved", 1),
     ],
 )
 def test_rules_default_requires_consistent_saved_evidence(
@@ -589,7 +590,7 @@ def test_rules_default_requires_consistent_saved_evidence(
         "source": "Routing default", "count": None, "decision": decision.upper(),
         "configuration": expected, "runtime": "unknown",
     }
-    assert data["refilter"] == {"configuration": status, "runtime": "unknown"}
+    assert data["refilter"] == {"configuration": "unknown", "runtime": "unknown"}
 
 
 def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:

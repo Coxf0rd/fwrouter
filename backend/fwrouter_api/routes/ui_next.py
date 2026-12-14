@@ -489,7 +489,8 @@ def _rules() -> dict[str, Any]:
         "configuration": "saved" if default_saved else "unknown",
         "runtime": "unknown",
     }
-    return {"groups": groups, "refilter": {"configuration": str(state.get("status") or "unknown"), "runtime": "unknown"}}
+    # Rules job status is not evidence of Refilter configuration.
+    return {"groups": groups, "refilter": {"configuration": "unknown", "runtime": "unknown"}}
 
 
 def _monthly_updated_at(value: Any) -> str | None:
