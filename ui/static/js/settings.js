@@ -26,7 +26,7 @@
   const trafficDrafts = new Map();
   let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
-  let settingsVisibilityRevision = 0;
+  let settingsWorkspaceRevision = 0;
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
   const settingsInventoryHydrations = new Map();
@@ -1212,7 +1212,9 @@
         setText("vpnAutoExclusiveState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("vpnAutoExclusiveState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1378,7 +1380,9 @@
         setText("providerManagedState", t(enabled ? "settings.provider.intent_enabled_pending" : "settings.provider.intent_disabled"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1389,6 +1393,7 @@
     if (!sourceRef) return;
     const enabled = Boolean(toggle?.checked);
     const status = el("providerManagedState");
+    let saved = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.provider.auto_switch",
       button: toggle,
@@ -1405,19 +1410,33 @@
         body: JSON.stringify({ allow_automatic_member_switch: enabled }),
       }),
       refresh: async () => {
-        invalidateSettingsCaches(["workspace"]);
+        saved = true;
+        settingsWorkspaceRevision += 1;
         await reloadSubscriptionProjection();
         setText("providerManagedState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (!saved) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
 
   async function reloadSubscriptionProjection() {
     invalidateSettingsCaches(["workspace"]);
-    const response = await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const readWorkspace = () => fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    let revision = settingsWorkspaceRevision;
+    let response = await readWorkspace();
+    if (revision !== settingsWorkspaceRevision) {
+      revision = settingsWorkspaceRevision;
+      response = await readWorkspace();
+      if (revision !== settingsWorkspaceRevision) {
+        const error = new Error(t("settings.subscription.outcome.unconfirmed"));
+        error.settingsWorkspaceSuperseded = true;
+        throw error;
+      }
+    }
     settingsWorkspace = response.workspace || {};
     const subscription = settingsWorkspace.subscription || {};
     vpnSubscriptionSavedOnServer = Boolean(subscription.url_saved || normalizeSubscriptionPayload(subscription));
@@ -2060,13 +2079,13 @@
       const readWorkspace = () => dataStore
         ? dataStore.getSettingsWorkspace()
         : fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
-      let revision = settingsVisibilityRevision;
+      let revision = settingsWorkspaceRevision;
       let j = await readWorkspace();
       // Invalidating the cache does not cancel a read already in flight.
-      if (revision !== settingsVisibilityRevision) {
-        revision = settingsVisibilityRevision;
+      if (revision !== settingsWorkspaceRevision) {
+        revision = settingsWorkspaceRevision;
         j = await readWorkspace();
-        if (revision !== settingsVisibilityRevision) return;
+        if (revision !== settingsWorkspaceRevision) return;
       }
       settingsWorkspace = j.workspace || {};
       const subscription = settingsWorkspace.subscription || {};
@@ -3691,7 +3710,7 @@
             control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
           } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
         }
-        settingsVisibilityRevision += 1;
+        settingsWorkspaceRevision += 1;
         const workspace = settingsWorkspace;
         invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
         settingsWorkspace = { ...workspace, display_settings: display };
