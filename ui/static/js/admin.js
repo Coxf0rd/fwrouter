@@ -1363,6 +1363,8 @@
           hostname: String(item.hostname || ""),
           name: String(item.display_name || item.alias || item.ip_address || ""),
           alias: adminDeviceAlias(item.alias),
+          // The comparison value is nullable and exact, never the displayed name.
+          aliasGuard: item.supports_expected_alias === true ? { expected: item.alias } : null,
           override: adminDeviceMode(item.committed_desired_mode === undefined
             ? item.desired_mode : item.committed_desired_mode),
           effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
@@ -1529,7 +1531,7 @@
     const modeSelect = control?.disabled ? null : control;
     const saveButton = row.querySelector(`[data-admin-save-device="${key}"]`);
     const alias = aliasInput?.value.trim();
-    const aliasDirty = aliasInput && !aliasInput.disabled && device.alias !== undefined
+    const aliasDirty = aliasInput && !aliasInput.disabled && (device.alias !== undefined || device.aliasGuard)
       && aliasInput.dataset.editedValue === alias && aliasInput.dataset.initialValue !== undefined
       && alias !== aliasInput.dataset.initialValue.trim() && alias !== device.alias;
     const mode = modeSelect?.value;
@@ -1562,6 +1564,7 @@
     }
     const { row, device, aliasInput, modeSelect, saveButton, alias, mode, aliasDirty, modeDirty } = edits;
     if (!aliasDirty && !modeDirty) return;
+    const guard = aliasDirty && device.aliasGuard;
 
     clearDynamicStatus("adminDevicesState");
     let modePending = false;
@@ -1577,18 +1580,27 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         if (aliasDirty) {
+          if (guard && (device.alias === undefined || !device.mac || !device.active
+              || device.inventory_role !== "lan_client" || device.implementation_kind !== "lan")) {
+            throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+          }
+          const payload = { alias: alias || null };
+          if (guard) payload.expected_alias = guard.expected;
           const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ alias: alias || null }),
+            body: JSON.stringify(payload),
           });
           dataStore?.invalidate?.(["settingsInventory"]);
-          if (saved.subject?.subject_id !== normalized || adminDeviceAlias(saved.subject.alias) !== alias) {
+          if (saved.subject?.subject_id !== normalized || adminDeviceAlias(saved.subject.alias) !== alias
+              || (guard && (saved.subject.alias !== payload.alias || saved.subject.detail?.mac_address !== device.mac
+                || saved.subject.subject_role !== device.inventory_role || saved.subject.implementation_kind !== device.implementation_kind))) {
             throw new Error(t("state.apply_unconfirmed"));
           }
           // A subsequent mode job can fail independently. Don't replay an acknowledged rename.
           aliasInput.dataset.initialValue = alias;
           device.alias = alias;
+          if (guard) guard.expected = saved.subject.alias;
           device.name = alias || saved.subject.display_name || device.hostname || device.ip;
           if (!modeDirty) return saved;
         }
@@ -1612,7 +1624,10 @@
         let fresh;
         await waitForAppliedState(
           async () => { fresh = uniqueAdminDevice(await loadAdminDevices(true), normalized); },
-          () => Boolean(fresh) && (!aliasDirty || fresh.alias === alias) && (!modeDirty || fresh.override === mode),
+          () => Boolean(fresh) && (!aliasDirty || fresh.alias === alias)
+            && (!guard || (fresh.aliasGuard?.expected === guard.expected && fresh.mac === device.mac
+              && fresh.inventory_role === device.inventory_role && fresh.implementation_kind === device.implementation_kind))
+            && (!modeDirty || fresh.override === mode),
           { timeoutMs: 30000 }
         );
         clearDynamicStatus("adminDevicesState");

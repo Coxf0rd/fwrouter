@@ -211,7 +211,7 @@ assert.doesNotMatch(user, /setPendingState|setPendingStateMany|setPendingScope|f
 
 // Exercise the real Admin renderer, delegated DOM events and ActionManager with synthetic inventory.
 async function deviceEditor(fields = {}) {
-  const id = "lan:1";
+  const id = fields.subject_id || "lan:1";
   const item = { subject_id: id, inventory_role: "lan_client", is_active: true, alias: null,
     display_name: "Laptop", committed_desired_mode: "DISABLED", effective_mode: "DIRECT", ...fields };
   const app = { writes: [], jobs: [], invalidated: [], reloads: 0 };
@@ -239,15 +239,15 @@ async function deviceEditor(fields = {}) {
       app.button.disabled = true;
       app.row = node();
       app.row.querySelector = (s) => ({
-        '[data-admin-alias-for="lan:1"]': app.alias, '[data-admin-device="lan:1"]': app.mode,
-        '[data-admin-save-device="lan:1"]': app.button,
+        [`[data-admin-alias-for="${id}"]`]: app.alias, [`[data-admin-device="${id}"]`]: app.mode,
+        [`[data-admin-save-device="${id}"]`]: app.button,
       })[s];
     },
   };
   const document = {
     addEventListener(event, fn) { (listeners[event] ||= []).push(fn); },
     getElementById: (key) => ({ adminDevicesWrap: wrap, adminDevicesState: state })[key],
-    querySelector: (s) => s === '[data-admin-device-row="lan:1"]' ? app.row : null,
+    querySelector: (s) => s === `[data-admin-device-row="${id}"]` ? app.row : null,
   };
   const window = {
     addEventListener() {}, setTimeout() {}, clearTimeout() {}, FwrouterAdminAutolist: {},
@@ -274,9 +274,12 @@ async function deviceEditor(fields = {}) {
           payload: { ok: false, data: { status: "conflict" }, error: { code: "JOB_CONFLICT" } },
         });
         if (method === "PATCH") {
+          if (app.aliasError) throw Object.assign(new Error("rename rejected"), { code: app.aliasError });
           item.alias = data.alias;
           item.display_name = item.alias || "Laptop";
-          return { subject: { ...item } };
+          if (app.fail === "lost") throw new Error("response lost");
+          return { subject: { ...item, subject_role: item.inventory_role,
+            detail: { mac_address: item.mac_address }, ...app.ack } };
         }
         if (app.fail !== "job") item.committed_desired_mode = data.mode.toUpperCase();
         return { job: { job_id: "job-1" } };
@@ -332,6 +335,83 @@ test("Admin preserves disabled intent across rename, clear and an untouched cont
   assert.deepStrictEqual(app.writes, [rename, ["PATCH", rename[1], { alias: null }]]);
   assert.deepStrictEqual(app.jobs, []);
   assert.strictEqual(app.reloads, 2);
+});
+
+const guardedLan = {
+  subject_id: "lan:02-00-00-00-00-01", mac_address: "02:00:00:00:00:01",
+  implementation_kind: "lan", supports_expected_alias: true,
+};
+const guardedPatch = (expected_alias, alias) =>
+  ["PATCH", "/subjects/lan%3A02-00-00-00-00-01/alias", { alias, expected_alias }];
+
+test("Admin compares the exact nullable LAN alias, not a trimmed name or display fallback", async () => {
+  for (const original of [null, "  Office  "]) {
+    const app = await deviceEditor({ ...guardedLan, alias: original, display_name: original || "Laptop" });
+    app.rename(" Desk ");
+    assert.strictEqual(await app.save(), "SUCCESS");
+    app.rename("");
+    assert.strictEqual(await app.save(), "SUCCESS");
+    assert.deepStrictEqual(app.writes, [guardedPatch(original, "Desk"), guardedPatch("Desk", null)]);
+    assert.strictEqual(app.reloads, 2);
+  }
+  const old = await deviceEditor({ supports_expected_alias: false });
+  old.rename("Desk");
+  assert.strictEqual(await old.save(), "SUCCESS");
+  assert.deepStrictEqual(old.writes, [rename]);
+});
+
+test("Admin never falls back to an unguarded write or submits a mode after alias rejection", async () => {
+  for (const code of ["SUBJECT_ALIAS_CONFLICT", "SUBJECT_ALIAS_UNSUPPORTED", "SUBJECT_NOT_FOUND", "lost"]) {
+    const app = await deviceEditor(guardedLan);
+    if (code === "lost") app.fail = code;
+    else app.aliasError = code;
+    app.rename("Desk");
+    app.select("VPN");
+    assert.strictEqual(await app.save(), "FAILED");
+    assert.deepStrictEqual(app.writes, [guardedPatch(null, "Desk")]);
+    assert.strictEqual(app.alias.value, "Desk");
+    assert.strictEqual(app.mode.value, "VPN");
+    assert.strictEqual(app.reloads, 0);
+  }
+  for (const alias of [undefined, 42]) {
+    const app = await deviceEditor({ ...guardedLan, alias });
+    app.rename("Desk");
+    app.select("VPN");
+    assert.strictEqual(await app.save(), "FAILED");
+    assert.deepStrictEqual(app.writes, []);
+  }
+});
+
+test("Admin advances the protected baseline before an independent mode failure", async () => {
+  const app = await deviceEditor(guardedLan);
+  app.rename("Desk");
+  app.select("VPN");
+  app.fail = "POST";
+  assert.strictEqual(await app.save(), "FAILED");
+  assert.strictEqual(app.mode.value, "DISABLED");
+  assert.ok(app.button.disabled);
+  app.fail = null;
+  app.rename("Office");
+  assert.strictEqual(await app.save(), "SUCCESS");
+  assert.deepStrictEqual(app.writes, [guardedPatch(null, "Desk"),
+    ["POST", "/subjects/lan%3A02-00-00-00-00-01/mode", switchMode[2]], guardedPatch("Desk", "Office")]);
+});
+
+test("Admin confirms the same protected LAN identity in the reply and fresh inventory", async () => {
+  const app = await deviceEditor(guardedLan);
+  app.ack = { detail: { mac_address: "changed" } };
+  app.rename("Desk");
+  app.select("VPN");
+  assert.strictEqual(await app.save(), "TIMEOUT");
+  assert.deepStrictEqual(app.writes, [guardedPatch(null, "Desk")]);
+  for (const readback of [{ mac_address: "changed" }, { supports_expected_alias: undefined },
+    { inventory_role: "host_runtime" }, { alias: " Desk " }]) {
+    const other = await deviceEditor(guardedLan);
+    other.readback = readback;
+    other.rename("Desk");
+    assert.strictEqual(await other.save(), "TIMEOUT");
+    assert.deepStrictEqual(other.writes, [guardedPatch(null, "Desk")]);
+  }
 });
 
 test("Admin can cancel a change from DISABLED before saving or after a failed mode request", async () => {
