@@ -85,6 +85,17 @@ It does not provide a per-target quality probe.
 The last three cases report `allow_switch=false`. None changes Core's selection
 fence. These are manual decisions, not automatic recovery or native path proof.
 
+## External VPN contour and manual Core selection
+
+A ready external Mihomo replacement can satisfy global VPN policy preflight
+without verified egress. Its selector URLs and capability belong to the external
+controller, not to Core's selector operations. With switch confirmation and
+complete caller-supplied attribution (not authentication), `POST /api/v2/selector/vpn-auto/switch`
+returns HTTP 200, `ok=false`, `error=null` and `data.selector.error_code=VPN_RUNTIME_HEALTH_UNAVAILABLE`:
+the built-in external adapter exposes no Core health operation. There is no
+managed fallback, external failover or selection write. Readback is unconfirmed,
+route change is unknown and the post-check does not run.
+
 ## VPN-auto Selection Ownership (Source Checkpoint)
 
 Core owns the global `vpn-auto` selector target, `routing_global_state.active_auto_server_id`, and selection provenance. Watchdog and manual recovery provide a revision-bound decision snapshot; they do not write selection state directly. Core snapshots intent, eligibility, active/provenance, and runtime identity, then performs bounded network probes outside the shared writer guard. It reacquires the guard, revalidates the snapshot and candidate path, applies and reads back the exact target, and commits selection with a revision CAS.
