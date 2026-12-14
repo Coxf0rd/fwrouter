@@ -1760,10 +1760,18 @@
       const id = row.dataset.settingsClientRow;
       const old = previous.get(id);
       const next = incoming.get(id);
-      if (!id || row.hidden || row.getAttribute("aria-busy") === "true"
+      if (!id || row.hidden
           || old?.supports_expected_alias !== true || next?.supports_expected_alias !== true
           || !subjectAliasPayload("", old) || !subjectAliasPayload("", next)
           || old.mac_address !== next.mac_address) continue;
+      if (row.getAttribute("aria-busy") === "true") {
+        // Visibility marks the whole row busy but submits none of its draft fields.
+        const visibility = row.querySelector("button[data-settings-admin-visibility]");
+        const save = row.querySelector("button[data-settings-save-item]");
+        if (visibility?.dataset.settingsAdminVisibility !== id || visibility.disabled !== true
+            || visibility.getAttribute("aria-busy") !== "true" || save?.dataset.settingsSaveItem !== id
+            || save.disabled !== false || save.getAttribute("aria-busy") === "true") continue;
+      }
 
       const input = row.querySelector("[data-settings-alias-for]");
       const select = row.querySelector("[data-settings-mode-for]");

@@ -560,8 +560,19 @@ assert.doesNotMatch(
 async function lanDraftCases() {
   // Rebuild controls from the actual inventory markup, not the pre-refresh objects.
   let rows;
+  function getAttribute(key) {
+    if (key === "aria-busy") return this.busy ?? null;
+    return key === "aria-pressed" ? this.pressed : null;
+  }
+  function setPending(scope, controls, pending) {
+    scope.busy = String(pending);
+    for (const control of controls.filter(Boolean)) {
+      control.busy = pending ? "true" : null;
+      control.disabled = pending;
+    }
+  }
   function visibilityButton(dataset, pressed) {
-    return { dataset, pressed, getAttribute() { return this.pressed; }, closest: () => null,
+    return { dataset, pressed, disabled: false, getAttribute, closest: () => null,
       classList: { toggle() {} }, setAttribute(key, value) { if (key === "aria-pressed") this.pressed = value; } };
   }
   const docker = visibilityButton({ settingsSystemToggle: "docker" }, "true");
@@ -583,19 +594,24 @@ async function lanDraftCases() {
           .map(([, mode, selected]) => ({ dataset: { mode }, "aria-selected": selected,
             classList: { toggle() {} }, setAttribute(key, value) { this[key] = value; } }));
         const power = { pressed: body.match(/data-settings-power-toggle="[^"]+"[^>]*aria-pressed="([^"]+)"/)?.[1] };
-        const visibility = visibilityButton({ settingsAdminVisibility: id },
-          body.match(/data-settings-admin-visibility="[^"]+"[^>]*aria-pressed="([^"]+)"/)[1]);
+        const [, target, pressed] = body.match(/data-settings-admin-visibility="([^"]+)"[^>]*aria-pressed="([^"]+)"/);
+        const visibility = visibilityButton({ settingsAdminVisibility: target }, pressed);
         const metrics = [...body.matchAll(/data-settings-traffic-choice="[^"]+"\s+data-metric="([^"]+)"\s+aria-pressed="([^"]+)"/g)]
           .map(([, metric, pressed]) => ({ dataset: { settingsTrafficChoice: id, metric }, pressed,
             setAttribute(key, value) { this.pressed = value; },
             classList: { contains: () => pressed === "true", toggle: (_, value) => { pressed = String(value); } } }));
-        const save = { classList: new Set() };
+        const save = { dataset: { settingsSaveItem: body.match(/data-settings-save-item="([^"]+)"/)[1] },
+          disabled: false, getAttribute, classList: new Set() };
         return {
           dataset: { settingsClientRow: id }, alias, select, buttons, save, power, visibility, metrics,
           label: { textContent: body.match(/data-settings-mode-label="[^"]+">([^<]*)/)[1] },
-          classList: new Set(), getAttribute: () => null,
+          classList: new Set(), getAttribute,
           querySelectorAll: key => key.includes("traffic-choice") ? metrics : buttons,
-          querySelector: key => key.includes("alias-for") ? alias : key.includes("mode-for") ? select : save,
+          querySelector(key) {
+            if (key.includes("admin-visibility")) return this.visibility;
+            if (key.includes("save-item")) return this.save;
+            return key.includes("alias-for") ? alias : key.includes("mode-for") ? select : null;
+          },
         };
       });
     },
@@ -617,7 +633,7 @@ async function lanDraftCases() {
     },
   };
   const writes = [], errors = [];
-  let release, rejectVisibility = false;
+  let release, delayVisibility, rejectVisibility = false;
   let display = { hidden_subject_ids: [], system_visibility: { docker: true }, subject_traffic_preferences: {} };
   let workspaceReads = 0, inventoryReads = 0;
   const delayed = [];
@@ -635,8 +651,13 @@ async function lanDraftCases() {
     FwrouterUI: { escapeHtml: String, trafficMetricLabel: String, formatTrafficBytes: String },
     FwrouterSettingsEvents: { freshnessFor: () => ({ text: '', state: 'unknown' }) },
     FwrouterUIAction: { async runAction(opts) {
-      const action = await opts.action();
-      await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+      setPending(opts.scope, opts.disable, true);
+      try {
+        const action = await opts.action();
+        await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+      } finally {
+        setPending(opts.scope, opts.disable, false);
+      }
     } },
   };
   for (const file of ["fwrouter-labels.js", "fwrouter-settings-inventory.js"]) {
@@ -666,6 +687,7 @@ async function lanDraftCases() {
       const hidden = data.hidden_subject_ids?.[0];
       const system = data.system_visibility?.[0];
       if (pair) display = { ...display, subject_traffic_preferences: { [pair.subject_id]: pair.selected } };
+      if (hidden && delayVisibility) await delayVisibility();
       if (hidden && !rejectVisibility) {
         const ids = display.hidden_subject_ids.filter(id => id !== hidden.subject_id);
         display = { ...display, hidden_subject_ids: hidden.hidden ? [...ids, hidden.subject_id] : ids };
@@ -762,6 +784,29 @@ async function lanDraftCases() {
   assert.strictEqual(repaint([]), undefined);
   assert.ok(!repaint([lan], [lan, lan]).classList.has("is-local-dirty"));
   assert.ok(!repaint([lan], [lan], item => { item.getAttribute = () => "true"; }).classList.has("is-local-dirty"));
+  for (const change of [
+    item => { item.visibility = null; },
+    item => { item.visibility.disabled = false; },
+    item => { item.visibility.busy = null; },
+    item => { item.visibility.dataset.settingsAdminVisibility = "A"; },
+    item => { item.save = null; },
+    item => { item.save.disabled = true; },
+    item => { item.save.busy = "true"; },
+    item => { item.save.dataset.settingsSaveItem = "A"; },
+  ]) {
+    const current = repaint([lan], [lan], item => {
+      setPending(item, [item.visibility], true);
+      change(item);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  for (const saveFirst of [true, false]) {
+    const current = repaint([lan], [lan], item => {
+      const save = [item.save, item.alias, item.select], visibility = [item.visibility];
+      for (const controls of saveFirst ? [save, visibility] : [visibility, save]) setPending(item, controls, true);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
   const named = { ...lan, alias: "  Study  " };
   const cleared = repaint([named], [named], item => { item.alias.value = ""; });
   assert.strictEqual(cleared.alias.value, "");
@@ -860,6 +905,51 @@ async function lanDraftCases() {
   assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
   assert.strictEqual(writes.length, 9);
   assert.deepStrictEqual(writes.at(-1), ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }]);
+
+  // Reverse the order: A's inventory finishes while B's visibility PUT is pending.
+  rejectVisibility = false;
+  for (const refused of [true, false]) {
+    const start = writes.length, before = inventoryReads;
+    const expected = selected("A");
+    const direct = expected.includes("direct_rx_bytes");
+    api.pick(row("A").metrics[direct ? 0 : 2]);
+    api.pick(row("A").metrics[direct ? 2 : 0]);
+    const goal = selected("A");
+    await api.save("A");
+    const inventory = api.pending();
+    assert.ok(inventory && inventoryReads === before + 1);
+    const b = row("B");
+    b.alias.value = "  Study  ";
+    api.choose("B", "vpn");
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    delayVisibility = () => { started.resolve(); return reply.promise; };
+    const toggle = api.toggle(b.visibility);
+    await started.promise;
+    assert.strictEqual(b.getAttribute("aria-busy"), "true");
+    assert.ok(b.visibility.disabled && !b.save.disabled && !b.alias.disabled && !b.select.disabled);
+    release({ items });
+    await inventory;
+    assert.notStrictEqual(row("B"), b);
+    assert.strictEqual(row("B").visibility.pressed, "false");
+    assert.strictEqual(row("B").getAttribute("aria-busy"), null);
+    assert.ok(!row("B").visibility.disabled && !row("B").save.disabled);
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    if (refused) reply.reject(new Error("visibility refused"));
+    else reply.resolve();
+    await toggle;
+    delayVisibility = null;
+    assert.strictEqual(row("B").visibility.pressed, String(!refused));
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    assert.strictEqual(row("B").select.dataset.settingsModeDirty, "1");
+    assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+    assert.deepStrictEqual(selected("A"), goal);
+    assert.deepStrictEqual(writes.slice(start), [
+      ["/ui/settings/display", { subject_traffic_preferences: [{ subject_id: "A", expected, selected: goal }] }],
+      ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }],
+    ]);
+  }
 }
 
 async function trafficPreferenceCases() {
