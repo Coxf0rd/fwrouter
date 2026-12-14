@@ -27,13 +27,13 @@ COORDINATOR_ROOT = "/tmp/fwrouter-qcp-test-root"
 COORDINATOR_MARKER = ".fwrouter-gate-test-root-owned"
 COORDINATOR_MARKER_CONTENT = "FWROUTER_GATE_TEST_ROOT_V1\n"
 PYTEST_WORKDIR = "/workspace/backend"
-EXPECTED_TOTAL = 95
+EXPECTED_TOTAL = 105
 SMALL_OUTPUT_LIMIT = 64 * 1024
 DIAGNOSTIC_LIMIT = 4096
 MAX_JUNIT_BYTES = launcher.MAX_RECEIPT_BYTES
 QUALIFIED_CHILD_NODE_FILES = {
     "backend/tests/test_protocol_native_validation.py": 21,
-    "backend/tests/test_traffic_accounting.py": 1,
+    "backend/tests/test_traffic_accounting.py": 11,
     "backend/tests/test_vpn_auto_writer_guard.py": 1,
     "backend/tests/test_xray.py": 68,
     "backend/tests/test_xray_default_runner_archive.py": 3,
@@ -443,7 +443,7 @@ def _read_junit(path: Path) -> dict[str, Any]:
     protocol_ids = [node for node in expected if node.startswith("backend/tests/test_protocol_native_validation.py::")]
     if (len(expected) != EXPECTED_TOTAL or len(protocol_ids) != 21
             or len(statuses) != EXPECTED_TOTAL or set(statuses) != expected):
-        errors.append("observed node IDs differ from the checked-in exact 21 protocol plus 74 supporting cohort contract")
+        errors.append("observed node IDs differ from the checked-in exact 21 protocol plus 84 supporting cohort contract")
     counts = {name: sum(status == name for status in statuses.values())
               for name in ("passed", "failed", "skipped")}
     if counts["failed"] or counts["skipped"]:

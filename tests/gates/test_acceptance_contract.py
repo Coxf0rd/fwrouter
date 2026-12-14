@@ -4358,13 +4358,18 @@ class AcceptanceContractTests(unittest.TestCase):
                 "backend/tests/test_xray.py::test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop[exact]",
                 "backend/tests/test_xray.py::test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop[exact]",
                 "backend/tests/test_xray.py::test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory[None]",
+                "backend/tests/test_traffic_accounting.py::test_native_duplicate_rejects_whole_batch_before_writes[equal-True]",
+                "backend/tests/test_traffic_accounting.py::test_duplicate_script_batch_skips_cleanup_and_raw_output[False]",
             ):
                 with self.subTest(omitted_node=omitted_node):
                     remaining = [node for node in scenarios["nodeids"] if node != omitted_node]
                     self.assertFalse(write_report(remaining)["contract_valid"])
                     self.assertFalse(write_report(scenarios["nodeids"], skipped={omitted_node})["contract_valid"])
+                    replacement = unreviewed
+                    if omitted_node.startswith("backend/tests/test_traffic_accounting.py::"):
+                        replacement = omitted_node.split("[", 1)[0] + "[unreviewed]"
                     with self.assertRaisesRegex(qualified_child.launcher.NotRun, "unrecognized test identity"):
-                        write_report([*remaining, unreviewed])
+                        write_report([*remaining, replacement])
             with self.assertRaisesRegex(qualified_child.launcher.NotRun, "unrecognized test identity"):
                 write_report([*scenarios["nodeids"], unreviewed])
 
@@ -4385,12 +4390,28 @@ class AcceptanceContractTests(unittest.TestCase):
             encoding="utf-8"))
         expected = [nodeid.removeprefix("backend/") for nodeid in scenarios["nodeids"]]
         self.assertEqual(expected, qualified_child._qualified_child_pytest_selectors())
-        self.assertEqual(95, len(expected))
+        self.assertEqual(105, len(expected))
         self.assertTrue(all("::" in selector for selector in expected))
         self.assertIn(
             "tests/test_protocol_native_validation.py::test_stealthsurf_vless_server_envelope_generates_native_grpc_reality_without_sni_or_seed",
             expected,
         )
+        traffic = "tests/test_traffic_accounting.py::"
+        required_traffic_nodes = {
+            traffic + "test_traffic_collect_script_reads_global_vpn_mark_and_xray_stats",
+        }
+        required_traffic_nodes.update(
+            f"{traffic}test_native_duplicate_rejects_whole_batch_before_writes[{case}-{dry_run}]"
+            for case in ("equal", "different-value", "trimmed-invalid", "different-subject-path")
+            for dry_run in ("True", "False")
+        )
+        required_traffic_nodes.update(
+            f"{traffic}test_duplicate_script_batch_skips_cleanup_and_raw_output[{dry_run}]"
+            for dry_run in ("True", "False")
+        )
+        self.assertEqual(11, len(required_traffic_nodes))
+        self.assertEqual(required_traffic_nodes, {selector for selector in expected if selector.startswith(traffic)})
+
         required_xray_nodes = {
             "tests/test_xray.py::test_xray_writer_guard_serializes_processes",
             "tests/test_xray.py::test_profile_generation_preserves_specific_nested_native_validation_failure",
