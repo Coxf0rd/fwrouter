@@ -212,8 +212,10 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             validation_failures.append({"subject_id": current_subject_id, **validation})
 
     if validation_failures:
+        # Reject the job before staging intent. No apply was attempted, so
+        # preserve the subject's existing state, including pending recovery.
         first_failure = validation_failures[0]
-        result = _build_failure_result(
+        return _build_failure_result(
             intent=INTENT_SET_SUBJECT_ADMIN_MODE,
             job_id=str(job["job_id"]),
             requested_by=requested_by,
@@ -221,13 +223,6 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             code=str(first_failure["code"]),
             message=str(first_failure["message"]),
         )
-        for failure in validation_failures:
-            # Unsupported explicit Xray modes are a pure request rejection:
-            # no intent or runtime operation occurred, so do not overwrite a
-            # previously healthy subject's last applied state.
-            if str(failure.get("code") or "") != "SUBJECT_MODE_UNSUPPORTED":
-                _persist_subject_failure(str(failure["subject_id"]))
-        return result
 
     for current_subject_id in subject_ids:
         _stage_subject_admin_mode(
