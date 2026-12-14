@@ -924,6 +924,8 @@
         || [...catalog.values()].find((meta) => meta.vpnAutoExclusiveSourceRef)?.vpnAutoExclusiveSourceRef || "";
       adminVpnAutoExclusiveSourceLabel = String(exclusiveSource?.display_label || "").trim();
       acceptAutolist(catalog);
+      // A later catalog can witness a lost write, not acknowledge it or clear Retry.
+      for (const [id, edits] of preferenceEdits) rememberPreferenceMatches(id, edits, catalog, true);
       if (preferenceIssue?.key === "admin.autolist.load_failed") {
         preferenceIssue = null;
         showPreferenceState();
@@ -1129,9 +1131,10 @@
     return changes;
   }
 
-  function rememberPreferenceMatches(id, edits, catalog) {
+  function rememberPreferenceMatches(id, edits, catalog, uncertainOnly = false) {
     const meta = catalog.get(id);
     for (const [field, edit] of Object.entries(edits)) {
+      if (uncertainOnly && !edit.uncertainWrite) continue;
       const target = preferenceTarget(field, edit);
       if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
         edit.confirmed = target;
@@ -1198,9 +1201,17 @@
         } catch (error) {
           failedId = id;
           failedEdits = edits;
-          const group = error?.payload?.data?.server_preferences?.conflict_group;
+          const result = error?.payload?.data?.server_preferences;
+          const conflict = error?.code === "SERVER_PREFERENCES_CONFLICT";
+          const rejected = result?.server_id === id && result.ok === false && result.changed === false;
+          if (!conflict && !rejected) {
+            for (const field of fields) {
+              if (preferenceEdits.get(id)?.[field] === edits[field]) edits[field].uncertainWrite = true;
+            }
+          }
+          const group = result?.conflict_group;
           const field = group === "global_list" ? group : fields.find((key) => key !== "global_list");
-          preferenceIssue = error?.code === "SERVER_PREFERENCES_CONFLICT" && field
+          preferenceIssue = conflict && field
             ? preferenceConflict(id, field, catalog.get(id))
             : { key: "admin.autolist.save_failed" };
           break;
