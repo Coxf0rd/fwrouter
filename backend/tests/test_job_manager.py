@@ -358,6 +358,41 @@ def test_active_lock_lease_reports_owner_metadata(monkeypatch, tmp_path: Path) -
     assert lease["heartbeat_at"] is not None
 
 
+def test_active_composite_lock_blocks_shared_scopes_but_allows_independent_job(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    manager = JobManager()
+
+    def assert_conflict(requested_key, owner_id, owner_key, status):
+        with pytest.raises(JobLockConflictError) as exc:
+            manager.create("noop", requested_by="pytest", lock_key=requested_key)
+        assert exc.value.lock_key == requested_key
+        assert exc.value.active_job["job_id"] == owner_id
+        assert exc.value.active_job["lock_key"] == owner_key
+        assert exc.value.active_job["status"] == status
+
+    composite = manager.create("noop", requested_by="pytest", lock_key="apply+rules")
+    assert_conflict("apply", composite["job_id"], "apply+rules", "queued")
+    running = mark_job_running(composite["job_id"])
+    assert running is not None and running["status"] == "running"
+    assert_conflict("rules", composite["job_id"], "apply+rules", "running")
+    independent = manager.create("noop", requested_by="pytest", lock_key="subscription_refresh")
+    assert {job["job_id"]: job["status"] for job in list_jobs()} == {
+        composite["job_id"]: "running",
+        independent["job_id"]: "queued",
+    }
+
+    finished = mark_job_success(composite["job_id"], result={"ok": True})
+    assert finished is not None and finished["status"] == "success"
+    single = manager.create("noop", requested_by="pytest", lock_key="apply")
+    assert_conflict("apply+rules", single["job_id"], "apply", "queued")
+    assert {job["job_id"]: job["status"] for job in list_jobs()} == {
+        composite["job_id"]: "success",
+        independent["job_id"]: "queued",
+        single["job_id"]: "queued",
+    }
+
+
 def test_http_request_context_is_restored_in_async_job_worker(monkeypatch, tmp_path: Path) -> None:
     """Request correlation survives JobManager's thread boundary without entering job input."""
     from fastapi.testclient import TestClient

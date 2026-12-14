@@ -941,6 +941,11 @@ def test_offline_rebuild_refuses_missing_or_changed_pinned_backup_on_forward_ret
                     connection.close()
                 replacement.chmod(0o600)
                 os.replace(replacement, backup_path)
+            db_path = get_db_path()
+            source_before = db_path.stat()
+            digest_before = database_admin._logical_database_digest(db_path)
+            checkpoint_before = checkpoint_path.read_bytes()
+            assert json.loads(checkpoint_before)["maintenance_operation"]["status"] == "pending"
             with pytest.raises(
                 (ValueError, admission.MaintenanceAdmissionError), match="(?i)backup|pin",
             ):
@@ -949,6 +954,11 @@ def test_offline_rebuild_refuses_missing_or_changed_pinned_backup_on_forward_ret
                 )
             assert database_admin._database_receipt(get_db_path(), uuid.UUID(operation_id).hex) is None
             assert get_db_path().exists()
+            source_after = db_path.stat()
+            assert (source_after.st_dev, source_after.st_ino) == (source_before.st_dev, source_before.st_ino)
+            assert database_admin._logical_database_digest(db_path) == digest_before
+            assert checkpoint_path.read_bytes() == checkpoint_before
+            assert admission.startup_allowed(state_root) is False
     finally:
         monkeypatch.setattr(database_admin, "_offline_phase", original_phase)
         os.close(maintenance_fd)
