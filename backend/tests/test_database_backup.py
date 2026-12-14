@@ -62,7 +62,8 @@ def test_deployment_backup_reuses_verified_publication_and_retires_only_exact_pi
 
     monkeypatch.setattr(deploy, "_sqlite_backup_command", sqlite_owner)
     identity = {"id": "1" * 32, "source_sha": "2" * 40, "backend_sha256": "3" * 64, "schema": 27}
-    old = deploy._prepare_managed_backup(paths, None, identity)
+    old, status = deploy._prepare_managed_backup(paths, None, identity)
+    assert status == "CREATED"
     old_directory = deploy._backup_directory(paths, old)
     previous = old_directory / old["filename"]
     assert previous.is_file()
@@ -70,13 +71,14 @@ def test_deployment_backup_reuses_verified_publication_and_retires_only_exact_pi
     scratch = old_directory / (".backup-tmp-" + "4" * 32)
     scratch.mkdir(mode=0o700)
     (scratch / "database.sqlite").hardlink_to(previous)
-    assert deploy._prepare_managed_backup(paths, None, identity) == old
+    assert deploy._prepare_managed_backup(paths, None, identity) == (old, "REUSED")
     assert not scratch.exists()
 
     external = tmp_path / "independent-backup.bak"
     external.write_bytes(previous.read_bytes())
     next_id = {**identity, "id": "5" * 32, "source_sha": "6" * 40}
-    replacement = deploy._prepare_managed_backup(paths, None, next_id)
+    replacement, status = deploy._prepare_managed_backup(paths, None, next_id)
+    assert status == "CREATED"
     deploy._validate_managed_backup(paths, None, replacement)
     assert previous.exists()
     unknown = old_directory / "operator-file"
