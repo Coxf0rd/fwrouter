@@ -105,12 +105,15 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     for name, row in value.get("health", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     lines.append(f"Result: {value.get('result', status)}")
+    identity_unverified = value.get("stages", {}).get("Identity", {}).get("status") in {"FAIL", "INCOMPLETE"}
     if value.get("installed_version"):
         last = (value.get("deployment_identity") or {}).get("last_verified_install") or {}
         installed = last.get("base_git_sha") or last.get("base_sha") or last.get("git_sha") or value["installed_version"]
         suffix = " + local changes" if last.get("dirty") is True else ""
         installed_mode = last.get("mode")
         label = f"Installed {installed_mode}" if installed_mode in {"STABLE", "DEV"} else "Installed version"
+        if identity_unverified and installed_mode == "STABLE":
+            label = "Last recorded STABLE"
         lines.append(f"{label}: {installed[:12]}{suffix}")
     if value.get("previous_version"):
         previous = value.get("previous_base_git_sha") or value["previous_version"]
@@ -133,13 +136,15 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
         if "stable_rollback" not in storage:
             rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
         identity = value.get("deployment_identity") or {}
-        active = (stable == value.get("installed_version") and _installed_stable_accepted(identity))
+        active = (not identity_unverified and stable == value.get("installed_version")
+                  and _installed_stable_accepted(identity))
         label = "Active Stable" if active else "Last accepted Stable"
         if (identity.get("stable_current") or {}).get("native_acceptance") == "NOT_VERIFIED":
             label = "Historical Stable (acceptance not verified)"
         lines.append(f"{label}: {stable[:12] if stable != 'UNKNOWN' else stable}")
         if "acceptance" in value and (identity.get("last_verified_install") or {}).get("mode") == "STABLE":
-            lines.append(f"Installed Stable acceptance: {value['acceptance']['status']}")
+            label = "Recorded" if identity_unverified else "Installed"
+            lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
         dev_current = storage.get("dev_current")
         if isinstance(dev_current, dict):
             dev_sha = dev_current.get("base_git_sha") or dev_current.get("base_sha") or dev_current.get("git_sha") or "UNKNOWN"
