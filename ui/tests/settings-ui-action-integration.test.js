@@ -611,8 +611,8 @@ async function trafficPreferenceCases() {
   };
   const writes = [], errors = [];
   let server = { hidden_subject_ids: ["other"], system_visibility: { docker: false },
-    show_inactive: true, subject_traffic_preferences: { B: keys.slice(0, 2) } };
-  let duringPut;
+    show_inactive: true, subject_traffic_preferences: {} };
+  let duringPut, supportsPairUpdate = true;
   const fetchApiV2 = async (url, opts) => {
     if (opts.method === "PATCH") {
       const payload = JSON.parse(opts.body);
@@ -633,13 +633,22 @@ async function trafficPreferenceCases() {
     assert.strictEqual(url, "/ui/settings/display");
     if (!opts.method) {
       assert.strictEqual(opts.cache, "no-store");
-      return { display_settings: server };
+      return { display_settings: server, supports_traffic_pair_update: supportsPairUpdate };
     }
     assert.strictEqual(opts.method, "PUT");
     const payload = JSON.parse(opts.body);
     writes.push(payload);
-    if (duringPut) return duringPut();
-    server = { ...server, ...payload };
+    const reply = duringPut?.();
+    if (reply) return reply;
+    if (payload.subject_traffic_preferences) {
+      const [{ subject_id, expected, selected }] = payload.subject_traffic_preferences;
+      const pairs = server.subject_traffic_preferences;
+      const latest = pairs[subject_id] ?? keys.slice(2);
+      if (![expected, selected].some(pair => pair.every(key => latest.includes(key)))) {
+        throw Object.assign(new Error("conflict"), { status: 409, code: "UI_TRAFFIC_PAIR_CONFLICT" });
+      }
+      server = { ...server, subject_traffic_preferences: { ...pairs, [subject_id]: selected } };
+    } else server = { ...server, ...payload };
     return { display_settings: server };
   };
   const window = { FwrouterUIAction: { async runAction(opts) {
@@ -677,8 +686,21 @@ async function trafficPreferenceCases() {
   pick("A", 0);
   await api.saveSettingsItem("B");
   assert.strictEqual(writes.length, 0, "One choice cannot be saved");
+  for (const capability of [undefined, false, "true"]) {
+    supportsPairUpdate = capability;
+    await api.saveSettingsItem("A");
+    assert.deepStrictEqual(errors.splice(0), ["settings.unsaved"]);
+    assert.ok(api.trafficDrafts.has("A"));
+    assert.strictEqual(writes.length, 0);
+  }
+  supportsPairUpdate = true;
+  duringPut = () => { server = { ...server, subject_traffic_preferences: { B: keys.slice(0, 2) } }; };
   await api.saveSettingsItem("A");
-  assert.deepStrictEqual(writes[0], { subject_traffic_preferences: { A: [keys[0], keys[3]], B: keys.slice(0, 2) } });
+  duringPut = null;
+  assert.deepStrictEqual(writes[0], { subject_traffic_preferences: [
+    { subject_id: "A", expected: keys.slice(2), selected: [keys[0], keys[3]] },
+  ] });
+  assert.deepStrictEqual(server.subject_traffic_preferences, { A: [keys[0], keys[3]], B: keys.slice(0, 2) });
   assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[3]]);
   assert.ok(!api.trafficDrafts.has("A"));
   await api.toggleSettingsAdminVisibility({ dataset: { settingsAdminVisibility: "A" } });
@@ -698,22 +720,31 @@ async function trafficPreferenceCases() {
 
   server.subject_traffic_preferences.B = keys.slice(2);
   mode.dataset.settingsModeDirty = "1";
-  duringPut = () => ({ display_settings: server }); // The response still contains the old B.
   const before = document.reloads;
+  duringPut = () => { server.subject_traffic_preferences.B = keys.slice(0, 2); };
+  await api.saveSettingsItem("B");
+  assert.deepStrictEqual(errors.splice(0), ["settings.client_list.conflict"]);
+  assert.strictEqual(writes.length, 4);
+  assert.deepStrictEqual(api.trafficDrafts.get("B"), { base: keys.slice(2), selected: [keys[1], keys[3]] });
+  assert.strictEqual(document.reloads, before + 1);
+  assert.strictEqual(mode.dataset.settingsModeDirty, undefined);
+  server.subject_traffic_preferences.B = keys.slice(2);
+  duringPut = () => { throw Object.assign(new Error("old server"), { status: 422 }); };
+  await api.saveSettingsItem("B");
+  assert.strictEqual(writes.length, 5, "No map fallback after a server downgrade");
+  assert.deepStrictEqual(errors.splice(0), ["old server"]);
+  duringPut = () => ({ display_settings: server }); // The response still contains the old B.
   await api.saveSettingsItem("B");
   assert.deepStrictEqual(errors, ["settings.unsaved"]);
   assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[1], keys[3]]);
-  assert.strictEqual(document.reloads, before + 1);
-  assert.strictEqual(mode.dataset.settingsModeDirty, undefined);
   server.subject_traffic_preferences.A = keys.slice(2);
-  duringPut = () => {
-    pick("B", 1);
-    server = { ...server, ...writes.at(-1) };
-    return { display_settings: server };
-  };
+  duringPut = () => { pick("B", 1); };
   await api.saveSettingsItem("B");
-  assert.deepStrictEqual(jobs, ["vpn"], "A successful mode job is not replayed after an unconfirmed display write");
-  assert.deepStrictEqual(writes.at(-1), { subject_traffic_preferences: { A: keys.slice(2), B: [keys[1], keys[3]] } });
+  assert.deepStrictEqual(jobs, ["vpn"], "A successful mode job is not replayed after a traffic conflict");
+  assert.deepStrictEqual(writes.at(-1), { subject_traffic_preferences: [
+    { subject_id: "B", expected: keys.slice(2), selected: [keys[1], keys[3]] },
+  ] });
+  assert.deepStrictEqual(server.subject_traffic_preferences, { A: keys.slice(2), B: [keys[1], keys[3]] });
   assert.deepStrictEqual(api.trafficDrafts.get("B"), { base: [keys[1], keys[3]], selected: [keys[3]] });
   assert.deepStrictEqual(errors, ["settings.unsaved"]);
 

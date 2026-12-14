@@ -1081,7 +1081,7 @@
     `;
   }
 
-  // The endpoint replaces the whole metric map. Serialize this page's read/modify/write.
+  // Serialize saves on this page; the server compares and updates only the selected row.
   function saveTrafficPreference(subjectId, draft) {
     const update = trafficWrite.then(async () => {
       const current = await fetchApiV2("/ui/settings/display", { cache: "no-store" });
@@ -1095,14 +1095,19 @@
       const latest = Object.hasOwn(preferences, subjectId) ? preferences[subjectId] : ["vpn_rx_bytes", "vpn_tx_bytes"];
       let display = current.display_settings;
       if (changed && !samePair(latest, selected)) {
+        if (current.supports_traffic_pair_update !== true) throw new Error(t("settings.unsaved"));
         if (!samePair(latest, base)) throw new Error(t("settings.client_list.conflict"));
         const result = await fetchApiV2("/ui/settings/display", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ subject_traffic_preferences: { ...preferences, [subjectId]: selected } }),
+          body: JSON.stringify({ subject_traffic_preferences: [{ subject_id: subjectId, expected: base, selected }] }),
+        }).catch((error) => {
+          if (error.status === 409) throw new Error(t("settings.client_list.conflict"));
+          throw error;
         });
         display = result?.display_settings;
-        if (!samePair(display?.subject_traffic_preferences?.[subjectId], selected)) {
+        const saved = display?.subject_traffic_preferences;
+        if (!saved || Array.isArray(saved) || !Object.hasOwn(saved, subjectId) || !samePair(saved[subjectId], selected)) {
           throw new Error(t("settings.unsaved"));
         }
       }
