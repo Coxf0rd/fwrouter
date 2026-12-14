@@ -53,6 +53,39 @@ assert.match(
   /grid-template-columns:\s*minmax\(150px,\s*1\.3fr\)\s*minmax\(140px,\s*1\.1fr\)\s*110px\s*minmax\(180px,\s*1\.4fr\)\s*120px;/,
 );
 
+function typedPolicy(type, id, fields = {}) {
+  return {
+    entity: { type, id },
+    execution: { state: "idle" },
+    observation: { state: type === "subject" ? "active" : "running", stale: false },
+    projection: { state: "healthy" },
+    reconcile: { state: "in_sync" },
+    ...fields,
+  };
+}
+
+function policyPayload(items = []) {
+  return {
+    subjects: { items },
+    routing: { routing: typedPolicy("routing", "global") },
+    rules: { rules: typedPolicy("rules", "rules") },
+    reconcile: {
+      entities: [
+        { entity_type: "routing", entity_id: "global", reconcile_state: "in_sync" },
+        ...items.map(({ entity }) => ({ entity_type: "subject", entity_id: entity.id, reconcile_state: "in_sync" })),
+      ],
+    },
+  };
+}
+
+function assertPolicyHeader(payload, meta, status) {
+  const html = domainState.renderRoutingPolicyHtml(payload);
+  const header = html.split('<div class="settings-domain-list">')[0];
+  assert.ok(header.includes(meta), header);
+  assert.strictEqual(header.match(/<span class="pill [^"]+">([^<]+)<\/span>/)[1].trim(), status);
+  return html;
+}
+
 const routingHtml = domainState.renderRoutingPolicyHtml({
   rulesSummary: {
     state: { selective_default: "direct" },
@@ -74,30 +107,35 @@ const routingHtml = domainState.renderRoutingPolicyHtml({
   subjects: {
     items: [
       {
-        entity: { id: "xray:alice", role: "vless_client", label: "Alice" },
+        ...typedPolicy("subject", "xray:alice"),
+        entity: { type: "subject", id: "xray:alice", role: "vless_client", label: "Alice" },
         intent: { mode: "vpn", details: { implementation_kind: "xray" } },
         effective: { mode: "vpn", selected_server_id: "srv-1", dataplane_path: "vpn" },
         reason: { code: "applied" },
       },
       {
-        entity: { id: "lan:laptop", role: "lan_client", label: "Laptop" },
+        ...typedPolicy("subject", "lan:laptop"),
+        entity: { type: "subject", id: "lan:laptop", role: "lan_client", label: "Laptop" },
         intent: { mode: "global", details: { implementation_kind: "lan" } },
         effective: { mode: "direct", dataplane_path: "direct" },
         reason: { mode_source: "inherited" },
       },
     ],
   },
+  rules: { rules: typedPolicy("rules", "rules") },
   routing: {
     routing: {
+      ...typedPolicy("routing", "global"),
       intent: { mode: "direct" },
       effective: { desired_global_mode: "direct" },
-      reconcile: { state: "in_sync" },
     },
   },
   reconcile: {
     entities: [
       { entity_type: "module", entity_id: "vpn", reconcile_state: "drift" },
       { entity_type: "routing", entity_id: "global", reconcile_state: "in_sync" },
+      { entity_type: "subject", entity_id: "xray:alice", reconcile_state: "in_sync" },
+      { entity_type: "subject", entity_id: "lan:laptop", reconcile_state: "in_sync" },
     ],
   },
 });
@@ -128,6 +166,123 @@ assert.doesNotMatch(routingHtml, /Vless client/i);
 assert.strictEqual((routingHtml.match(/settings-domain-row--rule/g) || []).length, 6);
 assert.doesNotMatch(routingHtml, /Inactive/);
 assert.match(routingHtml, /Unknown/);
+
+// The first render may lack all typed data, or just the late reconciliation.
+assertPolicyHeader({}, "Subjects: Unknown · drift: Unknown", "Unknown");
+const laptop = typedPolicy("subject", "lan:laptop", { intent: { mode: "vpn" }, effective: { mode: "vpn" } });
+const pendingPolicy = policyPayload([laptop]);
+assertPolicyHeader({ ...pendingPolicy, reconcile: {} }, "Subjects: 1 · drift: Unknown", "Unknown");
+assertPolicyHeader(pendingPolicy, "Subjects: 1 · drift: 0", "Healthy");
+const summaryOnly = { rulesSummary: { state: { status: "success" } }, subjects: { items: [] }, routing: {}, reconcile: {} };
+for (const payload of [summaryOnly, { ...pendingPolicy, subjects: { items: [] } }]) {
+  const html = assertPolicyHeader(payload, "Subjects: Unknown · drift: Unknown", "Unknown");
+  const details = html.split("settings-policy-decisions")[1];
+  assert.match(details, />Unknown<\/div>/);
+  assert.doesNotMatch(details, /No policy subjects/);
+}
+assert.match(
+  assertPolicyHeader(policyPayload(), "Subjects: 0 · drift: 0", "Healthy"),
+  /No policy subjects/,
+);
+
+assertPolicyHeader({ ...pendingPolicy, subjects: { items: [null] } }, "Subjects: Unknown · drift: Unknown", "Unknown");
+assertPolicyHeader({ ...pendingPolicy, rules: {} }, "drift: Unknown", "Unknown");
+assertPolicyHeader({ ...pendingPolicy, routing: {} }, "drift: Unknown", "Unknown");
+
+const [globalResult, laptopResult] = pendingPolicy.reconcile.entities;
+for (const entities of [
+  [], [globalResult], [laptopResult], [globalResult, laptopResult, null],
+  [globalResult, laptopResult, laptopResult], [globalResult, globalResult, laptopResult],
+  [globalResult, { ...laptopResult, entity_id: "other" }],
+  [globalResult, { ...laptopResult, reconcile_state: "unexpected" }],
+]) {
+  assertPolicyHeader({ ...pendingPolicy, reconcile: { entities } }, "drift: Unknown", "Unknown");
+}
+assertPolicyHeader(policyPayload([laptop, laptop]), "drift: Unknown", "Unknown");
+const failedLaptop = { ...laptopResult, reconcile_state: "failed" };
+const failedProjection = { ...laptop, projection: { state: "failed" } };
+for (const payload of [
+  { ...pendingPolicy, reconcile: { entities: [globalResult, failedLaptop, laptopResult] } },
+  { ...pendingPolicy, reconcile: { entities: [globalResult, laptopResult, failedLaptop] } },
+  { ...pendingPolicy, subjects: { items: [failedProjection, laptop] } },
+  { ...pendingPolicy, subjects: { items: [laptop, failedProjection] } },
+]) {
+  const html = assertPolicyHeader(payload, "drift: Unknown", "Failed");
+  const details = html.split("settings-policy-decisions")[1];
+  assert.match(details, />Failed<\/span>/);
+  assert.doesNotMatch(details, />Healthy<\/span>/);
+}
+for (const [result, status] of [["failed", "Failed"], ["unknown", "Unknown"], ["stale", "Needs attention"]]) {
+  const entities = [globalResult, { ...laptopResult, reconcile_state: result }];
+  assertPolicyHeader({ ...pendingPolicy, reconcile: { entities } }, "drift: Unknown", status);
+}
+for (const [fields, status] of [
+  [{ projection: { state: "unknown" }, observation: { state: "unknown", stale: true } }, "Unknown"],
+  [{ observation: { state: "active", stale: true } }, "Unknown"],
+  [{ projection: { state: "unexpected" } }, "Unknown"],
+  [{ execution: { state: "failed" } }, "Failed"],
+  [{ execution: { state: "pending" } }, "Needs attention"],
+]) {
+  assertPolicyHeader(policyPayload([{ ...laptop, ...fields }]), "drift: Unknown", status);
+}
+const inactive = typedPolicy("subject", "inactive", {
+  projection: { state: "inactive" }, observation: { state: "inactive", stale: false },
+  reconcile: { state: "not_applicable" },
+});
+const disabled = typedPolicy("subject", "disabled", {
+  projection: { state: "disabled" }, observation: { state: "stopped", stale: false },
+});
+assertPolicyHeader(policyPayload([inactive, disabled]), "Subjects: 2 · drift: 0", "Healthy");
+assertPolicyHeader(policyPayload([{ ...inactive, observation: { state: "unexpected", stale: false } }]),
+  "drift: Unknown", "Unknown");
+assertPolicyHeader({ ...pendingPolicy, subjects: { items: [laptop, inactive] } }, "drift: Unknown", "Unknown");
+
+const page = Array.from({ length: 500 }, (_, i) => typedPolicy("subject", "lan:" + i));
+assertPolicyHeader(policyPayload(page.slice(1)), "Subjects: 499 · drift: 0", "Healthy");
+const capped = policyPayload(page);
+assertPolicyHeader(capped, "Subjects: ≥500 · drift: Unknown", "Unknown");
+capped.reconcile.entities.push({ ...laptopResult, reconcile_state: "drift" });
+assertPolicyHeader(capped, "Subjects: ≥500 · drift: ≥1", "Degraded");
+
+// Two sources for one entity count once. The ID alone does not identify a type.
+const mismatch = { projection: { state: "degraded" }, reconcile: { state: "runtime_drift" } };
+const failedRulePolicy = policyPayload();
+failedRulePolicy.rules.rules = typedPolicy("rules", "rules", {
+  ...mismatch, projection: { state: "failed" }, execution: { state: "failed" }, observation: { state: "unknown", stale: false },
+});
+assertPolicyHeader(failedRulePolicy, "drift: ≥1", "Failed");
+const drifted = policyPayload([typedPolicy("subject", "global", mismatch)]);
+drifted.reconcile.entities[1].reconcile_state = "drift";
+assertPolicyHeader(drifted, "drift: 1", "Degraded");
+drifted.routing.routing = typedPolicy("routing", "global", {
+  ...mismatch, observation: { state: "degraded", stale: false },
+});
+drifted.reconcile.entities[0].reconcile_state = "drift";
+drifted.rules.rules = typedPolicy("rules", "rules", mismatch);
+assertPolicyHeader(drifted, "drift: 3", "Degraded");
+assertPolicyHeader({ ...drifted, reconcile: {} }, "drift: ≥3", "Degraded");
+drifted.reconcile.entities[1].reconcile_state = "failed";
+assertPolicyHeader(drifted, "drift: ≥3", "Failed");
+
+const emergencyPolicy = policyPayload([{
+  ...laptop, effective: { mode: "direct", mode_source: "emergency_direct" }, reason: { code: "applied" },
+}]);
+assert.match(assertPolicyHeader(emergencyPolicy, "drift: Unknown", "Needs attention"),
+  /Emergency Direct is active; VPN intent is preserved/);
+emergencyPolicy.routing.routing.projection.state = "warning";
+const emergencyHtml = assertPolicyHeader(emergencyPolicy, "drift: Unknown", "Needs attention");
+assert.match(emergencyHtml, /Emergency Direct is active; VPN intent is preserved/);
+assert.doesNotMatch(emergencyHtml, /runtime applied/);
+global.FwrouterI18n.setLocale("ru");
+assertPolicyHeader({}, "Объектов: Неизвестно · расхождений: Неизвестно", "Неизвестно");
+assertPolicyHeader(drifted, "расхождений: ≥3", "Не работает");
+assert.match(assertPolicyHeader(emergencyPolicy, "расхождений: Неизвестно", "Требует внимания"),
+  /аварийный Direct активен; VPN intent сохранён/);
+for (const effective of [{ mode: "vpn", mode_source: "emergency_direct" }, { mode: "direct", mode_source: "global" }]) {
+  const restored = policyPayload([{ ...laptop, effective, reason: { code: "provider_emergency_direct" } }]);
+  assert.doesNotMatch(assertPolicyHeader(restored, "расхождений: 0", "Работает"), /аварийный Direct/);
+}
+global.FwrouterI18n.setLocale("en");
 
 const diagnosticsReport = {
   status: "degraded",

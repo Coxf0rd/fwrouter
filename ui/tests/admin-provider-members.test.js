@@ -112,7 +112,97 @@ console.log("Admin provider member presentation passed");
 const adminSource = fs.readFileSync(path.join(root, 'static/js/admin.js'), 'utf8');
 const actionSource = adminSource.match(/async function submitProviderMemberAction\(control, action, values\) \{[\s\S]*?\n  \}/)?.[0];
 assert.ok(actionSource);
+
+async function testTopologyReadOwnership() {
+  const loader = adminSource.match(/const topologyMemberReads = new WeakMap\(\);[\s\S]*?function toggleTopologyMembers\([\s\S]*?\n  \}/)?.[0];
+  assert.ok(loader);
+  function panel() {
+    const classes = new Set();
+    return {
+      hidden: true, innerHTML: "",
+      get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); },
+      set textContent(value) { this.innerHTML = global.FwrouterUI.escapeHtml(value); },
+      classList: { add: name => classes.add(name), remove: name => classes.delete(name) },
+      get loading() { return classes.has("is-loading"); },
+    };
+  }
+  const main = panel(), neighbor = panel();
+  const panels = new Map([
+    ['[data-topology-members="provider:main"]', main],
+    ['[data-topology-members="provider:neighbor"]', neighbor],
+  ]);
+  const requests = [];
+  const context = vm.createContext({
+    window: global, document: { querySelector: key => panels.get(key) }, CSS: { escape: String },
+    expandedTopologyServerIds: new Set(), manualCheckPending: false,
+    t: global.FwrouterI18n.t, escapeHtml: global.FwrouterUI.escapeHtml, actionMessage: error => error.message,
+    fetchApiV2(url) {
+      const request = Promise.withResolvers();
+      requests.push({ ...request, url });
+      return request.promise;
+    },
+  });
+  vm.runInContext(loader, context);
+  // Capture the real loader's completion even though the click handler returns nothing.
+  const load = context.loadTopologyMembers;
+  context.loadTopologyMembers = (...args) => {
+    const done = load(...args);
+    requests.at(-1).done = done;
+    return done;
+  };
+  function open(id = "provider:main") {
+    const target = panels.get('[data-topology-members="' + id + '"]');
+    if (!target.hidden) context.toggleTopologyMembers(id);
+    context.toggleTopologyMembers(id);
+    assert.ok(!target.hidden && target.loading);
+    assert.strictEqual(requests.length, 1);
+    const request = requests.shift();
+    assert.strictEqual(typeof request.done.then, "function");
+    assert.strictEqual(request.url, "/servers/" + encodeURIComponent(id) + "/members");
+    return request;
+  }
+
+  for (const lateError of [false, true]) {
+    const old = open(), fresh = open();
+    fresh.resolve({ topology: { members: [a, b, c] } });
+    await fresh.done;
+    assert.strictEqual(main.innerHTML, render([a, b, c]));
+    const text = main.textContent;
+    if (lateError) old.reject(new Error("obsolete"));
+    else old.resolve({ topology: { members: [b] } });
+    await old.done;
+    assert.strictEqual(main.innerHTML, render([a, b, c]));
+    assert.strictEqual(main.textContent, text);
+    assert.ok(!main.loading);
+  }
+
+  const stale = open(), pending = open(), adjacent = open("provider:neighbor");
+  stale.resolve({ topology: { members: [b] } });
+  await stale.done;
+  assert.ok(main.loading && neighbor.loading);
+  assert.match(main.innerHTML, /ping-spinner/);
+  adjacent.resolve({ topology: { members: [other] } });
+  await adjacent.done;
+  assert.strictEqual(neighbor.innerHTML, render([other]));
+  assert.ok(main.loading && !neighbor.loading);
+  pending.reject(new Error("current failure"));
+  await pending.done;
+  assert.match(main.textContent, /current failure/);
+  assert.ok(!main.loading);
+  assert.strictEqual(neighbor.innerHTML, render([other]));
+
+  const closed = open();
+  context.toggleTopologyMembers("provider:main");
+  assert.ok(main.hidden && !main.loading);
+  const hiddenHtml = main.innerHTML;
+  closed.resolve({ topology: { members: [b] } });
+  await closed.done;
+  assert.ok(main.hidden && !main.loading);
+  assert.strictEqual(main.innerHTML, hiddenHtml);
+}
+
 (async () => {
+  await testTopologyReadOwnership();
   const requests=[], refreshed=[];
   const target={dataset:{topologyMembers:'provider:logical'},querySelector:()=>({textContent:''}),querySelectorAll:()=>[]};
   const control={dataset:{providerSource:'src:'+'a'.repeat(64),providerMember:'1456',providerLocation:'26',providerProtocol:'hysteria2',providerRevision:'8'},closest:()=>target};
