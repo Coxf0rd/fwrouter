@@ -644,6 +644,117 @@ def test_core_only_selective_required_vpn_refusal_survives_http_job_readback(
     assert apply_state() == before
 
 
+def test_core_only_direct_server_mode_commits_through_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations,
+):
+    """Explicit DIRECT remains DIRECT. Only the server-mode preference changes."""
+    from fastapi.testclient import TestClient
+    from test_apply_pipeline import _FakeRunner, _live_mode_probe, _success_apply_result, _success_check_result
+
+    from fwrouter_api.adapters.dataplane import NftOwnedTableAdapter
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.core.config import get_settings
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.main import create_app
+    from fwrouter_api.routes import servers
+    from fwrouter_api.services import apply, dataplane_global, dataplane_status, dnsmasq, external_vpn, native_proof
+    from fwrouter_api.services import apply_orchestrator_drift as drift
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import apply_orchestrator_state as state
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("DELETE FROM external_connections")
+        connection.execute("UPDATE routing_global_state SET selective_default='direct' WHERE id=1")
+        connection.execute("UPDATE modules SET apply_state='clean' WHERE module_name='core'")
+        revision = read_core_intent_revision(connection)
+        fence = read_selection_fence(connection)
+
+    forbidden_calls = []
+
+    def forbid(name):
+        def forbidden(*args, **kwargs):
+            forbidden_calls.append(name)
+            raise AssertionError(name)
+        return forbidden
+
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr("fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER", SimpleNamespace(
+        config_path=tmp_path / "xray" / "config.json", health=forbid("Xray health"),
+    ))
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", forbid("VPN reconcile"))
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbid("external VPN"))
+    monkeypatch.setattr(dataplane_global.DEFAULT_MIHOMO_ADAPTER, "health", forbid("Mihomo health"))
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dataplane_status, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(drift, "_probe_live_artifact_consistency", lambda: {"detected": False})
+    for module in (state, results, servers):
+        monkeypatch.setattr(module, "build_runtime_enforcement_state", lambda: {
+            "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+        })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    for module in (apply, drift):
+        monkeypatch.setattr(module, "probe_live_global_mode", lambda: _live_mode_probe("direct"))
+    for module in (apply, dnsmasq):
+        monkeypatch.setattr(module, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(apply, "reconcile_dnsmasq_rules", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(apply, "prime_runtime_read_models_async", lambda **kwargs: None)
+    monkeypatch.setattr(native_proof, "write_core_native_apply_receipt", lambda **kwargs: None)
+    runner = _FakeRunner({
+        "dataplane_check": [_success_check_result(table_exists=False)],
+        "dataplane_apply": [_success_apply_result("missing")],
+    })
+    monkeypatch.setattr(apply, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=runner))
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.post("/api/v2/routing/global", json={"server_mode": "fixed", "run_now": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True and body["data"]["status"] == "success"
+    mutation = body["data"]["routing_mutation"]
+    job_id = body["data"]["job"]["job_id"]
+    assert mutation["ok"] is True and mutation["job_id"] == job_id
+    assert mutation["intent"] == "set_global_server_mode" and mutation["stage"] == "commit"
+    assert mutation["apply_id"] and mutation["runtime_state_unchanged"] is False
+    assert mutation["traffic_enforcement_guaranteed"] is False
+
+    detail = client.get(f"/api/v2/jobs/{job_id}")
+    assert detail.status_code == 200
+    job = detail.json()
+    assert job["ok"] is True and job["data"]["status"] == "success"
+    assert job["data"]["job"]["job_id"] == job_id
+    assert job["data"]["job"]["result"]["mutation"] == mutation
+    readback = client.get("/api/v2/routing/global")
+    assert readback.status_code == 200 and readback.json()["ok"] is True
+    routing = readback.json()["data"]["routing"]
+    assert routing["apply_state"] == "clean"
+    assert forbidden_calls == []
+    assert [name for name, _ in runner.calls] == ["dataplane_check", "dataplane_apply"]
+
+    receipt = get_settings().paths.generated_dir / "dataplane" / "applied-manifest.json"
+    manifest = json.loads(receipt.read_text(encoding="utf-8"))
+    assert manifest["plan_id"] == mutation["apply_id"]
+    assert manifest["summary"]["requires_vpn_policy_routing"] is False
+    assert manifest["vpn_contour"] is None
+    for snapshot in (routing, mutation["routing"], manifest["routing_global_state"]):
+        assert snapshot["desired_mode"] == snapshot["applied_mode"] == snapshot["selective_default"] == "direct"
+        assert snapshot["server_mode"] == "fixed"
+        assert snapshot["desired_fixed_server_id"] is None and snapshot["applied_fixed_server_id"] is None
+        assert snapshot["active_auto_server_id"] is None
+    with db_session() as connection:
+        assert read_core_intent_revision(connection) == revision
+        assert read_selection_fence(connection) == {**fence, "revision": fence["revision"] + 1}
+        versions = connection.execute(
+            "SELECT apply_id, job_id, status, core_intent_revision FROM apply_versions"
+        ).fetchall()
+    assert [dict(row) for row in versions] == [{
+        "apply_id": mutation["apply_id"], "job_id": job_id, "status": "applied", "core_intent_revision": revision,
+    }]
+
+
 def _insert_global_direct_lan_subject(*, applied_mode: str = "global") -> None:
     from fwrouter_api.db.connection import db_session
 
