@@ -98,23 +98,20 @@
     `;
   }
 
-  function renderSettingsModeSelect(client) {
-    const rawCurrent = String(client.desired_mode || client.applied_mode || "").toLowerCase();
+  function renderSettingsModeSelect(client, options) {
+    const rawCurrent = String(client.committed_desired_mode ?? client.desired_mode ?? "").toLowerCase();
     const subjectId = String(client.subject_id || "");
     const isXrayProfile = subjectDomainCategory(client) === "external_client" && String(client.implementation_kind || "").toLowerCase() === "xray";
     const modeSupportState = String(client.mode_support_state || "");
     const current = modeSupportState === "mixed"
       ? "mixed"
-      : isXrayProfile && rawCurrent === "enabled" ? "vpn" : (rawCurrent || defaultEnabledModeFor(client));
-    const supported = Array.isArray(client.supported_admin_modes) ? client.supported_admin_modes.map((x) => String(x).toLowerCase()) : null;
-    const configured = supported ? supported.slice() : settingsModeOptions(client);
-    const options = isXrayProfile ? configured.filter((mode) => ["vpn", "disabled"].includes(mode)) : configured;
-    if (isXrayProfile && !options.length) options.push("vpn", "disabled");
+      : isXrayProfile && rawCurrent === "enabled" ? "vpn" : rawCurrent;
+    const readOnly = !current || !options.some(mode => mode !== current);
     const legacyMode = isXrayProfile && ["direct", "selective"].includes(current);
     const legacyDirectSupported = current === "direct" && modeSupportState === "legacy_supported_direct";
     const unsupportedLegacy = current !== "mixed" && ((legacyMode && !legacyDirectSupported)
       || (modeSupportState === "unsupported_legacy" && !["vpn", "disabled"].includes(current))
-      || (Boolean(supported) && current && !options.includes(current) && !legacyDirectSupported));
+      || (current && !options.includes(current) && !legacyDirectSupported));
     const currentLabelBase = current === "mixed" ? t("inventory.mode_mixed") : modeLabel(current);
     const currentSuffix = unsupportedLegacy
       ? t("inventory.mode_unsupported_legacy")
@@ -126,13 +123,13 @@
     if (current === "mixed" && !storedOptions.includes(current)) storedOptions.unshift(current);
     return `
       <div class="settings-level-select settings-mode-select" data-settings-mode-root="${escapeHtml(subjectId)}" aria-label="${escapeHtml(t("inventory.mode_aria"))}">
-        <select class="settings-mode-select__native" data-settings-mode-for="${escapeHtml(subjectId)}" data-settings-mode-original="${escapeHtml(rawCurrent)}" tabindex="-1" aria-hidden="true">
+        <select class="settings-mode-select__native" data-settings-mode-for="${escapeHtml(subjectId)}" data-settings-mode-original="${escapeHtml(current)}" ${readOnly ? "disabled" : ""} tabindex="-1" aria-hidden="true">
           ${storedOptions.map((mode) => `
           <option value="${escapeHtml(mode)}" ${current === mode ? "selected" : ""} ${(unsupportedLegacy || legacyDirectSupported || mode === "mixed") && mode === current ? `disabled data-legacy-current="true"` : ""}>${escapeHtml(mode === "mixed" ? t("inventory.mode_mixed") : modeLabel(mode))}${mode === current && currentSuffix ? ` · ${escapeHtml(currentSuffix)}` : ""}</option>
           `).join("")}
         </select>
 
-        <button class="settings-level-select__trigger" type="button" data-settings-mode-trigger="${escapeHtml(subjectId)}" aria-haspopup="listbox" aria-expanded="false">
+        <button class="settings-level-select__trigger" type="button" data-settings-mode-trigger="${escapeHtml(subjectId)}" ${readOnly ? "disabled" : ""} aria-haspopup="listbox" aria-expanded="false">
           <span class="settings-level-select__label" data-settings-mode-label="${escapeHtml(subjectId)}">${escapeHtml(currentLabel)}</span>
           <span class="settings-level-select__arrow" aria-hidden="true">▾</span>
         </button>
@@ -213,12 +210,14 @@
 
     const trafficPref = opts.trafficDrafts?.get(subjectId)?.selected ?? metricPreferenceForClient(client, trafficPreferences);
     const deleteAction = settingsDeleteAction(client);
-    const storedMode = String(client.desired_mode || client.applied_mode || "").toLowerCase();
+    const options = settingsModeOptions(client);
+    const storedMode = String(client.committed_desired_mode ?? client.desired_mode ?? "").toLowerCase();
     const currentMode = domainCategory === "external_client" && String(client.implementation_kind || "").toLowerCase() === "xray" && storedMode === "enabled" ? "vpn" : storedMode;
     const disabledByMode = currentMode === "disabled";
     const restoreMode = domainCategory === "external_client" && String(client.implementation_kind || "").toLowerCase() === "xray"
       ? "vpn"
       : defaultEnabledModeFor(client);
+    const canToggle = client.inventory_role !== "router_core" && currentMode && options.includes(disabledByMode ? restoreMode : "disabled");
     const activityLabel = activityReasonLabel(client);
     const implementation = implementationLabel(client);
     const subscriptionStatus = client.aggregate_kind === "xray_subscription"
@@ -286,7 +285,7 @@
                 aria-pressed="${hiddenInAdmin ? "false" : "true"}"
                 title="${escapeHtml(t("inventory.visibility_title"))}"
               >${escapeHtml(hiddenInAdmin ? t("inventory.hidden") : t("inventory.in_admin"))}</button>
-              <button
+              ${canToggle ? `<button
                 class="pill settings-client-row__power${disabledByMode ? " is-off" : " is-on"}"
                 type="button"
                 data-settings-power-toggle="${escapeHtml(subjectId)}"
@@ -294,7 +293,7 @@
                 data-restore-mode="${escapeHtml(currentMode && currentMode !== "disabled" ? currentMode : restoreMode)}"
                 aria-pressed="${disabledByMode ? "false" : "true"}"
                 title="${escapeHtml(t("inventory.power_title"))}"
-              >${escapeHtml(disabledByMode ? t("inventory.power_off") : t("inventory.power_on"))}</button>
+              >${escapeHtml(disabledByMode ? t("inventory.power_off") : t("inventory.power_on"))}</button>` : ""}
             </div>
           </div>
 
@@ -313,11 +312,11 @@
             <input
               class="input input--mono settings-client-row__alias"
               data-settings-alias-for="${escapeHtml(subjectId)}"
-              value="${escapeHtml(String(client.alias || client.display_name || ""))}"
-              placeholder="${escapeHtml(t("inventory.local_name"))}"
+              value="${escapeHtml(String(client.alias ?? ""))}"
+              placeholder="${escapeHtml(client.display_name || t("inventory.local_name"))}"
             />
 
-            ${renderSettingsModeSelect(client)}
+            ${renderSettingsModeSelect(client, options)}
 
             <div class="settings-client-row__buttons">
               ${deleteAction ? `

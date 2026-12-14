@@ -270,7 +270,9 @@ async function deviceEditor(fields = {}) {
         const data = JSON.parse(body);
         app.writes.push([method, url, data]);
         assert.ok(app.button.disabled && app.alias.disabled, "snapshot submitted while pending");
-        if (app.fail === method) throw new Error("write failed");
+        if (app.fail === method) throw Object.assign(new Error("write failed"), {
+          payload: { ok: false, data: { status: "conflict" }, error: { code: "JOB_CONFLICT" } },
+        });
         if (method === "PATCH") {
           item.alias = data.alias;
           item.display_name = item.alias || "Laptop";
@@ -279,7 +281,11 @@ async function deviceEditor(fields = {}) {
         if (app.fail !== "job") item.committed_desired_mode = data.mode.toUpperCase();
         return { job: { job_id: "job-1" } };
       },
-      async pollJob(job) { app.jobs.push(job); if (app.fail === "job") throw new Error("job failed"); },
+      async pollJob(job) {
+        app.jobs.push(job);
+        if (app.fail === "job") throw Object.assign(new Error("job failed"), { job: { job_id: job, status: "failed" } });
+        if (app.fail === "timeout") throw Object.assign(new Error("unknown outcome"), { code: "ACTION_TIMEOUT" });
+      },
       async waitForAppliedState(load, applied) {
         await load();
         if (!applied()) throw new Error("state.apply_unconfirmed");
@@ -336,6 +342,8 @@ test("Admin can cancel a change from DISABLED before saving or after a failed mo
     if (failure) {
       app.fail = failure;
       assert.strictEqual(await app.save(), "FAILED");
+      assert.strictEqual(app.mode.value, "DISABLED");
+      assert.ok(app.button.disabled);
       app.fail = null;
     }
     const attempts = failure ? [switchMode] : [];
@@ -378,7 +386,7 @@ test("Admin submits only an explicit permitted mode, never the displayed fallbac
   assert.deepStrictEqual(unknown.writes, [rename]);
 });
 
-test("Admin retries only the unconfirmed write after a partial failure", async () => {
+test("Admin retries a rejected mode only after explicit selection, without replaying a saved alias", async () => {
   for (const failure of ["PATCH", "POST", "job"]) {
     const app = await deviceEditor();
     app.rename("Desk");
@@ -388,9 +396,27 @@ test("Admin retries only the unconfirmed write after a partial failure", async (
     assert.deepStrictEqual(app.writes, failure === "PATCH" ? [rename] : [rename, switchMode]);
     if (failure !== "PATCH") assert.ok(app.invalidated.includes("settingsInventory"));
     app.fail = null;
+    if (failure === "PATCH") {
+      assert.strictEqual(app.mode.value, "VPN");
+    } else {
+      assert.strictEqual(app.mode.value, "DISABLED");
+      assert.ok(app.button.disabled);
+      await app.save();
+      assert.deepStrictEqual(app.writes, [rename, switchMode]);
+      app.select("VPN");
+    }
     assert.strictEqual(await app.save(), "SUCCESS");
     assert.deepStrictEqual(app.writes.slice(-2), failure === "PATCH" ? [rename, switchMode] : [switchMode, switchMode]);
   }
+});
+
+test("Admin keeps the selected mode if a job outcome is unknown", async () => {
+  const app = await deviceEditor();
+  app.select("VPN");
+  app.fail = "timeout";
+  assert.strictEqual(await app.save(), "TIMEOUT");
+  assert.strictEqual(app.mode.value, "VPN");
+  assert.deepStrictEqual(app.writes, [switchMode]);
 });
 
 test("Admin cannot confirm from stale state, ambiguous identity or a display fallback", async () => {

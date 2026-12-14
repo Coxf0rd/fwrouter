@@ -114,6 +114,8 @@
   const {
     settingsModeLabel: modeLabel,
     subjectDomainCategory,
+    settingsModeOptions,
+    subjectModeRejected,
   } = window.FwrouterLabels;
 
   const VALIDATION_RESULT_FLASH_MS = 4500;
@@ -1626,10 +1628,11 @@
     const label = document.querySelector(`[data-settings-mode-label="${CSS.escape(normalized)}"]`);
     if (select) {
       select.value = nextMode;
-      select.dataset.settingsModeDirty = "1";
+      if (nextMode === select.dataset.settingsModeOriginal) delete select.dataset.settingsModeDirty;
+      else select.dataset.settingsModeDirty = "1";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (label) label.textContent = modeLabel(nextMode);
+    if (label) label.textContent = select?.selectedOptions?.[0]?.textContent || modeLabel(nextMode);
     root?.querySelectorAll("[data-settings-mode-value]").forEach((option) => {
       const active = String(option.dataset.mode || "").toLowerCase() === nextMode;
       option.classList.toggle("is-active", active);
@@ -1706,7 +1709,8 @@
   function chooseSettingsMode(option) {
     const subjectId = String(option?.dataset.settingsModeValue || "").trim();
     const mode = String(option?.dataset.mode || "").trim().toLowerCase();
-    if (!subjectId || !mode) return;
+    const client = settingsInventoryItems.find(item => item.subject_id === subjectId);
+    if (!client || !settingsModeOptions(client).includes(mode)) return;
     setSettingsModeValue(subjectId, mode);
     closeSettingsModeDropdowns();
     markSettingsClientsDirty();
@@ -3281,8 +3285,14 @@
     const saveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
     const quickButtons = Array.from(document.querySelectorAll(`[data-settings-quick-mode="${CSS.escape(normalized)}"]`));
     const alias = aliasInput ? String(aliasInput.value || "").trim() : "";
-    const mode = String(forcedMode || (modeSelect ? modeSelect.value : "") || "").trim().toLowerCase();
+    const aliasDirty = aliasInput && alias !== String(client.alias ?? "").trim();
+    const submittedValue = modeSelect?.value;
+    const mode = String(forcedMode ?? submittedValue ?? "").trim().toLowerCase();
+    const original = modeSelect?.dataset.settingsModeOriginal;
+    const shouldWriteMode = (forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1") && mode !== original;
+    if (shouldWriteMode && (!original || !settingsModeOptions(client).includes(mode))) return;
     const selectedTraffic = trafficDrafts.get(normalized);
+    if (!aliasDirty && !shouldWriteMode && !selectedTraffic) return;
     if (selectedTraffic && selectedTraffic.selected.length !== 2) {
       setText("settingsClientsState", t("status.error_prefix", { message: t("settings.traffic.pick_two") }));
       return;
@@ -3301,6 +3311,7 @@
       ...quickButtons,
     ];
 
+    let modePending = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.client.save",
       button: actionButton,
@@ -3313,7 +3324,7 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         const actionAdapter = settingsClientActionAdapter(client);
-        if (actionAdapter?.action === "xray_client") {
+        if (aliasDirty && actionAdapter?.action === "xray_client") {
           const clientId = String(client.client_id || client.client_uuid || "").trim();
           if (clientId) {
             await fetchApiV2(`/xray/clients/${encodeURIComponent(clientId)}`, {
@@ -3325,17 +3336,20 @@
               }),
             });
           }
-        } else {
-          await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
+        } else if (aliasDirty) {
+          const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ alias: alias || null }),
           });
+          if (saved.subject?.subject_id !== normalized || saved.subject.alias === undefined || (saved.subject.alias ?? "") !== alias) {
+            throw new Error(t("state.apply_unconfirmed"));
+          }
+          client.alias = saved.subject.alias;
         }
 
-        const shouldWriteMode = forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1";
         if (!shouldWriteMode) return { alias_only: true };
-
+        modePending = true;
         return fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/mode`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3350,10 +3364,12 @@
       job: (modeAction) => modeAction?.job?.job_id,
       onProgress: (status) => status === "queued" ? "status.queued" : "status.applying",
       refresh: async (action, job) => {
+        modePending = false;
         const modeSaved = job?.job_id && job.status === "success" && job.job_id === action?.job?.job_id;
-        if (modeSaved && modeSelect?.value === mode) {
-          delete modeSelect.dataset.settingsModeDirty;
+        if (modeSaved && modeSelect) {
           modeSelect.dataset.settingsModeOriginal = mode;
+          if (modeSelect.value !== submittedValue && modeSelect.value !== mode) modeSelect.dataset.settingsModeDirty = "1";
+          else delete modeSelect.dataset.settingsModeDirty;
         }
         let trafficError;
         if (selectedTraffic) {
@@ -3382,7 +3398,12 @@
         const freshSaveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
         return { resultTarget: freshRow || freshSaveButton || freshModeSelect || actionButton };
       },
-    }).catch(() => {});
+    }).catch((error) => {
+      if (modePending && subjectModeRejected(error) && submittedValue === mode && modeSelect.value === mode
+          && document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`) === modeSelect) {
+        setSettingsModeValue(normalized, original);
+      }
+    });
   }
 
   async function deleteSettingsExternalClient(clientId, triggerNode) {
@@ -3518,31 +3539,10 @@
   }
 
   function toggleSettingsPower(button) {
-    if (!button) return "";
-    const subjectId = String(button.dataset.settingsPowerToggle || "").trim();
-    if (!subjectId) return "";
-
-    const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-    const enabled = String(button.dataset.enabled || "1") !== "0";
-    const nextEnabled = !enabled;
-    const restoreMode = String(button.dataset.restoreMode || "").trim().toLowerCase() || "global";
-    const nextMode = nextEnabled ? restoreMode : "disabled";
-
-    if (modeSelect) {
-      if (!nextEnabled && modeSelect.value !== "disabled") {
-        button.dataset.restoreMode = String(modeSelect.value || restoreMode).toLowerCase();
-      }
-      setSettingsModeValue(subjectId, nextMode);
-    }
-
-    button.dataset.enabled = nextEnabled ? "1" : "0";
-    button.setAttribute("aria-pressed", nextEnabled ? "true" : "false");
-    button.classList.toggle("is-on", nextEnabled);
-    button.classList.toggle("is-off", !nextEnabled);
-    button.textContent = nextEnabled ? t("inventory.power_on") : t("inventory.power_off");
-    markSettingsClientsDirty();
-    markSettingsRowDirty(subjectId);
-    return subjectId;
+    const subjectId = button.dataset.settingsPowerToggle;
+    const mode = button.dataset.enabled === "0" ? button.dataset.restoreMode : "disabled";
+    // Keep power and ARIA at the last confirmed state until the normal inventory refresh.
+    return saveSettingsItem(subjectId, mode, button);
   }
 
   async function toggleSettingsAdminVisibility(button) {
@@ -4370,11 +4370,7 @@
 
       const powerToggle = ev.target.closest("[data-settings-power-toggle]");
       if (powerToggle) {
-        const subjectId = toggleSettingsPower(powerToggle);
-        if (subjectId) {
-          const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-          saveSettingsItem(subjectId, modeSelect?.value || undefined, powerToggle);
-        }
+        toggleSettingsPower(powerToggle);
         return;
       }
 

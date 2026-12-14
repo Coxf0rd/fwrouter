@@ -55,6 +55,25 @@ assert.strictEqual(labels.settingsSubjectKindLabel("router_core"), "System");
 assert.strictEqual(global.FwrouterI18n.t("display.system.title.mihomo"), "VPN connection");
 assert.strictEqual(global.FwrouterI18n.t("display.system.title.tailscale"), "Network source");
 
+const serviceRow = (inventory_role, desired_mode, supported_admin_modes) =>
+  inventory.renderSettingsClientsHtml([{
+    subject_id: "system", inventory_role, desired_mode, supported_admin_modes,
+    display_name: "System fallback", alias: null, is_active: true,
+  }]);
+const core = serviceRow("router_core", "direct", ["direct", "disabled", "vpn"]);
+assert.doesNotMatch(core, /data-settings-power-toggle|data-mode="(?:vpn|disabled)"/);
+assert.match(core, /data-settings-mode-trigger="system" disabled/);
+assert.match(core, /data-settings-alias-for="system"\s+value=""\s+placeholder="System fallback"/);
+const docker = serviceRow("docker_runtime", "disabled", ["disabled", "vpn", "direct", "global"]);
+assert.match(docker, /data-restore-mode="direct"/);
+assert.match(docker, /data-mode="direct"/);
+assert.doesNotMatch(docker, /data-mode="global"/);
+assert.match(serviceRow("host_runtime", "direct"), /data-mode="vpn"/);
+assert.doesNotMatch(serviceRow("docker_runtime", "disabled", ["vpn", "disabled"]), /data-mode="direct"|data-restore-mode="direct"/);
+for (const unsupported of [[], null, "vpn"]) {
+  assert.doesNotMatch(serviceRow("host_runtime", "direct", unsupported), /data-settings-power-toggle|data-mode="/);
+}
+
 const html = inventory.renderSettingsClientsHtml([
   {
     subject_id: "xray:alice",
