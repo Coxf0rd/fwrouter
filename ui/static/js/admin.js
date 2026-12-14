@@ -18,6 +18,7 @@
   const {
     compactModeLabel: modeLabel,
     compactSourceLabel: sourceLabel,
+    subjectModeRejected,
   } = window.FwrouterLabels;
   const {
     adminDeviceMode,
@@ -1563,6 +1564,7 @@
     if (!aliasDirty && !modeDirty) return;
 
     clearDynamicStatus("adminDevicesState");
+    let modePending = false;
     await window.FwrouterUIAction.runAction({
       id: "admin.device.save",
       button: triggerNode || saveButton,
@@ -1591,6 +1593,7 @@
           if (!modeDirty) return saved;
         }
 
+        modePending = true;
         return fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/mode`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1604,6 +1607,7 @@
       },
       job: (action) => action?.job?.job_id,
       refresh: async () => {
+        modePending = false;
         dataStore?.invalidate?.(["settingsInventory", "settingsDisplay"]);
         let fresh;
         await waitForAppliedState(
@@ -1617,7 +1621,15 @@
         const freshSaveButton = freshRow?.querySelector(`[data-admin-save-device="${CSS.escape(normalized)}"]`) || null;
         return { resultTarget: freshRow || freshSaveButton || freshModeSelect || row || saveButton || modeSelect };
       },
-    }).catch(() => syncAdminDeviceSaveState(normalized));
+    }).catch((error) => {
+      if (modePending && subjectModeRejected(error) && modeSelect.value === mode
+          && getAdminDeviceRow(normalized) === row) {
+        modeSelect.value = device.override;
+        delete modeSelect.dataset.editedValue;
+        enhanceAdminSelects(row);
+      }
+      syncAdminDeviceSaveState(normalized);
+    });
   }
 
   function getAdminVlessClientRow(clientId) {

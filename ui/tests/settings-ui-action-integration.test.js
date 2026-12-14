@@ -594,11 +594,17 @@ async function trafficPreferenceCases() {
         classList: { contains: () => selected, toggle: (_, value) => { selected = value; } } };
     });
   }
-  const mode = { value: "vpn", dataset: {} };
+  const mode = { value: "vpn", dataset: { settingsModeOriginal: "direct" }, dispatchEvent() {} };
+  const alias = { value: "" }, label = {}, renames = [];
+  const option = { dataset: { mode: "direct" }, classList: { toggle() {} },
+    setAttribute(key, value) { this[key] = value; } };
   const jobs = [];
-  let duringJob;
+  let duringJob, rejectAlias;
   const document = {
-    querySelector: selector => selector === '[data-settings-mode-for="B"]' ? mode : null,
+    querySelector: selector => ({
+      '[data-settings-mode-for="B"]': mode, '[data-settings-alias-for="B"]': alias,
+      '[data-settings-mode-label="B"]': label, '[data-settings-mode-root="B"]': { querySelectorAll: () => [option] },
+    })[selector] || null,
     dispatchEvent() {}, reloads: 0,
     querySelectorAll: selector => selector.includes("traffic-choice") ? rows[selector.split('"')[1]] : [],
   };
@@ -607,7 +613,12 @@ async function trafficPreferenceCases() {
     show_inactive: true, subject_traffic_preferences: { B: keys.slice(0, 2) } };
   let duringPut;
   const fetchApiV2 = async (url, opts) => {
-    if (opts.method === "PATCH") return {};
+    if (opts.method === "PATCH") {
+      const { alias } = JSON.parse(opts.body);
+      renames.push(alias);
+      if (rejectAlias) throw Object.assign(new Error("rename rejected"), { status: 422 });
+      return { subject: { subject_id: "B", alias } };
+    }
     if (opts.method === "POST") {
       assert.strictEqual(url, "/subjects/B/mode");
       jobs.push(JSON.parse(opts.body).mode);
@@ -634,9 +645,13 @@ async function trafficPreferenceCases() {
     }
     catch (error) { errors.push(error.message); throw error; }
   } } };
+  new Function("window", fs.readFileSync(path.join(root, "static/js/fwrouter-labels.js"), "utf8"))(window);
   const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
     bodyBetween("let settingsInventoryItems =", "let settingsInventoryRequestSeq ="),
-    'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id }));',
+    'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id, inventory_role: "docker_runtime", alias: null }));',
+    'const { settingsModeOptions, subjectModeRejected } = window.FwrouterLabels;',
+    'const modeLabel = value => value, Event = class {};',
+    bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
     'let settingsWorkspace = {}, settingsClientsTab = "all";',
     'const CSS = { escape: id => id }, CustomEvent = class {}, t = key => key, noop = () => {};',
     'const el = noop, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = noop;',
@@ -646,9 +661,8 @@ async function trafficPreferenceCases() {
     bodyBetween("function saveTrafficPreference(", "function renderSubscriptionMeta("),
     bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
     saveSettingsItemBody,
-    bodyBetween("function toggleSettingsTrafficChoice(", "function toggleSettingsPower("),
-    bodyBetween("async function toggleSettingsAdminVisibility(", "function toggleSettingsSystemVisibility("),
-    'return { trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems };',
+    bodyBetween("function toggleSettingsTrafficChoice(", "function toggleSettingsSystemVisibility("),
+    'return { trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems, toggleSettingsPower, setSettingsModeValue };',
   ].join("\n"))(document, window, fetchApiV2, rows, keys);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
@@ -710,14 +724,49 @@ async function trafficPreferenceCases() {
   assert.strictEqual(writes.length, count);
   assert.deepStrictEqual(errors, ["settings.unsaved"]);
 
-  mode.dataset.settingsModeDirty = "1";
-  duringJob = () => { mode.value = "direct"; };
+  mode.dataset.settingsModeOriginal = "direct"; // Next edit starts after a subsequent readback.
+  api.setSettingsModeValue("B", "vpn");
+  duringJob = () => api.setSettingsModeValue("B", "direct");
   const reloads = document.reloads;
   await api.saveSettingsItem("B");
   assert.deepStrictEqual(jobs, ["vpn", "vpn"]);
+  assert.strictEqual(mode.dataset.settingsModeOriginal, "vpn");
   assert.strictEqual(mode.dataset.settingsModeDirty, "1");
   assert.strictEqual(document.reloads, reloads, "Newer mode input must survive the preceding job");
   assert.deepStrictEqual(errors, ["settings.unsaved"]);
+  assert.deepStrictEqual(renames, [], "Mode and traffic changes do not rename a subject");
+  await api.saveSettingsItem("B", "global");
+  assert.strictEqual(jobs.length, 2, "Forced mode must respect Docker capabilities");
+  duringJob = null;
+  await api.saveSettingsItem("B");
+  assert.deepStrictEqual(jobs, ["vpn", "vpn", "direct"]);
+  assert.strictEqual(mode.dataset.settingsModeOriginal, "direct");
+  assert.strictEqual(mode.dataset.settingsModeDirty, undefined);
+
+  errors.length = 0;
+  pick("B", 3);
+  pick("B", 0);
+  api.setSettingsModeValue("B", "vpn");
+  alias.value = "Desk";
+  rejectAlias = true;
+  await api.saveSettingsItem("B");
+  assert.strictEqual(mode.value, "vpn", "A PATCH rejection is not a mode rejection");
+  rejectAlias = false;
+  duringJob = () => { throw Object.assign(new Error("denied"), { job: { status: "failed" } }); };
+  await api.saveSettingsItem("B");
+  assert.strictEqual(mode.value, "direct");
+  assert.strictEqual(mode.dataset.settingsModeDirty, undefined);
+  assert.strictEqual(label.textContent, "direct");
+  assert.strictEqual(option["aria-selected"], "true");
+  assert.strictEqual(alias.value, "Desk");
+  assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[0], keys[1]]);
+
+  const power = { dataset: { settingsPowerToggle: "B", enabled: "1", restoreMode: "direct" } };
+  await api.toggleSettingsPower(power);
+  assert.strictEqual(power.dataset.enabled, "1");
+  assert.strictEqual(jobs.at(-1), "disabled");
+  assert.deepStrictEqual(renames, ["Desk", "Desk"], "Do not replay the acknowledged rename");
+  assert.deepStrictEqual(errors, ["rename rejected", "denied", "denied"]);
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.

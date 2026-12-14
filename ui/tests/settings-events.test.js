@@ -59,8 +59,8 @@ const i18nAsset = readVersionedAsset(
   "i18n script",
 );
 assert.match(i18nAsset.source, /setLocale/);
-assert.match(indexHtml, /fwrouter-labels\.js\?v=20260929b/);
-assert.match(indexHtml, /fwrouter-settings-inventory\.js\?v=20261001a/);
+assert.match(indexHtml, /fwrouter-labels\.js\?v=20261213g/);
+assert.match(indexHtml, /fwrouter-settings-inventory\.js\?v=20261213g/);
 assert.match(indexHtml, /fwrouter-settings-events\.js\?v=20260930a/);
 assert.match(indexHtml, /fwrouter-settings-journal\.js\?v=20260930a/);
 assert.match(indexHtml, /fwrouter-settings-domain-state\.js\?v=20260930a/);

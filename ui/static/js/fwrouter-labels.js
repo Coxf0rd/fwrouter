@@ -241,10 +241,26 @@
   }
 
   function settingsModeOptions(client) {
-    const category = subjectDomainCategory(client);
-    if (category === "external_client") return ["direct", "selective", "vpn", "disabled"];
-    if (category === "service" || category === "infrastructure") return ["direct", "vpn", "disabled"];
-    return ["global", "direct", "selective", "vpn", "disabled"];
+    const role = client.inventory_role;
+    let choices;
+    if (role === "router_core") choices = ["direct"];
+    else if (role === "host_runtime" || role === "docker_runtime") choices = ["direct", "vpn", "disabled"];
+    else if (role === "vless_client") choices = String(client.implementation_kind).toLowerCase() === "xray"
+      ? ["vpn", "disabled"] : ["direct", "selective", "vpn", "disabled"];
+    else if (role === "lan_client" || role === "external_network_source") choices = ["global", "direct", "selective", "vpn", "disabled"];
+    else return [];
+
+    const declared = client.supported_admin_modes;
+    if (declared === undefined) return choices;
+    if (!Array.isArray(declared)) return [];
+    const supported = declared.map(value => typeof value === "string" ? value.trim().toLowerCase() : "");
+    return choices.filter(mode => supported.includes(mode));
+  }
+
+  function subjectModeRejected(error) {
+    // POST may return a conflict in an HTTP 200 envelope. Poll failures carry the terminal job.
+    const status = error.job?.status || error.payload?.data?.status;
+    return ["conflict", "failed", "cancelled"].includes(status) || error.status === 422;
   }
 
   function defaultEnabledModeFor(client) {
@@ -275,6 +291,7 @@
     presentationState,
     presentationLevelClass,
     settingsModeOptions,
+    subjectModeRejected,
     defaultEnabledModeFor,
     safeHumanServerLabel,
   };
