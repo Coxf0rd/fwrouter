@@ -644,7 +644,11 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
     _setup(monkeypatch, tmp_path)
     url = "https://one.example/sub"
     ref = _source_id(url)
-    _import(monkeypatch, {url: ("only",)})
+    selection_drift = change in {"selection", "before_bind"}
+    sources = {url: ("only",)}
+    if selection_drift:
+        sources["https://two.example/sub"] = ("changed",)
+    _import(monkeypatch, sources)
     original = _start_delete(ref)["job_id"]
     assert delete_subscription_source_intent(ref, job_id=None if change == "legacy" else original)["ok"]
     code = {"queue_timeout": "JOB_STALE_QUEUE_TIMEOUT", "failed_without_evidence": "JOB_HANDLER_FAILED"}
@@ -659,6 +663,9 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
             connection.execute("UPDATE jobs SET job_type='subscription_refresh' WHERE job_id=?", (original,))
         if change == "metadata":
             connection.execute("UPDATE subscription_state SET metadata_json='{}' WHERE id=1")
+        if selection_drift:
+            assert connection.execute("SELECT inventory_state FROM servers WHERE server_id='changed'").fetchone()[0] == "active"
+            assert connection.execute("SELECT active_auto_server_id FROM routing_global_state WHERE id=1").fetchone()[0] != "changed"
         if change == "selection":
             connection.execute("UPDATE routing_global_state SET active_auto_server_id='changed' WHERE id=1")
         if change == "revision":
@@ -671,9 +678,11 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
         assert change == "before_bind"
         with subscription_service.db_session() as connection:
             connection.execute("UPDATE routing_global_state SET active_auto_server_id='changed' WHERE id=1")
-        with xray_writer_guard(), pytest.raises(subscription_service.SubscriptionInventoryGenerationBlocked):
+        with xray_writer_guard():
             admission = subscription_service._claim_subscription_inventory_admission()
-            subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            with pytest.raises(subscription_service.SubscriptionInventoryGenerationBlocked) as exc:
+                subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            assert exc.value.result["reason"] == "delete_inventory_owner_stale"
         return {"ok": False, "stage": "inventory_generation_admission"}
 
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", publish)
@@ -684,6 +693,8 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
         assert result["stage"] == "inventory_generation_admission" and result["reconcile_pending"] is True
     else:
         assert result["source"]["deleted"] is False and result["stage"] == "preflight"
+        if change == "selection":
+            assert result["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
         with subscription_service.db_session() as connection:
             assert subscription_service._read_subscription_native_generation(connection) == before
     if change == "readded":
