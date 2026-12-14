@@ -346,6 +346,8 @@ def test_stable_check_reports_pending_updater_without_changing_acceptance(
         assert ("--self-upgrade" in updater["detail"]) is (not admitted)
         if admitted:
             assert "--stable" in result["stages"]["Recovery"]["detail"]
+            assert "return protection" not in result["stages"]["Recovery"]["detail"]
+            assert result["rollback_database_backup"] == "NOT_REQUIRED"
         assert result["status"] == status
         assert result["acceptance"]["status"] == "VERIFIED"
         assert deploy._identity_path(paths).read_bytes() == before
@@ -726,12 +728,21 @@ def test_self_upgrade_retries_atomic_replacement_left_pending_after_interruption
     assert deploy._read_identity(paths)["operation"]["status"] == "COMPLETE"
 
 
-def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
-        self_upgrade_fixture, tmp_path, monkeypatch) -> None:
-    """Explicit updater handoff only; no Stable admission, live backup or native qualification."""
+def _load_checked_updater(module_path, name, expected, monkeypatch):
     from types import ModuleType
 
-    deploy, paths, source, sha, module_path, wrapper_path, args, api_calls = self_upgrade_fixture
+    # Execute exactly the checked bytes, never a cached module or a second disk read.
+    payload = module_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        pytest.fail("Unexpected installed updater bytes")
+    module = ModuleType(name)
+    module.__file__ = str(module_path)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(compile(payload, str(module_path), "exec"), module.__dict__)
+    return module
+
+
+def _load_f919e27(deploy, module_path, monkeypatch):
     revision = "f919e27f182293b8c395096fe2cca7d3615f30d2"
     old_digest = "df84518437eca6359ab80d247d636b8ff370dd79381c15a1f2ecd44101c4433e"
     blob = deploy._run_bytes(["/usr/bin/git", "-C", str(ROOT), "cat-file", "blob",
@@ -741,23 +752,19 @@ def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
     if hashlib.sha256(blob.stdout).hexdigest() != old_digest:
         pytest.fail("Historical updater differs from the pinned installed module")
     module_path.write_bytes(blob.stdout)
+    return _load_checked_updater(module_path, "test_installed_f919e27", old_digest, monkeypatch), old_digest
+
+
+def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
+        self_upgrade_fixture, tmp_path, monkeypatch) -> None:
+    """Explicit updater handoff only; no Stable admission, live backup or native qualification."""
+    deploy, paths, source, sha, module_path, wrapper_path, args, api_calls = self_upgrade_fixture
+    old, old_digest = _load_f919e27(deploy, module_path, monkeypatch)
     wrapper = wrapper_path.read_bytes()
     candidate_digest = deploy._digest(source / "installer/local_deploy.py")
     assert candidate_digest != old_digest
     args.expected_installed_module_sha256 = old_digest
 
-    def load_installed(name, expected):
-        # Execute exactly the checked bytes, never a cached module or a second disk read.
-        payload = module_path.read_bytes()
-        if hashlib.sha256(payload).hexdigest() != expected:
-            pytest.fail("Unexpected installed updater bytes")
-        module = ModuleType(name)
-        module.__file__ = str(module_path)
-        monkeypatch.setitem(sys.modules, name, module)
-        exec(compile(payload, str(module_path), "exec"), module.__dict__)
-        return module
-
-    old = load_installed("test_installed_f919e27", old_digest)
     for name in ("_gh_api", "_gh_artifact_zip", "_run"):
         monkeypatch.setattr(old, name, getattr(deploy, name))
     app = pristine_checkout(tmp_path / "app")
@@ -789,7 +796,7 @@ def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
     assert pending["last_verified_install"] == installed and pending["components"] == original["components"]
     assert api_calls["main"] == 2 and wrapper_path.read_bytes() == wrapper
 
-    resumed = load_installed("test_handoff_candidate", candidate_digest)
+    resumed = _load_checked_updater(module_path, "test_handoff_candidate", candidate_digest, monkeypatch)
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("Offline resume must not fetch, replace or write on a rejected transition")
@@ -1743,6 +1750,95 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
     return invoke, shas, proof
 
 
+def _isolate_forward_preflight(monkeypatch, deploy, source, lifecycle, *, updater_only=False):
+    monkeypatch.setattr(deploy, "_temporary_main", lambda *_: nullcontext(source))
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, None))
+    monkeypatch.setattr(deploy, "check", lambda *_: "NOOP" if updater_only else "READY_TO_APPLY")
+    monkeypatch.setattr(deploy, "_facts", lambda *_: (updater_only, True, True))
+    monkeypatch.setattr(deploy, "_stable_updater_args", lambda *_: object())
+    monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: {"backend_sha256": "f" * 64})
+    monkeypatch.setattr(deploy, "_prepare_backend_retirements", lambda *_: [])
+    monkeypatch.setattr(deploy, "_strict_database_preflight", lambda *a, **kw: "canonical")
+    monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda _, raw: {**raw, "observed": True})
+    for name in ("_storage_preflight", "_verify_dependency_compatibility", "_find_source_commit"):
+        monkeypatch.setattr(deploy, name, lambda *_: None)
+
+
+def test_forward_admission_from_f919e27_blocks_unaccepted_return_without_recovery_pin(
+        deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    deploy, paths, _, _, marker, env, _, calls, *_ = deployment_fixture
+    invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, accept_latest=False)
+    origin = Path(deploy.MAIN_ORIGIN)
+    deploy._write_config(paths.config, origin, shas[2], paths.owner_uid)
+    policy = paths.target("etc/fwrouter/deploy-acceptance.json")
+    policy.write_text(json.dumps({"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+                                  "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/"}))
+    policy.chmod(0o600)
+    owner, _, ui = deploy._source_modules(origin, paths)
+    original = deploy._read_identity(paths)
+    last = original["last_verified_install"]
+    operation = original["operation"]
+    identity_file = deploy._identity_path(paths)
+    before = identity_file.read_bytes()
+    checkpoint = paths.state_dir / "pending.json"
+    protected = {path: path.read_bytes() for path in (checkpoint, marker, env, policy, paths.config)}
+    previous_calls = calls.copy()
+    assert last["git_sha"] == shas[2] and last["acceptance"]["status"] == "NOT_VERIFIED"
+    assert operation["status"] == "VERIFIED_CONTENT" and operation["lifecycle_status"] == "complete"
+    assert operation["operation_id"] == last["operation_id"]
+    saved = owner._read_checkpoint(checkpoint)
+    assert saved["status"] == "complete" and saved["backend_manifest_sha256"] == last["installed_content"]["backend_sha256"]
+    assert deploy._rollback_target(original)["source_sha"] == shas[1]
+    assert deploy._unaccepted_stable_backend(original) == last["installed_content"]["backend_sha256"]
+
+    # Only the admission and backup gates run with the disposable-target shortcut off.
+    old, _ = _load_f919e27(deploy, tmp_path / "historical.py", monkeypatch)
+    source = deploy.StableSource(tmp_path, _qualification("d" * 40))
+    lifecycle = SimpleNamespace(
+        PERSISTENT_TIMERS=(), _traffic_timer_update_required=lambda _: False,
+        _preflight_timer_restore=lambda *_: None, _validate_state_dir=lambda _: None,
+        _read_checkpoint=owner._read_checkpoint, _backend_manifest=owner._backend_manifest,
+        _manifest_digest=owner._manifest_digest)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Forward preflight must not start a process, reserve a backup or publish")
+
+    for module, reason in ((deploy, "qualified recovery backup pin"),
+                           (old, "exact accepted current Stable identity")):
+        with monkeypatch.context() as isolated:
+            isolated.setattr(module, "MAIN_ORIGIN", deploy.MAIN_ORIGIN)
+            isolated.setattr(module, "_current_main", lambda: source.commit)
+            _isolate_forward_preflight(isolated, module, source, lifecycle)
+            isolated.setattr(subprocess, "Popen", forbidden)
+            for name in ("_run", "_run_bytes", "_gh_api", "_gh_artifact_zip", "_prepare_managed_backup",
+                         "_pin_retired_ui_release", "_self_upgrade", "apply"):
+                isolated.setattr(module, name, forbidden)
+            if module is deploy:
+                isolated.setattr(module, "_write_identity", forbidden)
+            with pytest.raises(module.DeploymentIncomplete, match=reason):
+                module._stable_deploy(deploy.replace(paths, test_driver=False), {"stages": {}},
+                                      owner_driver=forbidden, system_driver=forbidden, progress=lambda _: None)
+        if module is deploy:
+            assert identity_file.read_bytes() == before
+            assert deploy._rollback_target(deploy._read_identity(paths)) == original["stable_current"]
+
+    admitted = deploy._read_identity(paths)
+    assert admitted == {**original, "stable_admission": source.qualification}
+    assert deploy._rollback_target(admitted) is None
+    assert deploy._installed_content_identity(origin, paths, owner, ui) == last["installed_content"]
+    pinned = identity_file.read_bytes()
+    code, report = invoke("--stable", "--check")
+    assert code == 3 and report["status"] == "STABLE_RECOVERY_PENDING", report["stages"]
+    assert report["storage"]["stable_current"] == shas[1] and report["installed_version"] == shas[2]
+    assert report["storage"]["stable_rollback"] is None and report["rollback_database_backup"] == "NOT_VERIFIED"
+    assert report["stages"]["Rollback database"]["status"] == "INCOMPLETE"
+    recovery = report["stages"]["Recovery"]
+    assert recovery["status"] == "INCOMPLETE" and f"--stable to resume {source.commit[:12]}" in recovery["detail"]
+    assert "No rollback target" in recovery["detail"] and "return protection is not verified" in recovery["detail"]
+    assert identity_file.read_bytes() == pinned and calls == previous_calls
+    assert all(path.read_bytes() == content for path, content in protected.items())
+
+
 @pytest.mark.parametrize(("case", "expected"), [
     ("no-policy", []), ("wrong-pin", []), ("unsafe-mode", []), ("missing-file", []),
     ("dangling-sidecar", []),
@@ -1869,21 +1965,10 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
     monkeypatch.setattr(deploy, "_read_identity", lambda _: dict(identity))
     monkeypatch.setattr(deploy, "_write_identity", write)
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
-    monkeypatch.setattr(deploy, "_temporary_main", lambda *_: nullcontext(source))
     monkeypatch.setattr(deploy, "_current_main", current_main)
-    monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, None))
-    updater_only = case == "updater-only"
-    monkeypatch.setattr(deploy, "check", lambda *_: "NOOP" if updater_only else "READY_TO_APPLY")
-    monkeypatch.setattr(deploy, "_facts", lambda *_: (updater_only, True, True))
-    monkeypatch.setattr(deploy, "_stable_updater_args", lambda *_: object())
+    _isolate_forward_preflight(monkeypatch, deploy, source, lifecycle, updater_only=case == "updater-only")
     monkeypatch.setattr(deploy, "_self_upgrade", publish)
-    monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: {"backend_sha256": "f" * 64})
-    monkeypatch.setattr(deploy, "_prepare_backend_retirements", lambda *_: [])
-    monkeypatch.setattr(deploy, "_strict_database_preflight", lambda *a, **kw: "canonical")
-    monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda _, raw: {**raw, "observed": True})
     monkeypatch.setattr(deploy, "_managed_rollback_backup", lambda *_: pytest.fail("unexpected backup reservation"))
-    for name in ("_storage_preflight", "_verify_dependency_compatibility", "_find_source_commit"):
-        monkeypatch.setattr(deploy, name, lambda *_: None)
     monkeypatch.setattr(deploy, "_run", verify)
 
     result = {"stages": {}}
