@@ -583,7 +583,10 @@ def collect_ui_external_connection_endpoint(connection_id: str, request: Externa
 
 @router.get("/ui/settings/display", response_model=ApiResponse, summary='Get UI Display Settings')
 def get_ui_display_settings_endpoint() -> ApiResponse:
-    return ApiResponse(ok=True, data={"display_settings": get_ui_display_settings()})
+    return ApiResponse(ok=True, data={
+        "display_settings": get_ui_display_settings(),
+        "supports_traffic_pair_update": True,
+    })
 
 
 @router.put("/ui/settings/display", response_model=ApiResponse, summary='Save UI Display Settings')
@@ -624,6 +627,9 @@ async def save_ui_display_settings_endpoint(request: Request) -> Response:
                             exc.code, conflict=exc.status_code in {409, 412, 428}, error=exc,
                         )
                     raise
+        elif isinstance(raw_payload.get("subject_traffic_preferences"), list):
+            # A single-row update is intentionally invalid under the legacy whole-map schema.
+            result = save_ui_display_settings(raw_payload)
         else:
             payload = UiDisplaySettingsRequest.model_validate(raw_payload).model_dump(exclude_none=True)
             result = save_ui_display_settings(payload)
