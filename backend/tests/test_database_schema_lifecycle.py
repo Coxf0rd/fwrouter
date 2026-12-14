@@ -189,6 +189,52 @@ def test_explicit_initialization_publishes_complete_current_schema(monkeypatch, 
 
 
 @pytest.mark.no_database_autoinit
+@pytest.mark.parametrize("origin", ["canonical", 7, 10, "deployment"])
+def test_schema27_profile_enforces_declared_routing_and_ping_constraints(monkeypatch, tmp_path, origin):
+    path = _retarget(monkeypatch, tmp_path / "state")
+    assert initialize_database()["ok"] is True
+    if origin == "deployment":
+        _install_deployment_legacy_schema27_profile(path)
+    elif origin != "canonical":
+        _install_known_legacy_schema27_profile(path, origin=origin)
+
+    connection = connect()
+    try:
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        connection.execute("BEGIN")
+        connection.execute("INSERT INTO servers(server_id, server_name) VALUES ('target', 'Test')")
+        connection.execute(
+            "INSERT INTO routing_global_state(id, desired_fixed_server_id, applied_fixed_server_id, "
+            "active_auto_server_id) VALUES (1, 'target', 'target', 'target')"
+        )
+        read_targets = (
+            "SELECT desired_fixed_server_id, applied_fixed_server_id, active_auto_server_id "
+            "FROM routing_global_state WHERE id=1"
+        )
+        original = ("target",) * 3
+        assert tuple(connection.execute(read_targets).fetchone()) == original
+        connection.execute("INSERT INTO server_ping_state(server_id) VALUES ('target')")
+        update = "UPDATE server_ping_state SET manual_status='unrecognized' WHERE server_id='target'"
+        if origin == "deployment":
+            assert connection.execute(update).rowcount == 1
+        else:
+            with pytest.raises(sqlite3.IntegrityError, match="^CHECK constraint failed: manual_status") as exc:
+                connection.execute(update)
+            assert exc.value.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK
+
+        assert connection.execute("DELETE FROM servers WHERE server_id='target'").rowcount == 1
+        assert connection.execute("SELECT 1 FROM server_ping_state WHERE server_id='target'").fetchone() is None
+        # FK checks cannot detect references omitted from the historical 7 and 10/11 DDL.
+        expected = original if origin in (7, 10) else (None,) * 3
+        assert tuple(connection.execute(read_targets).fetchone()) == expected
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        connection.rollback()
+        connection.close()
+
+
+@pytest.mark.no_database_autoinit
 def test_existing_current_database_is_observed_without_reseeding_or_rewriting(monkeypatch, tmp_path: Path) -> None:
     path = _retarget(monkeypatch, tmp_path / "state")
     assert initialize_database()["ok"] is True
