@@ -1501,12 +1501,14 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("no-policy", []), ("wrong-pin", []), ("unsafe-mode", []), ("missing-file", []),
+    ("dangling-sidecar", []),
     ("backend-is-current", []), ("corrupt", ["verify"]),
     ("replaced", ["verify", "lock"]), ("sidecar", ["verify", "lock"]),
     ("policy", ["verify", "lock"]), ("manifest", ["verify", "lock"]),
     ("identity", ["verify", "lock"]), ("became-unaccepted", ["lock"]),
     ("valid", ["verify", "lock", "write", "verify", "publish"]),
     ("changed-after-admission", ["verify", "lock", "write", "verify"]),
+    ("sidecar-during-final-check", ["verify", "lock", "write", "verify"]),
     ("resuming", ["lock", "verify", "publish"]), ("updater-only", ["lock", "write", "publish"]),
     ("same-backend", ["lock", "write", "verify", "publish"]),
 ])
@@ -1549,10 +1551,14 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
         policy_path.chmod(0o600)
     if case == "missing-file":
         backup.unlink()
+    if case == "dangling-sidecar":
+        backup.with_name(backup.name + "-wal").symlink_to(tmp_path / "missing")
     if case == "corrupt":
         backup.write_bytes(b"invalid")
 
     events = []
+    writes = []
+    expected_admission = json.loads(json.dumps({**identity, "stable_admission": source.qualification}))
     mutex = deploy._configuration_component_lock
 
     if case == "replaced":
@@ -1593,10 +1599,13 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
         assert argv[0] == "fixture-python" and argv[-3] == str(backup)
         events.append("verify")
         failed = hashlib.sha256(backup.read_bytes()).hexdigest() != argv[-2]
+        if case == "sidecar-during-final-check" and writes:
+            backup.with_name(backup.name + "-wal").touch()
         return subprocess.CompletedProcess(argv, int(failed), "", "")
 
     def write(_paths, record):
         assert record["stable_admission"] == source.qualification
+        writes.append(json.loads(json.dumps(record)))
         events.append("write")
         if case == "changed-after-admission":
             backup.write_bytes(b"changed")
@@ -1635,10 +1644,13 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
 
     result = {"stages": {}}
     error = deploy.DeploymentError if case in {"unsafe-mode", "missing-file", "corrupt", "sidecar",
+                                              "dangling-sidecar", "sidecar-during-final-check",
                                               "changed-after-admission"} else deploy.DeploymentIncomplete
     with pytest.raises(BeforePublication if "publish" in expected else error):
         deploy._stable_deploy(paths, result, owner_driver=None, system_driver=None, progress=lambda _: None)
     assert events == expected
+    if case == "sidecar-during-final-check":
+        assert writes == [expected_admission]
     if case in {"valid", "resuming"}:
         assert result["backup"]["status"] == "REUSED"
     if case == "no-policy":

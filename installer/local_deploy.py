@@ -4632,7 +4632,7 @@ def _recovery_backup_stamp(paths: Paths, policy: dict, old_manifest: str) -> tup
                 or stat.S_IMODE(info.st_mode) != 0o600):
             raise DeploymentError("recovery backup is not an owner-only standalone database")
         for suffix in ("-wal", "-shm", "-journal"):
-            if path.with_name(path.name + suffix).exists():
+            if os.path.lexists(path.with_name(path.name + suffix)):
                 raise DeploymentError("recovery backup has a SQLite sidecar")
         return tuple(getattr(info, key) for key in _RECOVERY_FILE_FIELDS)
     except OSError as exc:
@@ -4655,8 +4655,8 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
         )
         verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
                         timeout=180, host_environment=True)
-        after = path.lstat()
-        if verified.returncode or tuple(getattr(after, key) for key in _RECOVERY_FILE_FIELDS) != before:
+        after = _recovery_backup_stamp(paths, policy, old_manifest)
+        if verified.returncode or after != before:
             raise DeploymentError("recovery backup failed structural or pinned content verification")
     except OSError as exc:
         raise DeploymentError("recovery backup could not be read safely") from exc
