@@ -457,6 +457,7 @@ def test_core_only_selective_preflight_does_not_authorize_mode_commit(
     from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
     from fwrouter_api.services import apply_orchestrator_results as results
     from fwrouter_api.services import dataplane_global, dnsmasq, external_vpn, mihomo_config_status
+    from fwrouter_api.services.action_contract import build_job_action_response
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
 
     _seed_clean_direct_server_mode_intent()
@@ -531,6 +532,14 @@ def test_core_only_selective_preflight_does_not_authorize_mode_commit(
         assert preflight["missing_by_mode"]["selective"] == validation["missing"]
         assert reconciles == []
         assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
+        message = "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+        assert validation["message"] == result["message"] == message
+        response = build_job_action_response(
+            {"status": "failed", "result": {"mutation": result}}, result_key="routing_mutation",
+        )
+        assert response.ok is False
+        assert response.error == {"code": result["code"], "message": message}
+        assert response.data["routing_mutation"]["message"] == message
     else:
         assert validation["ok"] is True
         assert preflight["missing_by_mode"]["selective"] == []
@@ -545,6 +554,7 @@ def test_core_only_selective_preflight_does_not_authorize_mode_commit(
     assert routing["desired_mode"] == routing["applied_mode"] == "direct"
     assert routing["apply_state"] == "failed"
     assert routing["error_code"] == result["code"]
+    assert routing["error_message"] == result["message"]
     with db_session() as connection:
         assert read_selection_fence(connection) == selection
 
