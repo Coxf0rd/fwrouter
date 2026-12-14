@@ -216,8 +216,11 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
     else if (
       states.some((s) => s.value === true || s.value?.status === "success")
     ) {
-      touch("refreshed");
-      notify(t("refreshed"));
+      if (readOnly) notify(l("Данные раздела считаны", "Section data read"));
+      else {
+        touch("refreshed");
+        notify(t("refreshed"));
+      }
     } else
       notify(
         l("Не удалось запустить новое чтение", "No new read was started"),
