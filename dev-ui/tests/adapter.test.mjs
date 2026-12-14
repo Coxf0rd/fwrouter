@@ -535,13 +535,72 @@ test("read-only views interpret the actual facade projections", async (t) => {
       };
       const contains = (...ids) => ids.some((id) =>
         /private-/.test(el(id).textContent + el(id).innerHTML + el(id).value));
+      const autoButton = el("serverAutoReturn"), serverTable = el("autoServerTable");
+      autoButton.setAttribute = (key, value) => { autoButton[key] = String(value); };
+      autoButton.removeAttribute = (key) => { delete autoButton[key]; };
       await exercise("servers", loadServerInventory, renderServerInventory, {
-        items: [{ id: "s", name: "private-server", countryCode: "de", sourceName: "private-source" }],
+        items: [{ id: "s", name: "private-server", countryCode: "de", providerName: "private-source",
+          present: true, auto: { enabled: false, eligible: false } }],
         selection: { mode: "manual", targetServerId: "s" }, activeServerId: "s",
         routing: { mode: "VPN", vpnState: "up" },
         vpnAuto: { scope: { kind: "subscription", name: "private-scope" } },
       }, () => contains("autoServerTable", "adminServerCurrent", "activeServerSource", "serverFeedback", "serverScope"),
       loadInitialServers);
+      const feedback = el("serverFeedback"), source = el("activeServerSource");
+      assert.match(serverTable.innerHTML, />Вручную<.*Выключено/s);
+      assert.match(feedback.textContent, /Цель по снимку: private-server. Подключение не подтверждено/);
+      assert.doesNotMatch(source.textContent, /private-source/);
+      const twin = { name: "Twin", present: true, canSelect: true, providerName: "Provider" };
+      const servers = {
+        routing: { mode: "GLOBAL" }, vpnAuto: { scope: { kind: "subscription", name: "Scope" } },
+        selection: { mode: "auto", targetServerId: "in", autoAvailable: true },
+        items: [
+          { ...twin, id: "out", auto: { enabled: true, eligible: false } },
+          { ...twin, id: "in", auto: { enabled: true, eligible: true } },
+          { ...twin, id: "bad", auto: { enabled: false, eligible: true } },
+          { ...twin, id: "gone", present: false, auto: { enabled: true, eligible: true } },
+        ],
+      };
+      const row = (key) => serverTable.innerHTML.split('data-row-id="' + key + '"')[1].split("</tr>")[0];
+      const noSelection = () => {
+        assert.doesNotMatch(serverTable.innerHTML, />Авто<|>Кандидат<|Provider/);
+        assert.equal(autoButton["aria-pressed"], undefined);
+        assert.equal(el("serverAutoText").textContent, "VPN-auto");
+        assert.equal(el("modeTitle").textContent, "Режим неизвестен");
+        assert.equal(el("serverScope").textContent, "Охват неизвестен");
+        assert.doesNotMatch(source.textContent + feedback.textContent, /Авто|Twin|кандидатов/);
+      };
+      replies.push(ok(servers), json(null, 503), ok(servers));
+      await loadServerInventory();
+      assert.match(row("in"), />Авто<.*>Кандидат</s);
+      assert.match(row("out"), />Включено, не кандидат</);
+      assert.doesNotMatch(row("out"), />Авто</);
+      for (const key of ["bad", "gone"]) assert.match(row(key), /server-auto-cell">Неизвестно</);
+      assert.doesNotMatch(serverTable.innerHTML, /role="switch"|>Доступен<|>Текущий</);
+      assert.equal(autoButton["aria-pressed"], "true");
+      assert.equal(source.textContent, "Выбор по снимку: Авто");
+      await loadServerInventory();
+      noSelection();
+      const reloadServers = loadServerInventory();
+      noSelection();
+      assert.match(feedback.textContent, /устарели/);
+      assert.equal(await reloadServers, true);
+      assert.match(feedback.textContent, /Цель по снимку: Twin/);
+      assert.equal(el("serverScope").textContent, "Источник: Scope");
+      for (const targetServerId of ["out", "gone", "bad"]) {
+        replies.push(ok({ ...servers, selection: { ...servers.selection, targetServerId } }));
+        await loadServerInventory();
+        assert.doesNotMatch(row(targetServerId), />Авто</);
+        assert.match(feedback.textContent, /Цель не подтверждена/);
+      }
+      replies.push(ok({ ...servers, selection: { ...servers.selection, autoAvailable: false } }),
+        json(null, 503), ok(servers));
+      await loadServerInventory();
+      assert.doesNotMatch(row("in"), />Авто<|>Кандидат</);
+      assert.match(feedback.textContent, /нет подтверждённых кандидатов/);
+      await loadServerInventory();
+      noSelection();
+      assert.equal(await loadServerInventory(), true);
       await exercise("subscriptions", loadSubscriptions, renderSubscriptions, {
         sources: [{ id: "s", name: "private-subscription" }], vpnAutoSourceId: "s",
       }, () => contains("subscriptionsList", "subscriptionDetail", "subscriptionsSummary"));
@@ -1027,7 +1086,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
-      ...Array(6).fill("/api/v2/ui-next/api/servers"),
+      ...Array(15).fill("/api/v2/ui-next/api/servers"),
       ...Array(11).fill("/api/v2/ui-next/api/subscriptions"),
       ...Array(13).fill("/api/v2/ui-next/api/rules"),
       ...Array(6).fill("/api/v2/ui-next/api/modules"),

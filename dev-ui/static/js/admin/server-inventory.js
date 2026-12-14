@@ -97,13 +97,16 @@ function demoSnapshot() {
   };
 }
 const view = () => (api ? snapshot : demoSnapshot());
-const sourceNames = (r) =>
-  [
+function sourceNames(r) {
+  if (readOnly)
+    return !stale && id(r.providerName) ? [l("Поставщик: ", "Provider: ") + r.providerName] : [];
+  return [
     ...(Array.isArray(r.sourceNames) && r.sourceNames.length
       ? r.sourceNames
       : [r.sourceName]),
     r.providerName,
   ].filter(id);
+}
 export function serverStatus(row, failedRead = false, now = Date.now()) {
   if (row.present === false) return "removed";
   if (failedRead || observationWindow(row.check, now) !== "current")
@@ -248,7 +251,7 @@ function updatePingProgress(operation, response) {
   renderServerInventory();
 }
 const priorityOf = (r) =>
-  Number.isSafeInteger(r?.auto?.priority) && r.present !== false
+  !(readOnly && stale) && Number.isSafeInteger(r?.auto?.priority) && r.present !== false
     ? r.auto.priority
     : null;
 function hostSelection(s) {
@@ -273,10 +276,14 @@ function hasAuto() {
 }
 function autoReason(s) {
   const sel = hostSelection(s);
+  if (readOnly)
+    return sel.autoAvailable === false
+      ? l("Для VPN-auto в списке нет подтверждённых кандидатов.", "No confirmed VPN-auto candidates in the snapshot.")
+      : null;
   return sel.autoAvailable === false
     ? sel.autoReason ||
         l("VPN-auto сейчас недоступен.", "VPN-auto is currently unavailable.")
-    : !readOnly && !hasAuto()
+    : !hasAuto()
       ? l(
           "API возврата к VPN-auto не подключён.",
           "The return to VPN-auto API is not connected.",
@@ -318,7 +325,7 @@ function renderGlobal(s) {
     local = mode === "GLOBAL" ? ["Global", "Global"] : mode ? modes[mode] : null,
     active = renderServerObservation(s, stale),
     sel = hostSelection(s),
-    source = readOnly ? s?.items.find((r) => r.id === sel.targetServerId) : active;
+    choice = modeLabel(sel.mode);
   $("modeTitle").textContent = local
     ? l(local[0], local[1])
     : l("Режим неизвестен", "Mode unknown");
@@ -329,9 +336,11 @@ function renderGlobal(s) {
           "Configured mode. Runtime application is unconfirmed.")
       : l(local[2], local[3]);
   $("activeServerSource").textContent =
-    [modeLabel(sel.mode), ...(source ? sourceNames(source).slice(0, 1) : [])]
-      .filter(Boolean)
-      .join(" · ") ||
+    (readOnly
+      ? choice && l("Выбор по снимку: ", "Selection in snapshot: ") + choice
+      : [choice, ...(active ? sourceNames(active).slice(0, 1) : [])]
+          .filter(Boolean)
+          .join(" · ")) ||
     l("Источник выбора не подтверждён", "Selection source unconfirmed");
   $("adminSelectiveInline").hidden = $("modeDivider").hidden =
     mode !== "SELECTIVE";
@@ -348,7 +357,8 @@ function renderGlobal(s) {
   document.querySelectorAll("[data-mode]").forEach((b) => {
     const active = b.dataset.mode === mode;
     b.classList.toggle("is-active", active);
-    b.setAttribute("aria-pressed", active);
+    if (readOnly && !mode) b.removeAttribute("aria-pressed");
+    else b.setAttribute("aria-pressed", active);
     setBusy(
       b,
       currentOperation()?.method === "setRoutingSettings" &&
@@ -389,7 +399,28 @@ function autoReasonForRow(r) {
             : "")
   );
 }
+// Eligibility is not a ping result or evidence of an active connection.
+function autoStatus(r) {
+  const { enabled, eligible } = r.auto ?? {};
+  if (stale || r.present !== true || typeof enabled !== "boolean" ||
+      typeof eligible !== "boolean" || (eligible && (!enabled || snapshot?.selection?.autoAvailable === false)))
+    return "unknown";
+  return eligible ? "candidate" : enabled ? "excluded" : "off";
+}
+function autoLabel(r) {
+  switch (autoStatus(r)) {
+    case "candidate": return l("Кандидат", "Candidate");
+    case "excluded": return l("Включено, не кандидат", "Enabled, not a candidate");
+    case "off": return l("Выключено", "Off");
+    default: return l("Неизвестно", "Unknown");
+  }
+}
+function snapshotTarget(r, sel) {
+  return !stale && r?.present === true && r.id === sel.targetServerId &&
+    (sel.mode === "manual" || (sel.mode === "auto" && autoStatus(r) === "candidate"));
+}
 function autoCell(r, key) {
+  if (readOnly) return autoLabel(r);
   const enabled = r.auto?.enabled === true,
     op = currentOperation(),
     applying = op?.kind === "participation" && op.rowId === r.id;
@@ -411,6 +442,7 @@ function allowPriority(r) {
   );
 }
 function priorityCell(r) {
+  if (readOnly && stale) return "—";
   const saving =
     currentOperation()?.kind === "priority" &&
     currentOperation()?.rowId === r.id;
@@ -432,7 +464,7 @@ function rowHtml(r) {
     sel = hostSelection(s),
     key = esc(r.id),
     active = !readOnly && r.id === s?.activeServerId,
-    target = r.id === sel.targetServerId;
+    target = readOnly ? snapshotTarget(r, sel) : r.id === sel.targetServerId;
   const local = currentOperation()?.intent,
     remote = selectionInFlight(s),
     waiting =
@@ -466,10 +498,10 @@ const serverTable = createTable({
     availabilityColumn,
     {
       key: "auto",
-      label: () => l("Авто", "Auto"),
-      sort: (r) =>
+      label: () => readOnly ? l("Авто по снимку", "Auto in snapshot") : l("Авто", "Auto"),
+      sort: readOnly ? autoLabel : (r) =>
         typeof r.auto?.enabled === "boolean" ? Number(r.auto.enabled) : null,
-      type: "number",
+      type: readOnly ? "text" : "number",
     },
     {
       key: "priority",
@@ -507,7 +539,7 @@ const serverTable = createTable({
       (api && !snapshot
         ? "—"
         : `${count}${count === total ? "" : ` / ${total}`} ${l("в списке", "listed")}`) +
-      (view()?.vpnAuto?.status ? ` · ${view().vpnAuto.status}` : "");
+      (!readOnly && view()?.vpnAuto?.status ? ` · ${view().vpnAuto.status}` : "");
   },
 });
 function selectionNote(s) {
@@ -515,6 +547,11 @@ function selectionNote(s) {
     target = s?.items.find((r) => r.id === sel.targetServerId),
     mode = targetMode(sel.mode);
   if (!s) return "";
+  if (readOnly)
+    return snapshotTarget(target, sel)
+      ? l("Цель по снимку: ", "Target in snapshot: ") + target.name +
+        l(". Подключение не подтверждено.", ". Connection unconfirmed.")
+      : l("Цель не подтверждена.", "Target unconfirmed.");
   if (mode === null)
     return l(
       "Источник выбора не подтверждён backend.",
@@ -530,8 +567,6 @@ function selectionNote(s) {
       "Подтверждённой цели больше нет в инвентаре.",
       "The confirmed target is missing from the inventory.",
     );
-  if (readOnly && target)
-    return l("Назначенная VPN-цель: ", "Assigned VPN target: ") + target.name;
   if (target && s.routing?.mode === "DIRECT")
     return (
       l("VPN-цель: ", "VPN target: ") +
@@ -552,7 +587,8 @@ function selectionNote(s) {
   return "";
 }
 export function renderServerInventory() {
-  const s = view(),
+  const inventory = view(),
+    s = readOnly && stale ? null : inventory,
     sel = hostSelection(s),
     mode = targetMode(sel.mode),
     auto = $("serverAutoReturn"),
@@ -577,7 +613,8 @@ export function renderServerInventory() {
     (!api ? ` · ${l("Демо", "Demo")}` : "");
   auto.classList.toggle("is-auto-active", mode === "auto" && !readOnly);
   setBusy(auto, !!autoWaiting);
-  auto.setAttribute("aria-pressed", mode === "auto");
+  if (readOnly && !mode) auto.removeAttribute("aria-pressed");
+  else auto.setAttribute("aria-pressed", mode === "auto");
   const autoDisabled =
     readOnly || !!reminder || mode === "auto" || busy() || stale || !s || !!remote;
   auto.setAttribute("aria-disabled", autoDisabled);
@@ -602,7 +639,9 @@ export function renderServerInventory() {
             "The server inventory API is not connected.",
           )
         : reading
-          ? l("Чтение серверов…", "Loading servers…")
+          ? readOnly && stale
+            ? l("Чтение серверов… Данные устарели.", "Loading servers… Stale data.")
+            : l("Чтение серверов…", "Loading servers…")
           : feedback,
     remote && !op
       ? l(
@@ -668,7 +707,7 @@ export function renderServerInventory() {
       expiryTimer = redrawOnExpiry(s.items.map((row) => row.check), renderServerInventory);
   }
   serverTable.update({
-    rows: s?.items ?? [],
+    rows: inventory?.items ?? [],
     phase: reading
       ? "loading"
       : loadError
