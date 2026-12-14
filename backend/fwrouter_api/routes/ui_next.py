@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -35,7 +36,7 @@ from fwrouter_api.services.live_probe_cache import (
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth
 from fwrouter_api.db.schema_state import summarize_schema_state
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
-from fwrouter_api.services.traffic import get_traffic_accounting_state, list_monthly_traffic
+from fwrouter_api.services.traffic import readonly_monthly_snapshot
 from fwrouter_api.services.subscription import (
     _safe_source_label,
     _source_id,
@@ -43,6 +44,7 @@ from fwrouter_api.services.subscription import (
     get_subscription_state,
 )
 from fwrouter_api.services.ui_state import list_ui_settings_inventory
+from fwrouter_api.services.ui_state_common import KINDS_BY_INVENTORY_ROLE
 
 
 router = APIRouter()
@@ -447,45 +449,80 @@ def _rules() -> dict[str, Any]:
     return {"groups": groups, "refilter": {"configuration": str(state.get("status") or "unknown"), "runtime": "unknown"}}
 
 
-def _traffic_monthly() -> dict[str, Any]:
-    state = get_traffic_accounting_state()
-    rows = list_monthly_traffic(limit=500)
-    items = [
-        {
-            key: row[key]
-            for key in (
-                "subject_id", "period_month", "direct_rx_bytes", "direct_tx_bytes",
-                "vpn_rx_bytes", "vpn_tx_bytes", "blocked_rx_bytes", "blocked_tx_bytes",
-                "total_direct_bytes", "total_vpn_bytes", "total_blocked_bytes", "updated_at",
-            )
-            if key in row
-        }
-        for row in rows
-    ]
-    subject_ids = [str(row.get("subject_id") or "") for row in rows if row.get("subject_id")]
-    if subject_ids:
-        from fwrouter_api.db.connection import db_session
+def _monthly_updated_at(value: Any) -> str | None:
+    # Preserve unzoned SQLite wall times as such. External rows can carry arbitrary metadata.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?",
+        value,
+    ):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp.isoformat() if stamp.tzinfo else value
 
-        placeholders = ",".join("?" for _ in subject_ids)
-        with db_session() as connection:
-            names = connection.execute(
-                f"SELECT subject_id, COALESCE(NULLIF(alias, ''), display_name) AS label FROM subjects WHERE subject_id IN ({placeholders})",
-                subject_ids,
-            ).fetchall()
-        labels = {str(row["subject_id"]): _safe_name(row["label"]) for row in names}
-        for item in items:
-            raw_subject_id = str(item["subject_id"])
-            item["subject_id"] = _opaque_id("client", raw_subject_id)
-            if labels.get(raw_subject_id):
-                item["subjectName"] = labels[raw_subject_id]
-    return {
-        "items": items,
-        "complete": len(rows) < 500,
-        "aggregation": "subject-calendar-month",
-        "retentionMonths": int(state.get("retention_months") or 12),
-        "lastCollectedAt": state.get("last_collected_at"),
-        "signalAuthority": state.get("signal_authority"),
-    }
+
+def _monthly_subject_names(subject_ids: list[str]) -> dict[str, str]:
+    from fwrouter_api.db.connection import db_session
+
+    if not subject_ids:
+        return {}
+    placeholders = ",".join("?" for _ in subject_ids)
+    with db_session() as connection:
+        subjects = connection.execute(
+            "SELECT subject_id, subject_role, implementation_kind, alias, display_name "
+            f"FROM subjects WHERE subject_id IN ({placeholders})",
+            subject_ids,
+        ).fetchall()
+    labels = {}
+    for subject in subjects:
+        subject_id = subject["subject_id"]
+        label = subject["alias"]
+        if (not label and subject["subject_role"] != "vless_client"
+                and subject["implementation_kind"] not in KINDS_BY_INVENTORY_ROLE["vless_client"]):
+            label = subject["display_name"]
+        labels[subject_id] = _safe_name(safe_human_label(label, entity_id=subject_id))
+    return labels
+
+
+def _traffic_monthly() -> dict[str, Any]:
+    with readonly_monthly_snapshot() as snapshot:
+        rows = snapshot["rows"]
+        labels = _monthly_subject_names([row["subject_id"] for row in rows])
+        items = []
+        for row in rows:
+            subject_id = row["subject_id"]
+            item = {
+                key: row[key]
+                for key in (
+                    "period_month", "direct_rx_bytes", "direct_tx_bytes",
+                    "vpn_rx_bytes", "vpn_tx_bytes", "blocked_rx_bytes", "blocked_tx_bytes",
+                    "total_direct_bytes", "total_vpn_bytes", "total_blocked_bytes",
+                )
+                if key in row
+            }
+            item["subject_id"] = _opaque_id("client", subject_id)
+            if "updated_at" in row:
+                item["updated_at"] = _monthly_updated_at(row["updated_at"])
+            if labels.get(subject_id):
+                item["subjectName"] = labels[subject_id]
+            items.append(item)
+        return {
+            "items": items,
+            "complete": snapshot["complete"],
+            "aggregation": "subject-calendar-month",
+            "source": snapshot["source"],
+            "periodTimezone": snapshot["period_timezone"],
+            "sampledAt": snapshot["sampled_at"],
+            "coverageStartedAt": snapshot["coverage_started_at"],
+            "freshness": snapshot["freshness"],
+            "accountingEpoch": _opaque_id("epoch", snapshot["epoch_key"]) if snapshot["epoch_key"] else None,
+            "retentionMonths": None,
+            "lastCollectedAt": None,
+            "signalAuthority": None,
+        }
 
 
 @router.get("/", include_in_schema=False)

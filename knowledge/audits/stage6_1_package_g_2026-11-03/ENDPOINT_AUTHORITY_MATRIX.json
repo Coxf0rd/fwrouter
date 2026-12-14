@@ -1702,7 +1702,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/ui_next.py",
-      "sha256": "410c0c26c7554a1d2136bbac56ffb0b2abc4feb7650b0c4629357534119b4581"
+      "sha256": "f1f5d74bd711198acece1f2e066547fe238337acb83bf2928df7689c914a1914"
     },
     {
       "path": "backend/fwrouter_api/routes/watchdog.py",
@@ -1793,7 +1793,7 @@
       "files": [
         {
           "path": "backend/fwrouter_api/routes/ui_next.py",
-          "sha256": "410c0c26c7554a1d2136bbac56ffb0b2abc4feb7650b0c4629357534119b4581"
+          "sha256": "f1f5d74bd711198acece1f2e066547fe238337acb83bf2928df7689c914a1914"
         }
       ]
     }
