@@ -34,6 +34,61 @@ def _open(path: Path) -> sqlite3.Connection:
     return connection
 
 
+@pytest.mark.no_database_autoinit
+def test_schema27_wal_jobs_snapshot_visibility(monkeypatch, tmp_path, request):
+    from contextlib import closing
+
+    from fwrouter_api.db.connection import initialize_database
+    from fwrouter_api.services.jobs import list_jobs
+
+    path = _configure(monkeypatch, tmp_path)
+    assert initialize_database()["ok"] is True
+    wal = Path(f"{path}-wal")
+    insert = (
+        "INSERT INTO jobs(job_id, job_type, status, created_at) "
+        "VALUES (?, 'sample', ?, datetime('2026-01-01', ? || ' seconds'))"
+    )
+    with closing(_open(path)) as writer, closing(sqlite3.connect(path)) as reader:
+        assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        page = writer.execute("PRAGMA page_size").fetchone()[0]
+        assert reader.execute("PRAGMA page_size").fetchone() == (page,)
+        writer.executemany(insert, [(str(i), "success" if i < 128 else "queued", i) for i in range(130)])
+        writer.commit()
+        # Mirror only the unfiltered SELECT. The timed owner also performs stale cleanup.
+        plan = writer.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (50,),
+        ).fetchall()
+        elapsed = []
+        for attempt in range(6):
+            start = time.monotonic_ns()
+            rows = list_jobs(limit=50)
+            duration = (time.monotonic_ns() - start) // 1000
+            if attempt:
+                elapsed.append(duration)
+            assert [row["job_id"] for row in rows] == [str(i) for i in range(129, 79, -1)]
+            assert [row["status"] for row in rows] == ["queued"] * 2 + ["success"] * 48
+
+        count = "SELECT COUNT(*) FROM jobs"
+        reader.execute("BEGIN")
+        assert reader.execute(count).fetchone() == (130,)
+        before = wal.stat().st_size
+        writer.execute(insert, ("130", "success", 130))
+        writer.commit()
+        after = wal.stat().st_size
+        assert reader.execute(count).fetchone() == (130,)
+        reader.rollback()
+        assert reader.execute(count).fetchone() == (131,)
+
+    # Counts of plan elements, not visited rows. No timing or WAL growth threshold.
+    request.node.user_properties.append(("sqlite_wal_v1", [
+        page, before, after, sorted(elapsed)[2], max(elapsed),
+        sum(row[3].startswith("SCAN ") for row in plan),
+        sum(row[3].startswith("SEARCH ") for row in plan),
+        sum("USE TEMP B-TREE" in row[3] for row in plan),
+    ]))
+
+
 def test_deployment_backup_reuses_verified_publication_and_retires_only_exact_pin(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
