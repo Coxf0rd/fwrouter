@@ -275,9 +275,9 @@ backup, policy and orchestrator artifacts stay outside the public repository.
 
 ## Safe Deployment Sequence
 
-1. Edit source in `/srv/fwrouter` and complete the required tests or validation.
-2. Run `/srv/fwrouter/installer/check-clean-tree-surface.sh` and commit the reviewed source.
-3. Stop here for development. For a separately authorized deployment, [choose a deployment mode](../installer/README.md#choose-a-deployment-mode).
+1. Review changes in the source checkout, run `/srv/fwrouter/installer/check-clean-tree-surface.sh` and commit the reviewed source. Development does not require a host deployment.
+2. When a candidate is selected for qualification, use GitHub Actions, not the installed host. Match the run's actual commit SHA to the reviewed candidate. Full pre-PR qualification is not required for every commit.
+3. Only for a separately authorized host change, [choose a deployment mode](../installer/README.md#choose-a-deployment-mode).
 4. After deployment, verify acceptance and smoke-check runtime with boot/dataplane diagnostics.
 
 ### UI publication behavior

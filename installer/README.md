@@ -30,13 +30,20 @@ Source-tree installer and validation tools.
 
 ## Choose a deployment mode
 
-On an installed host, start with `sudo fwrouter-deploy --check`. This reads local state; it does not authorize or qualify a change. A Git branch named `dev` does not select a deployment mode.
+### A. Develop in Git
 
-Choose **one** operation only after separate approval and the checks below:
+Work on `dev` without touching the installed host or waiting for Stable approval. The branch name does not select `--dev`.
+
+When qualifying a reviewed candidate in GitHub Actions, verify that the run's actual commit SHA matches the selected SHA. A non-`main` push runs quick L0–L1 checks. A full pre-PR run is requested separately and is non-promotional. Neither replaces Release Acceptance on the actual Main push or authorizes a rollout.
+
+### B. Change an installed host
+
+Start with `sudo fwrouter-deploy --check`. This reads local state; it does not authorize or qualify a change. Choose **one** mode only after separate approval and the checks below:
 
 - **Stable release:** `sudo fwrouter-deploy --stable` requires Release Acceptance for the exact Main push, not a PR or preview run. See [Release sequence after merge](#release-sequence-after-merge) before replacing a backend.
 - **Development snapshot:** `sudo fwrouter-deploy --dev` uses the local checkout and replaces the running installation, not a sandbox. Replacing Stable or unknown provenance requires `--acknowledge-stable-replacement`. An explicit `--source` can supersede an incomplete DEV snapshot; do not add it as a retry shortcut.
-- **Recovery:** `sudo fwrouter-deploy --rollback` requires a qualified source for the accepted target, a verified lifecycle owner and compatible recovery resources. It is not the next step after a failed update.
+
+**Recovery only:** `sudo fwrouter-deploy --rollback` requires a qualified source for the accepted target, a verified lifecycle owner and compatible recovery resources. It is not the next step after a failed update.
 
 On `FAILED` or `INCOMPLETE`, review the first reported issue and the full report before any further change. A failed check takes priority over an incomplete one; the hint is not a root-cause diagnosis. `--json` and `--verbose` change the output, not the operation.
 
