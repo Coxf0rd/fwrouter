@@ -257,6 +257,12 @@ export function createTable({
       options = next;
       draw();
     },
+    clearSearch() {
+      query = "";
+      page = 0;
+      const input = bar?.querySelector("[data-table-search]");
+      if (input) input.value = input.defaultValue = "";
+    },
     firstPage() {
       page = 0;
     },

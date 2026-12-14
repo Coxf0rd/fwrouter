@@ -209,6 +209,9 @@ export async function loadJournal() {
       // Re-render with no rows, even when the journal is hidden or filtered.
       liveEvents = null;
       revision = null;
+      const search = $("adminEventsSearch");
+      search.value = search.defaultValue = "";
+      journalTable.firstPage();
       journalError = l("Журнал недоступен.", "Journal unavailable.");
       return false;
     }

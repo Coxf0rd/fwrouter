@@ -597,7 +597,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.equal(reads.length, before);
       };
       const ok = (data) => json({ ok: true, data });
-      const exercise = async (key, read, render, data, visible, initial) => {
+      const exercise = async (key, read, render, data, visible, initial, ...searchTables) => {
         const run = async (response, denied) => {
           replies.push(response);
           const result = await read();
@@ -610,8 +610,36 @@ test("read-only views interpret the actual facade projections", async (t) => {
         };
         await run(json(null, 403), true);
         await run(ok({ ...data, revision: 10 }), false);
+        const fields = searchTables.map(({ bar }) => {
+          const input = { matches: (selector) => selector === "[data-table-search]" };
+          bar.querySelector = (selector) => input.matches(selector) ? input : {};
+          const type = (value) => {
+            input.value = value;
+            bar.input({ target: input });
+          };
+          // A locale redraw can also put the previous query in the value attribute.
+          input.defaultValue = "previous-query";
+          type("previous-query");
+          return { bar, input, type };
+        });
         await run(json(null, 401), true);
+        if (fields.length) {
+          state.locale = "en";
+          render();
+          for (const { bar, input, type } of fields) {
+            assert.equal(input.value, "");
+            assert.equal(input.defaultValue, "");
+            assert.doesNotMatch(bar.innerHTML, /previous-query/);
+            type("new-query");
+          }
+          state.locale = "ru";
+          render();
+        }
         await run(json(null, 503), true);
+        for (const { input, type } of fields) {
+          assert.equal(input.value, "new-query");
+          type("");
+        }
         await run(ok({}), true);
         await run(ok({ ...data, revision: 1 }), false);
       };
@@ -640,7 +668,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.equal(adminLink.hidden, !visible);
         return visible;
       },
-      loadInitialServers);
+      loadInitialServers, serverTable);
       const feedback = el("serverFeedback"), source = el("activeServerSource");
       assert.match(serverTable.innerHTML, />Вручную<.*Выключено/s);
       assert.match(feedback.textContent, /Цель по снимку: private-server. Подключение не подтверждено/);
@@ -901,7 +929,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.equal(moduleInventoryState().selectedId, null);
         assert.equal(moduleInventoryState().items.length, 1);
       }, { items, complete: true }, () => /LAN-client|Module-M/.test(admin.innerHTML + settings.innerHTML),
-      loadInitialInventory);
+      loadInitialInventory, admin, settings);
       release(ok(profile));
       await pending;
       assert.equal(drawer.open, false);
@@ -1192,6 +1220,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const revoked = async () => {
         assert.match(status.textContent, /^(Журнал недоступен|Journal unavailable)\.$/);
         assert.doesNotMatch(table.innerHTML, /data-row-id|Нет записей|No records/);
+        assert.equal(search.value, "");
+        assert.equal(search.defaultValue, "");
         search.value = "entry";
         search.oninput();
         elements.settingsSourceTabs.onclick({ target: {
@@ -1210,7 +1240,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       search.value = "not-in-window";
       search.oninput();
       assert.match(status.textContent, /В выборке: 31\. По фильтрам: 0/);
-      search.value = "entry-";
+      search.value = search.defaultValue = "entry-";
       search.oninput();
       assert.match(table.innerHTML, /entry-old/);
       for (const failure of [
@@ -1221,6 +1251,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ]) {
         await manual(failure);
         assert.match(status.textContent, /устаревшие/);
+        assert.equal(search.value, "entry-");
         assert.match(status.textContent, /В выборке: 31\. По фильтрам: 1/);
         assert.match(table.innerHTML, /entry-old/);
         assert.doesNotMatch(table.innerHTML, /duplicate/);

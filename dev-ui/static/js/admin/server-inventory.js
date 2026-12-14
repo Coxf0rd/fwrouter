@@ -783,6 +783,7 @@ export async function loadServerInventory() {
       snapshot = null;
       revision = null;
       stale = false;
+      if (e?.status === 401 || e?.status === 403) serverTable.clearSearch();
       feedback = l("Сведения о серверах недоступны.", "Server data unavailable.");
       return false;
     }
