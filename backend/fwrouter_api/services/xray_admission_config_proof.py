@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import stat
@@ -193,6 +194,39 @@ def _legacy_mihomo_candidate_matches(active_path: Path, candidate_path: Path) ->
     except (MihomoYamlError, OSError, ValueError, TypeError, RecursionError):
         return False
 
+    return _legacy_mihomo_documents_match(active, candidate)
+
+
+def _fixed_listener_history_match(active_path: Path, candidate_path: Path) -> tuple[str, str, dict[str, Any]] | None:
+    """Bind one freshly derived listener history change to both exact file images."""
+    from fwrouter_api.services.mihomo_config_yaml import (
+        _parse_bounded_yaml_mapping, parse_mihomo_yaml_mapping, read_mihomo_yaml_bytes,
+    )
+
+    try:
+        active_raw = read_mihomo_yaml_bytes(active_path)
+        candidate_raw = read_mihomo_yaml_bytes(candidate_path)
+        left = _parse_bounded_yaml_mapping(active_raw, comparison=True)
+        right = _parse_bounded_yaml_mapping(candidate_raw, comparison=True)
+        field = "sanitized_managed_listeners"
+        for meta in (left.get("fwrouter"), right.get("fwrouter")):
+            if not isinstance(meta, dict) or meta.get("sanitized_legacy_inbound_keys") != [] or field not in meta:
+                return None
+        # Compare every runtime tag, spelling and sequence position. The omitted
+        # field is separately checked against a fresh sanitization below.
+        if left["fwrouter"].pop(field) == right["fwrouter"].pop(field) or left != right:
+            return None
+        del left, right, meta
+        active = parse_mihomo_yaml_mapping(active_raw)
+        candidate = parse_mihomo_yaml_mapping(candidate_raw)
+        if not _legacy_mihomo_documents_match(active, candidate):
+            return None
+        return hashlib.sha256(active_raw).hexdigest(), hashlib.sha256(candidate_raw).hexdigest(), active
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _legacy_mihomo_documents_match(active: dict[str, Any], candidate: dict[str, Any]) -> bool:
     if not isinstance(active, dict) or not isinstance(candidate, dict):
         return False
 
