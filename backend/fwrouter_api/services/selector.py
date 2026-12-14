@@ -1300,10 +1300,7 @@ def _load_selector_candidates() -> list[dict[str, Any]]:
             "mihomo_target": row["runtime_target"] or row["server_id"],
             "vpn_auto": bool(row["vpn_auto"]) if row["vpn_auto"] is not None else False,
             "manually_deleted_at": row["manually_deleted_at"],
-            "vpn_auto_priority": max(
-                MIN_VPN_AUTO_PRIORITY,
-                min(MAX_VPN_AUTO_PRIORITY, int(row["vpn_auto_priority"] or 0)),
-            ),
+            "vpn_auto_priority": _clamp_candidate_priority(row["vpn_auto_priority"]),
             "global_list": bool(row["global_list"]) if row["global_list"] is not None else True,
             "ping": {
                 "status": row["ping_status"] or "unknown",
@@ -1417,11 +1414,12 @@ def _latency_sort_value(candidate: dict[str, Any]) -> int:
         return 10**9
 
 
+def _clamp_candidate_priority(value: Any) -> int:
+    return max(MIN_VPN_AUTO_PRIORITY, min(MAX_VPN_AUTO_PRIORITY, int(value or 0)))
+
+
 def _candidate_priority(candidate: dict[str, Any]) -> int:
-    return max(
-        MIN_VPN_AUTO_PRIORITY,
-        min(MAX_VPN_AUTO_PRIORITY, int(candidate.get("vpn_auto_priority") or 0)),
-    )
+    return _clamp_candidate_priority(candidate.get("vpn_auto_priority"))
 
 
 def _candidate_effective_ping(candidate: dict[str, Any]) -> float | None:

@@ -1527,6 +1527,17 @@ def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_sele
     assert live["vpn-global"] == "vpn-auto"
 
 
+def test_candidate_priority_defaults_clamps_and_preserves_conversion_errors() -> None:
+    assert selector_service._candidate_priority({}) == 0
+    for value, expected in ((None, 0), ("", 0), (-2, -1), ("6", 5), ("3", 3)):
+        assert selector_service._candidate_priority({"vpn_auto_priority": value}) == expected
+
+    with pytest.raises(ValueError):
+        selector_service._candidate_priority({"vpn_auto_priority": "bad"})
+    with pytest.raises(TypeError):
+        selector_service._candidate_priority({"vpn_auto_priority": [1]})
+
+
 def test_select_vpn_auto_server_prefers_priority_when_ping_within_ratio(
     monkeypatch,
     tmp_path: Path,
