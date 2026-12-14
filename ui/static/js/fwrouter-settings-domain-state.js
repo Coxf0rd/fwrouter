@@ -26,8 +26,12 @@
     return t("routing.policy.destination.direct");
   }
 
+  function isEmergencyDirect(subject) {
+    return subject?.effective?.mode === "direct" && subject.effective.mode_source === "emergency_direct";
+  }
+
   function routingReasonFor(subject, routing) {
-    if (subject?.effective?.mode === "direct" && subject.effective.mode_source === "emergency_direct") {
+    if (isEmergencyDirect(subject)) {
       return t("routing.policy.reason.provider_emergency_direct");
     }
     const reason = subject?.reason || {};
@@ -241,8 +245,12 @@
       }
       const key = `${type}:${id}`;
       const state = result.reconcile_state;
-      if (results.has(key)) complete = false;
-      results.set(key, state);
+      if (results.has(key)) {
+        complete = false;
+        results.set(key, state === "failed" || results.get(key) === "failed" ? "failed" : "unknown");
+      } else {
+        results.set(key, state);
+      }
       if (state === "drift") drift.add(key);
       if (state === "failed") states.add("failed");
       if (state === "stale") states.add("warning");
@@ -273,9 +281,11 @@
         ? ["in_sync", "not_applicable"].includes(reconciled)
           && (observedNow || ["inactive", "disabled", "stopped", "paused"].includes(observed))
         : observedNow && (mismatch ? projected === "degraded" : projected === "healthy" && reconciled === "in_sync");
-      const verified = agrees && confirmed && current && execution === "idle";
+      // Routing and subjects are fetched independently; either may see the override first.
+      const emergency = type === "subject" && isEmergencyDirect(item);
+      const verified = !emergency && agrees && confirmed && current && execution === "idle";
       const failed = [projected, reconciled, execution, observed, result].includes("failed");
-      const warning = projected === "warning" || result === "stale" || ["pending", "running"].includes(execution)
+      const warning = emergency || projected === "warning" || result === "stale" || ["pending", "running"].includes(execution)
         || ["observation_stale", "intent_newer_than_runtime"].includes(reconciled);
       const state = failed ? "failed"
         : drift.has(key) || projected === "degraded" ? "degraded"
@@ -287,8 +297,10 @@
         if (subjectStates.has(id)) {
           knownSubjects = false;
           complete = false;
+          subjectStates.set(id, failed || subjectStates.get(id) === "failed" ? "failed" : "unknown");
+        } else {
+          subjectStates.set(id, state);
         }
-        subjectStates.set(id, state);
       }
     }
 
@@ -296,6 +308,8 @@
     include(payload?.rules?.rules, "rules", "rules");
     for (const subject of subjects) include(subject, "subject", subject?.entity?.id);
     if (results.size) complete = false;
+    // The initial summary-only response uses [] until typed subjects arrive.
+    if (!subjects.length && !complete) knownSubjects = false;
     const state = states.has("failed") ? "failed"
       : drift.size || states.has("degraded") ? "degraded"
       : states.has("warning") ? "warning"
