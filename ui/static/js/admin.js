@@ -18,6 +18,8 @@
   const {
     compactModeLabel: modeLabel,
     compactSourceLabel: sourceLabel,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
     subjectModeRejected,
   } = window.FwrouterLabels;
   const {
@@ -1364,7 +1366,10 @@
           name: String(item.display_name || item.alias || item.ip_address || ""),
           alias: adminDeviceAlias(item.alias),
           // The comparison value is nullable and exact, never the displayed name.
-          aliasGuard: item.supports_expected_alias === true ? { expected: item.alias } : null,
+          aliasGuard: item.supports_expected_alias === true ? {
+            alias: item.alias, mac_address: item.mac_address, is_active: item.is_active,
+            inventory_role: item.inventory_role, implementation_kind: item.implementation_kind,
+          } : null,
           override: adminDeviceMode(item.committed_desired_mode === undefined
             ? item.desired_mode : item.committed_desired_mode),
           effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
@@ -1580,27 +1585,22 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         if (aliasDirty) {
-          if (guard && (device.alias === undefined || !device.mac || !device.active
-              || device.inventory_role !== "lan_client" || device.implementation_kind !== "lan")) {
-            throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
-          }
-          const payload = { alias: alias || null };
-          if (guard) payload.expected_alias = guard.expected;
+          const payload = subjectAliasPayload(alias, guard);
+          if (!payload) throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
           const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
           dataStore?.invalidate?.(["settingsInventory"]);
-          if (saved.subject?.subject_id !== normalized || adminDeviceAlias(saved.subject.alias) !== alias
-              || (guard && (saved.subject.alias !== payload.alias || saved.subject.detail?.mac_address !== device.mac
-                || saved.subject.subject_role !== device.inventory_role || saved.subject.implementation_kind !== device.implementation_kind))) {
+          if (guard ? !subjectAliasConfirmed(saved.subject, normalized, payload, guard)
+              : saved.subject?.subject_id !== normalized || adminDeviceAlias(saved.subject.alias) !== alias) {
             throw new Error(t("state.apply_unconfirmed"));
           }
           // A subsequent mode job can fail independently. Don't replay an acknowledged rename.
           aliasInput.dataset.initialValue = alias;
           device.alias = alias;
-          if (guard) guard.expected = saved.subject.alias;
+          if (guard) guard.alias = saved.subject.alias;
           device.name = alias || saved.subject.display_name || device.hostname || device.ip;
           if (!modeDirty) return saved;
         }
@@ -1625,7 +1625,7 @@
         await waitForAppliedState(
           async () => { fresh = uniqueAdminDevice(await loadAdminDevices(true), normalized); },
           () => Boolean(fresh) && (!aliasDirty || fresh.alias === alias)
-            && (!guard || (fresh.aliasGuard?.expected === guard.expected && fresh.mac === device.mac
+            && (!guard || (fresh.aliasGuard?.alias === guard.alias && fresh.mac === device.mac
               && fresh.inventory_role === device.inventory_role && fresh.implementation_kind === device.implementation_kind))
             && (!modeDirty || fresh.override === mode),
           { timeoutMs: 30000 }

@@ -599,7 +599,8 @@ async function trafficPreferenceCases() {
   const option = { dataset: { mode: "direct" }, classList: { toggle() {} },
     setAttribute(key, value) { this[key] = value; } };
   const jobs = [];
-  let duringJob, rejectAlias;
+  let duringJob, rejectAlias, ack, storedAlias;
+  const mac = "02:00:00:00:00:01";
   const document = {
     querySelector: selector => ({
       '[data-settings-mode-for="B"]': mode, '[data-settings-alias-for="B"]': alias,
@@ -614,10 +615,15 @@ async function trafficPreferenceCases() {
   let duringPut;
   const fetchApiV2 = async (url, opts) => {
     if (opts.method === "PATCH") {
-      const { alias } = JSON.parse(opts.body);
-      renames.push(alias);
+      const payload = JSON.parse(opts.body);
+      renames.push(payload);
       if (rejectAlias) throw Object.assign(new Error("rename rejected"), { status: 422 });
-      return { subject: { subject_id: "B", alias } };
+      if ("expected_alias" in payload) {
+        if (payload.expected_alias !== storedAlias) throw Object.assign(new Error("conflict"), { code: "SUBJECT_ALIAS_CONFLICT" });
+        storedAlias = payload.alias;
+      }
+      return { subject: { subject_id: "B", alias: payload.alias, subject_role: "lan_client",
+        implementation_kind: "lan", detail: { mac_address: mac }, ...ack } };
     }
     if (opts.method === "POST") {
       assert.strictEqual(url, "/subjects/B/mode");
@@ -649,7 +655,7 @@ async function trafficPreferenceCases() {
   const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
     bodyBetween("let settingsInventoryItems =", "let settingsInventoryRequestSeq ="),
     'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id, inventory_role: "docker_runtime", alias: null }));',
-    'const { settingsModeOptions, subjectModeRejected } = window.FwrouterLabels;',
+    'const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected } = window.FwrouterLabels;',
     'const modeLabel = value => value, Event = class {};',
     bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
     'let settingsWorkspace = {}, settingsClientsTab = "all";',
@@ -662,7 +668,7 @@ async function trafficPreferenceCases() {
     bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
     saveSettingsItemBody,
     bodyBetween("function toggleSettingsTrafficChoice(", "function toggleSettingsSystemVisibility("),
-    'return { trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems, toggleSettingsPower, setSettingsModeValue };',
+    'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems, toggleSettingsPower, setSettingsModeValue };',
   ].join("\n"))(document, window, fetchApiV2, rows, keys);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
@@ -765,8 +771,59 @@ async function trafficPreferenceCases() {
   await api.toggleSettingsPower(power);
   assert.strictEqual(power.dataset.enabled, "1");
   assert.strictEqual(jobs.at(-1), "disabled");
-  assert.deepStrictEqual(renames, ["Desk", "Desk"], "Do not replay the acknowledged rename");
+  assert.deepStrictEqual(renames.splice(0), [{ alias: "Desk" }, { alias: "Desk" }], "Do not replay the acknowledged rename");
   assert.deepStrictEqual(errors, ["rename rejected", "denied", "denied"]);
+
+  const lan = { subject_id: "B", mac_address: mac, is_active: true, supports_expected_alias: true,
+    inventory_role: "lan_client", implementation_kind: "lan", alias: null, display_name: "Laptop" };
+  api.settingsInventoryItems.push(lan);
+  api.setSettingsModeValue("B", "vpn");
+  alias.value = " Office ";
+  const beforeJobs = jobs.length;
+  await api.saveSettingsItem("B"); // A legacy row and a guarded row share the same ID.
+  api.settingsInventoryItems.splice(1, 1);
+  lan.alias = undefined;
+  await api.saveSettingsItem("B");
+  assert.strictEqual(errors.at(-1), "api_error.SUBJECT_ALIAS_UNSUPPORTED");
+  assert.deepStrictEqual(renames, []);
+
+  lan.alias = null;
+  storedAlias = "  Desk  "; // A different tab renamed the client after this row rendered.
+  await api.saveSettingsItem("B");
+  assert.strictEqual(errors.at(-1), "conflict");
+  assert.strictEqual(alias.value, " Office ");
+  assert.strictEqual(lan.alias, null);
+  lan.alias = storedAlias; // Explicit fresh inventory, then a new attempt.
+  ack = { detail: { mac_address: "changed" } };
+  await api.saveSettingsItem("B");
+  assert.strictEqual(errors.at(-1), "state.apply_unconfirmed");
+  assert.strictEqual(lan.alias, "  Desk  ");
+  assert.strictEqual(jobs.length, beforeJobs);
+  assert.strictEqual(mode.value, "vpn");
+  assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[0], keys[1]]);
+
+  lan.alias = storedAlias;
+  alias.value = "";
+  ack = { alias: "" };
+  await api.saveSettingsItem("B");
+  assert.strictEqual(errors.at(-1), "state.apply_unconfirmed");
+  assert.strictEqual(jobs.length, beforeJobs);
+  assert.strictEqual(lan.alias, "Office");
+  ack = null;
+  lan.alias = storedAlias;
+  alias.value = " New ";
+  await api.saveSettingsItem("B");
+  assert.strictEqual(errors.at(-1), "denied");
+  assert.strictEqual(lan.alias, "New");
+  assert.strictEqual(mode.value, "direct");
+  duringJob = null;
+  api.setSettingsModeValue("B", "vpn");
+  await api.saveSettingsItem("B");
+  assert.strictEqual(jobs.length, beforeJobs + 2);
+  assert.deepStrictEqual(renames, [
+    { alias: "Office", expected_alias: null }, { alias: "Office", expected_alias: "  Desk  " },
+    { alias: null, expected_alias: "Office" }, { alias: "New", expected_alias: null },
+  ], "No downgrade or replay after a mode failure");
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.

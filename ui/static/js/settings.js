@@ -115,6 +115,8 @@
     settingsModeLabel: modeLabel,
     subjectDomainCategory,
     settingsModeOptions,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
     subjectModeRejected,
   } = window.FwrouterLabels;
 
@@ -3275,8 +3277,13 @@
     if (!normalized) return;
 
     const items = Array.isArray(settingsInventoryItems) ? settingsInventoryItems : [];
-    const client = items.find((item) => String(item.subject_id || "") === normalized);
+    const matches = items.filter((item) => String(item.subject_id || "") === normalized);
+    const [client] = matches;
     if (!client) return;
+    if (matches.length > 1 && matches.some(item => item.supports_expected_alias === true)) {
+      setText("settingsClientsState", t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+      return;
+    }
 
     const aliasInput = document.querySelector(`[data-settings-alias-for="${CSS.escape(normalized)}"]`);
     const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
@@ -3324,7 +3331,8 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         const actionAdapter = settingsClientActionAdapter(client);
-        if (aliasDirty && actionAdapter?.action === "xray_client") {
+        const guard = client.supports_expected_alias === true ? client : null;
+        if (aliasDirty && !guard && actionAdapter?.action === "xray_client") {
           const clientId = String(client.client_id || client.client_uuid || "").trim();
           if (clientId) {
             await fetchApiV2(`/xray/clients/${encodeURIComponent(clientId)}`, {
@@ -3337,12 +3345,16 @@
             });
           }
         } else if (aliasDirty) {
+          const payload = subjectAliasPayload(alias, guard);
+          if (!payload) throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
           const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ alias: alias || null }),
+            body: JSON.stringify(payload),
           });
-          if (saved.subject?.subject_id !== normalized || saved.subject.alias === undefined || (saved.subject.alias ?? "") !== alias) {
+          if (guard) invalidateSettingsCaches(["inventory"]);
+          if (guard ? !subjectAliasConfirmed(saved.subject, normalized, payload, guard)
+              : saved.subject?.subject_id !== normalized || saved.subject.alias === undefined || (saved.subject.alias ?? "") !== alias) {
             throw new Error(t("state.apply_unconfirmed"));
           }
           client.alias = saved.subject.alias;
