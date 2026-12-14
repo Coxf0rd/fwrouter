@@ -466,11 +466,27 @@ def _rules() -> dict[str, Any]:
             "runtime": "unknown",
         }
     groups["protected"] = {"source": "Protected defaults", "count": None, "decision": "DIRECT", "configuration": "unknown", "runtime": "unknown"}
+    # The state reader also supplies DIRECT on an empty database. A later
+    # failed update can leave the last successfully saved default intact.
+    default = state.get("selective_default")
+    default_saved = False
+    if (
+        state.get("updated_at")
+        and state.get("last_success_at")
+        and default in {"direct", "vpn"}
+        and effective.get("ruleset_id") == "effective"
+        and sum(item.get("ruleset_type") == "effective" for item in metadata) == 1
+        and effective.get("status") in {"active", "success"}
+        and effective_meta.get("selective_default") == default
+    ):
+        # Global intent may have committed before rules synchronization.
+        routing = get_routing_global_state(expire_ttl=False)
+        default_saved = routing is None or routing.get("selective_default") == default
     groups["default"] = {
         "source": "Routing default",
         "count": None,
         "decision": _safe_name(state.get("selective_default"), "unknown").upper(),
-        "configuration": "saved" if state.get("selective_default") else "unknown",
+        "configuration": "saved" if default_saved else "unknown",
         "runtime": "unknown",
     }
     return {"groups": groups, "refilter": {"configuration": str(state.get("status") or "unknown"), "runtime": "unknown"}}

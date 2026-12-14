@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fwrouter_api.main import create_app
@@ -520,6 +521,75 @@ def test_monthly_projection_uses_one_snapshot_and_only_safe_subject_names(monkey
     response = client.get(path)
     assert response.status_code == 503
     assert response.json() == {"detail": "Read-only data is temporarily unavailable"}
+
+
+@pytest.mark.parametrize(
+    ("state", "effective_rows", "routing_default", "expected", "routing_reads"),
+    [
+        (None, (), None, "unknown", 0),
+        (("pending", "direct", False), (("effective", "active", "direct"),), None, "unknown", 0),
+        (("failed", "direct", False), (), None, "unknown", 0),
+        (("success", "vpn", True), (), None, "unknown", 0),
+        (("success", "direct", True), (("effective", "inactive", "direct"),), None, "unknown", 0),
+        (("success", "direct", True), (("effective", "active", "vpn"),), None, "unknown", 0),
+        (("success", "direct", True), (("imported", "active", "direct"),), None, "unknown", 0),
+        (("success", "direct", True), (("copy", "active", "direct"), ("effective", "active", "direct")),
+         None, "unknown", 0),
+        (("success", "direct", True), (("effective", "active", "direct"),), "vpn", "unknown", 1),
+        (("success", "direct", True), (("effective", "active", "direct"),), None, "saved", 1),
+        (("success", "vpn", True), (("effective", "success", "vpn"),), "vpn", "saved", 1),
+        (("failed", "direct", True), (("effective", "active", "direct"),), "direct", "saved", 1),
+        (("pending", "vpn", True), (("effective", "active", "vpn"),), "vpn", "saved", 1),
+    ],
+)
+def test_rules_default_requires_consistent_saved_evidence(
+    monkeypatch, state, effective_rows, routing_default, expected, routing_reads,
+) -> None:
+    import json
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.db.connection import db_session
+
+    client = _client()
+    status, decision, prior_success = state or ("not_configured", "direct", False)
+    with db_session() as connection:
+        if state:
+            connection.execute(
+                "INSERT INTO rules_state (id, status, selective_default, last_success_at) VALUES (1, ?, ?, ?)",
+                (status, decision, "2024-01-01T00:00:00Z" if prior_success else None),
+            )
+        for row_id, row_status, value in effective_rows:
+            connection.execute(
+                "INSERT INTO rules_metadata (ruleset_id, ruleset_type, status, last_job_id, metadata_json) "
+                "VALUES (?, 'effective', ?, ?, ?)",
+                (row_id, row_status, "later-job" if status == "failed" else None,
+                 json.dumps({"selective_default": value})),
+            )
+        if routing_default:
+            connection.execute(
+                "INSERT INTO routing_global_state (id, selective_default) VALUES (1, ?)",
+                (routing_default,),
+            )
+
+    reads = []
+    read_global = ui_next.get_routing_global_state
+
+    def track_read(*, expire_ttl):
+        reads.append(expire_ttl)
+        return read_global(expire_ttl=expire_ttl)
+
+    monkeypatch.setattr(ui_next, "get_routing_global_state", track_read)
+    before = database_table_snapshot()
+    response = client.get("/api/v2/ui-next/api/rules")
+    assert response.status_code == 200
+    assert database_table_snapshot() == before
+    assert reads == [False] * routing_reads
+    data = response.json()["data"]
+    assert data["groups"]["default"] == {
+        "source": "Routing default", "count": None, "decision": decision.upper(),
+        "configuration": expected, "runtime": "unknown",
+    }
+    assert data["refilter"] == {"configuration": status, "runtime": "unknown"}
 
 
 def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:
