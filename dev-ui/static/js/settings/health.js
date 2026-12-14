@@ -18,7 +18,7 @@ let health = null,
 const healthKeys = {
   database: ["База данных", "Database"],
   routing: ["Маршрутизация", "Routing"],
-  vpn: ["VPN", "VPN"],
+  vpn: readOnly ? ["Состояние Mihomo", "Mihomo runtime"] : ["VPN", "VPN"],
   clients: readOnly ? ["Служба Xray", "Xray runtime"] : ["Клиенты и источники", "Clients and sources"],
   integrations: ["Внешние интеграции", "External integrations"],
   vpnWatchdog: ["Автоконтроль VPN", "VPN watchdog"],

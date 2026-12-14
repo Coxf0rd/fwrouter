@@ -205,7 +205,7 @@ def _managed_health_modules(monkeypatch):
     return modules, connections, cached
 
 
-def _xray_health_clock(monkeypatch):
+def _health_clock(monkeypatch):
     from datetime import UTC, datetime, timedelta
     from fwrouter_api.services import live_probe_cache
 
@@ -217,6 +217,7 @@ def _xray_health_clock(monkeypatch):
             return datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=elapsed[0])
 
     monkeypatch.setattr(ui_next, "datetime", Clock)
+    monkeypatch.setattr(live_probe_cache, "datetime", Clock)
     monkeypatch.setattr(ui_next, "monotonic", lambda: elapsed[0])
     monkeypatch.setattr(live_probe_cache, "monotonic", ui_next.monotonic)
     return elapsed
@@ -235,7 +236,7 @@ def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatc
     monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
     from fwrouter_api.services import live_probe_cache
 
-    elapsed = _xray_health_clock(monkeypatch)
+    elapsed = _health_clock(monkeypatch)
     live_probe_cache.clear_live_probe_cache()
     request.addfinalizer(live_probe_cache.clear_live_probe_cache)
     response = _client().get("/api/v2/ui-next/api/health")
@@ -290,11 +291,14 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     modules, connections, cached = _managed_health_modules(monkeypatch)
     monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
     monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
-    _xray_health_clock(monkeypatch)
+    _health_clock(monkeypatch)
     monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
         "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
         "runtime_state": "running", "active_server_id": "example"})
+    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (
+        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING), 2.0, ui_next.datetime.now(ui_next.UTC),
+    ))
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
     monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
     monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)
@@ -346,22 +350,24 @@ def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypa
     _managed_health_modules(monkeypatch)
     adapter = ui_next.DEFAULT_MIHOMO_ADAPTER
     raw_server_id = "cached-server-id"
-    now = [1000.0]
+    now = _health_clock(monkeypatch)
     live_probe_cache.clear_live_probe_cache()
     request.addfinalizer(live_probe_cache.clear_live_probe_cache)
-    monkeypatch.setattr(live_probe_cache, "monotonic", lambda: now[0])
-    monkeypatch.setattr(adapter, "health", lambda: (_ for _ in ()).throw(
-        AssertionError("secondary UI must not initiate Mihomo health probes")
-    ))
-    cached = live_probe_cache.get_readonly_mihomo_health(
-        adapter,
-        loader=lambda: MihomoHealth(
+
+    def probe():
+        now[0] = 0.5
+        return MihomoHealth(
             runtime_state=MihomoRuntimeState.RUNNING,
             active_server_id=raw_server_id,
             message="must not be projected",
             details={"secret": "must not be projected"},
-        ),
-    )
+        )
+
+    monkeypatch.setattr(adapter, "health", probe)
+    cached = live_probe_cache.get_readonly_mihomo_health(adapter)
+    monkeypatch.setattr(adapter, "health", lambda: (_ for _ in ()).throw(
+        AssertionError("secondary UI must not initiate Mihomo health probes")
+    ))
     assert live_probe_cache.peek_readonly_mihomo_health(adapter) is cached
 
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{
@@ -386,16 +392,42 @@ def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypa
     server_data = _client().get("/api/v2/ui-next/api/servers").json()["data"]
     assert server_data["activeServerId"] == ui_next._opaque_id("server", raw_server_id)
     health_data = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
-    assert health_data["vpn"]["state"] == "ok"
+    assert health_data["vpn"] == {
+        "state": "ok", "summary": "Mihomo runtime", "issues": [],
+        "checkedAt": "2026-01-01T00:00:00.500000Z", "freshUntil": "2026-01-01T00:00:02.500000Z",
+    }
     assert "must not be projected" not in str(health_data)
     assert "secret" not in str(health_data)
 
-    now[0] += 3.0
+    client = _client()
+
+    def read_mihomo():
+        return client.get("/api/v2/ui-next/api/health").json()["data"]["components"]["vpn"]
+
+    now[0] = 2.0
+    assert live_probe_cache.get_readonly_mihomo_health(adapter) is cached
+    assert read_mihomo() == health_data["vpn"]
+    now[0] = 2.5
     assert live_probe_cache.peek_readonly_mihomo_health(adapter) is None
-    expired_health = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
-    assert expired_health["vpn"]["state"] == "unknown"
+    unknown = {"state": "unknown", "summary": "Mihomo runtime", "issues": []}
+    assert read_mihomo() == unknown
     expired_servers = _client().get("/api/v2/ui-next/api/servers").json()["data"]
     assert expired_servers["activeServerId"] is None
+
+    # A direct reader hitting an existing custom load cannot give it a new timestamp.
+    live_probe_cache.get_readonly_mihomo_health(adapter, loader=lambda: cached)
+    assert live_probe_cache.get_readonly_mihomo_health(adapter) is cached
+    assert read_mihomo() == unknown
+
+    for state, details in (
+        (MihomoRuntimeState.DEGRADED, {"error": "probe failed"}),
+        (MihomoRuntimeState.FAILED, {"error_code": "MIHOMO_HEALTH_PROBE_FAILED"}),
+    ):
+        live_probe_cache.clear_live_probe_cache()
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, "health", lambda: MihomoHealth(state, details=details))
+            live_probe_cache.get_readonly_mihomo_health(adapter)
+        assert read_mihomo() == unknown
     live_probe_cache.clear_live_probe_cache()
 
 

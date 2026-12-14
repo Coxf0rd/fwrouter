@@ -32,10 +32,12 @@ from fwrouter_api.services.runtime_adapters import (
 from fwrouter_api.services.server_state import get_routing_global_state
 from fwrouter_api.services.state_snapshot import LIVE_HEALTH_TTL_SECONDS
 from fwrouter_api.services.live_probe_cache import (
+    READONLY_MIHOMO_HEALTH_TTL_SECONDS,
+    peek_readonly_mihomo_observation,
     peek_live_probe_cache_with_expiry,
     peek_readonly_mihomo_health,
 )
-from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth
+from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
 from fwrouter_api.db.schema_state import summarize_schema_state
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
 from fwrouter_api.services.traffic import readonly_monthly_snapshot
@@ -148,9 +150,10 @@ def _inventory_items() -> list[dict[str, Any]]:
     return _inventory_payload()["items"]
 
 
-def _peek_default_health(role: str) -> Any:
+def _peek_default_health(role: str, *, timed: bool = False) -> Any:
     if role == RUNTIME_ROLE_VPN_DATAPLANE:
-        value = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+        peek = peek_readonly_mihomo_observation if timed else peek_readonly_mihomo_health
+        value = peek(DEFAULT_MIHOMO_ADAPTER)
     elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
         value = peek_live_probe_cache_with_expiry("state_snapshot.xray_health")
     else:
@@ -350,11 +353,11 @@ def _health() -> dict[str, Any]:
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
     xray = _cached_xray_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
-    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE))
+    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE, timed=True))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),
-        "vpn": _health_component("vpn", vpn),
+        "vpn": _health_component("Mihomo runtime", vpn),
         "clients": _health_component("Xray runtime", xray),
         "integrations": _health_component("integrations", {}),
         "vpnWatchdog": _health_component("watchdog", {}),
@@ -378,18 +381,21 @@ def _cached_xray_health_projection(entry: tuple[Any, float] | None) -> dict[str,
         return {}
     if checked.tzinfo != UTC or checked_at != checked.isoformat(timespec="seconds").replace("+00:00", "Z"):
         return {}
+    return _timed_health_projection(state, checked, expires_at, LIVE_HEALTH_TTL_SECONDS)
 
+
+def _timed_health_projection(state: str, checked: datetime, expires_at: float, ttl: float) -> dict[str, Any]:
     # The applicability guard can outlast the cached entry. Neither clock may extend it.
     now = datetime.now(UTC)
     remaining = expires_at - monotonic()
     if remaining <= 0 or checked > now:
         return {}
-    until = min(checked + timedelta(seconds=LIVE_HEALTH_TTL_SECONDS), now + timedelta(seconds=remaining))
+    until = min(checked + timedelta(seconds=ttl), now + timedelta(seconds=remaining))
     if until <= now:
         return {}
     return {"observation": {
         "state": state,
-        "observed_at": checked_at,
+        "observed_at": checked.isoformat().replace("+00:00", "Z"),
         "fresh_until": until.isoformat().replace("+00:00", "Z"),
     }}
 
@@ -402,12 +408,17 @@ def _mihomo_health_fields(value: Any) -> tuple[Any, Any]:
     return None, None
 
 
-def _cached_mihomo_health_projection(value: Any) -> dict[str, Any]:
-    runtime_state, _active_server_id = _mihomo_health_fields(value)
-    runtime_state = getattr(runtime_state, "value", runtime_state)
-    if not isinstance(runtime_state, str) or not runtime_state:
+def _cached_mihomo_health_projection(entry: tuple[Any, float, datetime] | None) -> dict[str, Any]:
+    if entry is None:
         return {}
-    return {"observation": {"state": runtime_state.lower()}}
+    value, expires_at, checked = entry
+    if not isinstance(value, MihomoHealth) or not isinstance(value.details, dict):
+        return {}
+    if "error" in value.details or "error_code" in value.details:
+        return {}
+    if value.runtime_state is not MihomoRuntimeState.RUNNING and value.runtime_state is not MihomoRuntimeState.DEGRADED:
+        return {}
+    return _timed_health_projection(value.runtime_state.value, checked, expires_at, READONLY_MIHOMO_HEALTH_TTL_SECONDS)
 
 
 def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:
