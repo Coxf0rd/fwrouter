@@ -545,6 +545,88 @@ for (const field of ["visible", "priority"]) {
   assert.ok(!app.timer && !app.nodes.autolistDiscard.hidden);
 }
 
+for (const outcome of ["lost", "ambiguous", "rejected", "conflict"]) {
+  const row = server("a", autoBase(true, 1, "auto"));
+  const app = await editor([row, server("b")]);
+  const refused = outcome === "rejected" || outcome === "conflict";
+  const late = Promise.withResolvers();
+  app.beforeWrite = async () => {
+    await late.promise;
+    if (!refused) return;
+    app.initialError = true;
+    const code = outcome === "conflict" ? "SERVER_PREFERENCES_CONFLICT" : "FIXED_WORKFLOW_PENDING";
+    const result = outcome === "conflict" ? { conflict_group: "global_list" }
+      : { server_id: "a", ok: false, changed: false };
+    throw Object.assign(new Error(code), { code, payload: { ok: false, data: { server_preferences: result } } });
+  };
+  app.alterReply = () => {
+    app.initialError = true;
+    if (outcome === "lost") throw new Error("reply lost");
+    throw Object.assign(new Error("unconfirmed"), { status: 500, payload: { ok: false } });
+  };
+  app.edit("visible", "a", false);
+  const saving = app.flush();
+  await nextTurn();
+  app.edit("priority", "a", 3); // Replaces the row edits but not the submitted visibility edit.
+  app.edit("visible", "b", false);
+  late.resolve();
+  await saving;
+  const hide = patch("a", { global_list: false });
+  assert.deepStrictEqual(app.writes, [hide]);
+  assert.strictEqual(row.preferences.global_list, refused);
+  assert.deepStrictEqual(app.reads, [false, true, true]);
+  app.initialError = false;
+  app.beforeWrite = app.alterReply = null;
+  if (refused) row.preferences.global_list = false; // Independent change, not our write.
+  app.refresh();
+  await nextTurn();
+  assert.ok(!app.nodes.autolistRetry.hidden && !app.timer);
+  assert.strictEqual(app.control("priority", "a").value, "3");
+  assert.ok(!app.control("visible", "b").checked);
+  row.preferences.global_list = true;
+  await app.nodes.autolistRetry.click();
+  if (refused) {
+    assert.deepStrictEqual(app.writes, [hide,
+      patch("a", { global_list: false, vpn_auto_priority: 3 }, { global_list: true, ...autoBase(true, 1, "auto") }),
+      patch("b", { global_list: false })]);
+    assert.ok(app.nodes.autolistPreferences.hidden);
+  } else {
+    assert.deepStrictEqual(app.reads, [false, true, true, false, true]);
+    assert.deepStrictEqual(app.writes, [hide]);
+    assert.match(app.nodes.autolistPreferenceMessage.textContent, /In UI.*changed or is unavailable/);
+    assert.ok(row.preferences.global_list && !app.timer && !app.nodes.autolistDiscard.hidden);
+  }
+}
+
+{
+  const base = autoBase(true, 1, "auto");
+  const row = server("a", base);
+  const b = server("b");
+  const app = await editor([row, b]);
+  app.alterReply = () => { app.initialError = true; throw new Error("lost"); };
+  app.edit("priority", "a", 3);
+  app.edit("visible", "b", false);
+  await app.flush();
+  const priority = patch("a", { vpn_auto_priority: 3 }, base);
+  assert.deepStrictEqual(app.writes, [priority]);
+  app.initialError = false;
+  app.alterReply = null;
+  b.preferences.global_list = false;
+  const late = Promise.withResolvers();
+  app.nextRead = late.promise;
+  app.refresh();
+  app.edit("priority", "a", 4);
+  app.edit("priority", "a", 3);
+  late.resolve();
+  await nextTurn();
+  Object.assign(row.preferences, base);
+  b.preferences.global_list = true;
+  await app.nodes.autolistRetry.click();
+  // Neither the replacement edit nor the unsent neighbor inherited the uncertain write.
+  assert.deepStrictEqual(app.writes, [priority, priority, patch("b", { global_list: false })]);
+  assert.ok(app.nodes.autolistPreferences.hidden);
+}
+
 for (const reason of ["refused", "origin", "unsupported", "replaced"]) {
   const base = autoBase(true, 1, "auto");
   const row = server("a", base);
