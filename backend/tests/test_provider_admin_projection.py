@@ -195,9 +195,13 @@ def test_readvertised_member_keeps_inactive_runtime_history_out_of_health() -> N
     assert topology["health"] == {"status": "usable", "usable_members": 1, "total_members": 2}
 
 
-def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provider_group(monkeypatch) -> None:
+def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provider_group(monkeypatch, tmp_path: Path) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import initialize_database
     from fwrouter_api.services import custom_servers, logical_topology, provider_admin_projection
 
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
     existing = {"server_id": "logical-provider", "server_name": "Existing name", "kind": "vpn_server"}
     monkeypatch.setattr(custom_servers, "list_servers", lambda **_kwargs: [dict(existing)])
     monkeypatch.setattr(custom_servers, "enrich_server_with_custom_metadata", lambda server: server)
@@ -220,6 +224,51 @@ def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provide
     assert by_id["logical-new"]["provider_group_label"] == "Provider vpn"
     assert by_id["logical-new"]["kind"] == "provider_vpn"
     assert by_id["logical-new"]["topology"]["health_status"] == "unknown"
+
+
+def test_servers_api_filters_real_groups_before_synthesis_and_limits_projection(monkeypatch, tmp_path: Path) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.services import custom_servers, logical_topology, provider_admin_projection, server_inventory
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    rows = [
+        ("visible", "Alpha", "active", 0, 0),
+        ("auto", "Beta", "active", 1, 0),
+        ("listed", "Gamma", "active", 0, 1),
+        ("second", "Zebra", "active", 0, 0),
+        ("truncated", "Zulu", "active", 0, 0),
+        ("inactive", "Earlier", "missing", 0, 0),
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, ?)",
+            [row[:3] for row in rows],
+        )
+        connection.executemany(
+            "INSERT INTO server_preferences (server_id, vpn_auto, global_list) VALUES (?, ?, ?)",
+            [(row[0], row[3], row[4]) for row in rows],
+        )
+
+    groups = ["auto", "listed", "inactive", "truncated", "first-new", "next-new", "last-new", "visible"]
+    monkeypatch.setattr(provider_admin_projection, "provider_members_by_logical_id", lambda: {key: [] for key in groups})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", lambda _ids: {})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _id: None)
+    projected = []
+    monkeypatch.setattr(logical_topology, "get_runtime_logical_topology", lambda key: projected.append(key) or {})
+
+    servers = custom_servers.list_servers_api(inventory_state="active", vpn_auto=False, global_list=False, limit=2)
+    assert [row["server_id"] for row in servers] == ["visible", "first-new"]
+    assert servers[0]["provider_admin_group"] is True and servers[0]["server_name"] == "Alpha"
+    assert servers[1]["kind"] == "provider_vpn"
+    assert projected == ["first-new", "next-new"]
+
+    projected.clear()
+    for limit in (1, 2):
+        servers = custom_servers.list_servers_api(vpn_auto=True, include_virtual_xray_vpn_auto=True, limit=limit)
+        assert [row["server_id"] for row in servers] == ["auto", custom_servers.VIRTUAL_XRAY_VPN_AUTO_SERVER_ID][:limit]
+    assert projected == []
 
 
 def test_servers_and_logical_members_endpoints_project_provider_intent_locally(monkeypatch, tmp_path: Path) -> None:

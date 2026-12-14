@@ -2290,6 +2290,43 @@ def test_protected_preferences_reject_coercion_and_incomplete_groups(monkeypatch
         assert tuple(row) == (0, 1)
 
 
+def test_exact_server_lookup_precedes_limit_and_preserves_override_errors(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import server_inventory
+    from fwrouter_api.services.apply_orchestrator_commits import _validate_subject_server_override_request
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("zzz", vpn_auto=False, global_list=True)
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(f"early-{n}", f"early-{n}") for n in range(1000)],
+        )
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('inactive', 'A', 'missing')"
+        )
+
+    observed = []
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", lambda ids: observed.append(ids) or {})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _id: None)
+    for invalid in ("", "   ", " zzz "):
+        assert server_inventory.get_server(invalid, observe_runtime=True) is None
+    assert observed == []
+
+    server = server_inventory.get_server("zzz", observe_runtime=True)
+    assert observed == [["zzz"]]
+    assert server["server_id"] == "zzz" and server["selectable"] is True
+    assert server["preferences"]["vpn_auto"] is False and server["preferences"]["global_list"] is True
+    assert server_inventory.get_server("inactive")["selectable"] is False
+    assert server_inventory.get_server("absent") is None
+
+    subject = {"subject_type": "lan"}
+    assert _validate_subject_server_override_request(subject, "zzz") is None
+    assert _validate_subject_server_override_request(subject, "inactive")["code"] == "SERVER_NOT_ACTIVE"
+    assert _validate_subject_server_override_request(subject, "absent")["code"] == "SERVER_NOT_FOUND"
+    assert observed == [["zzz"]]
+
+
 def test_protected_preferences_exact_target_and_independent_groups(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.services import server_preferences
     from fwrouter_api.services.server_inventory import list_servers
