@@ -15,8 +15,10 @@ from fwrouter_api.services import dataplane_status
 from fwrouter_api.services.dataplane_global import (
     MISSING_ACTIVE_DATAPLANE_MODE_MISMATCH,
     MISSING_DNSMASQ_DOMAIN_SELECTIVE,
+    MISSING_EFFECTIVE_RULES,
     MISSING_MIHOMO_TPROXY,
     MISSING_MIHOMO_TRANSPARENT_CONTOUR,
+    MISSING_OWNED_TABLE,
     MISSING_VPN_TPROXY_HANDOFF,
     build_applied_runtime_enforcement,
     build_global_preflight,
@@ -610,20 +612,45 @@ def test_build_global_preflight_marks_domain_aware_selective_missing_dnsmasq_con
         lambda: {"ok": False, "missing": ["dhcp_dns_force_mismatch"]},
     )
 
+    routing = {"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"}
+    chains = {"prerouting": True, "output": True, "forward": True, "postrouting": True}
+    artifact = {
+        "selective_default": "direct",
+        "rules": [{"action": "VPN", "kind": "domain", "value": "example.com"}],
+    }
     preflight = build_global_preflight(
-        routing={"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"},
-        check_details={"required_chains": {"prerouting": True, "output": True, "forward": True, "postrouting": True}},
-        effective_rules_artifact={
-            "selective_default": "direct",
-            "rules": [{"action": "VPN", "kind": "domain", "value": "example.com"}],
-        },
+        routing=routing, check_details={"required_chains": chains}, effective_rules_artifact=artifact,
         require_runtime_verify=False,
     )
 
     assert preflight["selective_rules"]["path_kind"] == "domain_aware"
-    assert MISSING_DNSMASQ_DOMAIN_SELECTIVE in preflight["missing_by_mode"]["selective"]
+    assert preflight["missing_by_mode"]["selective"] == [MISSING_DNSMASQ_DOMAIN_SELECTIVE]
     assert preflight["can_enforce_global_selective"] is False
     assert preflight["dnsmasq_selective_status"]["ok"] is False
+    denial = validate_global_mode_request("selective", preflight=preflight)
+    assert denial["ok"] is False
+    assert denial["message"] == (
+        "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+    )
+
+    monkeypatch.setattr("fwrouter_api.services.dataplane_global.read_effective_rules_artifact", lambda: None)
+    no_rules = build_global_preflight(routing=routing, check_details={"required_chains": chains})
+    mixed = build_global_preflight(
+        routing=routing,
+        check_details={"required_chains": {**chains, "forward": False}},
+        effective_rules_artifact=artifact,
+    )
+    for blocked, missing in (
+        (no_rules, [MISSING_EFFECTIVE_RULES]),
+        (mixed, [MISSING_DNSMASQ_DOMAIN_SELECTIVE, MISSING_OWNED_TABLE]),
+    ):
+        result = validate_global_mode_request("selective", preflight=blocked)
+        assert result["ok"] is False
+        assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
+        assert result["missing"] == missing
+        assert result["message"] == (
+            "Selective enforcement is not ready because the effective rules artifact or owned-table foundation is missing."
+        )
 
 
 def test_build_global_preflight_marks_transparent_contour_missing_for_vpn_selective(

@@ -574,17 +574,26 @@
     syncAutolistApplyButton();
   }
 
+  const topologyMemberReads = new WeakMap();
+
   async function loadTopologyMembers(serverId, target) {
+    const read = Symbol();
+    topologyMemberReads.set(target, read);
     target.classList.add("is-loading");
     target.innerHTML = `<div class="admin-server-members__loading" role="status"><span class="ping-spinner" aria-hidden="true"></span>${escapeHtml(t("admin.autolist.members_loading"))}</div>`;
     try {
       const data = await fetchApiV2(`/servers/${encodeURIComponent(serverId)}/members`);
+      if (topologyMemberReads.get(target) !== read) return;
       const members = Array.isArray(data?.topology?.members) ? data.topology.members : [];
       target.innerHTML = window.FwrouterAdminAutolist.renderTopologyMembersHtml(members, manualCheckPending);
     } catch (error) {
+      if (topologyMemberReads.get(target) !== read) return;
       target.textContent = t("status.error_prefix", { message: actionMessage(error) });
     } finally {
-      target.classList.remove("is-loading");
+      if (topologyMemberReads.get(target) === read) {
+        topologyMemberReads.delete(target);
+        target.classList.remove("is-loading");
+      }
     }
   }
 
@@ -594,6 +603,8 @@
 
     if (!expanded) {
       expandedTopologyServerIds.delete(serverId);
+      topologyMemberReads.delete(target);
+      target.classList.remove("is-loading");
       target.hidden = true;
       toggle?.setAttribute("aria-expanded", "false");
       return;
