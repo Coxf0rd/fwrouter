@@ -572,6 +572,62 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual("tests/uncollected.py::test_case",
                          gate_plugin._exact_repo_nodeid("tests/uncollected.py::test_case"))
 
+    def test_sqlite_wal_diagnostic_requires_exact_pass_and_valid_numeric_sample(self) -> None:
+        path = "backend/tests/test_database_backup.py"
+        node = path + "::test_schema27_wal_jobs_snapshot_visibility"
+        key = "sqlite_wal_v1"
+        sample = [4096, 4152, 4152, 150, 300, 1, 0, 1]
+        props = [(key, sample)]
+        plugin = gate_plugin
+        self.addCleanup(plugin.pytest_sessionstart, None)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "nodes.json"
+
+            def project(status="passed", suite=path):
+                result = gate.node_report_from_plugin(report, 1048576)
+                execution = {"status": status, "path": suite}
+                gate._attach_sqlite_wal_sample(execution, result)
+                return execution.get(key)
+
+            def emit(properties, exact=node, failed=False):
+                session = SimpleNamespace(items=[SimpleNamespace(nodeid=exact, path=gate.ROOT / path)])
+                plugin.pytest_sessionstart(session)
+                plugin.pytest_collection_finish(session)
+                plugin.pytest_runtest_logstart(exact, (path, 0, "test"))
+                for phase in ("call", "teardown"):
+                    error = failed and phase == "teardown"
+                    plugin.pytest_runtest_logreport(SimpleNamespace(
+                        nodeid=exact, when=phase, passed=not error, failed=error, skipped=False,
+                        user_properties=properties,
+                    ))
+                with mock.patch.dict(os.environ, {"FWROUTER_GATE_NODE_REPORT": str(report)}):
+                    plugin.pytest_sessionfinish(session, int(failed))
+
+            emit(props)
+            self.assertEqual(project(), {
+                "page_bytes": 4096, "wal_before_bytes": 4152, "wal_after_bytes": 4152,
+                "list_jobs_median_us": 150, "list_jobs_max_us": 300,
+                "plan_scans": 1, "plan_searches": 0, "plan_temp_sorts": 1,
+            })
+            self.assertIsNone(project(status="failed"))
+            self.assertIsNone(project(suite="backend/tests/test_other.py"))
+            payload = json.loads(report.read_text())
+            for bad in (sample[:-1], [True] + sample[1:], [2**31] + sample[1:],
+                        [5000] + sample[1:], sample[:3] + [501] + sample[4:]):
+                payload["node_executions"][node][key] = bad
+                report.write_text(json.dumps(payload))
+                self.assertIsNone(project())
+            payload["node_executions"][node]["call_report_count"] = 2
+            report.write_text(json.dumps(payload))
+            with self.assertRaises(gate.GateError):
+                project()
+            for properties, exact, failed in (([], node, False), (props * 2, node, False),
+                                             (props, node + "_other", False), (props, node, True),
+                                             ([(key, ["raw"] + sample[1:])], node, False)):
+                emit(properties, exact, failed)
+                self.assertIsNone(project())
+                self.assertNotIn('"raw"', report.read_text())
+
     def test_installer_progress_tracks_phases_not_outcomes_or_parameters(self) -> None:
         path = "installer/tests/test_local_deployment.py"
         item = SimpleNamespace(nodeid="test_local_deployment.py::test_example[secret::value]", path=gate.ROOT / path)

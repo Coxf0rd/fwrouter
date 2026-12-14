@@ -1727,7 +1727,33 @@ def node_report_from_plugin(path: Path, max_bytes: int) -> dict[str, Any]:
             if not isinstance(evidence, dict) or row.get("skip_reason") != evidence.get("pytest_reason"):
                 raise GateError("pytest exact-node report skip text differs from its reviewed policy")
     validate_authorized_node_skips(load_manifest(), statuses, authorized_skips)
-    return {"node_status": statuses, "authorized_skip_reasons": authorized_skips}
+    result = {"node_status": statuses, "authorized_skip_reasons": authorized_skips}
+    node = "backend/tests/test_database_backup.py::test_schema27_wal_jobs_snapshot_visibility"
+    if statuses.get(node) == "passed":
+        sample = executions[node].get("sqlite_wal_v1")
+        if (isinstance(sample, list) and len(sample) == 8
+                and all(type(value) is int and 0 <= value < 2**31 for value in sample)):
+            result["sqlite_wal_v1"] = sample
+    return result
+
+
+def _attach_sqlite_wal_sample(execution: dict[str, Any], result: dict[str, Any]) -> None:
+    """Optional numeric observation, never qualification evidence or a timing gate."""
+    if execution["path"] != "backend/tests/test_database_backup.py" or execution["status"] != "passed":
+        return
+    sample = result.get("sqlite_wal_v1")
+    if sample is None:
+        return
+    page, before, after, median, maximum, scans, searches, sorts = sample
+    if (not 512 <= page <= 65536 or page & (page - 1) or median > maximum
+            or not 1 <= scans + searches <= 64 or sorts > 64
+            or any(size <= 32 or (size - 32) % (page + 24) for size in (before, after))):
+        return
+    execution["sqlite_wal_v1"] = {
+        "page_bytes": page, "wal_before_bytes": before, "wal_after_bytes": after,
+        "list_jobs_median_us": median, "list_jobs_max_us": maximum,
+        "plan_scans": scans, "plan_searches": searches, "plan_temp_sorts": sorts,
+    }
 
 
 def node_status_from_plugin(path: Path, max_bytes: int) -> dict[str, str]:
@@ -2829,6 +2855,8 @@ def command_run(args: argparse.Namespace) -> int:
                                "fixture_identity": row["fixture_identity"],
                                "fixture_identity_sha256": hashlib.sha256(row["fixture_identity"].encode()).hexdigest(),
                                "fixture_owner": row["fixture_owner"], "command": argv})
+            if adapter == "pytest-nodeid":
+                _attach_sqlite_wal_sample(executions[-1], plugin_result)
             if status != "passed":
                 blocked.append(f"{path}: command or test result failed/was incomplete")
                 if len(failure_diagnostics) < 64:

@@ -75,8 +75,9 @@ Historically, the schema-25-to-26 migration ran its DDL, initial Core intent row
   servers even when they contain one concrete endpoint.
 - `logical_server_members`: concrete members for each logical server. A
   single-endpoint server has one member; a structured profile has many.
-  Reverse member_id/runtime_name indexes (2026-10-02) support canonical
-  source-ownership lookup; these are additive indexes, schema remains 23.
+  Reverse member_id/runtime_name indexes added on 2026-10-02 support canonical
+  source-ownership lookup. This addition left the then-current schema at 23;
+  the current version is 27.
 - `logical_server_member_health`: provider-role-scoped member evidence with
   `unknown`, `healthy`, `failed`, `stale`, and `unsupported` states.
 - `logical_server_group_probe_outcome`: latest explicit group-level probe result
@@ -98,7 +99,7 @@ Subscription identity rules:
 
 ### Jobs And Logs
 
-Job tables store asynchronous apply/refresh/maintenance work, compact results, status, timestamps, artifact references, and a separate sanitized event-context snapshot used to correlate worker-thread events (never mixed into job input). Log envelopes include stable event IDs, UTC timestamps, severity, component, category/code and schema version. Migration `20 -> 21` scrubs credential-bearing operational SQLite rows and operational/technical JSONL records; JSONL rewrites are atomic and preserve record IDs/timestamps. All operational `created_at` values retain SQLite's sortable UTC format.
+Job tables store asynchronous apply/refresh/maintenance work, compact results, status, timestamps, artifact references, and a separate sanitized event-context snapshot used to correlate worker-thread events (never mixed into job input). Log envelopes include stable event IDs, UTC timestamps, severity, component, category/code and schema version. The historical `20 -> 21` migration scrubbed credential-bearing operational SQLite rows and operational/technical JSONL records; JSONL rewrites are atomic and preserve record IDs/timestamps. All operational `created_at` values retain SQLite's sortable UTC format.
 
 ### Rules And Subscriptions
 
@@ -114,6 +115,7 @@ Traffic tables store raw snapshots, computed deltas, monthly aggregates, and att
 - Schema version other than `27`, missing canonical objects, changed constraints outside an exact known profile, corruption, or unsupported structure fails closed. No upgrade, reset, reseed, or repair is attempted on an existing file.
 - Only explicit bootstrap initialization or an admitted private rebuild candidate may create a missing database. It builds and validates the canonical schema only, in a private sibling, then publishes without replacing a concurrently created path. A concurrent published winner must pass existing-database structural, integrity, and foreign-key checks without being rewritten.
 - Existing-schema inspection admits complete baseline profiles produced by the historical 7→27 and 10/11→27 routes. The allowlist compares the exact full object inventory and all canonical table semantics, with exact fingerprints for the only changed table set; it is not a generic missing-FK/CHECK exception. Both historical profiles lack the three `routing_global_state` foreign keys to `servers`; this compatibility label does not claim those databases enforce them. Inline CHECK placement and ALTER-added column order are retained as captured. Unknown hybrids continue to fail closed. Existing source/pinned backup validation can read these exact profiles without changing them; rebuild candidates remain canonical-only, and the exact source-to-candidate schema equality guard still refuses a legacy-shape rebuild.
+- `PRAGMA foreign_key_check` checks only declared relationships. In the 7→27 and 10/11→27 profiles, physically deleting a server can leave dangling `desired_fixed_server_id`, `applied_fixed_server_id`, and `active_auto_server_id` references. Marking a server `missing` instead retains its row and can intentionally preserve selection intent; this alone is not an orphan.
 - The exact `legacy_migrated_schema27_manual_ping_additive` profile additionally preserves historical 7→8 module/proxy and 13→15 preference/manual-ping ALTER declarations together. All canonical foreign keys remain; only the historical `manual_status` CHECK is absent. Admission requires the full four-table fingerprint combination and the unchanged remaining schema; an isolated missing CHECK or an unknown hybrid is rejected. This existing-file compatibility does not alter fresh canonical initialization or permit a legacy-shape rebuild.
 - Repeated initialization of an existing schema-27 database is observational: intentional deleted seed rows and user data remain untouched.
 - Additive non-unique performance indexes remain compatible, as they were explicitly admitted by the prior schema preflight. Additional unique indexes and other unexpected tables, views, triggers, or canonical-object changes are rejected.
