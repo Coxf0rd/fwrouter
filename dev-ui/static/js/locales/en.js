@@ -75,7 +75,7 @@ export default {
   journalHelp: "FWRouter events and tools",
   readPolicy: "Read status",
   mainSettings: "Open settings in the main interface",
-  mainRulesHint: "Select Rules → Raw rules. Saving and applying are separate actions there.",
+  mainRulesHint: "In the new tab, select Rules → Raw rules. Saving and applying are separate actions. Return here and click Read status.",
   rawRules: "Raw rules",
   apply: "Apply",
   runTest: "Run checks",

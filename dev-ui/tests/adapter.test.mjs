@@ -32,7 +32,7 @@ const json = (body, status = 200) => ({
 test("the read-only UI links back to the local primary UI without a referrer", async () => {
   const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
   assert.match(html, /<a [^>]*href="\/" referrerpolicy="no-referrer" data-t="mainUI"/);
-  assert.match(html, /<a [^>]*href="\/\?view=settings" referrerpolicy="no-referrer" data-t="mainSettings"/);
+  assert.match(html, /<a [^>]*href="\/\?view=settings" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-t="mainSettings"/);
 });
 
 test("adapter exposes only same-origin GET projections", async () => {
