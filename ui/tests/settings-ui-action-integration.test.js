@@ -464,37 +464,6 @@ const migratedMediumSettingsActions = [
     failed: /failedMessage:\s*"status\.error_prefix"/,
     refresh: /closeSettingsConnectionDetails\(\)[\s\S]*invalidateSettingsCaches\(\["workspace",\s*"inventory",\s*"display",\s*"health"\]\)[\s\S]*await loadSettingsWorkspace\(\);[\s\S]*settingsClientsTab\s*=\s*"connections"/,
   },
-  {
-    name: "Subject display visibility",
-    body: bodyBetween("async function toggleSettingsAdminVisibility", "async function saveSettingsDisplayFromSystems"),
-    id: "settings.display.subject_visibility",
-    api: /fetchApiV2\("\/ui\/settings\/display"[\s\S]*method:\s*"PUT"/,
-    button: /button,\s*\n\s*scope:\s*row \|\| button/,
-    scope: /scope:\s*row \|\| button/,
-    result: /resultTarget:\s*el\("settingsClientsState"\)/,
-    message: /messageTarget:\s*el\("settingsClientsState"\)/,
-    disable: /disable:\s*\[button\]/,
-    pending: /pendingMessage:\s*"status\.saving"/,
-    success: /successMessage:\s*null/,
-    failed: /failedMessage:\s*"status\.error_prefix"/,
-    refresh: /applyDisplaySettings\(\);[\s\S]*renderSettingsClients\(\);[\s\S]*fwrouter:display-settings-updated/,
-    errorSideEffect: /catch\(\(\) => \{[\s\S]*settingsHiddenSubjectIds[\s\S]*renderSettingsClients\(\);/,
-  },
-  {
-    name: "System display visibility",
-    body: bodyBetween("async function saveSettingsDisplayFromSystems", "function toggleSettingsSystemVisibility"),
-    id: "settings.display.system_visibility",
-    api: /fetchApiV2\("\/ui\/settings\/display"[\s\S]*method:\s*"PUT"/,
-    button: /button:\s*triggerNode/,
-    scope: /scope:\s*triggerNode/,
-    result: /resultTarget:\s*el\("settingsClientsState"\)/,
-    message: /messageTarget:\s*el\("settingsClientsState"\)/,
-    disable: /disable:\s*\[triggerNode\]/,
-    pending: /pendingMessage:\s*"status\.saving"/,
-    success: /successMessage:\s*"status\.ok"/,
-    failed: /failedMessage:\s*"status\.error_prefix"/,
-    refresh: /applyDisplaySettings\(\);[\s\S]*invalidateSettingsCaches\(\["workspace",\s*"inventory",\s*"display"\]\)[\s\S]*await loadSettingsWorkspace\(\);/,
-  },
 ];
 
 migratedMediumSettingsActions.forEach((action) => {
@@ -512,6 +481,10 @@ migratedMediumSettingsActions.forEach((action) => {
   assert.match(action.body, action.refresh, `${action.name} should keep previous refresh side effects.`);
   if (action.errorSideEffect) assert.match(action.body, action.errorSideEffect, `${action.name} should keep its previous error side effect.`);
 });
+
+const visibilityBody = bodyBetween("async function toggleSettingsVisibility(", "function getSettingsSystemRow(");
+assert.match(visibilityBody, /scope:\s*row \|\| button/);
+assert.doesNotMatch(visibilityBody, /applyDisplaySettings|loadSettingsWorkspace|renderSettingsClients|renderSettingsConnections|openSettingsConnectionDetails/);
 
 const saveSettingsItemBody = bodyBetween(
   "async function saveSettingsItem(subjectId, forcedMode, triggerNode)",
@@ -601,13 +574,30 @@ async function trafficPreferenceCases() {
   const jobs = [];
   let duringJob, rejectAlias, ack, storedAlias;
   const mac = "02:00:00:00:00:01";
+  function toggle(dataset, pressed, dialog = false) {
+    return { dataset, pressed, isConnected: true, closest: () => dialog,
+      getAttribute() { return this.pressed; },
+      setAttribute(key, value) { if (key === "aria-pressed") this.pressed = value; },
+      classList: { toggle(key, value) { this[key] = value; } } };
+  }
+  const subject = toggle({ settingsAdminVisibility: "A" }, "true");
+  const docker = toggle({ settingsSystemToggle: "docker" }, "false");
+  const detail = toggle(docker.dataset, "false", true);
+  let subjectButton = subject;
+  let systemButtons = [docker, detail];
+  const events = [], actions = [];
+  let reads = 0;
   const document = {
     querySelector: selector => ({
       '[data-settings-mode-for="B"]': mode, '[data-settings-alias-for="B"]': alias,
       '[data-settings-mode-label="B"]': label, '[data-settings-mode-root="B"]': { querySelectorAll: () => [option] },
+      '[data-settings-system-row="docker"]': { classList: docker.classList },
     })[selector] || null,
-    dispatchEvent() {}, reloads: 0,
-    querySelectorAll: selector => selector.includes("traffic-choice") ? rows[selector.split('"')[1]] : [],
+    dispatchEvent(event) { if (event.type === "fwrouter:display-settings-updated") events.push(event.detail.display_settings); },
+    reloads: 0,
+    querySelectorAll: selector => selector.includes("traffic-choice") ? rows[selector.split('"')[1]]
+      : selector === '[data-settings-admin-visibility="A"]' ? [subjectButton]
+      : systemButtons.filter(button => button.dataset.settingsSystemToggle === selector.split('"')[1]),
   };
   const writes = [], errors = [];
   let server = { hidden_subject_ids: ["other"], system_visibility: { docker: false },
@@ -632,6 +622,7 @@ async function trafficPreferenceCases() {
     }
     assert.strictEqual(url, "/ui/settings/display");
     if (!opts.method) {
+      reads++;
       assert.strictEqual(opts.cache, "no-store");
       return { display_settings: server, supports_traffic_pair_update: supportsPairUpdate };
     }
@@ -648,10 +639,24 @@ async function trafficPreferenceCases() {
         throw Object.assign(new Error("conflict"), { status: 409, code: "UI_TRAFFIC_PAIR_CONFLICT" });
       }
       server = { ...server, subject_traffic_preferences: { ...pairs, [subject_id]: selected } };
-    } else server = { ...server, ...payload };
+    } else if (payload.hidden_subject_ids) {
+      const [{ subject_id, hidden }] = payload.hidden_subject_ids;
+      const ids = new Set(server.hidden_subject_ids);
+      if (hidden) ids.add(subject_id);
+      else ids.delete(subject_id);
+      server = { ...server, hidden_subject_ids: [...ids] };
+    } else {
+      const [{ system_id, visible }] = payload.system_visibility;
+      server = { ...server, system_visibility: { ...server.system_visibility, [system_id]: visible } };
+    }
     return { display_settings: server };
   };
   const window = { FwrouterUIAction: { async runAction(opts) {
+    const visibility = opts.id.startsWith("settings.display.");
+    if (visibility) {
+      actions.push(opts);
+      opts.disable.forEach(button => { button.disabled = true; });
+    }
     try {
       const response = await opts.action();
       const id = opts.job?.(response);
@@ -659,6 +664,7 @@ async function trafficPreferenceCases() {
       await opts.refresh(response, id ? { job_id: id, status: "success" } : undefined);
     }
     catch (error) { errors.push(error.message); throw error; }
+    finally { if (visibility) opts.disable.forEach(button => { button.disabled = false; }); }
   } } };
   new Function("window", fs.readFileSync(path.join(root, "static/js/fwrouter-labels.js"), "utf8"))(window);
   const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
@@ -668,16 +674,17 @@ async function trafficPreferenceCases() {
     'const modeLabel = value => value, Event = class {};',
     bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
     'let settingsWorkspace = {}, settingsClientsTab = "all";',
-    'const CSS = { escape: id => id }, CustomEvent = class {}, t = key => key, noop = () => {};',
-    'const el = noop, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = noop;',
+    'const CSS = { escape: id => id }, CustomEvent = class { constructor(type, opts) { this.type = type; this.detail = opts.detail; } }, t = key => key, noop = () => {};',
+    'const el = id => id === "settingsClientsState" ? id : null, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = () => { settingsWorkspace = null; };',
     'const renderSettingsClients = noop, loadSettingsWorkspace = () => { document.reloads++; }, normalizeTrafficPreferences = value => value;',
-    'const systemVisibilityFromSettings = settings => settings.system_visibility;',
+    'const systemVisibilityFromSettings = settings => ({ ...settings.system_visibility }), syncSettingsClientTabs = noop;',
     'const getSettingsClientRow = id => ({ querySelectorAll: () => rows[id], querySelector: noop, classList: { add: noop } });',
-    bodyBetween("function saveTrafficPreference(", "function renderSubscriptionMeta("),
+    bodyBetween("function slugifySystemId(", "function systemVisibilityFromSettings("),
+    bodyBetween("function queueDisplayWrite(", "function renderSubscriptionMeta("),
     bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
     saveSettingsItemBody,
-    bodyBetween("function toggleSettingsTrafficChoice(", "function toggleSettingsSystemVisibility("),
-    'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsAdminVisibility, saveSettingsDisplayFromSystems, toggleSettingsPower, setSettingsModeValue };',
+    bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
+    'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsVisibility, toggleSettingsPower, setSettingsModeValue };',
   ].join("\n"))(document, window, fetchApiV2, rows, keys);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
@@ -703,11 +710,34 @@ async function trafficPreferenceCases() {
   assert.deepStrictEqual(server.subject_traffic_preferences, { A: [keys[0], keys[3]], B: keys.slice(0, 2) });
   assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[3]]);
   assert.ok(!api.trafficDrafts.has("A"));
-  await api.toggleSettingsAdminVisibility({ dataset: { settingsAdminVisibility: "A" } });
-  await api.saveSettingsDisplayFromSystems({});
+  const beforeVisibility = reads;
+  await api.toggleSettingsVisibility(subject);
+  await api.toggleSettingsVisibility(detail);
   assert.deepStrictEqual(writes.slice(1), [
-    { hidden_subject_ids: ["other", "A"] }, { system_visibility: { docker: false } },
+    { hidden_subject_ids: [{ subject_id: "A", hidden: true }] },
+    { system_visibility: [{ system_id: "docker", visible: true }] },
   ]);
+  assert.strictEqual(reads, beforeVisibility);
+  assert.deepStrictEqual(actions.map(action => [action.id, action.button, action.disable, action.successMessage]), [
+    ["settings.display.subject_visibility", subject, [subject], null],
+    ["settings.display.system_visibility", detail, [docker, detail], "status.ok"],
+  ]);
+  for (const action of actions) {
+    assert.ok(action.scope);
+    assert.strictEqual(action.resultTarget, "settingsClientsState");
+    assert.strictEqual(action.messageTarget, "settingsClientsState");
+    assert.strictEqual(action.pendingMessage, "status.saving");
+    assert.strictEqual(action.failedMessage, "status.error_prefix");
+  }
+  assert.strictEqual(subject.pressed, "false");
+  assert.strictEqual(subject.textContent, "inventory.hidden");
+  assert.strictEqual(docker.pressed, "true");
+  assert.strictEqual(detail.pressed, "true");
+  assert.strictEqual(docker.textContent, "settings.connections.show");
+  assert.strictEqual(detail.textContent, "settings.connections.disable_display");
+  assert.deepStrictEqual(events.at(-2).hidden_subject_ids, ["other", "A"]);
+  assert.strictEqual(events.at(-1), server);
+  assert.deepStrictEqual(api.trafficDrafts.get("B").selected, [keys[3]]);
   assert.deepStrictEqual(errors, []);
 
   pick("B", 1);
@@ -855,6 +885,53 @@ async function trafficPreferenceCases() {
     { alias: "Office", expected_alias: null }, { alias: "Office", expected_alias: "  Desk  " },
     { alias: null, expected_alias: "Office" }, { alias: "New", expected_alias: null },
   ], "No downgrade or replay after a mode failure");
+
+  errors.length = 0;
+  const eventCount = events.length;
+  const start = writes.length;
+  const readCount = reads;
+  duringPut = () => { throw Object.assign(new Error("old server"), { status: 422 }); };
+  await api.toggleSettingsVisibility(detail);
+  duringPut = () => ({ display_settings: server });
+  await api.toggleSettingsVisibility(docker);
+  await api.toggleSettingsVisibility(subject);
+  assert.deepStrictEqual(errors, ["old server", "settings.unsaved", "settings.unsaved"]);
+  assert.strictEqual(events.length, eventCount);
+  assert.strictEqual(writes.length, start + 3, "No fallback to a whole list or map");
+  assert.strictEqual(subject.pressed, "false");
+  assert.strictEqual(docker.pressed, "true");
+  assert.strictEqual(detail.pressed, "true");
+
+  let release;
+  duringPut = () => new Promise(resolve => { release = resolve; });
+  const first = api.toggleSettingsVisibility(docker);
+  await Promise.resolve();
+  assert.strictEqual(typeof release, "function");
+  assert.ok(docker.disabled && detail.disabled);
+  assert.strictEqual(docker.pressed, "true");
+  detail.isConnected = false;
+  const other = toggle({ settingsSystemToggle: "host" }, "true");
+  const opened = toggle(docker.dataset, "true", true);
+  systemButtons = [docker, other, opened];
+  const next = api.toggleSettingsVisibility(subject);
+  subjectButton = toggle(subject.dataset, "false");
+  await Promise.resolve();
+  assert.strictEqual(writes.length, start + 4);
+  duringPut = null;
+  server = { ...server, system_visibility: { docker: false, host: true } };
+  release({ display_settings: server });
+  await Promise.all([first, next]);
+  assert.strictEqual(writes.length, start + 5);
+  assert.strictEqual(reads, readCount);
+  assert.strictEqual(docker.pressed, "false");
+  assert.strictEqual(detail.pressed, "true");
+  assert.strictEqual(other.pressed, "true");
+  assert.strictEqual(opened.pressed, "false");
+  assert.strictEqual(opened.textContent, "settings.connections.enable_display");
+  assert.strictEqual(subject.pressed, "false");
+  assert.strictEqual(subjectButton.pressed, "true");
+  assert.deepStrictEqual(server.hidden_subject_ids, ["other"]);
+  assert.strictEqual(events.at(-1), server);
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.
