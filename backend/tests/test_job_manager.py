@@ -358,6 +358,51 @@ def test_active_lock_lease_reports_owner_metadata(monkeypatch, tmp_path: Path) -
     assert lease["heartbeat_at"] is not None
 
 
+def test_job_lock_admission_uses_one_writer_transaction(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.db import connection as db_connection
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    manager = JobManager()
+    traces: list[list[str]] = []
+    original_connect = db_connection.connect
+
+    def traced_connect():
+        connection = original_connect()
+        events: list[str] = []
+        traces.append(events)
+
+        def trace(statement: str) -> None:
+            sql = " ".join(statement.upper().split())
+            if sql == "BEGIN IMMEDIATE":
+                events.append("writer")
+            elif sql.startswith("SELECT * FROM JOBS WHERE STATUS IN"):
+                events.append("stale" if "UPDATED_AT <=" in sql else "active")
+            elif sql.startswith("INSERT INTO JOBS "):
+                events.append("insert")
+            elif sql.startswith("SELECT * FROM JOBS WHERE JOB_ID ="):
+                events.append("readback")
+            elif sql == "COMMIT":
+                events.append("commit")
+            elif sql == "ROLLBACK":
+                events.append("rollback")
+
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(db_connection, "connect", traced_connect)
+    owner = manager.create("noop", requested_by="pytest", lock_key="apply+rules")
+    assert owner["status"] == "queued"
+    assert traces == [["stale"], ["writer", "active", "insert", "readback", "commit"]]
+
+    traces.clear()
+    with pytest.raises(JobLockConflictError) as exc:
+        manager.create("noop", requested_by="pytest", lock_key="rules")
+    assert exc.value.lock_key == "rules"
+    assert exc.value.active_job == owner
+    assert traces == [["stale"], ["writer", "active", "rollback"]]
+
+
 def test_active_composite_lock_blocks_shared_scopes_but_allows_independent_job(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
