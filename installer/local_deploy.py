@@ -142,14 +142,20 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
         if (identity.get("stable_current") or {}).get("native_acceptance") == "NOT_VERIFIED":
             label = "Historical Stable (acceptance not verified)"
         lines.append(f"{label}: {stable[:12] if stable != 'UNKNOWN' else stable}")
-        if "acceptance" in value and (identity.get("last_verified_install") or {}).get("mode") == "STABLE":
-            label = "Recorded" if identity_unverified else "Installed"
-            lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
+        installed_stable = (identity.get("last_verified_install") or {}).get("mode") == "STABLE"
+        if "acceptance" in value and installed_stable:
+            if active and value["acceptance"]["status"] == "NOT_VERIFIED":
+                lines.append("Recorded Stable acceptance: VERIFIED")
+                lines.append("Current attempt acceptance: NOT_VERIFIED")
+            else:
+                label = "Recorded" if identity_unverified else "Installed"
+                lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
         dev_current = storage.get("dev_current")
+        label = "Retained DEV" if dev_current and installed_stable else "Active DEV"
         if isinstance(dev_current, dict):
             dev_sha = dev_current.get("base_git_sha") or dev_current.get("base_sha") or dev_current.get("git_sha") or "UNKNOWN"
             dev_current = dev_sha[:12] + (" (dirty)" if dev_current.get("dirty") else "")
-        lines.append(f"Active DEV: {dev_current[:24] if dev_current else 'None'}")
+        lines.append(f"{label}: {dev_current[:24] if dev_current else 'None'}")
         lines.append(f"Stable rollback: {rollback[:12] if rollback else 'Unavailable'}")
         managed = "NOT_VERIFIED"
         if "managed_bytes" in storage and storage.get("managed_bytes_status") != "NOT_VERIFIED":

@@ -300,6 +300,25 @@ def test_stable_eligibility_report_keeps_noop_and_health_separate(deployment_fix
     assert retry["deployment_identity"] == deploy._read_identity(paths)
     assert calls == before
 
+    # Losing fresh proof does not revoke the installed pin or verify this attempt.
+    accepted = deploy._identity_path(paths).read_bytes()
+    proof = {"status": "NOT_VERIFIED", "reason": "fresh proof unavailable"}
+    assert deploy.main(args, paths_override=paths) == 3
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["result"] == incomplete["status"] == "INCOMPLETE" and incomplete["content_noop"]
+    assert incomplete["source_commit"] == incomplete["installed_version"] == sha
+    assert incomplete["stages"]["Identity"]["status"] == "PASS"
+    assert incomplete["native_proof"]["status"] == incomplete["acceptance"]["status"] == "NOT_VERIFIED"
+    assert incomplete["deployment_identity"] == retry["deployment_identity"]
+    assert deploy._installed_stable_accepted(incomplete["deployment_identity"])
+    assert deploy._identity_path(paths).read_bytes() == accepted and calls == before
+    deploy._emit_result(incomplete, as_json=False)
+    output = capsys.readouterr().out
+    assert "Result: INCOMPLETE" in output and f"Active Stable: {sha[:12]}" in output
+    assert "Recorded Stable acceptance: VERIFIED" in output
+    assert "Current attempt acceptance: NOT_VERIFIED" in output
+    assert "Installed Stable acceptance:" not in output
+
 
 def test_stable_check_reports_pending_updater_without_changing_acceptance(
         deployment_fixture, monkeypatch, capsys) -> None:
@@ -3066,6 +3085,11 @@ def test_dirty_dev_promotes_new_stable_only_after_proof_and_retains_previous_pin
     active = deploy._read_identity(paths)
     assert active["last_verified_install"]["mode"] == "DEV" and active["dev_current"]["dirty"]
     assert active["stable_current"] == accepted and qualifications == [b]
+    assert dev["storage"]["dev_current"] == active["dev_current"]
+    dev_label = active["dev_current"]["base_git_sha"][:12] + " (dirty)"
+    deploy._emit_result(dev, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Active DEV: {dev_label}" in output and "Retained DEV:" not in output
     capsule = Path(active["dev_current"]["snapshot_path"])
     assert capsule.is_file()
 
@@ -3106,6 +3130,13 @@ def test_dirty_dev_promotes_new_stable_only_after_proof_and_retains_previous_pin
     assert installed["acceptance"]["status"] == "NOT_VERIFIED"
     assert installed["source_content"] == installed["installed_content"] == expected
     assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+    assert partial["storage"]["dev_current"] == active["dev_current"]
+    deploy._emit_result(partial, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Installed STABLE: {c[:12]}" in output and f"Last accepted Stable: {b[:12]}" in output
+    assert f"Stable rollback: {b[:12]}" in output
+    assert f"Retained DEV: {dev_label}" in output and "Active DEV:" not in output
+    assert "Installed Stable acceptance: NOT_VERIFIED" in output
 
     # The first content NOOP accepts C; only the second must preserve the identity bytes.
     identity = deploy._identity_path(paths)
@@ -3122,6 +3153,10 @@ def test_dirty_dev_promotes_new_stable_only_after_proof_and_retains_previous_pin
     assert not any(key in final for key in ("stable_admission", "rollback_admission", "dev_admission",
                                              "dev_current", "dev_retired"))
     assert not capsule.exists()
+    deploy._emit_result(promoted, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Active Stable: {c[:12]}" in output
+    assert "Active DEV: None" in output and "Retained DEV:" not in output
     current, last = final["stable_current"], final["last_verified_install"]
     assert current["source_sha"] == last["git_sha"] == c and current["qualification"] == _qualification(c)
     assert final["operation"]["operation_id"] == last["operation_id"] == operation_id
