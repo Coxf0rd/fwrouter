@@ -1408,9 +1408,20 @@ def test_legacy_generation_without_native_tuple_is_incomplete(monkeypatch: pytes
     assert result["reason"] == "native_generation_receipt_missing_or_invalid"
 
 
-def test_recorded_native_generation_tuple_mismatch_is_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("field", [
+    "semantic_config_sha256",
+    "backend_manifest_sha256",
+    "input_fingerprint_sha256",
+    "runtime_receipt_fingerprint_sha256",
+])
+def test_recorded_native_generation_tuple_mismatch_is_stale(
+    monkeypatch: pytest.MonkeyPatch, field: str,
+) -> None:
     db = _proof_ready_db()
-    db["generation"]["native_proof"]["mihomo"]["semantic_config_sha256"] = "0" * 64
+    proof = db["generation"]["native_proof"]
+    recorded = proof if field == "backend_manifest_sha256" else proof["mihomo"]
+    assert recorded[field] != "0" * 64
+    recorded[field] = "0" * 64
     expected = _patch_pass_dependencies(monkeypatch)
     monkeypatch.setattr(native_proof, "_db_snapshot", lambda _path: db)
 
@@ -1418,8 +1429,12 @@ def test_recorded_native_generation_tuple_mismatch_is_stale(monkeypatch: pytest.
                                                expected_xray_image_digest=XRAY_IMAGE_PIN,
                                                expected_mihomo_image_digest=MIHOMO_IMAGE_PIN)
 
+    assert result["source_identity"]["sha256"] == expected
+    assert "final_native_runtime_fence_recheck" in result["checks_executed"]
     assert result["status"] == "STALE"
     assert result["reason"] == "native_generation_receipt_mismatch"
+    assert "generation_native_receipt_exact_match" not in result["checks_executed"]
+    assert "native_proof_sha256" not in result
 
 
 def test_runtime_change_between_component_reads_is_stale(monkeypatch: pytest.MonkeyPatch) -> None:
