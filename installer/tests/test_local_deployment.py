@@ -3475,7 +3475,7 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
         assert identity["dev_baseline_backup"] == reservation
         created.append(reservation)
         return {**reservation, "filename": "rollback-" + "d" * 32 + ".bak",
-                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
+                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}, "CREATED"
 
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
@@ -3503,6 +3503,74 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
     with pytest.raises(deploy.DeploymentIncomplete, match="no verified SQLite recovery backup"):
         deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result, returning=True)
     assert len(created) == 1 and len(writes) == 2
+
+    # The owner published the backup before the complete baseline pin was recorded.
+    current_manifest[0] = manifest
+    identity = writes[0].copy()
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", lambda *_: (pin, "REUSED"))
+    recovered = {}
+    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, recovered)
+    assert recovered["backup"]["status"] == "REUSED" and verified == [pin, pin, pin]
+    assert len(writes) == 3 and writes[-1]["dev_baseline_backup"] == pin
+    assert identity["database_rollback"] == previous
+
+
+def test_managed_rollback_backup_reports_creation_and_verified_reuse(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, *_ = deployment_fixture
+    paths = deploy.replace(paths, test_driver=False)
+    admission = _qualification("d" * 40)
+    backend = "b" * 64
+    reservation = {"id": "1" * 32, "source_sha": "c" * 40, "backend_sha256": backend, "schema": 27}
+    pin = {**reservation, "filename": "rollback-" + "2" * 32 + ".bak",
+           "sha256": "3" * 64, "snapshot_sha256": "4" * 64}
+    previous = {**pin, "id": "5" * 32, "source_sha": "a" * 40}
+    current = {"source_sha": reservation["source_sha"], "installed_content": {"backend_sha256": backend}}
+    initial = {"stable_admission": admission, "database_rollback": previous, "stable_current": current,
+               "database_rollback_candidate": reservation}
+    complete = {**initial, "database_rollback_candidate": pin}
+    events = []
+
+    def prepare(_paths, _lifecycle, reserved):
+        assert reserved == reservation
+        events.append("prepare")
+        return pin, action
+
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: initial.copy())
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, item: events.append(("verify", item)))
+    monkeypatch.setattr(deploy, "_write_identity", lambda _p, record: events.append(("write", record)))
+    for action in ("CREATED", "REUSED"):
+        events.clear()
+        result = {}
+        assert deploy._managed_rollback_backup(paths, None, backend, admission, result) == pin
+        assert events == ["prepare", ("verify", pin), ("write", complete)]
+        assert result["backup"]["status"] == action
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("A complete candidate must not be prepared or written again")
+
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: complete.copy())
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", forbidden)
+    monkeypatch.setattr(deploy, "_write_identity", forbidden)
+    events.clear()
+    retry = {}
+    assert deploy._managed_rollback_backup(paths, None, backend, admission, retry) == pin
+    assert events == [("verify", pin)]
+    deploy._emit_result(retry, as_json=True)
+    assert json.loads(capsys.readouterr().out)["backup"]["status"] == "REUSED"
+    deploy._emit_result(retry, as_json=False)
+    assert "Deployment backup: REUSED" in capsys.readouterr().out
+
+    def reject(_paths, _lifecycle, candidate):
+        assert candidate == pin
+        raise deploy.DeploymentError("candidate integrity failed")
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", reject)
+    failed = {}
+    with pytest.raises(deploy.DeploymentError, match="candidate integrity failed"):
+        deploy._managed_rollback_backup(paths, None, backend, admission, failed)
+    assert failed == {}
 
 
 def test_managed_storage_distinguishes_zero_from_missing_or_partial_totals(deployment_fixture, capsys) -> None:
@@ -3692,7 +3760,7 @@ def test_dev_baseline_never_accepts_mismatched_or_corrupt_rollback_candidate(
         def prepare(_paths, _lifecycle, reservation, **_kwargs):
             assert reservation == replacement
             return {**replacement, "filename": "rollback-" + "1" * 32 + ".bak",
-                    "sha256": "2" * 64, "snapshot_sha256": "3" * 64}
+                    "sha256": "2" * 64, "snapshot_sha256": "3" * 64}, "CREATED"
 
         monkeypatch.setattr(deploy, "_write_identity", lambda _paths, record: None)
         monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
@@ -3746,7 +3814,7 @@ def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_att
         assert replacement["id"] != reservation["id"]
         assert backup.exists() and wal.exists() and shm.exists()
         return {**replacement, "filename": "rollback-" + "e" * 32 + ".bak",
-                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
+                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}, "CREATED"
 
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)

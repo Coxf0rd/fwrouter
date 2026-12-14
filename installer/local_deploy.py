@@ -4810,8 +4810,9 @@ def _recover_backup_reservation(paths: Paths, directory: Path) -> list[Path]:
     return published
 
 
-def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *, backup_owner: Path | None = None) -> dict:
-    """Use the SQLite backup owner inside a durably reserved private directory."""
+def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *,
+                            backup_owner: Path | None = None) -> tuple[dict, str]:
+    """Return the verified pin and whether this attempt created or reused its publication."""
     if not _valid_managed_backup(reservation, complete=False):
         raise DeploymentError("managed rollback backup reservation is malformed")
     directory = _backup_directory(paths, reservation)
@@ -4834,7 +4835,7 @@ def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *, backu
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
                 or result.get("schema") != 27 or not _valid_managed_backup(pin, complete=True)):
             raise DeploymentError("interrupted SQLite backup failed strict verification")
-        return pin
+        return pin, "REUSED"
 
     create_script = """
 import importlib.util, json, sys
@@ -4864,7 +4865,7 @@ print(json.dumps(create_sqlite_backup(Path(sys.argv[1]), Path(sys.argv[2]), pref
     pin = {**reservation, "filename": path.name, "sha256": result.get("backup_sha256"),
            "snapshot_sha256": result.get("snapshot_sha256")}
     _validate_managed_backup(paths, lifecycle, pin)
-    return pin
+    return pin, "CREATED"
 
 
 def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
@@ -4974,13 +4975,13 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
         else:
             raise DeploymentIncomplete("The accepted Stable baseline has no verified SQLite recovery backup. Supply an approved backup for that baseline before changing the backend.")
         backup_owner = _retained_backup_owner(paths) if not paths.test_driver else None
-        prepared = (_prepare_managed_backup(paths, lifecycle, reservation, backup_owner=backup_owner)
-                    if backup_owner is not None
-                    else _prepare_managed_backup(paths, lifecycle, reservation))
+        prepared, status = (_prepare_managed_backup(paths, lifecycle, reservation, backup_owner=backup_owner)
+                            if backup_owner is not None
+                            else _prepare_managed_backup(paths, lifecycle, reservation))
         _validate_managed_backup(paths, lifecycle, prepared)
         record["dev_baseline_backup"] = prepared
         _write_identity(paths, record)
-        result["backup"] = {"status": "CREATED", "detail": "verified SQLite backup for the accepted Stable baseline"}
+        result["backup"] = {"status": status, "detail": "verified SQLite backup for the accepted Stable baseline"}
 
 
 def _cleanup_dev_baseline_backup(paths: Paths, lifecycle, result: dict) -> None:
@@ -5938,13 +5939,16 @@ def _managed_rollback_backup(paths: Paths, lifecycle, old_digest: str,
             reservation = {"id": uuid.uuid4().hex, **expected}
             identity["database_rollback_candidate"] = reservation
             _write_identity(paths, identity)
-        prepared = (_prepare_managed_backup(paths, lifecycle, reservation)
-                    if not _valid_managed_backup(candidate, complete=True) else candidate)
+        if _valid_managed_backup(candidate, complete=True):
+            prepared, status = candidate, "REUSED"
+        else:
+            prepared, status = _prepare_managed_backup(paths, lifecycle, reservation)
         _validate_managed_backup(paths, lifecycle, prepared)
         if candidate != prepared:
             identity["database_rollback_candidate"] = prepared
             _write_identity(paths, identity)
-        result["backup"] = {"status": "CREATED", "detail": "verified schema-27 SQLite rollback snapshot for the accepted Stable generation"}
+        result["backup"] = {"status": status,
+                            "detail": "verified schema-27 SQLite rollback snapshot for the accepted Stable generation"}
         return prepared
 
 
