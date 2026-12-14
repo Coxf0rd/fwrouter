@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -15,7 +16,7 @@ import textwrap
 import unittest
 import zipfile
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -570,6 +571,104 @@ class GateContractTests(unittest.TestCase):
             root_relative + "::test_contract[param]"])
         self.assertEqual("tests/uncollected.py::test_case",
                          gate_plugin._exact_repo_nodeid("tests/uncollected.py::test_case"))
+
+    def test_installer_progress_tracks_phases_not_outcomes_or_parameters(self) -> None:
+        path = "installer/tests/test_local_deployment.py"
+        item = SimpleNamespace(nodeid="test_local_deployment.py::test_example[secret::value]", path=gate.ROOT / path)
+        exact = path + "::test_example[secret::value]"
+        digest = hashlib.sha256(exact.encode()).hexdigest()[:12]
+        session = SimpleNamespace(items=[item])
+        self.addCleanup(gate_plugin.pytest_sessionstart, session)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
+            "FWROUTER_GATE_NODE_REPORT": str(Path(temp) / "nodes.json"),
+            "FWROUTER_GATE_INSTALLER_DEADLINE_MS": "400000",
+        }), mock.patch.object(gate_plugin, "time") as clock:
+            clock.monotonic.side_effect = [100, 101, 103, 106, 110]
+
+            def progress():
+                return gate._installer_timeout_progress(Path(temp), 300)
+
+            gate_plugin.pytest_sessionstart(session)
+            self.assertIn("phase=collection", progress())
+            gate_plugin.pytest_collection_finish(session)
+            gate_plugin.pytest_runtest_setup(item)
+            self.assertIn("phase=setup phase_ms=299000", progress())
+            gate_plugin.pytest_runtest_call(item)
+            self.assertIn("phase=call phase_ms=297000", progress())
+            gate_plugin.pytest_runtest_teardown(item)
+            self.assertIn("completed=0 phase=teardown phase_ms=294000", progress())
+            gate_plugin.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=item.nodeid, when="teardown", failed=True, skipped=False))
+            self.assertEqual(f"node=1/1 name=test_example id_sha256={digest} completed=1 phase=between "
+                             "phase_ms=290000 setup_ms=2000 call_ms=3000 teardown_ms=4000 longest=1:teardown:4000ms",
+                             progress())
+            self.assertEqual("failed", gate_plugin._NODE_STATUSES[exact])
+            self.assertNotIn(b"secret", (Path(temp) / "installer.progress").read_bytes())
+            self.assertFalse((Path(temp) / "nodes.json").exists())
+
+    def test_installer_progress_rejects_missing_unsafe_or_malformed_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "installer.progress"
+            valid = b"setup test_example 0123456789ab 1 1 0 3000 0 0 0 0 - 0"
+
+            def unavailable():
+                self.assertEqual("progress unavailable", gate._installer_timeout_progress(path.parent, 300))
+
+            unavailable()
+            for content in (b"", b"x" * 513, b"\xff", valid + b"\nsecret", valid.replace(b"1 1", b"2 1"),
+                            valid.replace(b"example", b"example[secret]"), valid.replace(b"3000", b"300001")):
+                path.write_bytes(content)
+                path.chmod(0o600)
+                unavailable()
+            path.write_bytes(valid)
+            self.assertIn("phase=setup", gate._installer_timeout_progress(path.parent, 300))
+            target = path.rename(path.with_suffix(".other"))
+            path.symlink_to(target)
+            unavailable()
+            path.unlink()
+            os.mkfifo(path, mode=0o600)
+            unavailable()
+
+    def test_installer_timeout_diagnostic_is_separate_from_shard_evidence(self) -> None:
+        deployment = "installer/tests/test_local_deployment.py"
+        for path, code in ((deployment, 124), (deployment, 1), (deployment, 0),
+                           ("installer/tests/test_host_publication.py", 124)):
+            row = next(item for item in self.manifest["test_files"] if item["path"] == path)
+            plan = {"source_commit": "a" * 40, "plan_digest": "b" * 64, "include_native": False,
+                    "manifest_digest": gate.canonical_digest(self.manifest), "selected_files": [path],
+                    "required_levels": [row["primary_level"]]}
+            with self.subTest(path=path, code=code), tempfile.TemporaryDirectory() as temp:
+                plan_path = Path(temp) / "plan.json"
+                plan_path.write_text(json.dumps(plan))
+                args = SimpleNamespace(manifest=gate.MANIFEST, plan=plan_path, manual_full_suite=False,
+                                       manual_subset=False, include_native=False, output=None,
+                                       shard_group="installer-startup")
+                output, errors = StringIO(), StringIO()
+
+                def runner(*args, env, **kwargs):
+                    self.assertEqual(path == deployment, "FWROUTER_GATE_INSTALLER_DEADLINE_MS" in env)
+                    snapshot = Path(env["FWROUTER_GATE_NODE_REPORT"]).with_name("installer.progress")
+                    snapshot.write_bytes(b"call test_example 0123456789ab 2 3 1 8000 1000 500 100 900 setup 1")
+                    snapshot.chmod(0o600)
+                    return code, "secret", False
+
+                with mock.patch.object(gate, "ensure_plan"), \
+                     mock.patch.object(gate, "run_process", side_effect=runner), \
+                     redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(1, gate.command_run(args))  # No authoritative node report, even for code 0.
+                report = json.loads(output.getvalue())
+                self.assertEqual("failed", report["status"])
+                self.assertEqual([], report["executed_node_ids"])
+                self.assertEqual(code, report["executions"][0]["exit_code"])
+                self.assertEqual(0, report["executions"][0]["node_count"])
+                self.assertNotIn("secret", output.getvalue())
+                self.assertNotIn("test_example", output.getvalue())
+                if path == deployment and code == 124:
+                    self.assertEqual(1, len(errors.getvalue().splitlines()))
+                    self.assertIn("Installer timeout: node=2/3 name=test_example", errors.getvalue())
+                    self.assertNotIn("secret", errors.getvalue())
+                else:
+                    self.assertEqual("", errors.getvalue())
 
     def test_installer_fixture_cleanup_rejects_symlink_without_touching_target(self) -> None:
         source = (gate.ROOT / "installer/test-install.sh").read_text(encoding="utf-8")
