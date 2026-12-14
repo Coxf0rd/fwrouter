@@ -209,6 +209,114 @@ assert.match(admin, /selectedAutolistServerKey === adminCurrentServerId/);
 assert.doesNotMatch(admin, /setPendingState|setPendingStateMany|setPendingScope|flashScopeResult|createPendingHelpers|pollJob/, "Admin should not import or call manual mutation lifecycle helpers.");
 assert.doesNotMatch(user, /setPendingState|setPendingStateMany|setPendingScope|flashScopeResult|createPendingHelpers|pollJob/, "User should not import or call manual mutation lifecycle helpers.");
 
+test("Admin shows only the confirmed Selective denial, for immediate and queued failures", async () => {
+  assert.match(html, /<span id="adminSelectiveDenial" class="pill" role="status" hidden><\/span>/);
+  function node(id, mode) {
+    const attrs = new Map();
+    return {
+      id, dataset: { mode }, hidden: id === "adminSelectiveDenial", textContent: "", disabled: false,
+      classList: { add() {}, remove() {}, toggle() {}, contains: name => name === "pill" },
+      setAttribute: (key, value) => attrs.set(key, value), getAttribute: key => attrs.get(key),
+      hasAttribute: key => attrs.has(key), removeAttribute: key => attrs.delete(key),
+    };
+  }
+  const denial = node("adminSelectiveDenial"), scope = node("adminModeSeg");
+  const nodes = [denial, scope, node("adminVpnState"), node("adminModeDirectBtn", "DIRECT"),
+    node("adminModeSelectiveBtn", "SELECTIVE"), node("adminModeTunnelBtn", "VPN")];
+  const document = {
+    documentElement: { dataset: { locale: "ru" } }, addEventListener() {},
+    getElementById: id => nodes.find(item => item.id === id) || null,
+  };
+  const window = { setTimeout() {}, clearTimeout() {}, FwrouterAdminDevices: {}, FwrouterAdminAutolist: {} };
+  const calls = [], replies = [];
+  const context = vm.createContext({
+    window, document,
+    async fetch(url, options = {}) {
+      calls.push([options.method || "GET", url, options.body && JSON.parse(options.body)]);
+      return Response.json(replies.shift());
+    },
+  });
+  for (const file of ["fwrouter-i18n", "fwrouter-common", "fwrouter-labels", "fwrouter-ui-action"]) {
+    vm.runInContext(fs.readFileSync(path.join(root, "static/js", file + ".js"), "utf8"), context);
+  }
+  // Expose the real save without starting unrelated Admin inventory reads.
+  vm.runInContext(admin.replace(/\}\)\(\);\s*$/, "window.saveMode = saveAdminGlobalMode;\n})();"), context);
+  const run = window.FwrouterUIAction.runAction;
+  let failure;
+  window.FwrouterUIAction.runAction = async options => {
+    try { return await run(options); }
+    catch (error) { failure = error; throw error; }
+  };
+
+  const code = "SELECTIVE_ENFORCEMENT_NOT_READY";
+  const message = "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed.";
+  const job = { job_id: "mode-1", job_type: "apply_mutation" };
+  function assertClear() {
+    assert.strictEqual(denial.hidden, true);
+    assert.strictEqual(denial.textContent, "");
+    assert.ok(!("dynamicStatusKey" in denial.dataset) && !("dynamicStatusParams" in denial.dataset));
+  }
+  async function save(mode, error, queued = false) {
+    const expected = [["POST", "/api/v2/routing/global", { mode, requested_by: "ui", run_now: false }]];
+    if (queued) {
+      replies.push({ ok: true, data: { status: "queued", job: { ...job, status: "queued" } } });
+      expected.push(["GET", "/api/v2/jobs/mode-1", undefined]);
+    }
+    const status = error ? "failed" : "success";
+    const data = { job: { ...job, status }, status, error };
+    replies.push(queued ? { ok: true, data } : { ok: false, data, error });
+    if (!error) {
+      replies.push({ ok: true, data: { router: { global_mode: mode } } });
+      expected.push(["GET", "/api/v2/ui/router-summary", undefined]);
+    }
+    failure = null;
+    const saving = window.saveMode(mode.toUpperCase());
+    assertClear();
+    await saving;
+    assert.deepStrictEqual(calls.splice(0), expected);
+    assert.strictEqual(replies.length, 0);
+    assert.strictEqual(scope.dataset.actionState, error ? "FAILED" : "SUCCESS");
+    // The Admin catch consumes action failures; do not mistake a fixture error for a denial.
+    if (error) {
+      assert.strictEqual(failure?.code, queued ? error.code : error.code.trim());
+      assert.strictEqual(failure.actionState, "FAILED");
+    } else assert.strictEqual(failure, null);
+  }
+
+  for (const [locale, dns, neutral] of [
+    ["ru", "Не удалось включить Selective: готовность dnsmasq для доменных правил не подтверждена.",
+      "Не удалось включить Selective: не все условия выполнены."],
+    ["en", "Could not enable Selective: dnsmasq readiness for domain rules is unconfirmed.",
+      "Could not enable Selective: not all requirements are met."],
+  ]) {
+    document.documentElement.dataset.locale = locale;
+    for (const queued of [false, true]) {
+      await save("selective", { code, message }, queued);
+      assert.strictEqual(denial.hidden, false);
+      assert.strictEqual(denial.textContent, dns);
+      assert.strictEqual(denial.dataset.dynamicStatusParams, "{}");
+      const older = "Selective enforcement is not ready because the effective rules artifact or owned-table foundation is missing.";
+      for (const text of [older, message + " ", "private backend detail", [message]]) {
+        await save("selective", { code, message: text }, queued);
+        assert.strictEqual(denial.hidden, false);
+        assert.strictEqual(denial.textContent, neutral);
+        assert.strictEqual(denial.dataset.dynamicStatusParams, "{}");
+      }
+    }
+    // The common HTTP formatter trims codes; a non-exact raw pair is still not DNS evidence.
+    await save("selective", { code: code + " ", message });
+    assert.strictEqual(denial.textContent, neutral);
+    await save("direct", { code, message });
+    assertClear();
+    await save("selective", { code: "OTHER_DENIAL", message });
+    assertClear();
+    await save("selective", { code, message }, true);
+    assert.strictEqual(denial.textContent, dns);
+    await save("direct", null, true);
+    assertClear();
+  }
+});
+
 // Exercise the real Admin renderer, delegated DOM events and ActionManager with synthetic inventory.
 async function deviceEditor(fields = {}) {
   const id = fields.subject_id || "lan:1";

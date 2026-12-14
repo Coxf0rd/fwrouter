@@ -349,6 +349,7 @@
   }
 
   async function saveAdminGlobalMode(mode) {
+    clearDynamicStatus("adminSelectiveDenial");
     const next = resolveMode(mode);
     const controls = [
       el("adminModeDirectBtn"),
@@ -390,7 +391,15 @@
         dataStore?.invalidate?.("routerSummary");
         setAdminStatus("");
       },
-    }).catch(() => {}).finally(() => {
+    }).catch((error) => {
+      if (next !== "SELECTIVE" || error?.code !== "SELECTIVE_ENFORCEMENT_NOT_READY") return;
+      // The API envelope and a failed job carry the original failure at different levels.
+      const failure = error.job ? error.payload : error.payload?.error;
+      const dnsOnly = failure?.code === error.code
+        && failure.message === "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed.";
+      setDynamicStatus("adminSelectiveDenial", dnsOnly
+        ? "admin.action.selective_dns_unconfirmed" : "admin.action.selective_not_ready");
+    }).finally(() => {
       if (activeControl) activeControl.classList.remove("is-pending-target");
     });
   }
