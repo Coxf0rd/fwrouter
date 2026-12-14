@@ -353,12 +353,16 @@ def test_diagnose_reuses_same_snapshot_for_projection_and_reconcile(monkeypatch)
 
     def fake_reconcile(*, snapshot=None):
         seen_snapshot_ids.append(id(snapshot))
-        return ReconcileResponse(entities=[], summary={"healthy": 0, "drift": 0, "stale": 0, "failed": 0})
+        return ReconcileResponse(
+            entities=[reconcile.ReconcileResult(entity_type="subject", entity_id="lan:laptop", reconcile_state="in_sync")],
+            summary={"healthy": 1, "drift": 0, "stale": 0, "failed": 0},
+        )
 
     monkeypatch.setattr(diagnostics, "build_reconcile_response", fake_reconcile)
 
-    report = diagnostics.build_diagnostic_report(snapshot=StateSnapshot())
+    snapshot = StateSnapshot()
+    report = diagnostics.build_diagnostic_report(snapshot=snapshot)
 
     assert report.status == "healthy"
     assert projection_calls == {"modules": 1, "subjects": 1, "routing": 1, "vpn": 1, "xray": 1, "watchdog": 1}
-    assert len(set(seen_snapshot_ids)) == 1
+    assert seen_snapshot_ids == [id(snapshot)] * 7
