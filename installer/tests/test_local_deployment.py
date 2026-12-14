@@ -2357,6 +2357,39 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
     if change_backend:
         candidate = {"id": "c" * 32, "source_sha": shas[1], "schema": 27, "backend_sha256": backend,
                      "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+        if accepted:
+            # A and B share a backend. A's pin cannot protect the selected return to B.
+            assert shas[0] != shas[1]
+            assert not {"database_rollback", "dev_baseline_backup", "database_rollback_candidate"} & final.keys()
+            assert "recovery" not in deploy._read_acceptance_policy(paths)
+            stale = {**final, "database_rollback_candidate": {**candidate, "source_sha": shas[0]}}
+            deploy._write_identity(paths, stale)
+            assert deploy._read_identity(paths) == stale
+            pinned = deploy._identity_path(paths).read_bytes()
+            with monkeypatch.context() as audit:
+                audit.setattr(deploy, "_write_identity", lambda *_: pytest.fail("unexpected identity write"))
+                audit.setattr(deploy, "_validate_managed_backup", lambda *_: pytest.fail("wrong generation"))
+                code, check = invoke("--stable", "--check")
+            assert code == 3 and check["status"] == check["result"] == "INCOMPLETE"
+            assert check["deployment_identity"] == stale and deploy._identity_path(paths).read_bytes() == pinned
+            assert calls == before and check["acceptance"]["status"] == "VERIFIED"
+            assert check["installed_version"] == check["storage"]["stable_current"] == shas[2]
+            assert check["storage"]["stable_previous"] == check["storage"]["stable_rollback"] == shas[1]
+            assert check["rollback_database_backup"] == "INCOMPLETE"
+            stages = check["stages"]
+            assert stages["Rollback database"] == {
+                "status": "INCOMPLETE", "detail": "required return backup is missing or invalid"}
+            assert all(row["status"] in {"PASS", "SKIP"} for name, row in stages.items()
+                       if name != "Rollback database")
+            assert all(stages[name]["status"] == "PASS" for name in ("Identity", "Updater", "Native proof"))
+            assert check["health"]["API"]["status"] == check["health"]["Runtime"]["status"] == "PASS"
+            deploy._emit_result(check, as_json=False)
+            lines = capsys.readouterr().out.splitlines()
+            assert f"Active Stable: {shas[2][:12]}" in lines
+            assert "Installed Stable acceptance: VERIFIED" in lines
+            assert f"Stable rollback: {shas[1][:12]}" in lines
+            assert "Rollback database backup: INCOMPLETE" in lines
+
         final["database_rollback_candidate"] = candidate
         deploy._write_identity(paths, final)
     monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, pin: verified.append(pin))
