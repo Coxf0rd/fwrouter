@@ -283,6 +283,18 @@ def _insert_vpn_counter_snapshot(
         )
 
 
+def test_watchdog_timestamp_parsing_for_failure_state_and_traffic_signal() -> None:
+    from fwrouter_api.services import watchdog_traffic_signal as signal
+
+    for parse in (watchdog_service._parse_timestamp, signal._parse_timestamp):
+        assert parse(None) is None
+        assert parse("") is None
+        assert parse("invalid") is None
+        assert parse("2026-07-01T12:00:00").isoformat() == "2026-07-01T12:00:00+00:00"
+        assert parse("2026-07-01T12:00:00Z").isoformat() == "2026-07-01T12:00:00+00:00"
+        assert parse("2026-07-01T12:00:00+03:00").isoformat() == "2026-07-01T12:00:00+03:00"
+
+
 def test_detect_recent_vpn_traffic_attempts_uses_whole_selected_batch(monkeypatch, tmp_path):
     from fwrouter_api.services import watchdog_traffic_signal as signal
 
