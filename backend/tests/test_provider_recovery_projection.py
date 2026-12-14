@@ -288,7 +288,7 @@ def test_runtime_convergence_reapplies_selective_policy_after_recovery(monkeypat
     assert result["ok"] is True
     assert result["action"] == "reapply_global_mode"
     assert result["drift"]["policy_readiness_drift"]["detected"] is True
-    assert applied == [("selective", {"requested_by": "runtime_convergence_scheduler"})]
+    assert applied == [("selective", {"requested_by": "runtime_convergence_scheduler", "check_policy_readiness": True})]
 
 
 def test_scoped_selective_readiness_drift_reconciles_under_global_direct(monkeypatch):
@@ -347,14 +347,14 @@ def test_scoped_selective_readiness_drift_reconciles_under_global_direct(monkeyp
 
     assert result["ok"] is True
     assert result["action"] == "reapply_global_mode"
-    assert applied == [("direct", {"requested_by": "runtime_convergence_scheduler"})]
+    assert applied == [("direct", {"requested_by": "runtime_convergence_scheduler", "check_policy_readiness": True})]
 
     second = apply_orchestrator_public.reconcile_current_routing_if_drift(
         requested_by="runtime_convergence_scheduler",
     )
     assert second["ok"] is True
     assert second["action"] == "none"
-    assert applied == [("direct", {"requested_by": "runtime_convergence_scheduler"})]
+    assert applied == [("direct", {"requested_by": "runtime_convergence_scheduler", "check_policy_readiness": True})]
 
 
 def test_selective_mode_with_missing_readiness_receipt_requests_guarded_refresh(monkeypatch):

@@ -411,6 +411,62 @@ def test_real_chromium_navigation_locale_and_settings_write(acceptance_stack, re
             stored = _load_display_settings_raw()
             assert stored.get("system_visibility", {}).get(system_id) is after_visibility
 
+            rules_url = browser_origin + "/api/v2/rules/"
+            writes = []
+
+            def observe_rules_write(req):
+                if req.url.startswith(rules_url) and req.method not in {"GET", "HEAD", "OPTIONS"}:
+                    writes.append((req.method, urllib.parse.urlsplit(req.url).path))
+
+            def draft_snapshot(response, *, present):
+                assert response.status == 200
+                payload = response.json()
+                ok = payload["ok"]
+                assert ok is True
+                rules = payload["data"]["rules"]
+                manual = rules["manual"]
+                has_draft, text = manual["draft_present"], manual["draft_text"]
+                assert has_draft is present
+                assert text == ("" if present else None)
+                version = manual["draft_version"]
+                assert len(version) == 64 and all(c in "0123456789abcdef" for c in version)
+                return version, manual["active_text"], rules["state"]["last_apply_job_id"]
+
+            def reload_draft(*, present):
+                page.locator("#rulesReload:enabled").wait_for(timeout=10000)
+                with page.expect_response(
+                    lambda r: r.url == rules_url + "summary" and r.request.method == "GET", timeout=10000,
+                ) as read:
+                    page.locator("#rulesReload").click()
+                snapshot = draft_snapshot(read.value, present=present)
+                page.locator("#rulesReload:enabled").wait_for(timeout=10000)
+                assert page.locator("#rulesText").input_value() == ""
+                assert page.locator("#rulesSave").is_enabled() is (not present)
+                assert page.locator("#rulesRefresh").is_enabled() is present
+                label = "The saved draft is empty." if present else "No saved draft."
+                assert page.locator("#rulesDraftInfo").inner_text().startswith(label)
+                return snapshot
+
+            page.on("request", observe_rules_write)
+            page.locator("#settingsSourceTabs [data-log-source=rules]").click()
+            page.locator("details.settings-rules-editor > summary").click()
+            # Finish the tab's automatic read before observing the explicit Reload.
+            page.locator("#rulesSave:enabled").wait_for(timeout=10000)
+            initial = reload_draft(present=False)
+            with page.expect_response(
+                lambda r: r.url == rules_url + "manual" and r.request.method == "POST", timeout=10000,
+            ) as save:
+                page.locator("#rulesSave").click()
+            expected = {"text": "", "expected_draft_version": initial[0], "requested_by": "ui"}
+            assert save.value.request.post_data_json == expected
+            saved = draft_snapshot(save.value, present=True)
+            assert saved[0] != initial[0] and saved[1:] == initial[1:]
+            # Save performs its own readback. Apply is enabled only once that action settles.
+            page.locator("#rulesRefresh:enabled").wait_for(timeout=10000)
+            reloaded = reload_draft(present=True)
+            assert reloaded == saved
+            assert writes == [("POST", "/api/v2/rules/manual")]
+
             assert not page_errors, page_errors
             browser.close()
     finally:

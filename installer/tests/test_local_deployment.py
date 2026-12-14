@@ -1152,8 +1152,52 @@ def test_self_upgrade_rejects_wrong_attempt_expired_artifact_and_bad_verifier_re
     assert deploy._read_identity(paths)["status"] == "UNKNOWN"
 
 
+@pytest.fixture(scope="module")
+def _deployment_seed(tmp_path_factory, request) -> tuple[Path, str]:
+    """Bootstrap once; only independent copies enter the deployment lifecycle."""
+    root = tmp_path_factory.mktemp("deployment-seed")
+    request.addfinalizer(lambda: cleanup_test_tmp_path(root))
+    old_source = pristine_checkout(root)
+    revision = command(["/usr/bin/git", "-C", str(old_source), "rev-parse", "HEAD"]).stdout.strip()
+    target = root / "host"
+    (target / "opt").mkdir(parents=True)
+    for relative in ("etc/systemd/system", "usr/local/libexec/fwrouter"):
+        (target / relative).mkdir(parents=True)
+    command(["sh", str(old_source / "installer/install.sh"), "--deploy", "--component", "backend",
+             "--target", str(target)])
+    backend_env = target / "opt/fwrouter-api/.env"
+    backend_env.write_text("FWROUTER_TEST_SETTING=preserve\n", encoding="utf-8")
+    backend_env.chmod(0o600)
+    marker = target / "var/lib/fwrouter-v2/state/preserve-me.db"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"sqlite-marker\x00with-existing-bytes")
+
+    ui_target = target / "opt/fwrouter-ui"
+    shutil.copytree(old_source / "ui", ui_target, symlinks=True)
+
+    for source_rel, target_rel in (
+            ("host/libexec/fwrouter/fwrouter-boot-preflight.sh",
+             "usr/local/libexec/fwrouter/fwrouter-boot-preflight.sh"),
+            ("host/systemd/fwrouter-api.service", "etc/systemd/system/fwrouter-api.service")):
+        destination = target / target_rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"previous source\n")
+        destination.chmod(0o755 if source_rel.endswith(".sh") else 0o644)
+
+    for path in target.rglob("*"):
+        mode = path.lstat().st_mode
+        assert stat.S_ISDIR(mode) or stat.S_ISREG(mode), path
+    for path in sorted(ui_target.rglob("*"), reverse=True):
+        if path.is_dir():
+            path.chmod(0o775)
+        else:
+            path.chmod(0o664)
+    ui_target.chmod(0o775)
+    return target, revision
+
+
 @pytest.fixture
-def deployment_fixture(tmp_path: Path, request):
+def deployment_fixture(tmp_path: Path, request, _deployment_seed):
     target = tmp_path / "host"
     release_root = target / "opt/.fwrouter-ui-releases"
 
@@ -1171,35 +1215,17 @@ def deployment_fixture(tmp_path: Path, request):
     request.addfinalizer(cleanup_immutable_releases)
     source = ROOT
     old_source = pristine_checkout(tmp_path)
-    (target / "opt").mkdir(parents=True)
-    for relative in ("etc/systemd/system", "usr/local/libexec/fwrouter"):
-        (target / relative).mkdir(parents=True)
-    command(["sh", str(old_source / "installer/install.sh"), "--deploy", "--component", "backend",
-             "--target", str(target)])
+    seed, revision = _deployment_seed
+    assert command(["/usr/bin/git", "-C", str(old_source), "rev-parse", "HEAD"]).stdout.strip() == revision
+    shutil.copytree(seed, target, symlinks=True, copy_function=shutil.copy2)
+    lock = "opt/.fwrouter-component-install.lock"
+    original = (seed / lock).lstat()
+    copied = (target / lock).lstat()
+    assert (copied.st_dev, copied.st_ino) != (original.st_dev, original.st_ino)
+    assert stat.S_ISREG(copied.st_mode) and stat.S_IMODE(copied.st_mode) == 0o600
+    assert copied.st_uid == os.geteuid() and copied.st_nlink == 1
     backend_env = target / "opt/fwrouter-api/.env"
-    backend_env.write_text("FWROUTER_TEST_SETTING=preserve\n", encoding="utf-8")
-    backend_env.chmod(0o600)
     marker = target / "var/lib/fwrouter-v2/state/preserve-me.db"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_bytes(b"sqlite-marker\x00with-existing-bytes")
-
-    ui_target = target / "opt/fwrouter-ui"
-    shutil.copytree(old_source / "ui", ui_target)
-    for path in sorted(ui_target.rglob("*"), reverse=True):
-        if path.is_dir():
-            path.chmod(0o775)
-        else:
-            path.chmod(0o664)
-    ui_target.chmod(0o775)
-
-    for source_rel, target_rel in (
-            ("host/libexec/fwrouter/fwrouter-boot-preflight.sh",
-             "usr/local/libexec/fwrouter/fwrouter-boot-preflight.sh"),
-            ("host/systemd/fwrouter-api.service", "etc/systemd/system/fwrouter-api.service")):
-        destination = target / target_rel
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(b"previous source\n")
-        destination.chmod(0o755 if source_rel.endswith(".sh") else 0o644)
 
     import importlib.util
     spec = importlib.util.spec_from_file_location("test_local_deploy", MODULE)
