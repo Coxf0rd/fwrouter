@@ -2004,19 +2004,20 @@
 
   async function loadSettingsInventory(options) {
     const opts = options || {};
-    const cacheEntry = getInventoryCacheEntry(settingsClientsTab);
+    syncSettingsClientTabs();
+    const tab = settingsClientsTab;
+    const cacheEntry = getInventoryCacheEntry(tab);
     if (!opts.force && cacheEntry.payload) {
-      syncSettingsClientTabs();
       renderSettingsInventoryPayload(cacheEntry.payload);
       if (cacheEntry.payload.items?.some((item) => item?.health?.reason === "HEALTH_EVIDENCE_NOT_LOADED")) {
-        void hydrateSettingsInventoryHealth(settingsClientsTab, inventoryRolesForDomainTab(settingsClientsTab), settingsInventoryRequestSeq, cacheEntry, cacheEntry.payload);
+        void hydrateSettingsInventoryHealth(tab, inventoryRolesForDomainTab(tab), settingsInventoryRequestSeq, cacheEntry, cacheEntry.payload);
       }
       clearDynamicStatus("settingsClientsState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.inventory)) return cacheEntry.payload;
       if (cacheEntry.promise) return cacheEntry.promise;
       setText("settingsClientsState", t("status.refreshing"));
     }
-    if (settingsClientsTab === "connections") {
+    if (tab === "connections") {
       settingsInventoryItems = [];
       renderSettingsConnections();
       clearDynamicStatus("settingsClientsState");
@@ -2028,11 +2029,10 @@
       settingsInventoryAbortController.abort();
     }
     settingsInventoryAbortController = new AbortController();
-    syncSettingsClientTabs();
     if (!cacheEntry.payload) setDynamicStatus("settingsClientsState", "status.loading");
 
     const request = (async () => {
-      const roles = inventoryRolesForDomainTab(settingsClientsTab);
+      const roles = inventoryRolesForDomainTab(tab);
       const includeLiveObservations = opts.live_observations !== undefined
         ? Boolean(opts.live_observations)
         : Boolean(opts.force);
@@ -2056,10 +2056,12 @@
         items: responses.flatMap((data) => (Array.isArray(data.items) ? data.items : [])),
       };
       setCachePayload(cacheEntry, payload);
+      // Returning to a fresh cached tab does not advance the request sequence.
+      if (settingsClientsTab !== tab) return payload;
       renderSettingsInventoryPayload(payload);
       clearDynamicStatus("settingsClientsState");
       if (!includeLiveObservations && payload.items.some((item) => item?.health?.reason === "HEALTH_EVIDENCE_NOT_LOADED")) {
-        void hydrateSettingsInventoryHealth(settingsClientsTab, roles, seq, cacheEntry, payload);
+        void hydrateSettingsInventoryHealth(tab, roles, seq, cacheEntry, payload);
       }
       return payload;
     })();
@@ -2071,7 +2073,7 @@
       return await cacheEntry.promise;
     } catch (e) {
       if (e?.name === "AbortError") return;
-      if (seq !== settingsInventoryRequestSeq) return;
+      if (seq !== settingsInventoryRequestSeq || settingsClientsTab !== tab) return;
       settingsInventoryItems = [];
       renderSettingsClients();
       setText("settingsClientsState", t("status.error_prefix", { message: actionMessage(e) }));

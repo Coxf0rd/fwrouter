@@ -633,7 +633,7 @@ async function lanDraftCases() {
     },
   };
   const writes = [], errors = [];
-  let release, delayVisibility, rejectVisibility = false;
+  let release, rejectInventory, delayVisibility, rejectVisibility = false;
   let display = { hidden_subject_ids: [], system_visibility: { docker: true }, subject_traffic_preferences: {} };
   let workspaceReads = 0, inventoryReads = 0;
   const delayed = [];
@@ -674,7 +674,7 @@ async function lanDraftCases() {
     }
     if (url.startsWith("/ui/settings/inventory?")) {
       inventoryReads++;
-      return new Promise(resolve => { release = resolve; });
+      return new Promise((resolve, reject) => { release = resolve; rejectInventory = reject; });
     }
     if (url === "/ui/settings/display" && !opts.method) {
       return { display_settings: display, supports_traffic_pair_update: true };
@@ -702,6 +702,7 @@ async function lanDraftCases() {
   };
   const api = new Function("document", "window", "wrap", "fetchApiV2", "errors", [
     bodyBetween("let vpnSubscriptionSavedOnServer =", "let settingsLogSearchTimer ="),
+    bodyBetween("const READ_CACHE_TTL_MS =", "const settingsReadCache ="),
     "const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected, subjectDomainCategory } = window.FwrouterLabels;",
     "const { renderSettingsClientsHtml, settingsClientActionAdapter, normalizeTrafficPreferences, TRAFFIC_METRIC_KEYS } = window.FwrouterSettingsInventory;",
     'const modeLabel = window.FwrouterLabels.settingsModeLabel, escapeHtml = window.FwrouterUI.escapeHtml;',
@@ -724,6 +725,7 @@ async function lanDraftCases() {
     saveSettingsItemBody,
     'return { render: renderSettingsInventoryPayload, save: saveSettingsItem, choose: setSettingsModeValue,',
     '  pick: toggleSettingsTrafficChoice, toggle: toggleSettingsVisibility, load: loadSettingsWorkspace,',
+    '  tab(value, options) { settingsClientsTab = value; return loadSettingsInventory(options); },',
     '  repaint() { applyDisplaySettings(); renderSettingsClients(); }, system: () => settingsSystemVisibility.docker,',
     '  pending: () => getInventoryCacheEntry("all").promise };',
   ].join("\n"))(document, window, wrap, fetchApiV2, errors);
@@ -950,6 +952,45 @@ async function lanDraftCases() {
       ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }],
     ]);
   }
+
+  // The last real inventory response cached All; row B still has three unsent edits.
+  const external = { subject_id: "C", inventory_role: "vless_client", implementation_kind: "xray",
+    alias: "External", committed_desired_mode: "VPN", effective_mode: "VPN", is_active: true };
+  const beforeWrites = writes.length, beforeErrors = errors.length;
+  for (const fail of [true, false]) {
+    const before = inventoryReads;
+    const loading = api.tab("external_client");
+    assert.strictEqual(inventoryReads, before + 1);
+    const returning = api.tab("all");
+    assert.strictEqual(inventoryReads, before + 1, "All should return from cache");
+    await returning;
+    const restored = rows;
+    if (fail) rejectInventory(new Error("late external read"));
+    else release({ items: [external] });
+    await loading;
+    assert.strictEqual(rows, restored, "inactive tab must not repaint All");
+    assert.deepStrictEqual(rows.map(item => item.dataset.settingsClientRow), ["A", "B"]);
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    assert.strictEqual(row("B").select.dataset.settingsModeDirty, "1");
+    assert.ok(row("B").classList.has("is-local-dirty"));
+    assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+    assert.strictEqual(inventoryReads, before + 1);
+    assert.strictEqual(errors.length, beforeErrors);
+    assert.strictEqual(writes.length, beforeWrites);
+  }
+  const after = inventoryReads;
+  const cached = api.tab("external_client");
+  assert.strictEqual(inventoryReads, after, "late success filled only its own cache");
+  await cached;
+  assert.strictEqual(row("C").alias.value, "External");
+  const active = api.tab("external_client", { force: true });
+  assert.strictEqual(inventoryReads, after + 1);
+  release({ items: [{ ...external, alias: "Updated" }] });
+  await active;
+  assert.strictEqual(row("C").alias.value, "Updated");
+  assert.strictEqual(errors.length, beforeErrors);
+  assert.strictEqual(writes.length, beforeWrites);
 }
 
 async function trafficPreferenceCases() {
