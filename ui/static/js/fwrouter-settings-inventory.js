@@ -189,8 +189,8 @@
     return String(client?.activity_reason_label || "").trim();
   }
 
-  function renderSettingsClient(client, options) {
-    const opts = options || {};
+  function renderSettingsClient(client, renderOptions) {
+    const opts = renderOptions || {};
     const hiddenSubjectIds = opts.hiddenSubjectIds || new Set();
     const trafficPreferences = opts.trafficPreferences || {};
     const subjectId = String(client.subject_id || "");
