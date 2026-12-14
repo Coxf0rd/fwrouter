@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from fwrouter_api.jobs.manager import get_default_job_manager
 from fwrouter_api.schemas import ApiResponse
@@ -18,7 +18,7 @@ from fwrouter_api.services.subject_policy import (
     get_subject_with_effective_state,
     list_subjects_with_effective_state,
 )
-from fwrouter_api.services.subjects import find_subject_by_ip, update_subject_alias
+from fwrouter_api.services.subjects import SubjectAliasRejected, find_subject_by_ip, update_subject_alias
 from fwrouter_api.services.subject_proxy_get import check_subject_proxy_get
 
 
@@ -50,6 +50,17 @@ class SubjectSyncRequest(BaseModel):
 class SetSubjectAliasRequest(BaseModel):
     alias: str | None = None
     requested_by: str | None = "api"
+    expected_alias: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_protected_alias(cls, values: object) -> object:
+        if isinstance(values, dict) and "expected_alias" in values:
+            if ("alias" not in values or set(values) - cls.model_fields.keys()
+                    or any(values[key] is not None and not isinstance(values[key], str)
+                           for key in ("alias", "expected_alias"))):
+                raise ValueError("Protected alias changes require an alias and expected alias as strings or null.")
+        return values
 
 
 class SubjectProxyGetRequest(BaseModel):
@@ -126,11 +137,15 @@ def get_ui_whoami_endpoint(request: Request) -> ApiResponse:
 
 @router.patch("/subjects/{subject_id}/alias", response_model=ApiResponse, summary='Set Subject Alias')
 def set_subject_alias_endpoint(subject_id: str, request: SetSubjectAliasRequest) -> ApiResponse:
-    subject = update_subject_alias(
-        subject_id,
-        request.alias,
-        requested_by=request.requested_by or "api",
-    )
+    try:
+        subject = update_subject_alias(
+            subject_id,
+            request.alias,
+            requested_by=request.requested_by or "api",
+            **request.model_dump(include={"expected_alias"}, exclude_unset=True),
+        )
+    except SubjectAliasRejected as exc:
+        return ApiResponse(ok=False, data={}, error={"code": str(exc), "message": "Reload the device before renaming."})
     if subject is None:
         return ApiResponse(
             ok=False,

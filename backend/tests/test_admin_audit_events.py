@@ -166,6 +166,34 @@ def test_subject_alias_audit_is_atomic_safe_and_skips_noop() -> None:
     assert rows[0]["details"]["entity_label"] == "New name"
 
 
+def test_guarded_lan_alias_checks_exact_base_before_audit(monkeypatch) -> None:
+    from fwrouter_api.services import subjects
+    from fwrouter_api.services.subject_inventory import _structured_lan_records, _upsert_subject
+
+    lan, = _structured_lan_records([{"mac": "02:11:22:33:44:55"}])
+    _upsert_subject(lan)
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET alias = ' Desk ' WHERE subject_id = ?", (lan.subject_id,))
+
+    for stale in (None, "", "Desk"):
+        with pytest.raises(subjects.SubjectAliasRejected, match="SUBJECT_ALIAS_CONFLICT"):
+            update_subject_alias(lan.subject_id, "Office", expected_alias=stale)
+    assert not _audit_rows("client.alias_changed")
+    monkeypatch.setattr(subjects, "get_subject", lambda *_: pytest.fail("post-commit readback"))
+    update_subject_alias(lan.subject_id, "Office", expected_alias=" Desk ")
+    retry = update_subject_alias(lan.subject_id, "Office", expected_alias=" Desk ")
+    assert retry["alias"] == "Office" and len(_audit_rows("client.alias_changed")) == 1
+
+    def fail_audit(**kwargs):
+        raise RuntimeError("audit failure")
+
+    monkeypatch.setattr(subjects, "write_audit_event", fail_audit)
+    with pytest.raises(RuntimeError, match="audit failure"):
+        update_subject_alias(lan.subject_id, None, expected_alias="Office")
+    with db_session() as connection:
+        assert connection.execute("SELECT alias FROM subjects WHERE subject_id = ?", (lan.subject_id,)).fetchone()[0] == "Office"
+
+
 def test_subject_alias_audit_omits_unsafe_alias_snapshots() -> None:
     unsafe_aliases = [
         "https://example.test/client/token",
