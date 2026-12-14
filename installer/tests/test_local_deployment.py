@@ -3420,8 +3420,35 @@ def test_interrupted_dev_resumes_and_rolls_back_after_original_source_is_deleted
     assert code == 0, rolled_back["stages"]
     assert not paths.target("opt/fwrouter-api/dev-resume-local.py").exists()
     identity = deploy._read_identity(paths)
-    assert identity["last_verified_install"]["mode"] == "STABLE"
-    assert identity["stable_current"]["source_sha"] == sha
+    original = stable["deployment_identity"]["stable_current"]
+    current, last = identity["stable_current"], identity["last_verified_install"]
+    assert last["mode"] == "STABLE" and rolled_back["deployment_identity"] == identity
+    assert original["source_sha"] == current["source_sha"] == last["git_sha"] == sha
+    assert rolled_back["source_commit"] == rolled_back["installed_version"] == sha
+    assert original["qualification"] == current["qualification"] == last["qualification"]
+    assert last["acceptance"]["status"] == rolled_back["acceptance"]["status"] == "VERIFIED"
+    assert not {"dev_admission", "stable_admission", "rollback_admission"} & identity.keys()
+    lifecycle, _, ui = deploy._source_modules(origin, paths)
+    expected = deploy._source_content_identity(origin, lifecycle, ui, paths)
+    assert original["installed_content"] == current["installed_content"] == expected
+    assert last["source_content"] == last["installed_content"] == expected
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+
+    # Only the Stable entry point can repeat --stable. Exercise the return from an unaccepted DEV.
+    if not retained_updater and not accept_dev_before_rollback:
+        pinned = deploy._identity_path(paths).read_bytes()
+        before = calls.copy()
+        with monkeypatch.context() as repeat:
+            for name in ("apply", "_run_installer", "_write_identity"):
+                repeat.setattr(deploy, name, lambda *_a, **_kw: pytest.fail("unexpected publication on NOOP"))
+            code, noop = invoke("--stable")
+        assert code == 0 and noop["status"] == noop["result"] == "NOOP", noop["stages"]
+        assert noop["content_noop"] and noop["stages"]["Install"]["status"] == "SKIP"
+        assert not noop["components"]["updated"] and calls == before
+        assert noop["source_commit"] == noop["installed_version"] == noop["storage"]["stable_current"] == sha
+        assert noop["acceptance"]["status"] == noop["installed_content"] == "VERIFIED"
+        assert noop["deployment_identity"] == identity and deploy._identity_path(paths).read_bytes() == pinned
+        assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
 
 
 def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
