@@ -499,6 +499,10 @@ export function loadInventory(internal = false) {
         loaded = false;
         revision = null;
         feedback = l("Инвентарь недоступен.", "Inventory unavailable.");
+        if (e?.status === 401 || e?.status === 403) {
+          deviceTables.admin.clearSearch();
+          deviceTables.settings.clearSearch();
+        }
         clearClientDetails();
         clearModuleSelection();
         return false;
