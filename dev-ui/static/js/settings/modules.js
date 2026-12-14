@@ -229,22 +229,15 @@ function detailView(m, type, wasOpen) {
           : l("Использование модуля", "Module enabled"),
         bool(m.enabled, l("Включён", "Enabled"), l("Выключен", "Disabled")),
       ],
-      [
-        l("Подключение", "Connection"),
-        bool(
-          m.connected,
-          l("Установлено", "Established"),
-          l("Нет соединения", "Not connected"),
-        ),
-      ],
-      [
-        l("Доступность", "Reachability"),
-        bool(
-          m.available,
-          l("Доступен", "Reachable"),
-          l("Недоступен", "Unreachable"),
-        ),
-      ],
+      ...(readOnly
+        ? [[l("Связь и доступность", "Connection and reachability"),
+            l("Не подтверждены", "Unconfirmed")]]
+        : [
+            [l("Подключение", "Connection"),
+              bool(m.connected, l("Установлено", "Established"), l("Нет соединения", "Not connected"))],
+            [l("Доступность", "Reachability"),
+              bool(m.available, l("Доступен", "Reachable"), l("Недоступен", "Unreachable"))],
+          ]),
       [
         l("Конфигурация", "Configuration"),
         badgeOf(configStates, m.configState),

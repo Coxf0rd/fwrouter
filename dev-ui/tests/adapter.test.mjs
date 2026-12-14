@@ -410,12 +410,17 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
       const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
       const items = [client, { ...client, id: "b" }, module,
+        { ...module, id: "p", name: "Module-P", status: "partial" },
         { ...client, id: "n", category: "network", name: "Twin" },
         { ...client, id: "e", category: "external", name: "Twin" },
         { ...client, category: "connections", id: "link", name: "Link" }];
       const full = json({ ok: true, data: { items, complete: true } });
       const modules = json({ ok: true, data: {
-        items: [{ ...module, typeId: "type" }], types: [], complete: true,
+        items: [
+          { ...module, typeId: "type", enabled: false, connected: true },
+          { id: "p", name: "Module-P", typeId: "type", status: "partial", enabled: true, connected: false },
+          { id: "link", name: "Link", typeId: "external", status: "unknown", enabled: true, connected: null },
+        ], types: [], complete: true,
       } });
       replies.push(full, json({ ok: true, data: { items, complete: false } }),
         json({ ok: true, data: { items: [client, client], complete: true } }), full,
@@ -679,8 +684,19 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(operation.innerHTML, /Нет данных/);
       assert.equal(policyView.innerHTML, defaults);
       filter("");
-      selectModuleFromInventory("m");
-      assert.match(elements.moduleDetail.innerHTML, /Module-M/);
+      for (const [id, name, status, configured] of [
+        ["p", "Module-P", "Частично работает", "Включён"],
+        ["link", "Link", "Неизвестно", "Включён"],
+        ["m", "Module-M", "Активен", "Выключен"],
+      ]) {
+        selectModuleFromInventory(id);
+        const detail = elements.moduleDetail.innerHTML;
+        assert.ok(detail.includes(`<h4>${name}</h4>`));
+        assert.ok(detail.split("</div>")[0].includes(`>${status}</span>`));
+        assert.ok(detail.includes(`>${configured}</span>`));
+        assert.match(detail, /Связь и доступность.*Не подтверждены/);
+        assert.doesNotMatch(detail, /Установлено|Нет соединения|>Доступен<|>Недоступен</);
+      }
       await exercise("modules", loadModules, () => renderDevices(true), {
         items: [{ ...module, typeId: "type" }], types: [], complete: true,
       }, () => /data-inventory-module/.test(settings.innerHTML));
