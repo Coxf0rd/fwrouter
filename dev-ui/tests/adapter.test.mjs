@@ -261,6 +261,24 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(monthlyStamp("2026-04-02T13:00:00+03:00"), monthlyStamp("2026-04-02T10:00:00Z"));
       assert.equal(monthlyStamp("2026-02-30 10:00:00"), "Нет данных");
       assert.match(monthlyStatus({ ...page, lastCollectedAt: wall }), /не дата строк/);
+      const sample = {
+        ...page, source: "fwrouter", accountingEpoch: null, freshness: "unknown",
+        sampledAt: "2026-07-10T12:00:00+02:00", coverageStartedAt: "2026-07-01T00:00:00Z",
+        periodTimezone: "UTC", lastCollectedAt: wall, signalAuthority: "authoritative",
+      };
+      const label = monthlyStatus(validateMonthlyTraffic(sample));
+      assert.match(label, /Источник: FWRouter.*Актуальность не подтверждена/);
+      assert.ok(label.includes(monthlyStamp(sample.sampledAt)));
+      assert.ok(label.includes(monthlyStamp(sample.coverageStartedAt)));
+      assert.match(label, /Часовой пояс месяца: UTC.*Полнота данных за месяц не подтверждена/);
+      assert.doesNotMatch(label, /Сигнал учёта|Последний сбор|2026-04-02/);
+      assert.doesNotThrow(() => validateMonthlyTraffic({
+        ...sample, source: null, periodTimezone: null, sampledAt: null, coverageStartedAt: null,
+      }));
+      for (const bad of [
+        { source: "bad/source" }, { accountingEpoch: 123 }, { freshness: "fresh" },
+        { periodTimezone: "local" }, { sampledAt: wall }, { coverageStartedAt: "2026-07-10T10:01:00Z" },
+      ]) assert.throws(() => validateMonthlyTraffic({ ...sample, ...bad }));
       assert.equal(monthlyBytes(0), "0 B");
       assert.equal(monthlyBytes(null), "Нет данных");
       for (const other of [row, { ...row, subject_id: "" }, { ...row, period_month: "2026-13" },
@@ -284,9 +302,11 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const { setupRecovery, reportRead } = await import("../static/js/core/interaction.js");
       const table = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
       const status = {};
+      const month = { value: "", innerHTML: "" };
       const elements = {
         monthlyTrafficPanel: {}, monthlyTrafficStatus: status,
         monthlyTrafficTable: table, monthlyTrafficRefresh: { setAttribute() {} },
+        monthlyTrafficFilter: {}, monthlyTrafficMonthLabel: {}, monthlyTrafficMonth: month,
         trafficPeriodControls: {}, trafficPeriod: { innerHTML: "" }, trafficRefresh: {},
         trafficStatus: {}, trafficMetrics: {}, trafficRange: {}, connectionWarning: {},
         toast: { classList: { add() {}, remove() {} }, append(node) { this.message = node.textContent; } },
@@ -322,11 +342,40 @@ test("read-only views interpret the actual facade projections", async (t) => {
         items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
       };
       const full = json({ ok: true, data: snapshot });
-      replies.push(full, json(null, 503), full, json({ ok: true, data: { ...snapshot, items: [] } }));
+      const cached = json({ ok: true, data: {
+        ...snapshot, source: "minis_metrics", accountingEpoch: "private-epoch", freshness: "stale",
+        complete: false, items: [
+          { subject_id: "a", subjectName: "earlier", period_month: "2026-06" },
+          ...snapshot.items,
+        ],
+      } });
+      replies.push(cached, json(null, 503), full, cached, json(null, 403),
+        json({ ok: true, data: { ...snapshot, source: "fwrouter", items: [] } }));
       assert.equal(await enterTraffic(), true);
       assert.match(table.innerHTML, /old-owner/);
+      assert.equal(elements.monthlyTrafficFilter.hidden, false);
+      assert.match(month.innerHTML, /Все месяцы.*2026-07.*2026-06/);
+      assert.match(status.textContent, /minis_metrics.*Кэш, данные могут быть устаревшими.*2 из 2/);
+      assert.doesNotMatch(status.textContent + table.innerHTML + month.innerHTML, /private-epoch/);
+      month.value = "2026-07";
+      month.onchange();
+      assert.match(status.textContent, /Достигнут лимит выборки.*1 из 2/);
+      assert.match(table.innerHTML, /old-owner/);
+      assert.doesNotMatch(table.innerHTML, /earlier/);
+      state.locale = "en";
+      renderTraffic();
+      assert.equal(month.value, "2026-07");
+      assert.match(month.innerHTML, /All months/);
+      assert.match(status.textContent, /Cached data may be stale.*1 of 2/);
+      assert.doesNotMatch(table.innerHTML, /earlier/);
+      state.locale = "ru";
+      assert.equal(reads.length, 1);
       const refresh = enterTraffic();
       assert.equal(table.innerHTML, "");
+      assert.equal(month.value, "");
+      assert.equal(month.innerHTML, "");
+      assert.equal(elements.monthlyTrafficFilter.hidden, true);
+      assert.doesNotMatch(status.textContent, /minis_metrics|1 из 2/);
       assert.equal(await refresh, false);
       assert.equal(table.innerHTML, "");
       assert.match(status.textContent, /Не удалось загрузить/);
@@ -348,10 +397,23 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(reads.length, 3);
       assert.equal(elements.connectionWarning.hidden, true);
       assert.match(table.innerHTML, /old-owner/);
+      assert.equal(elements.monthlyTrafficFilter.hidden, true);
+      assert.match(status.textContent, /Источник, актуальность и полнота данных по строкам не подтверждены/);
       assert.equal(await enterTraffic(), true);
+      month.value = "2026-06";
+      month.onchange();
+      assert.equal(await elements.monthlyTrafficRefresh.onclick(), false);
+      renderTraffic();
+      assert.equal(table.innerHTML, "");
+      assert.equal(month.innerHTML, "");
+      assert.equal(elements.monthlyTrafficFilter.hidden, true);
+      assert.doesNotMatch(status.textContent, /minis_metrics|из 2/);
+      assert.equal(await elements.monthlyTrafficRefresh.onclick(), true);
+      assert.match(status.textContent, /Источник: FWRouter.*0 из 0/);
+      assert.doesNotMatch(status.textContent, /minis_metrics/);
       assert.doesNotMatch(table.innerHTML, /old-owner/);
       assert.match(table.innerHTML, /нет строк/);
-      assert.equal(reads.length, 4);
+      assert.equal(reads.length, 6);
     });
 
     await t.test("identity comes from inventory and client detail, never a shared name", async () => {
@@ -1148,7 +1210,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(elements.connectionWarning.hidden, true);
     });
     assert.deepEqual(reads, [
-      ...Array(4).fill("/api/v2/ui-next/api/traffic-monthly"),
+      ...Array(6).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
       ...Array(15).fill("/api/v2/ui-next/api/servers"),
