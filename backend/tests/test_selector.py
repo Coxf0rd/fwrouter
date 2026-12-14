@@ -2259,6 +2259,37 @@ def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path:
     assert applied_targets == [("vpn-global", "Fixed Display [ab12cd34]")]
 
 
+def test_protected_preferences_reject_coercion_and_incomplete_groups(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("strict", vpn_auto=False)
+    client = _client()
+    auto = {"vpn_auto": False, "vpn_auto_priority": 0, "vpn_auto_priority_origin": "legacy"}
+    for change, expected in [
+        ({"global_list": False}, value)
+        for value in (None, {}, {"global_list": 1}, {"global_list": None},
+                      {"global_list": "true"}, {"global_list": True, "extra": False}, auto)
+    ] + [
+        ({"vpn_auto": True}, {"vpn_auto": False}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority": False}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority": "0"}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority_origin": "unknown"}),
+        ({"vpn_auto": True, "global_list": False}, auto),
+        ({"vpn_auto": "true"}, auto),
+        ({"vpn_auto": None}, auto),
+        ({"global_list": 0}, {"global_list": True}),
+        ({"vpn_auto_priority": True}, auto),
+        ({"vpn_auto_priority": 1.0}, auto),
+    ]:
+        response = client.patch("/api/v2/servers/strict/preferences", json={
+            **change, "expected_preferences": expected, "reconcile_mihomo": False,
+        })
+        assert response.status_code == 422, (change, expected, response.text)
+    with db_session() as connection:
+        row = connection.execute("SELECT vpn_auto, global_list FROM server_preferences WHERE server_id='strict'").fetchone()
+        assert tuple(row) == (0, 1)
+
+
 def test_exact_server_lookup_precedes_limit_and_preserves_override_errors(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.services import server_inventory
     from fwrouter_api.services.server_subject_overrides import set_subject_server_override
@@ -2343,6 +2374,111 @@ def test_exact_server_lookup_precedes_limit_and_preserves_override_errors(monkey
         rejected = set_subject_server_override(subject_id, target)
         assert rejected["ok"] is False and rejected["error_code"] == code
         assert read_override() == override
+
+
+def test_protected_preferences_exact_target_and_independent_groups(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import server_preferences
+    from fwrouter_api.services.server_inventory import list_servers
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("zzz", vpn_auto=False, raw_json={"private": "do-not-export"})
+    assert list_servers(limit=1)[0]["preferences_version_supported"] is True
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(f"other-{n}", f"other-{n}") for n in range(1000)],
+        )
+        connection.execute(
+            """INSERT INTO server_ping_state (server_id, status, last_ping_ms, manual_status, manual_ping_ms)
+               VALUES ('zzz', 'failed', 88, 'success', 31)"""
+        )
+
+    monkeypatch.setattr(server_preferences, "_maybe_reselect_vpn_auto_after_membership_change", lambda **kw: {})
+    client = _client()
+
+    def patch(expected, **changes):
+        response = client.patch("/api/v2/servers/zzz/preferences", json={
+            **changes, "expected_preferences": expected, "reconcile_mihomo": False,
+        }).json()
+        assert response["ok"], response
+        result = response["data"]["server_preferences"]
+        assert result["server"]["server_id"] == "zzz"
+        assert result["server"]["ping"]["last_ping_ms"] == 31
+        assert "do-not-export" not in json.dumps(result)
+        return result["server"]["preferences"]
+
+    auto = {"vpn_auto": False, "vpn_auto_priority": 0, "vpn_auto_priority_origin": "legacy"}
+    patch({"global_list": True}, global_list=False)
+    enabled = patch(auto, vpn_auto=True)
+    assert enabled["global_list"] is False
+    assert (enabled["vpn_auto_priority"], enabled["vpn_auto_priority_origin"]) == (1, "auto")
+    visible = patch({"global_list": False}, global_list=True)
+    assert visible["vpn_auto"] is True and visible["vpn_auto_priority_origin"] == "auto"
+    enabled_auto = {key: enabled[key] for key in auto}
+    with monkeypatch.context() as blocked:
+        blocked.setattr(server_preferences, "_configured_auto_intent_is_editable", lambda *_: False)
+        result = client.patch("/api/v2/servers/zzz/preferences", json={
+            "vpn_auto_priority": 1, "expected_preferences": enabled_auto, "reconcile_mihomo": False,
+        }).json()
+        assert result["ok"] is False and result["error"]["code"] == "VPN_AUTO_EXCLUSIVE_SOURCE"
+    manual = patch(enabled_auto, vpn_auto_priority=1)
+    assert manual["vpn_auto_priority_origin"] == "manual"
+    disabled = patch({key: manual[key] for key in auto}, vpn_auto=False)
+    assert (disabled["vpn_auto_priority"], disabled["vpn_auto_priority_origin"]) == (1, "manual")
+
+
+def test_protected_preferences_race_is_atomic_and_repeated_goal_is_noop(monkeypatch, tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    from fwrouter_api.services import server_preferences
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("race", vpn_auto=True, vpn_auto_priority=1, vpn_auto_priority_origin="auto")
+    with db_session() as connection:
+        revision = read_selection_revision(connection)
+    real_guard = server_preferences.xray_writer_guard
+
+    @contextmanager
+    def changed_at_entry(**kwargs):
+        with real_guard(**kwargs):
+            with db_session() as connection:
+                connection.execute(
+                    "UPDATE server_preferences SET vpn_auto_priority_origin='manual' WHERE server_id='race'"
+                )
+            yield
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Conflict and exact retry must not audit, invalidate or reconcile.")
+
+    monkeypatch.setattr(server_preferences, "xray_writer_guard", changed_at_entry)
+    monkeypatch.setattr(server_preferences, "write_audit_event", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.vpn_auto_selection_state.selection_pool_signature", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.vpn_auto_selection_state.advance_selection_revision", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.xray_vpn_auto_pending.mark_xray_vpn_auto_pending", forbidden)
+    monkeypatch.setattr(server_preferences, "_maybe_reselect_vpn_auto_after_membership_change", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.servers._reconcile_mihomo_after_server_preferences", forbidden)
+    expected = {"vpn_auto": True, "vpn_auto_priority": 1, "vpn_auto_priority_origin": "auto"}
+    client = _client()
+    path = "/api/v2/servers/race/preferences"
+    response = client.patch(path, json={
+        "vpn_auto": False, "global_list": False, "expected_preferences": {**expected, "global_list": True},
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is False and payload["error"]["code"] == "SERVER_PREFERENCES_CONFLICT"
+    assert payload["data"]["server_preferences"]["conflict_group"] == "vpn_auto"
+    assert payload["data"]["server_preferences"]["changed"] is False
+    retry = client.patch(path, json={"vpn_auto_priority": 1, "expected_preferences": expected}).json()
+    assert retry["ok"] and retry["data"]["server_preferences"]["changed"] is False
+    with db_session() as connection:
+        row = connection.execute(
+            "SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list "
+            "FROM server_preferences WHERE server_id='race'"
+        ).fetchone()
+        assert tuple(row) == (1, 1, "manual", 1)
+        assert read_selection_revision(connection) == revision
 
 
 def test_enabling_vpn_auto_without_explicit_priority_defaults_to_one(monkeypatch, tmp_path: Path) -> None:

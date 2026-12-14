@@ -892,6 +892,11 @@ async function trafficPreferenceCases() {
   let systemButtons = [docker, detail];
   const events = [], actions = [];
   let reads = 0;
+  const stateClasses = new Set(["is-unsaved"]);
+  const clientsState = {
+    id: "settingsClientsState",
+    classList: { add: name => stateClasses.add(name), remove: name => stateClasses.delete(name) },
+  };
   const document = {
     querySelector: selector => ({
       '[data-settings-mode-for="B"]': mode, '[data-settings-alias-for="B"]': alias,
@@ -972,7 +977,7 @@ async function trafficPreferenceCases() {
     finally { if (visibility) opts.disable.forEach(button => { button.disabled = false; }); }
   } } };
   new Function("window", fs.readFileSync(path.join(root, "static/js/fwrouter-labels.js"), "utf8"))(window);
-  const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
+  const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", "clientsState", [
     bodyBetween("let settingsInventoryItems =", "let settingsInventoryRequestSeq ="),
     'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id, inventory_role: "docker_runtime", alias: null }));',
     'const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected } = window.FwrouterLabels;',
@@ -980,7 +985,7 @@ async function trafficPreferenceCases() {
     bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
     'let settingsWorkspace = {}, settingsClientsTab = "all";',
     'const CSS = { escape: id => id }, CustomEvent = class { constructor(type, opts) { this.type = type; this.detail = opts.detail; } }, t = key => key, noop = () => {};',
-    'const el = id => id === "settingsClientsState" ? id : null, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = () => { settingsWorkspace = null; };',
+    'const el = id => id === clientsState.id ? clientsState : null, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = () => { settingsWorkspace = null; };',
     'const renderSettingsClients = noop, loadSettingsWorkspace = () => { document.reloads++; }, normalizeTrafficPreferences = value => value;',
     'const systemVisibilityFromSettings = settings => ({ ...settings.system_visibility }), syncSettingsClientTabs = noop;',
     'const getSettingsClientRow = id => ({ querySelectorAll: () => rows[id], querySelector: noop, classList: { add: noop } });',
@@ -990,7 +995,7 @@ async function trafficPreferenceCases() {
     saveSettingsItemBody,
     bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
     'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsVisibility, toggleSettingsPower, setSettingsModeValue };',
-  ].join("\n"))(document, window, fetchApiV2, rows, keys);
+  ].join("\n"))(document, window, fetchApiV2, rows, keys, clientsState);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
   pick("B", 2);
@@ -1001,6 +1006,7 @@ async function trafficPreferenceCases() {
   for (const capability of [undefined, false, "true"]) {
     supportsPairUpdate = capability;
     await api.saveSettingsItem("A");
+    assert.strictEqual(stateClasses.has("is-unsaved"), false);
     assert.deepStrictEqual(errors.splice(0), ["settings.unsaved"]);
     assert.ok(api.trafficDrafts.has("A"));
     assert.strictEqual(writes.length, 0);
@@ -1029,8 +1035,8 @@ async function trafficPreferenceCases() {
   ]);
   for (const action of actions) {
     assert.ok(action.scope);
-    assert.strictEqual(action.resultTarget, "settingsClientsState");
-    assert.strictEqual(action.messageTarget, "settingsClientsState");
+    assert.strictEqual(action.resultTarget, clientsState);
+    assert.strictEqual(action.messageTarget, clientsState);
     assert.strictEqual(action.pendingMessage, "status.saving");
     assert.strictEqual(action.failedMessage, "status.error_prefix");
   }
