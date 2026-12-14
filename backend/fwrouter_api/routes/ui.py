@@ -28,7 +28,7 @@ from fwrouter_api.services.ui_state import (
     list_ui_clients,
     save_ui_display_settings,
 )
-from fwrouter_api.services.ui_state_settings import get_ui_display_snapshot
+from fwrouter_api.services.ui_state_settings import get_ui_display_snapshot, save_ui_visibility_update
 from fwrouter_api.services.api_client_attribution import redact_http_attribution
 from fwrouter_api.services.presentation_client_list_admission import (
     PresentationAdmissionError,
@@ -630,6 +630,11 @@ async def save_ui_display_settings_endpoint(request: Request) -> Response:
         elif isinstance(raw_payload.get("subject_traffic_preferences"), list):
             # A single-row update is intentionally invalid under the legacy whole-map schema.
             result = save_ui_display_settings(raw_payload)
+        elif isinstance(raw_payload.get("system_visibility"), list) or (
+            isinstance(hidden := raw_payload.get("hidden_subject_ids"), list)
+            and hidden and isinstance(hidden[0], dict)
+        ):
+            result = save_ui_visibility_update(raw_payload)
         else:
             payload = UiDisplaySettingsRequest.model_validate(raw_payload).model_dump(exclude_none=True)
             result = save_ui_display_settings(payload)

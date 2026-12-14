@@ -300,6 +300,86 @@ def test_traffic_pair_rejects_mixed_invalid_and_ambiguous_writes(monkeypatch, tm
             assert _raw_row()[field] == malformed
 
 
+def test_visibility_update_preserves_other_keys_and_acknowledges_implicit_defaults(monkeypatch, tmp_path):
+    from fwrouter_api.services import external_connections_registry, ui_client_list_settings as owner
+
+    _, client = _api(monkeypatch, tmp_path)
+    path = "/api/v2/ui/settings/display"
+    hidden, systems = "hidden_subject_ids", "system_visibility"
+    hide = {hidden: [{"subject_id": "A", "hidden": True}]}
+    disable = {systems: [{"system_id": "docker", "visible": False}]}
+    with client:
+        with _admitted_owner_write():
+            patch_show_inactive(True, read_client_list_settings()["etag"])
+        # A concurrent legacy writer changed B and host after the UI loaded.
+        assert client.put(path, json={hidden: ["B"], systems: {"host": False}}).status_code == 200
+        before = _raw_row()
+        result = client.put(path, json=hide).json()["data"]["display_settings"]
+        assert result[hidden] == ["B", "A"]
+        result = client.put(path, json=disable).json()["data"]["display_settings"]
+        assert result[systems]["docker"] is False
+        saved = {**before, hidden: ["B", "A"], systems: {**before[systems], "docker": False}}
+        assert _raw_row() == saved
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "_write_row", lambda *_: pytest.fail("unexpected rewrite"))
+            patch.setattr(external_connections_registry, "list_external_connections", lambda: [
+                {"connection_id": "custom-a", "system_id": "different"},
+            ])
+            assert client.put(path, json=hide).status_code == 200
+            assert client.put(path, json=disable).status_code == 200
+            visible = {systems: [{"system_id": "custom-a", "visible": True}]}
+            response = client.put(path, json=visible).json()["data"]["display_settings"]
+            assert response[systems]["custom-a"] is True
+            assert _raw_row() == saved
+
+        show = {hidden: [{"subject_id": "A", "hidden": False}]}
+        assert client.put(path, json=show).json()["data"]["display_settings"][hidden] == ["B"]
+        assert _raw_row() == {**saved, hidden: ["B"]}
+        assert client.put(path, json={hidden: []}).status_code == 200
+        assert _raw_row()[hidden] == []
+
+
+def test_visibility_update_rejects_mixed_and_ambiguous_values(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+    from fwrouter_api.routes.ui import UiDisplaySettingsRequest
+    from fwrouter_api.services import ui_client_list_settings as owner
+
+    token, client = _api(monkeypatch, tmp_path)
+    path = "/api/v2/ui/settings/display"
+    hidden, systems = "hidden_subject_ids", "system_visibility"
+    subject = {"subject_id": "A", "hidden": True}
+    system = {"system_id": "docker", "visible": False}
+    for body in ({hidden: [subject]}, {systems: [system]}):
+        with pytest.raises(ValidationError):
+            UiDisplaySettingsRequest.model_validate(body)
+    with client:
+        baseline = _raw_row()
+        for body in (
+            {hidden: [subject, subject]}, {systems: []}, {systems: [system], hidden: []},
+            {hidden: [{**subject, "hidden": 1}]}, {systems: [{**system, "visible": "false"}]},
+            {hidden: [{**subject, "extra": False}]}, {hidden: [{**subject, "subject_id": " A"}]},
+            {systems: [{**system, "system_id": "Docker"}]}, {systems: [{**system, "system_id": "unknown"}]},
+        ):
+            assert client.put(path, json=body).status_code == 422
+        mixed = {hidden: [subject], "show_inactive": True}
+        assert client.put(path, json=mixed).status_code == 401
+        before = client.get("/api/v2/ui/settings/client-list").headers["etag"]
+        assert client.put(path, json=mixed, headers={
+            "Authorization": f"Bearer {token}", "Origin": "https://router.example.test", "If-Match": before,
+        }).status_code == 422
+        assert _raw_row() == baseline
+
+        monkeypatch.setattr(owner, "_record_client_list_denial", lambda *a, **k: pytest.fail("not show_inactive"))
+        for field, stored, update in (
+            (hidden, [" A"], subject), (hidden, {}, subject), (systems, [], system),
+            (systems, {"docker": 0}, system), (systems, {"Docker": True, "docker": False}, system),
+        ):
+            _save_setting(SETTINGS_KEY, {field: stored})
+            assert client.put(path, json={field: [update]}).status_code == 409
+            assert _raw_row()[field] == stored
+
+
 def test_shared_row_writers_preserve_managed_field_and_latest_siblings(monkeypatch, tmp_path):
     import pytest
 

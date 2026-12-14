@@ -137,6 +137,58 @@ def save_subject_traffic_pair(update: object) -> dict[str, Any]:
     return _run_write({}, traffic_pair=update)
 
 
+def save_visibility_update(field: str, update: object, custom_ids: set[str]) -> dict[str, Any]:
+    from fwrouter_api.services.ui_display_settings_common import _slugify_system_id
+    from fwrouter_api.services.ui_display_settings_store import _normalize_system_visibility
+
+    if field == "hidden_subject_ids":
+        identity, flag = "subject_id", "hidden"
+    elif field == "system_visibility":
+        identity, flag = "system_id", "visible"
+    else:
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    if not isinstance(update, dict) or set(update) != {identity, flag} or type(update[flag]) is not bool:
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    key = update[identity]
+    if not isinstance(key, str) or not key or key.strip() != key or not key.isprintable():
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    if field == "system_visibility" and (
+        _slugify_system_id(key) != key
+        or key not in _normalize_system_visibility({field: {key: update[flag]}}, custom_ids)
+    ):
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    return _run_write({}, visibility=update)
+
+
+def _apply_visibility_update(row: dict[str, Any], update: dict[str, Any]) -> None:
+    from fwrouter_api.services.ui_display_settings_common import UI_SYSTEM_VISIBILITY_DEFAULTS, _slugify_system_id
+
+    if "subject_id" in update:
+        subject_id = update["subject_id"]
+        hidden = row.get("hidden_subject_ids", [])
+        if not isinstance(hidden, list) or any(
+            item != subject_id and str(item).strip() == subject_id for item in hidden
+        ):
+            raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+        if (subject_id in hidden) != update["hidden"]:
+            row["hidden_subject_ids"] = (
+                [*hidden, subject_id] if update["hidden"] else [item for item in hidden if item != subject_id]
+            )
+        return
+
+    system_id = update["system_id"]
+    systems = row.get("system_visibility", {})
+    if not isinstance(systems, dict) or any(
+        key != system_id and _slugify_system_id(key) == system_id for key in systems
+    ):
+        raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+    current = systems.get(system_id, UI_SYSTEM_VISIBILITY_DEFAULTS.get(system_id, True))
+    if type(current) is not bool:
+        raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+    if current != update["visible"]:
+        row["system_visibility"] = {**systems, system_id: update["visible"]}
+
+
 def _commit_display_delta(
     connection: sqlite3.Connection,
     delta: dict[str, Any],
@@ -144,6 +196,7 @@ def _commit_display_delta(
     protected_value: bool | None = None,
     expected_etag: str | None = None,
     traffic_pair: dict[str, Any] | None = None,
+    visibility: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw = _read_raw(connection)
     current = _decode(raw)
@@ -170,6 +223,8 @@ def _commit_display_delta(
             if set(previous) != set(traffic_pair["expected"]):
                 raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
             row["subject_traffic_preferences"] = {**preferences, subject_id: traffic_pair["selected"]}
+    if visibility is not None:
+        _apply_visibility_update(row, visibility)
     protected_changed = False
     if protected_value is not None:
         old_contract = _validated_contract(row.get(CONTRACT_KEY))
@@ -250,7 +305,8 @@ def _record_client_list_denial(
 
 def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
                expected_etag: str | None = None,
-               traffic_pair: dict[str, Any] | None = None) -> dict[str, Any]:
+               traffic_pair: dict[str, Any] | None = None,
+               visibility: dict[str, Any] | None = None) -> dict[str, Any]:
     connection = connect()
     try:
         connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
@@ -263,7 +319,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         if protected_value is not None:
             _require_grant()
         result = _commit_display_delta(connection, delta, protected_value=protected_value,
-                                       expected_etag=expected_etag, traffic_pair=traffic_pair)
+                                       expected_etag=expected_etag, traffic_pair=traffic_pair, visibility=visibility)
         if result["protected_changed"]:
             from fwrouter_api.services.api_client_attribution import current_attribution_snapshot
             from fwrouter_api.services.events import write_audit_event
@@ -301,7 +357,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         raise
     except Exception as exc:
         connection.rollback()
-        if isinstance(exc, ClientListSettingsError) and traffic_pair is None:
+        if isinstance(exc, ClientListSettingsError) and traffic_pair is None and visibility is None:
             _record_client_list_denial(
                 exc.code,
                 conflict=exc.status_code in {409, 412, 428},
