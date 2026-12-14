@@ -10,6 +10,7 @@ from fwrouter_api.services.external_source_observations import (
 from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subject_policy import ADMIN_MODES_BY_SUBJECT_TYPE
+from fwrouter_api.services.subjects import supports_expected_alias
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
     KINDS_BY_INVENTORY_ROLE,
@@ -136,6 +137,7 @@ def list_ui_settings_inventory(
                 rows = connection.execute(
                     """
                     SELECT
+                        s.subject_type, s.stable_key, s.is_deleted,
                         s.subject_id, s.subject_role, s.implementation_kind, s.display_name, s.alias, s.desired_mode, s.applied_mode,
                         s.apply_state, s.runtime_state, s.is_active, s.last_seen_at, s.last_traffic_at,
                         sl.ip_address, sl.mac_address, sl.hostname
@@ -160,6 +162,7 @@ def list_ui_settings_inventory(
                             "implementation_kind": str(row["implementation_kind"] or "lan"),
                             "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or row["ip_address"] or subject_id),
                             "alias": row["alias"],
+                            **({"supports_expected_alias": True} if supports_expected_alias(row, row["mac_address"]) else {}),
                             "hostname": row["hostname"],
                             "ip_address": row["ip_address"],
                             "mac_address": row["mac_address"],

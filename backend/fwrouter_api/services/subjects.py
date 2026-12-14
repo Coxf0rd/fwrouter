@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -217,14 +218,35 @@ def find_subject_by_ip(ip_address: str) -> dict[str, Any] | None:
     return None
 
 
+_ALIAS_UNSET = object()
+
+
+class SubjectAliasRejected(ValueError):
+    """The protected alias request no longer matches an eligible LAN row."""
+
+
+def supports_expected_alias(row: Any, mac: str | None) -> bool:
+    # Only a MAC-derived inventory key is stable across address or hostname changes.
+    return (
+        row["subject_type"] == "lan" and row["subject_role"] == "lan_client"
+        and row["implementation_kind"] == "lan" and row["is_active"] == 1 and row["is_deleted"] == 0
+        and isinstance(mac, str) and re.fullmatch(r"[0-9a-fA-F]{2}([:-])(?:[0-9a-fA-F]{2}\1){4}[0-9a-fA-F]{2}", mac) is not None
+        and row["subject_id"] == row["stable_key"] == "lan:" + mac.lower().replace(":", "-")
+    )
+
+
 def update_subject_alias(
     subject_id: str,
     alias: str | None,
     *,
     requested_by: str = "api",
+    expected_alias: str | None | object = _ALIAS_UNSET,
 ) -> dict[str, Any] | None:
+    guarded = expected_alias is not _ALIAS_UNSET
     normalized_alias = str(alias or "").strip() or None
     if str(subject_id or "").strip().lower().startswith("xray-subscription:"):
+        if guarded:
+            raise SubjectAliasRejected("SUBJECT_ALIAS_UNSUPPORTED")
         from fwrouter_api.services.subscription_profiles import set_xray_subscription_group_alias
 
         return set_xray_subscription_group_alias(
@@ -234,15 +256,27 @@ def update_subject_alias(
         )
 
     with db_session() as connection:
+        if guarded:
+            connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT subject_id, alias FROM subjects WHERE subject_id = ?",
+            "SELECT subject_id, alias, subject_type, subject_role, implementation_kind, stable_key, "
+            "is_active, is_deleted FROM subjects WHERE subject_id = ?",
             (subject_id,),
         ).fetchone()
         if row is None:
             return None
 
         previous_alias = row["alias"]
-        if str(previous_alias or "").strip() != str(normalized_alias or "").strip():
+        if guarded:
+            detail = connection.execute("SELECT * FROM subject_lan WHERE subject_id = ?", (subject_id,)).fetchone()
+            if detail is None or not supports_expected_alias(row, detail["mac_address"]):
+                raise SubjectAliasRejected("SUBJECT_ALIAS_UNSUPPORTED")
+            changed = previous_alias != normalized_alias
+            if changed and previous_alias != expected_alias:
+                raise SubjectAliasRejected("SUBJECT_ALIAS_CONFLICT")
+        else:
+            changed = str(previous_alias or "").strip() != str(normalized_alias or "").strip()
+        if changed:
             safe_previous_alias = safe_human_label(previous_alias, entity_id=subject_id)
             safe_new_alias = safe_human_label(normalized_alias, entity_id=subject_id)
             connection.execute(
@@ -275,6 +309,11 @@ def update_subject_alias(
                 },
                 connection=connection,
             )
+        if guarded:
+            saved = connection.execute("SELECT * FROM subjects WHERE subject_id = ?", (subject_id,)).fetchone()
+            subject = _row_to_subject(saved)
+            subject["detail"] = _row_to_detail(detail)
+            return subject
 
     return get_subject(subject_id)
 
