@@ -425,6 +425,33 @@ def test_human_and_verbose_check_avoid_dumping_identity(deployment_fixture, monk
     assert not paths.state_dir.exists()
 
 
+def test_stable_report_separates_recorded_acceptance_from_current_identity(deployment_fixture, capsys) -> None:
+    deploy, *_ = deployment_fixture
+    identity, content, _ = _idle_stable_updater_identity(deploy)
+    last = identity["last_verified_install"]
+    last.update(source_content=content, acceptance={"status": "VERIFIED", "verified_at": "2026-11-19T00:00:00Z"},
+                native_proof={"status": "PASS", "evidence_refs": ["f" * 64]})
+    identity["stable_current"] = deploy._accepted_stable_pin(last)
+    sha = last["git_sha"]
+    result = {"installed_version": sha, "deployment_identity": identity, "storage": {"stable_current": sha},
+              "acceptance": last["acceptance"]}
+    for status in ("FAIL", "INCOMPLETE"):
+        result["stages"] = {"Identity": {"status": status, "detail": "current content not verified"}}
+        deploy._emit_result(result, as_json=False)
+        output = capsys.readouterr().out
+        assert f"Last recorded STABLE: {sha[:12]}" in output
+        assert f"Last accepted Stable: {sha[:12]}" in output
+        assert "Recorded Stable acceptance: VERIFIED" in output
+        assert "Active Stable:" not in output
+    result["stages"] = {"Identity": {"status": "PASS", "detail": "content matches"}}
+    result["health"] = {"API": {"status": "FAIL", "detail": "unavailable"}}
+    deploy._emit_result(result, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Installed STABLE: {sha[:12]}" in output
+    assert f"Active Stable: {sha[:12]}" in output
+    assert "Installed Stable acceptance: VERIFIED" in output
+
+
 def test_stable_check_inspects_configured_health_without_remote_actions(
         deployment_fixture, monkeypatch, capsys) -> None:
     deploy, paths, _, source, *_ = deployment_fixture
