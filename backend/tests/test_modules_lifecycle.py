@@ -203,6 +203,118 @@ def test_external_mihomo_service_blocks_before_validation(monkeypatch, tmp_path:
     assert result["error_code"] == "MIHOMO_MANAGED_RUNTIME_REQUIRED"
 
 
+def test_ready_external_vpn_contour_does_not_authorize_core_selector_switch(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    from unittest.mock import Mock
+
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import (
+        dataplane_global, dnsmasq, external_vpn, modules, runtime_adapters, selector, vpn_runtime_control,
+    )
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+    from fwrouter_api.services.vpn_auto_selection_state import commit_active_selection, read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    tcp_ready = Mock(side_effect=lambda port: port == 16080)
+    monkeypatch.setattr(external_vpn, "_tcp_port_ready", tcp_ready)
+    forbidden = Mock(side_effect=AssertionError("Unexpected controller, probe or managed runtime call"))
+    for owner in (external_vpn, vpn_runtime_control):
+        monkeypatch.setattr(owner, "urlopen", forbidden)
+    for owner in (selector, vpn_runtime_control):
+        monkeypatch.setattr(owner, "check_server_delay", forbidden)
+    monkeypatch.setattr(selector, "check_server_delays", forbidden)
+    for name in (
+        "health", "runtime_incarnation", "list_servers", "get_active_server_id",
+        "apply_server", "apply_server_to_selector",
+    ):
+        monkeypatch.setattr(runtime_adapters.DEFAULT_MIHOMO_ADAPTER, name, forbidden)
+
+    initialize_database()
+    selector_urls = {
+        "selector_state_url": "https://edge.invalid/state",
+        "selector_failover_url": "https://edge.invalid/failover",
+    }
+    upsert_external_connection_record({
+        "connection_id": "edge-a", "system_id": "edge-a", "label": "Edge A",
+        "connection_type": "external_vpn_module", "replacement_target": "mihomo",
+        "runtime_type": "provider-a", "location": "host",
+        "endpoints": {"tcp_redir_port": "16080", "udp_tproxy_port": "16081", **selector_urls},
+        "capabilities": {"supports_selector_api": True},
+    })
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, provider_name, inventory_state) "
+            "VALUES ('db-target', 'db-target', 'pytest', 'active')"
+        )
+        connection.execute(
+            "INSERT INTO server_preferences (server_id, vpn_auto, vpn_auto_priority) VALUES ('db-target', 1, 1)"
+        )
+        connection.execute(
+            "INSERT INTO routing_global_state (id, desired_mode, applied_mode, server_mode) "
+            "VALUES (1, 'vpn', 'vpn', 'auto')"
+        )
+        revision = commit_active_selection(
+            connection, expected_revision=0, expected_active_server_id=None,
+            expected_provenance_decision_id=None, server_id="db-target",
+            provenance={"decision_id": "initial", "selected_server_id": "db-target"},
+        )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+        core_revision = read_core_intent_revision(connection)
+    assert before["revision"] == revision == 1
+    assert before["active_server_id"] == before["provenance_server_id"] == "db-target"
+    assert before["decision_id"] == "initial"
+
+    preflight = dataplane_global.build_global_preflight(
+        routing={"desired_mode": "vpn"}, effective_rules_artifact={}, require_runtime_verify=True,
+        mihomo_health=MihomoHealth(runtime_state=MihomoRuntimeState.STOPPED),
+    )
+    tcp_ready.assert_called_with(16080)
+    assert preflight["vpn_adapter"]["adapter"] == preflight["vpn_contour"]["adapter"] == "external_vpn_module"
+    source = preflight["vpn_adapter"]["source"]
+    assert source["connection_id"] == "edge-a"
+    assert preflight["can_enforce_global_vpn"] is preflight["vpn_policy_installed"] is True
+    assert preflight["vpn_egress_target_present"] is True
+    assert preflight["vpn_external_path_verified"] is preflight["vpn_egress_ready"] is False
+    assert preflight["vpn_egress_missing"] == [dataplane_global.MISSING_VPN_VERIFY]
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.post("/api/v2/selector/vpn-auto/switch", follow_redirects=False, json={
+        "confirm_switch": True, "requested_by": "external_client",
+        "management_context": {"client_name": "pytest", "action": "switch_best_vpn_auto_server"},
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is False and payload["error"] is None
+    result = payload["data"]["selector"]
+    adapter = result["runtime_adapter"]
+    assert adapter["ready"] is True and adapter["lifecycle_mode"] == "external"
+    assert result["runtime_adapter_id"] == preflight["vpn_adapter"]["adapter"]
+    assert adapter["source"]["connection_id"] == source["connection_id"]
+    assert adapter["source"]["capabilities"]["supports_selector_api"] is True
+    for key, url in selector_urls.items():
+        assert adapter["source"]["endpoints"][key] == url
+    assert result["requested_by"] == "external_client"
+    assert result["management_attribution"]["attribution_complete"] is True
+    assert result["apply"] is True and result["applied"] is False
+    assert result["ok"] is False and result["error_code"] == "VPN_RUNTIME_HEALTH_UNAVAILABLE"
+    assert result["selection_outcome"] == "failed"
+    assert result["auto_transition"]["actor_attribution"] == "caller_supplied_unverified"
+    assert result["auto_transition"]["selector_readback"] == "unconfirmed"
+    assert result["auto_transition"]["changed"] is result["effective_route"]["changed"] is None
+    assert result["effective_route"]["traffic_impact_confirmed"] is False
+    assert result["post_check"]["status"] == "not_run"
+    forbidden.assert_not_called()
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+        assert read_core_intent_revision(connection) == core_revision
+
+
 def test_logical_automation_toggles_settle_without_runtime_jobs(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.services import modules as modules_service
     from fwrouter_api.services.modules import set_module_desired_state

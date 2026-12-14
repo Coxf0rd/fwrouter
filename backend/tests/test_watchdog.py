@@ -1380,6 +1380,138 @@ def test_watchdog_auto_check_marks_module_degraded_on_fail_open(monkeypatch, tmp
     assert module["error_code"] == "WATCHDOG_FAIL_OPEN_DIRECT_RECOMMENDED"
 
 
+def test_manual_watchdog_requires_confirmation_before_runtime(monkeypatch) -> None:
+    from fwrouter_api.routes.watchdog import VpnWatchdogCheckRequest, check_vpn_watchdog_endpoint
+
+    monkeypatch.setattr(
+        watchdog_service, "_active_watchdog_vpn_adapter",
+        lambda: pytest.fail("Unconfirmed switch reached runtime selection"),
+    )
+    response = check_vpn_watchdog_endpoint(VpnWatchdogCheckRequest(allow_switch=True))
+
+    assert response.ok is False
+    assert response.data == {}
+    assert response.error["code"] == "WATCHDOG_SWITCH_CONFIRMATION_REQUIRED"
+
+
+@pytest.mark.parametrize("case", [
+    "managed", "managed-unavailable", "external-idle", "external-passive",
+    "external-incomplete", "external-read-error", "external-selector",
+])
+def test_manual_watchdog_runtime_authority(monkeypatch, tmp_path: Path, case: str) -> None:
+    from contextlib import nullcontext
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.routes.watchdog import VpnWatchdogCheckRequest, check_vpn_watchdog_endpoint
+    from fwrouter_api.services import (
+        external_vpn, modules, runtime_adapters, selector, vpn_runtime_control,
+    )
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(selector, "_traffic_collector_installed", lambda: False)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", lambda module: True)
+    initialize_database()
+    _set_global_vpn_auto("db-target")
+    external = case.startswith("external-")
+    selector_api = case in {"external-read-error", "external-selector"}
+    state_url = "https://watchdog.invalid/state"
+    if external:
+        endpoints = {
+            "tcp_redir_port": "16080", "udp_tproxy_port": "16081", "selector_state_url": state_url,
+        }
+        if case != "external-incomplete":
+            endpoints["selector_failover_url"] = "https://watchdog.invalid/failover"
+        upsert_external_connection_record({
+            "connection_id": "edge-a", "system_id": "edge-a", "label": "Edge A",
+            "connection_type": "external_vpn_module", "replacement_target": "mihomo",
+            "runtime_type": "provider-a", "location": "host", "endpoints": endpoints,
+            "capabilities": {"supports_selector_api": selector_api or case == "external-incomplete"},
+        })
+
+    reads = []
+    probes = []
+
+    def read_state(request, *, timeout):
+        assert selector_api and not reads
+        assert request.get_method() == "GET" and request.full_url == state_url
+        reads.append(request.full_url)
+        if case == "external-read-error":
+            raise OSError("Synthetic state read failed")
+        body = b'{"active_target_id":"edge-target","selection_mode":"auto"}'
+        return nullcontext(SimpleNamespace(status=200, read=lambda limit: body[:limit]))
+
+    def health():
+        if external:
+            pytest.fail("External VPN must not consult Mihomo health")
+        if case == "managed-unavailable":
+            return MihomoHealth(runtime_state=MihomoRuntimeState.NOT_CONFIGURED)
+        return MihomoHealth(runtime_state=MihomoRuntimeState.RUNNING, active_server_id="db-target")
+
+    def probe(*, server_id, update_state, **kwargs):
+        probes.append((server_id, update_state))
+        return {"ok": True, "status": "success", "server_id": server_id}
+
+    monkeypatch.setattr(runtime_adapters, "DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(
+        health=health, runtime_incarnation=lambda: "test-runtime",
+    ))
+    monkeypatch.setattr(vpn_runtime_control, "urlopen", read_state)
+    monkeypatch.setattr(vpn_runtime_control, "check_server_delay", probe)
+    monkeypatch.setattr(
+        vpn_runtime_control, "select_vpn_auto_server",
+        lambda **kwargs: pytest.fail("Manual check must not switch in this scenario"),
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    response = check_vpn_watchdog_endpoint(VpnWatchdogCheckRequest(
+        traffic_attempts_observed=case != "external-idle",
+        allow_switch=True, confirm_switch=True, update_ping_state=False,
+    ))
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+    result = response.data["watchdog"]
+    adapter, runtime = result["vpn_adapter"], result["vpn_runtime"]
+    unavailable = case in {"managed-unavailable", "external-read-error"}
+    assert response.error is None
+    assert response.ok is result["ok"] is (not unavailable)
+    assert adapter["adapter_id"] == ("external_vpn_module" if external else "mihomo")
+    assert adapter["lifecycle_mode"] == ("external" if external else "managed")
+    assert adapter["ready"] is True and runtime["ready"] is (not unavailable)
+    assert runtime["probe_supported"] is (not external)
+    assert runtime["failover_supported"] is (not external or selector_api)
+    if external:
+        assert adapter["source"]["connection_id"] == "edge-a"
+        target = "edge-target" if case == "external-selector" else "edge-a"
+    else:
+        assert runtime["selector_state"]["mihomo_runtime_state"] == (
+            "not_configured" if unavailable else "running"
+        )
+        target = "db-target"
+    assert result["active_server_id"] == runtime["active_target_id"] == target
+    assert reads == ([state_url] if selector_api else [])
+    assert probes == ([("db-target", False)] if case == "managed" else [])
+    assert result["selector"] is None
+    assert result["action"] == ("deferred" if case == "external-selector" else "none")
+    assert result["allow_switch"] is (not external or unavailable)
+    check = result["active_check"]
+    if unavailable:
+        assert result["status"] == "runtime_unavailable" and check is None
+        assert result["error_code"] == "WATCHDOG_RUNTIME_UNAVAILABLE"
+    elif case == "managed":
+        assert result["status"] == "healthy" and check["status"] == "success"
+    elif case == "external-idle":
+        assert result["status"] == "no_failure_no_traffic" and check is None
+    elif case == "external-selector":
+        assert result["status"] == "selection_deferred" and "error_code" not in result
+        assert check["status"] == "probe_unavailable"
+        assert check["error_code"] == "WATCHDOG_PROBE_UNAVAILABLE"
+    else:
+        assert result["status"] == "external_runtime_active"
+        assert check["status"] == "external_runtime_ready"
+
+
 def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
