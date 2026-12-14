@@ -670,8 +670,6 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         return {"ok": False, "reason": "native_receipt_unverified"}
     if admission.proof_only_source_fingerprint is not None:
         from fwrouter_api.services.xray_subscription_service import (
-            _legacy_admission_core_runtime_fingerprint,
-            _legacy_admission_core_unavailable_reason,
             _legacy_admission_runtime_fences_match,
         )
         if not _legacy_admission_runtime_fences_match(admission):
