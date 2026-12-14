@@ -27,6 +27,7 @@ from fwrouter_api.services.subscription_profiles import (
     list_subscription_profile_tokens,
 )
 from fwrouter_api.services.xray_admission_config_proof import (
+    _fixed_listener_history_match,
     _legacy_mihomo_candidate_matches,
     _legacy_xray_candidate_matches_active,
 )
@@ -203,8 +204,12 @@ def prepare_native_candidates(
     transition_candidate_hash: str | None = None
     transition_candidate_config: dict[str, Any] | None = None
     transition_local_validation: dict[str, Any] | None = None
+    transition_history_reused = False
+    expected_history_hash: str | None = None
+
     def reuse_active_bytes_when_proven(candidate_path: Path) -> dict[str, Any] | None:
         """Return a runtime fence only when the current exact active config is proven loaded."""
+        nonlocal expected_history_hash
         from fwrouter_api.services.mihomo_config_paths import _resolved_base_config_path
         from fwrouter_api.services.mihomo_config_yaml import compare_mihomo_yaml_files, hash_mihomo_yaml_file
         from fwrouter_api.services.mihomo_reconcile import _native_udp_policy_proof
@@ -213,8 +218,17 @@ def prepare_native_candidates(
             mihomo_input_receipt_snapshot_matches, mihomo_udp_policy_receipt_matches,
         )
         active_path = Path(_resolved_base_config_path())
+        history = None
         if not compare_mihomo_yaml_files(active_path, candidate_path):
-            return None
+            # A real handoff union needs its own transition and final renders.
+            if (ordinary_fixed_context is None or fixed_workflow_revision is not None
+                    or transition_assignments != assignments):
+                return None
+            history = _fixed_listener_history_match(active_path, candidate_path)
+            if history is None:
+                return None
+            # A refused reuse must still validate exactly the original render.
+            expected_history_hash = history[1]
         state = _load_state()
         if not isinstance(state, dict) or not mihomo_input_receipt_snapshot_matches(state):
             return None
@@ -236,9 +250,18 @@ def prepare_native_candidates(
                 or _current_runtime_incarnation() != incarnation):
             return None
         from fwrouter_api.services.artifacts import atomic_copy_file
+        if history is not None and (
+            active_hash != history[0] or hash_mihomo_yaml_file(candidate_path) != history[1]
+        ):
+            raise ValueError("MIHOMO_STAGE_INPUTS_CHANGED_BEFORE_COPY")
         atomic_copy_file(active_path, candidate_path)
+        if history is not None and (
+            hash_mihomo_yaml_file(candidate_path) != active_hash or hash_mihomo_yaml_file(active_path) != active_hash
+        ):
+            raise ValueError("MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH")
         return {"state": state, "active_path": active_path,
-                "active_hash": active_hash, "incarnation": incarnation}
+                "active_hash": active_hash, "incarnation": incarnation,
+                "history_config": history[2] if history is not None else None}
 
     def active_reuse_fence_holds(fence: dict[str, Any] | None) -> bool:
         if not isinstance(fence, dict):
@@ -291,7 +314,10 @@ def prepare_native_candidates(
         runtime_noop_proof_required = False
         if (name == "final" and transition_candidate_path is not None
                 and context_before is not None and transition_context == context_before):
-            if _copy_effectively_equal_mihomo_candidate(transition_candidate_path, candidate_path):
+            # Even byte-identical copies of the history representative need
+            # fresh final readback bound to the proven transition incarnation.
+            if ((write_reused and transition_history_reused)
+                    or _copy_effectively_equal_mihomo_candidate(transition_candidate_path, candidate_path)):
                 written = dict(written)
                 written["effective_candidate_reused"] = True
                 runtime_noop_proof_required = True
@@ -304,7 +330,16 @@ def prepare_native_candidates(
                 and not (isinstance(written, dict) and written.get("effective_candidate_reused") is True)):
             active_reuse_fence = reuse_active_bytes_when_proven(candidate_path)
             runtime_noop_proof_required = active_reuse_fence is not None
+        candidate_config = written.get("_candidate_config") if isinstance(written.get("_candidate_config"), dict) else {}
+        if write_reused and transition_history_reused:
+            candidate_config = transition_candidate_config
         if name == "transition":
+            if active_reuse_fence is not None and active_reuse_fence["history_config"] is not None:
+                transition_history_reused = True
+                expected_history_hash = active_reuse_fence["active_hash"]
+                candidate_config = active_reuse_fence.pop("history_config")
+                written = dict(written)
+                written.pop("_candidate_config", None)
             context_after = candidate_input_context()
             transition_context = context_before if context_before is not None and context_before == context_after else None
             if context_before is not None and context_after != context_before:
@@ -318,7 +353,8 @@ def prepare_native_candidates(
         candidate_hash = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
         if write_reused and candidate_hash != expected_transition_hash:
             return {"ok": False, "stage": "mihomo_final_candidate", "error_code": "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"}
-        candidate_config = written.get("_candidate_config") if isinstance(written.get("_candidate_config"), dict) else {}
+        if name == "transition" and expected_history_hash is not None and candidate_hash != expected_history_hash:
+            return {"ok": False, "stage": "mihomo_transition_candidate", "error_code": "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"}
         # Reuse only the transition result for its exact copied bytes and input-owned config.
         cached_local_validation = (
             transition_local_validation

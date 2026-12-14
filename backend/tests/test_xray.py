@@ -875,15 +875,32 @@ def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_invento
         captures.append(proof)
         return {"status": "PASS", "proof": proof}
 
+    def runtime_identity():
+        return (
+            adapter.get_runtime_config_sha256(), fingerprints.active_config_hash(),
+            adapter.get_runtime_incarnation(), fingerprints._current_runtime_incarnation(),
+        )
+
     monkeypatch.setattr(native_proof, "capture_native_generation_proof", capture)
     for index, status in enumerate(("pending", "verified"), 1):
         with db_session() as connection:
             subscription._write_subscription_inventory_candidate(connection)
         before = subscription.get_subscription_native_generation_state()
         assert before["status"] == status and before["candidate_digest"] != marker["candidate_digest"]
+        unchanged_refresh = case is None and index == 2
+        if unchanged_refresh:
+            identity_before = runtime_identity()
+            assert all(identity_before)
+            reloads_before = adapter._runner.reload_count
         result = subscription_pipeline.apply_prepared_subscription_refresh(
             {"ok": True, "refresh": {"ok": True, "stage": "inventory_synced"}},
         )
+        if unchanged_refresh:
+            assert runtime_identity() == identity_before
+            assert adapter._runner.reload_count == reloads_before
+            assert result["container_restarted"] is False
+            for stage in ("xray", "transition_mihomo", "final_mihomo"):
+                assert result["xray_profile_reconcile"]["generation_apply"][stage]["stage"] == "unchanged"
         if mismatch:
             assert len(captures) == 1 and not result["ok"] and checkpoint.exists(), result
             assert result["error"]["code"] == "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
