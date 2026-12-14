@@ -1678,7 +1678,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
-      "sha256": "f41dd30b57ac97348a43a62bf9f51b155ae7b7eaab6c8125adda4869c9fc1b75"
+      "sha256": "f715356eca9945c717e7889271f4c65dcd1ca5cb03d8f50284b85bd35124420f"
     },
     {
       "path": "backend/fwrouter_api/routes/system.py",
@@ -1767,7 +1767,7 @@
         },
         {
           "path": "backend/fwrouter_api/services/xray_subscription_service.py",
-          "sha256": "efefd5a817d9aa3f98fe5b39e580b83b4c29942110c61a0b4bf55fd0ca758051"
+          "sha256": "4b2162a18a7ec9f5279d61422891a9577ac2f5c72ed1b83be51dcd407c0b1ef7"
         }
       ]
     },
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "e56fb8b3801242ce51f0274cf440a2633c2f54b3acb74d3bb806f51a86d1d945",
+  "authority_projection_sha256": "fccf43d10a1dbbd44ad2173cbd2c92926f2952cbee75c960c779e7793835089b",
   "routes": [
     {
       "order": 0,
@@ -3101,7 +3101,7 @@
         "DELETE"
       ],
       "handler": "fwrouter_api.routes.subscription:delete_subscription_source_endpoint",
-      "handler_source_sha256": "0184abb8217aa418a724d497f10ca6f838b7f71260eeafb1460ac48864faafa6",
+      "handler_source_sha256": "e7f1d07012566e8dc5bd2028bd2950f03d9572be8338948bfe25c2459bd9858c",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

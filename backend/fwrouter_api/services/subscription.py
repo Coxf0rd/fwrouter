@@ -3,8 +3,8 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from dataclasses import dataclass
-from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from time import perf_counter
@@ -28,6 +28,17 @@ PLACEHOLDER_HOSTS = {
 _SUBSCRIPTION_URI = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
 SUBSCRIPTION_NATIVE_GENERATION_KEY = "subscriptions.native_generation.v1"
 _SUBSCRIPTION_ADMISSION_ISSUER = object()
+DELETE_JOB_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+@dataclass(frozen=True)
+class _FixedPublication:
+    """One ordinary fixed owner. Observations return to this caller, never to the public DTO."""
+
+    routing: tuple[tuple[str, Any], ...]
+    selection_revision: int
+    fences: tuple[Any, ...]
+    observed: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,11 @@ class _SubscriptionInventoryAdmission:
     proof_only_core_apply_id: str | None = None
     proof_only_core_enforcement_level: str | None = None
     proof_only_core_live_mode: str | None = None
+    refresh_refs: frozenset[str] | None = None
+    fixed: _FixedPublication | None = None
+    initial_marker: str | None = field(default=None, repr=False)
+    delete_owner: str | None = field(default=None, repr=False)
+    delete_publication: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 class SubscriptionInventoryGenerationBlocked(RuntimeError):
@@ -191,6 +207,7 @@ def _read_subscription_native_generation(connection: Any) -> dict[str, Any]:
         "verified_revision": verified_revision if type(verified_revision) is int else None,
         # Internal owner receipt only. Public DTOs below deliberately omit it.
         "native_proof": marker.get("native_proof") if isinstance(marker.get("native_proof"), dict) else None,
+        **({"delete_owner": marker["delete_owner"]} if "delete_owner" in marker else {}),
         "reason": reason,
         "inventory_digest": current_digest,
         "inventory_count": inventory_count,
@@ -208,7 +225,7 @@ def get_subscription_native_generation_state() -> dict[str, Any]:
 
 
 def _write_subscription_inventory_candidate(
-    connection: Any, *, force_pending: bool = False,
+    connection: Any, *, force_pending: bool = False, delete_owner: dict[str, Any] | None = None,
 ) -> None:
     current_digest, inventory_count = _subscription_inventory_digest(connection)
     row = connection.execute(
@@ -276,6 +293,13 @@ def _write_subscription_inventory_candidate(
         "reason": None if verified else "inventory_changed_requires_native_publication",
         "inventory_count": inventory_count,
     }
+    if delete_owner is not None:
+        from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+        marker["delete_owner"] = {
+            **delete_owner, "digest": current_digest, "revision": next_revision,
+            "selection": read_selection_fence(connection),
+        }
     connection.execute(
         """INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=CURRENT_TIMESTAMP""",
@@ -283,12 +307,142 @@ def _write_subscription_inventory_candidate(
     )
 
 
+def _fixed_publication_owner(connection: Any, refs: frozenset[str]) -> _FixedPublication | None:
+    from fwrouter_api.db.provider_managed import list_bindings
+    from fwrouter_api.services.provider_managed import ProviderError, validate_provider_material_handoff
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+    from fwrouter_api.services.xray_generation_observation import (
+        fixed_routing_projection, legacy_core_runtime_fingerprint, legacy_core_unavailable_reason,
+    )
+    from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
+
+    row = connection.execute(
+        "SELECT r.*, datetime(r.fixed_server_until)>CURRENT_TIMESTAMP AS ttl_valid "
+        "FROM routing_global_state r JOIN modules m ON m.module_name='xray' "
+        "WHERE r.id=1 AND r.server_mode='fixed' AND m.desired_state='enabled' AND m.lifecycle_mode='managed'"
+    ).fetchone()
+    if not row or not (row["desired_fixed_server_id"] or row["applied_fixed_server_id"]):
+        return None  # Disabled/external Xray, auto and targetless direct retain their own paths.
+    target = row["desired_fixed_server_id"]
+    try:
+        handoff = validate_provider_material_handoff(connection) or {}
+    except ProviderError:
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_provider_handoff_stale"}) from None
+    if (not target or target != row["applied_fixed_server_id"] or not row["ttl_valid"]
+            or not connection.execute(
+                "SELECT 1 FROM servers WHERE server_id=? AND inventory_state='active'", (target,),
+            ).fetchone()
+            or handoff.get("select_logical") or _admission_fixed_workflow_pending(connection)
+            or legacy_core_unavailable_reason(connection) is not None):
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_publication_owner_unverified"})
+    try:
+        fence = read_selection_fence(connection)
+    except ValueError:
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_selection_unavailable"}) from None
+    latest = connection.execute(
+        "SELECT apply_id FROM apply_versions ORDER BY created_at DESC, apply_id DESC LIMIT 1",
+    ).fetchone()
+    keys = (
+        "source_ref", "enabled", "logical_server_id", "provider_id", "resource_id", "protocol",
+        "binding_revision", "current_member_id", "current_location_id", "observed_protocol", "observed_at",
+    )
+    bound = [b for b in list_bindings(connection) if b["source_ref"] in refs or b["source_ref"] == handoff.get("source_ref")]
+    if handoff and not any(b["source_ref"] == handoff["source_ref"] and b["enabled"] for b in bound):
+        raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_provider_handoff_stale"})
+    bindings = tuple(tuple(binding[key] for key in keys) for binding in bound)
+    return _FixedPublication(
+        tuple(fixed_routing_projection(dict(row)).items()), fence["revision"],
+        (fence["decision_id"], latest["apply_id"], legacy_core_runtime_fingerprint(connection),
+         handoff.get("source_ref"), handoff.get("operation_id"), handoff.get("revision"), bindings),
+    )
+
+
+def _refresh_refs(prepared: dict[str, Any]) -> frozenset[str]:
+    items = ((prepared.get("refresh") or {}).get("batch") or {}).get("items") or []
+    return frozenset(_source_id(item["url"]) for item in items if item.get("ok") and item.get("url"))
+
+
+def _bind_refresh_owner(admission: Any, prepared: dict[str, Any]) -> Any:
+    if prepared.get("ok") is not True or (prepared.get("refresh") or {}).get("ok") is not True:
+        return admission
+    refresh = prepared["refresh"]
+    if refresh.get("stage") == "source_deleted":
+        # Preparation runs unlocked. Never publish a newer writer's inventory for this DELETE.
+        if (not isinstance(admission, _SubscriptionInventoryAdmission)
+                or admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER
+                or admission.optional_verified_publication
+                or refresh.get("_delete_generation") != (admission.digest, admission.revision)):
+            raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_generation_stale"})
+        gate = _subscription_inventory_checkpoint_write_gate()
+        if gate.get("ok") is not True or gate.get("status") != "clear":
+            raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_checkpoint_pending"})
+    refs = _refresh_refs(prepared)
+    with db_session() as connection:
+        if isinstance(admission, _SubscriptionInventoryAdmission):
+            admission = replace(admission, refresh_refs=refs)
+        if refresh.get("stage") == "source_deleted":
+            before = _read_subscription_native_generation(connection)
+            if (not _delete_snapshot_matches(connection, before, (refresh.get("source") or {}).get("source_ref"),
+                                             refresh.get("_delete_job_id"))
+                    or not _delete_publication_matches(connection, before, admission)):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_owner_stale"})
+        elif isinstance(admission, _SubscriptionInventoryAdmission) and admission.delete_owner is not None:
+            raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_owner_required"})
+        fixed = _fixed_publication_owner(connection, refs)
+        if fixed is not None:
+            if (not isinstance(admission, _SubscriptionInventoryAdmission)
+                    or admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_inventory_admission_missing"})
+            before = _read_subscription_native_generation(connection)
+            if (before["status"] != ("verified" if admission.optional_verified_publication else "pending")
+                    or before["candidate_digest"] != admission.digest
+                    or before["candidate_revision"] != admission.revision):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_inventory_generation_stale"})
+            return replace(admission, fixed=fixed, initial_marker=json.dumps(before, sort_keys=True))
+    return admission
+
+
+def _refresh_owner_matches(connection: Any, admission: _SubscriptionInventoryAdmission) -> bool:
+    try:
+        return (admission.refresh_refs is None
+                or _fixed_publication_owner(connection, admission.refresh_refs) == admission.fixed)
+    except (SubscriptionInventoryGenerationBlocked, ValueError):
+        return False
+
+
+def _delete_publication_matches(
+    connection: Any, state: dict[str, Any], admission: _SubscriptionInventoryAdmission,
+) -> bool:
+    # Selection can legitimately change after bind. Fence the owner, not its pre-AUTO selection.
+    if admission.delete_owner is None:
+        return "delete_owner" not in state
+    if state["status"] == "verified":
+        return admission.delete_publication.get("marker") == _json_dumps(state)
+    owner = state.get("delete_owner")
+    if (state["status"] != "pending" or not isinstance(owner, dict)
+            or _json_dumps(owner) != admission.delete_owner
+            or state["candidate_digest"] != admission.digest or state["candidate_revision"] != admission.revision):
+        return False
+    if admission.refresh_refs is None:
+        # Existing checkpoint recovery independently checks the exact digest/revision and native proof.
+        return _subscription_inventory_checkpoint_write_gate().get("status") == "pending"
+    return (_delete_registry_matches(connection, owner)
+            and _delete_job_matches(connection, owner["job_id"], owner["source_ref"],
+                                    resume_job_id=owner.get("resume_job_id")))
+
+
 def _subscription_inventory_generation_gate(
     admission: Any = None, *, require_writer_guard: bool = False,
 ) -> dict[str, Any]:
     with db_session() as connection:
         state = _read_subscription_native_generation(connection)
-    if state["status"] == "empty":
+        if isinstance(admission, _SubscriptionInventoryAdmission) and (
+            not _delete_publication_matches(connection, state, admission)
+            or not _refresh_owner_matches(connection, admission)
+            or (admission.fixed and json.dumps(state, sort_keys=True) != admission.initial_marker)
+        ):
+            return {"ok": False, "status": state["status"], "reason": "inventory_generation_stale"}
+    if state["status"] == "empty" and admission is None:
         return {"ok": True, "status": "empty", "reason": None}
     if state["status"] == "verified":
         if admission is None:
@@ -384,7 +538,66 @@ def _claim_subscription_inventory_admission(
         digest=str(state["candidate_digest"]),
         revision=int(state["candidate_revision"]),
         issuer=_SUBSCRIPTION_ADMISSION_ISSUER,
+        delete_owner=_json_dumps(state.get("delete_owner")),
     )
+
+
+def _fixed_receipt(fixed: _FixedPublication) -> dict[str, Any] | None:
+    from fwrouter_api.services.mihomo_reconcile_fingerprint import (
+        current_mihomo_input_fingerprint, matching_mihomo_input_fingerprint, mihomo_udp_policy_receipt_matches,
+    )
+    try:
+        fingerprint = current_mihomo_input_fingerprint(dict(fixed.routing))
+        match = matching_mihomo_input_fingerprint([fingerprint])
+        return match[1] if match and mihomo_udp_policy_receipt_matches(match[1]) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _promote_fixed_refresh(admission: _SubscriptionInventoryAdmission) -> dict[str, Any]:
+    from fwrouter_api.services.native_proof import _valid_native_generation_proof, capture_native_generation_proof
+
+    fixed = admission.fixed
+    stale = {"ok": False, "reason": "fixed_publication_unverified"}
+    if not fixed or not fixed.observed.get("selection") or "marker" in fixed.observed:
+        return stale
+    with db_session() as connection:
+        if not _refresh_owner_matches(connection, admission):
+            return stale
+    receipt = _fixed_receipt(fixed)
+    if not receipt:
+        return stale
+    receipt_json = json.dumps(receipt, sort_keys=True)
+    captured = capture_native_generation_proof(expected_digest=admission.digest, expected_revision=admission.revision)
+    if json.dumps(_fixed_receipt(fixed), sort_keys=True) != receipt_json:
+        return stale
+    proof = captured.get("proof")
+    if captured.get("status") == "PASS":
+        if not _valid_native_generation_proof(
+            proof, generation={"verified_digest": admission.digest, "verified_revision": admission.revision},
+            inventory_digest=admission.digest,
+        ):
+            return stale
+        mihomo = proof["mihomo"]
+        if not (mihomo["input_fingerprint_sha256"] == mihomo["runtime_receipt_fingerprint_sha256"]
+                == receipt["fingerprint_hash"] and mihomo["config_sha256"]
+                == mihomo["runtime_receipt_config_sha256"] == receipt["active_config_hash"]):
+            return stale
+    elif not (admission.optional_verified_publication and captured.get("status") == "INCOMPLETE"
+              and captured.get("reason") == "native_readback_unavailable" and proof is None):
+        return stale
+
+    result = _commit_inventory_promotion(admission, proof)
+    if result.get("ok"):
+        # Publish detached expectations only after commit; the outer check never writes a marker.
+        expected = json.loads(admission.initial_marker)
+        expected.pop("delete_owner", None)
+        if proof is not None:
+            expected.update(status="verified", verified_digest=admission.digest, verified_revision=admission.revision,
+                            reason=None, native_proof=proof)
+        fixed.observed.update(marker=json.dumps(expected, sort_keys=True), receipt=receipt_json,
+                              promotion=json.dumps(result, sort_keys=True))
+    return result
 
 
 def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]:
@@ -394,6 +607,12 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         or not xray_writer_guard_is_held()
     ):
         return {"ok": False, "reason": "inventory_generation_admission_missing"}
+    if admission.fixed is not None:
+        return _promote_fixed_refresh(admission)
+    if admission.refresh_refs is not None:
+        with db_session() as connection:
+            if not _refresh_owner_matches(connection, admission):
+                return {"ok": False, "reason": "inventory_generation_stale"}
     from fwrouter_api.services.mihomo_reconcile_fingerprint import (
         current_mihomo_input_fingerprint, mihomo_input_unchanged,
         mihomo_udp_policy_receipt_matches,
@@ -483,9 +702,16 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         optional_result = optional_verified_noop()
         if optional_result is not None:
             return optional_result
+    return _commit_inventory_promotion(admission, native_proof)
+
+
+def _commit_inventory_promotion(admission: _SubscriptionInventoryAdmission, native_proof: dict | None) -> dict[str, Any]:
+    if admission.issuer is not _SUBSCRIPTION_ADMISSION_ISSUER or not xray_writer_guard_is_held():
+        return {"ok": False, "reason": "inventory_generation_admission_missing"}
+    proof_refresh_admission = admission.requires_native_proof_refresh is True
     with db_session() as connection:
-        if (admission.proof_only_source_fingerprint is not None
-                or admission.optional_verified_publication is True):
+        if (admission.proof_only_source_fingerprint is not None or admission.fixed is not None
+                or admission.optional_verified_publication is True or admission.delete_owner is not None):
             # Serialize the exact-generation check and any proof+marker CAS
             # with SQLite writers.
             connection.execute("BEGIN IMMEDIATE")
@@ -528,6 +754,15 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
             ):
                 return {"ok": False, "reason": "legacy_admission_fence_changed"}
         current = _read_subscription_native_generation(connection)
+        if not _delete_publication_matches(connection, current, admission):
+            return {"ok": False, "reason": "inventory_generation_stale"}
+        if admission.delete_owner is not None and current["status"] == "verified":
+            # The staged Xray publisher and the outer pipeline share one admission. Never rewrite its receipt.
+            return {"ok": True, "digest": admission.digest, "revision": admission.revision,
+                    "already_promoted": True, "native_proof_written": False}
+        if admission.fixed and (json.dumps(current, sort_keys=True) != admission.initial_marker
+                                or not _refresh_owner_matches(connection, admission)):
+            return {"ok": False, "reason": "inventory_generation_stale"}
         from fwrouter_api.services.core_intent import read_core_intent_revision
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         latest_apply_row = connection.execute(
@@ -546,6 +781,8 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
                 or not isinstance(latest_apply, dict) or latest_apply.get("status") != "applied"
                 or latest_apply.get("core_intent_revision") != proof_core.get("core_intent_revision")
                 or latest_apply_hash != proof_core.get("latest_apply_id_sha256")):
+            if admission.fixed:
+                return {"ok": False, "reason": "native_generation_receipt_stale"}
             native_proof = None
         if proof_refresh_admission and native_proof is None:
             return {"ok": False, "reason": "native_generation_receipt_stale"}
@@ -613,6 +850,10 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
             "UPDATE settings SET value_json=?, updated_at=CURRENT_TIMESTAMP WHERE key=?",
             (json.dumps(marker, sort_keys=True, separators=(",", ":")), SUBSCRIPTION_NATIVE_GENERATION_KEY),
         )
+    if admission.delete_owner is not None:
+        admission.delete_publication["marker"] = _json_dumps({
+            **marker, "inventory_digest": admission.digest, "native_proof": native_proof,
+        })
     return {"ok": True, "digest": admission.digest, "revision": admission.revision}
 
 
@@ -1305,10 +1546,100 @@ def _active_xray_server_override_count(connection: Any, server_ids: set[str]) ->
     return int(row["count"] or 0) if row else 0
 
 
+def _delete_job_matches(
+    connection: Any, job_id: str, source_ref: str, *, resume_job_id: str | None = None, failed: bool = False,
+) -> bool:
+    from fwrouter_api.services.subscription_refresh_job import (
+        SUBSCRIPTION_REFRESH_LOCK_KEY, SUBSCRIPTION_SOURCE_DELETE_OPERATION,
+    )
+
+    if not isinstance(job_id, str) or not DELETE_JOB_ID.fullmatch(job_id):
+        return False
+    # requested_by identifies the server entry point, not a person or a credential.
+    row = connection.execute(
+        """SELECT input_json, result_json, error_code FROM jobs
+           WHERE job_id=? AND job_type=? AND lock_key=? AND requested_by=? AND status=?""",
+        (job_id, SUBSCRIPTION_SOURCE_DELETE_OPERATION, SUBSCRIPTION_REFRESH_LOCK_KEY,
+         "api.subscription.source.delete", "failed" if failed else "running"),
+    ).fetchone()
+    inputs = {"source_ref": source_ref}
+    if resume_job_id is not None:
+        inputs["resume_job_id"] = resume_job_id
+    if row is None or _json_loads(row["input_json"]) != inputs:
+        return False
+    if not failed or row["error_code"] == "JOB_STALE_TIMEOUT":
+        return True
+    result = _json_loads(row["result_json"]) or {}
+    return (row["error_code"] != "JOB_STALE_QUEUE_TIMEOUT"
+            and result.get("operation") == SUBSCRIPTION_SOURCE_DELETE_OPERATION
+            and result.get("job_id") == job_id and result.get("job_status") == "failed"
+            and _json_dumps(result.get("source")) == _json_dumps({"source_ref": source_ref, "deleted": True})
+            and result.get("reconcile_pending") is True and result.get("runtime_verified") is False)
+
+
+def _delete_snapshot_matches(connection: Any, marker: dict[str, Any], source_ref: str, job_id: str) -> bool:
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    owner = marker.get("delete_owner")
+    return (marker["status"] == "pending" and isinstance(owner, dict)
+            and isinstance(job_id, str) and isinstance(source_ref, str)
+            and owner.get("source_ref") == source_ref and owner.get("job_id") == job_id
+            and owner.get("digest") == marker["candidate_digest"]
+            and type(owner.get("revision")) is int and owner["revision"] == marker["candidate_revision"]
+            and type(owner.get("needs_auto_verification")) is bool
+            and type(owner.get("orphaned_servers_count")) is int and owner["orphaned_servers_count"] >= 0
+            and _json_dumps(owner.get("selection")) == _json_dumps(read_selection_fence(connection)))
+
+
+def _delete_registry_matches(connection: Any, owner: dict[str, Any]) -> bool:
+    source_ref = owner["source_ref"]
+    row = connection.execute("SELECT url, metadata_json FROM subscription_state WHERE id=1").fetchone()
+    if row is None:
+        return False
+    metadata = _json_loads(row["metadata_json"]) or {}
+    return (owner.get("registry") == subscription_state_fingerprint({"url": row["url"], "metadata": metadata})
+            and _source_id(str(row["url"] or "")) != source_ref
+            and all(_source_id(item["url"]) != source_ref for item in _subscription_sources(metadata)))
+
+
+def resume_subscription_source_delete(source_ref: str, *, job_id: str, resume_job_id: str) -> dict[str, Any]:
+    """Transfer only the interrupted DELETE's pending publication, never repeat its intent write."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+
+    rejected = {"ok": False, "error_code": "SUBSCRIPTION_DELETE_RESUME_STALE",
+                "message": "No matching interrupted deletion is available to resume."}
+    with xray_writer_guard(timeout_seconds=5.0):
+        gate = _subscription_inventory_checkpoint_write_gate()
+        if gate.get("ok") is not True or gate.get("status") != "clear":
+            return {"ok": False, "error_code": gate.get("error_code") or "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED",
+                    "message": "A verified Xray generation recovery is required before subscription changes."}
+        with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            marker = _read_subscription_native_generation(connection)
+            if not _delete_snapshot_matches(connection, marker, source_ref, resume_job_id):
+                return rejected
+            owner = marker["delete_owner"]
+            if (not _delete_registry_matches(connection, owner)
+                    or not _delete_job_matches(connection, owner["job_id"], source_ref,
+                                               resume_job_id=owner.get("resume_job_id"), failed=True)
+                    or not _delete_job_matches(connection, job_id, source_ref, resume_job_id=resume_job_id)):
+                return rejected
+            owner.update(job_id=job_id, resume_job_id=resume_job_id)
+            connection.execute(
+                """UPDATE settings SET value_json=json_set(value_json, '$.delete_owner', json(?)),
+                   updated_at=CURRENT_TIMESTAMP WHERE key=?""",
+                (_json_dumps(owner), SUBSCRIPTION_NATIVE_GENERATION_KEY),
+            )
+    return {"ok": True, "_delete_generation": (owner["digest"], owner["revision"]),
+            "needs_auto_verification": owner["needs_auto_verification"],
+            "orphaned_servers_count": owner["orphaned_servers_count"]}
+
+
 def delete_subscription_source_intent(
     source_ref: str,
     *,
     requested_by: str = "api.subscription.source.delete",
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     """Delete one exact saved source and deactivate only its memberships.
 
@@ -1335,10 +1666,11 @@ def delete_subscription_source_intent(
     if match is None:
         return {"ok": False, "error_code": "SUBSCRIPTION_SOURCE_NOT_FOUND", "message": "Saved subscription source was not found."}
 
+    expected_state_fingerprint = subscription_state_fingerprint(state)
     source_url = str(match.get("url") or "")
     source_id = _source_id(source_url)
     from fwrouter_api.services.vpn_auto_selection_state import (
-        advance_selection_revision, read_selection_fence, selection_pool_signature,
+        read_selection_fence, read_selection_revision, selection_pool_signature,
     )
     with db_session() as connection:
         pool_before = selection_pool_signature(connection)
@@ -1386,7 +1718,7 @@ def delete_subscription_source_intent(
             "active_override_count": active_xray_overrides,
         }
 
-    remaining = [item for item in sources if _source_id(str(item.get("url") or "")) != source_ref]
+    remaining = [item for item in sources if _source_id(item["url"]) != normalized_ref]
     if not sources and legacy_primary_url:
         remaining = []
     next_primary = next((str(item.get("url") or "").strip() for item in remaining if item.get("enabled", True)), None)
@@ -1396,6 +1728,17 @@ def delete_subscription_source_intent(
     next_registry = dict(registry)
     next_registry["items"] = remaining
     next_metadata["subscriptions"] = next_registry
+    remaining_servers_by_url: dict[str, list[Any]] = {}
+    remaining_servers: dict[str, Any] = {}
+    for source in remaining:
+        parsed_servers = [
+            server for payload in source.get("servers") or []
+            if (server := _server_from_metadata(payload)) is not None
+        ]
+        remaining_servers_by_url[source["url"]] = parsed_servers
+        for server in parsed_servers:
+            remaining_servers.setdefault(server.server_id, server)
+
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     with xray_writer_guard(timeout_seconds=5.0):
         checkpoint_gate = _subscription_inventory_checkpoint_write_gate()
@@ -1430,6 +1773,24 @@ def delete_subscription_source_intent(
                     "message": "Clear or reassign active Xray client server overrides that point to servers owned only by this source before deleting it.",
                     "active_override_count": active_xray_overrides,
                 }
+            # Preflight ran unlocked. A save can change the registry or primary
+            # without changing the selection pool or removing this source.
+            try:
+                _assert_subscription_snapshot(
+                    connection,
+                    expected_revision=expected_fence["revision"],
+                    expected_state_fingerprint=expected_state_fingerprint,
+                )
+            except RuntimeError as exc:
+                if exc.args != ("SUBSCRIPTION_STATE_SNAPSHOT_STALE",):
+                    raise
+                return {
+                    "ok": False,
+                    "error_code": "SUBSCRIPTION_STATE_SNAPSHOT_STALE",
+                    "message": "Saved subscription sources changed during deletion. Reload the list and retry.",
+                }
+            if job_id is not None and not _delete_job_matches(connection, job_id, normalized_ref):
+                raise SubscriptionInventoryGenerationBlocked({"reason": "delete_job_stale"})
             connection.execute(
                 """INSERT INTO subscription_state (id, url, status, error_code, error_message, metadata_json, server_inventory_updated_at)
                    VALUES (1, ?, 'success', NULL, NULL, ?, CURRENT_TIMESTAMP)
@@ -1464,11 +1825,23 @@ def delete_subscription_source_intent(
                 context=create_event_context(entity_id=source_ref),
                 details={"source_ref": source_ref, "intent": "delete"}, connection=connection,
             )
-            resulting_revision = expected_fence["revision"]
-            if selection_pool_signature(connection) != pool_before:
-                resulting_revision = advance_selection_revision(connection)
-                if resulting_revision is None:
-                    raise RuntimeError("VPN_AUTO_SELECTION_REVISION_CONFLICT")
+            needs_auto_verification = (
+                str(routing.get("server_mode") or "auto").lower() == "auto" and current_auto in orphaned
+            )
+            owner = {
+                "job_id": job_id, "source_ref": normalized_ref,
+                "registry": subscription_state_fingerprint({"url": next_primary, "metadata": next_metadata}),
+                "needs_auto_verification": needs_auto_verification, "orphaned_servers_count": len(orphaned),
+            }
+            inventory = _upsert_subscription_servers(
+                list(remaining_servers.values()), servers_by_url=remaining_servers_by_url,
+                expected_selection_revision=expected_fence["revision"],
+                delete_transaction=(connection, pool_before), delete_owner=owner if job_id is not None else None,
+            )
+            resulting_revision = read_selection_revision(connection)
+            marker = _read_subscription_native_generation(connection)
+            if marker["status"] != "pending":
+                raise SubscriptionInventoryGenerationBlocked({"reason": "delete_inventory_generation_missing"})
     return {
         "ok": True,
         "source_ref": source_ref,
@@ -1476,9 +1849,13 @@ def delete_subscription_source_intent(
         "previous_primary_source_ref": _source_id(legacy_primary_url) if legacy_primary_url else None,
         "primary_source_ref": _source_id(next_primary) if next_primary else None,
         "orphaned_server_ids": sorted(orphaned),
+        "orphaned_servers_count": len(orphaned),
+        "needs_auto_verification": needs_auto_verification,
         "remaining_source_refs": [_source_id(str(item.get("url") or "")) for item in remaining if item.get("url")],
         "current_auto_server_id": current_auto if str(routing.get("server_mode") or "auto").lower() == "auto" else None,
         "selection_revision": resulting_revision,
+        "inventory": inventory,
+        "_delete_generation": (marker["candidate_digest"], marker["candidate_revision"]),
     }
 
 
@@ -1596,6 +1973,8 @@ def _upsert_subscription_servers(
     expected_selection_revision: int | None = None,
     expected_subscription_state_fingerprint: str | None = None,
     provider_handoffs: list[dict[str, Any]] | None = None,
+    delete_transaction: tuple[Any, str] | None = None,
+    delete_owner: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store parsed subscription servers and source memberships."""
 
@@ -1613,7 +1992,9 @@ def _upsert_subscription_servers(
             "last_good_retained": True,
         })
 
-    with db_session() as connection:
+    # DELETE already owns the writer and must compare against the pool before removing memberships.
+    session = db_session() if delete_transaction is None else nullcontext(delete_transaction[0])
+    with session as connection:
         from fwrouter_api.services.vpn_auto_selection_state import (
             advance_selection_revision, selection_pool_signature,
         )
@@ -1639,7 +2020,7 @@ def _upsert_subscription_servers(
             }
             if subscription_state_fingerprint(current_state) != expected_subscription_state_fingerprint:
                 raise RuntimeError("SUBSCRIPTION_STATE_SNAPSHOT_STALE")
-        pool_before = selection_pool_signature(connection)
+        pool_before = selection_pool_signature(connection) if delete_transaction is None else delete_transaction[1]
         prior_memberships_by_source: dict[str, set[str]] = {}
         for source_url in source_map:
             source_id = _source_id(source_url)
@@ -1911,12 +2292,15 @@ def _upsert_subscription_servers(
                 tuple(sorted(seen_ids)),
             ).rowcount
         if selection_pool_signature(connection) != pool_before:
-            advance_selection_revision(connection)
+            if advance_selection_revision(connection) is None:
+                raise RuntimeError("VPN_AUTO_SELECTION_REVISION_CONFLICT")
         from fwrouter_api.services.provider_managed import adopt_provider_inventory_revision
         adopt_provider_inventory_revision(connection)
-        # Persist the native-generation admission marker in the same SQLite
-        # transaction as the inventory and source-membership mutation.
-        _write_subscription_inventory_candidate(connection)
+        # A registry removal requires publication even if the inventory digest is unchanged.
+        if delete_transaction is not None:
+            _write_subscription_inventory_candidate(connection, force_pending=True, delete_owner=delete_owner)
+        else:
+            _write_subscription_inventory_candidate(connection)
 
     return {
         "seen_count": len(seen_ids),

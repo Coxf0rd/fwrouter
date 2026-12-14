@@ -508,7 +508,7 @@ def test_public_wrapper_deferred_staged_generation_finalizes_and_is_idempotent(m
     )
 
 
-def _seed_staged_proof_only_owner(monkeypatch, tmp_path):
+def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False):
     from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, subscription
     from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
     from fwrouter_api.services.core_intent import CORE_INTENT_REVISION_KEY, read_core_intent_revision
@@ -531,6 +531,20 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path):
             "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, '1', CURRENT_TIMESTAMP)",
             (CORE_INTENT_REVISION_KEY,),
         )
+        if fixed:
+            connection.execute("UPDATE routing_global_state SET server_mode='fixed', desired_fixed_server_id='server-1', "
+                               "applied_fixed_server_id='server-1', fixed_server_until='2099-01-01' WHERE id=1")
+            connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                               "apply_state='clean' WHERE module_name='core'")
+            connection.execute("INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state) "
+                               "VALUES ('vpn', 'enabled', 'managed', 'running', 'clean') ON CONFLICT(module_name) DO UPDATE "
+                               "SET desired_state='enabled', lifecycle_mode='managed', runtime_state='running', apply_state='clean'")
+            connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
+                               "VALUES ('fixed-startup', 'fixture', 'applied', '2099', ?)", (read_core_intent_revision(connection),))
+            monkeypatch.setattr(xray_subscription_service, "_collect_legacy_admission_core_native_proof", lambda: {
+                "ok": True, "apply_id": "fixed-startup", "manifest_hash": "1" * 64,
+                "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
+            })
     monkeypatch.setattr(subscription, "get_subscription_state", lambda: {"status": "success", "last_success_at": "test"})
     warm = bootstrap.recover_startup_xray_subscription_profiles()
     assert bootstrap._has_completed_staged_xray_publication(warm), warm
@@ -576,19 +590,69 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path):
     "marker_race", "revision_race", "digest_race", "input_race", "none_input_race",
 ])
 def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(monkeypatch, tmp_path, case):
+    _exercise_staged_startup_profile(monkeypatch, tmp_path, case, fixed=False)
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "stale_manifest", "ordinary_none", "ordinary_fixed", "runtime_action", "receipt_flags",
+    "version", "incarnation", "native_guard", "first_receipt_race", "receipt_race", "checkpoint_race",
+    "selection_race", "api_race", "marker_race", "revision_race", "digest_race", "input_race",
+    "fixed_input_race", "target_race", "deadline_race", "core_race", "lifecycle_race", "workflow_race",
+    "selection_revision_race", "source_race", "stale_input", "routing_target_race",
+])
+def test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop(monkeypatch, tmp_path, case):
+    _exercise_staged_startup_profile(monkeypatch, tmp_path, case, fixed=True)
+
+
+def _exercise_staged_startup_profile(monkeypatch, tmp_path, case, *, fixed):
     from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, servers, subscription
     from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
 
-    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path)
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path, fixed=fixed)
     path = fingerprints._state_path()
     routed = fingerprints._load_state()["fingerprint_hash"]
     ordinary = fingerprints.current_mihomo_input_fingerprint()["hash"]
+    if fixed:
+        selection = xray_subscription_service._capture_generation_auto_selection()
+        projection = xray_subscription_service._fixed_xray_routing_projection(selection["routing"])
+        ordinary_fixed = fingerprints.current_mihomo_input_fingerprint(projection)["hash"]
+        assert len({routed, ordinary_fixed, ordinary}) == 3
+        ordinary = ordinary_fixed
     reloads = adapter._runner.reload_count
     observed = []
     publish = xray_subscription_service._publish_xray_generation_mihomo_udp_receipt
     write = fingerprints.write_mihomo_reconcile_fingerprint_state
     current = fingerprints.current_mihomo_input_fingerprint
     native = mihomo_reconcile._native_udp_policy_proof
+
+    verify_target = xray_subscription_service._verify_generation_selection_readback
+
+    def read_target(selection):
+        result = verify_target(selection)
+        if "native" not in observed:
+            return result
+        if case == "target_race":
+            return {**result, "effective_target": "another-peer"}
+        # Drift during the final native target read, after the publisher's owner check.
+        with db_session() as connection:
+            if case == "routing_target_race":
+                connection.execute("UPDATE routing_global_state SET applied_fixed_server_id=NULL WHERE id=1")
+            if case == "deadline_race":
+                connection.execute("UPDATE routing_global_state SET fixed_server_until='2000-01-01' WHERE id=1")
+            if case == "core_race":
+                connection.execute("UPDATE apply_versions SET core_intent_revision=NULL WHERE apply_id='fixed-startup'")
+            if case == "lifecycle_race":
+                connection.execute("UPDATE modules SET lifecycle_mode='external' WHERE module_name='vpn'")
+            if case == "workflow_race":
+                from fwrouter_api.services import xray_vpn_auto_pending
+                xray_vpn_auto_pending._save(connection, {"revision": 8, "pending": True,
+                                                         "workflow": {"kind": "global_fixed_server"}})
+            if case == "selection_revision_race":
+                from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
+                advance_selection_revision(connection, expected_revision=selection["selection_revision"])
+            if case == "source_race":
+                connection.execute("UPDATE subscription_accounts SET enabled=0 WHERE slug='recovery-real'")
+        return result
 
     def change_marker():
         if case == "revision_race":
@@ -611,7 +675,10 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
         value = current(routing)
         if routing is not None and case == "first_receipt_race" and not observed:
             change_receipt(updated_at="another-owner")
-        if "native" in observed and case == ("none_input_race" if routing is None else "input_race"):
+        race = "none_input_race" if routing is None else "input_race"
+        if fixed and routing == projection:
+            race = "fixed_input_race"
+        if "native" in observed and case == race:
             return {**value, "hash": "0" * 64}
         return value
 
@@ -644,15 +711,40 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
     def publish_with_boundary(**kwargs):
         pending, saved = kwargs["staged_publication"]
         if case == "exact":
-            pin = xray_subscription_service._pin_staged_auto_receipt_profile
-            assert pin({**pending, "inventory_admission": object()}, saved) is None
+            def pinned(**changes):
+                return xray_subscription_service._pin_staged_receipt_profile(pending, {**saved, **changes}) is not None
+
+            with monkeypatch.context() as patch:
+                patch.setitem(pending, "inventory_admission", object())
+                assert not pinned()
             for excluded in ({"fixed_workflow_revision": 1}, {"fixed_routing_snapshot": {}},
-                             {"supersession": {}}, {"phase": "restore_started"}, {"phase": "selection_verified"}):
-                assert pin(pending, {**saved, **excluded}) is None
+                             {"fixed_origin_selection_revision": 1}, {"operation_mode": "proof_only_legacy_admission"},
+                             {"selection_verification_required": True}, {"supersession": {}},
+                             {"phase": "restore_started"}, {"phase": "selection_verified"}):
+                assert not pinned(**excluded)
+            if fixed:
+                assert pinned()
+                values = pending["result_values"]
+                for name, key in (("transition", "applied_transition"), ("final", "applied_final_mihomo")):
+                    validation = values["staged_generation"]["native_validation"][name]
+                    with monkeypatch.context() as patch:
+                        patch.setitem(validation, "runtime_noop_proof_required", True)
+                        patch.setitem(values[key], "runtime_verified", None)
+                        assert not pinned()
+                        patch.setitem(validation, "runtime_noop_proof_required", False)
+                        patch.setitem(values[key], "runtime_verified", True)
+                        assert not pinned()
+                        patch.setitem(values[key], "runtime_verified", None)
+                        patch.setitem(values[key], "selection_revision", None)
+                        assert not pinned()
         if case == "runtime_action":
             pending["result_values"]["applied_transition"]["container"]["action"] = "restart"
         if case == "ordinary_none":
-            change_receipt(fingerprint_hash=ordinary)
+            change_receipt(fingerprint_hash=current()["hash"])
+        if case == "ordinary_fixed":
+            change_receipt(fingerprint_hash=ordinary_fixed)
+        if case == "stale_input":
+            change_receipt(fingerprint_hash="0" * 64)
         if case == "receipt_flags":
             change_receipt(subrule_config_guard_match=False)
         if case == "version":
@@ -663,6 +755,8 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
             patch.setattr(fingerprints, "current_mihomo_input_fingerprint", read_input)
             patch.setattr(mihomo_reconcile, "_native_udp_policy_proof", fresh_proof)
             patch.setattr(fingerprints, "write_mihomo_reconcile_fingerprint_state", track_write)
+            if fixed:
+                patch.setattr(xray_subscription_service, "_verify_generation_selection_readback", read_target)
             if case == "api_race":
                 api = servers.get_routing_global_state(expire_ttl=False)
                 patch.setattr(servers, "get_routing_global_state", lambda *, expire_ttl: api if not expire_ttl else None)
@@ -676,7 +770,8 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
         with db_session() as connection:
             stored = connection.execute("SELECT value_json FROM settings WHERE key=?",
                                         (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,)).fetchone()
-        assert json.loads(stored["value_json"]) == marker
+        if json.loads(stored["value_json"]) != marker:
+            pytest.fail("startup replaced the generation marker")
         assert adapter._runner.reload_count == reloads
         if case.endswith("_race") or case == "native_guard":
             assert observed == ([] if case == "first_receipt_race" else ["native"])
@@ -685,8 +780,8 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
             assert "staged_publication_receipt" not in result
             if case.endswith("receipt_race"):
                 assert fingerprints._load_state()["updated_at"] == "another-owner"
-            else:
-                assert path.read_bytes() == before
+            elif path.read_bytes() != before:
+                pytest.fail("failed publication modified the existing receipt")
             return
         assert bootstrap._has_completed_staged_xray_publication(result), result
         assert not checkpoint.exists() and result["final_mihomo_reconcile"]["skipped"] is True
@@ -695,12 +790,115 @@ def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(mo
         assert receipt["reconcile_reason"] == "xray_staged_generation"
         assert receipt["fingerprint_hash"] == (routed if case in {"exact", "stale_manifest"} else ordinary)
         if case == "exact":
+            proof = json.loads(stored["value_json"])["native_proof"]["mihomo"]
+            live = xray_subscription_service._capture_generation_auto_selection()
+            current_hash = current(live["routing"])["hash"]
+            assert proof["input_fingerprint_sha256"] == current_hash == routed
+            assert proof["runtime_receipt_fingerprint_sha256"] == receipt["fingerprint_hash"] == routed
+            assert proof["config_sha256"] == proof["runtime_receipt_config_sha256"] == receipt["active_config_hash"]
             for stage in ("xray", "transition_mihomo", "final_mihomo"):
                 assert result["generation_apply"][stage]["stage"] == "unchanged"
         if case == "stale_manifest":
             assert not native_proof._valid_native_generation_proof(
                 marker["native_proof"], generation=marker, inventory_digest=marker["candidate_digest"],
             )
+
+
+@pytest.mark.parametrize("case", [
+    None, "input_fingerprint_sha256", "runtime_receipt_fingerprint_sha256", "config_sha256", "runtime_receipt_config_sha256",
+    "provider_error",
+])
+def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory(monkeypatch, tmp_path, case):
+    from copy import deepcopy
+    from fwrouter_api.services import bootstrap, native_proof, subscription, subscription_pipeline
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services import xray_generation_observation as observations
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+
+    monkeypatch.setattr(subscription_pipeline, "resolve_mihomo_validator_image_id", lambda: None)
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path)
+    _seed_server("new-peer", raw={"name": "new-peer", "type": "socks5", "server": "198.18.0.10", "port": 12345})
+    with db_session() as connection:
+        connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='new-peer'")
+        connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                           "apply_state='clean' WHERE module_name='core'")
+        connection.execute("UPDATE routing_global_state SET server_mode='fixed', desired_fixed_server_id='server-1', "
+                           "applied_fixed_server_id='server-1', fixed_server_until='2099-01-01' WHERE id=1")
+        core_revision = read_core_intent_revision(connection)
+        connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
+                           "VALUES ('fixed-owner', 'fixture', 'applied', '2099', ?)", (core_revision,))
+    monkeypatch.setattr(xray_subscription_service, "_collect_legacy_admission_core_native_proof", lambda: {
+        "ok": True, "apply_id": "fixed-owner", "manifest_hash": "1" * 64,
+        "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
+    })
+    monkeypatch.setattr(subscription_pipeline, "_maybe_select_vpn_auto_after_refresh",
+                        lambda **kw: pytest.fail("ordinary fixed refresh must not run a selector"))
+    captures = []
+    mismatch = case if case != "provider_error" else None
+    if case == "provider_error":
+        import sqlite3
+        from fwrouter_api.services import provider_managed
+        attempts, terminals, logs = [], [], []
+
+        def fail_once(prepared):
+            attempts.append("provider")
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("synthetic write failure")
+
+        monkeypatch.setattr(provider_managed, "record_provider_applied", fail_once)
+        monkeypatch.setattr(subscription_pipeline, "_write_subscription_terminal_event", lambda result: terminals.append(dict(result)))
+        monkeypatch.setattr(subscription_pipeline, "write_technical_log", lambda **kw: logs.append(kw))
+        monkeypatch.setattr(subscription_pipeline, "_promote_subscription_inventory_generation", lambda *a: pytest.fail("outer write"))
+
+    def capture(*, expected_digest, expected_revision):
+        selection = observations.capture_generation_selection()
+        fixed = observations.fixed_routing_projection(selection["routing"])
+        state = fingerprints._load_state()
+        assert state["fingerprint_hash"] == fingerprints.current_mihomo_input_fingerprint(fixed)["hash"]
+        assert state["fingerprint_hash"] != fingerprints.current_mihomo_input_fingerprint()["hash"]
+        proof = deepcopy(marker["native_proof"])
+        proof.update(inventory_digest=expected_digest, generation_revision=expected_revision)
+        proof["core"].update(core_intent_revision=core_revision, selection_revision=selection["selection_revision"],
+                             latest_apply_id_sha256=hashlib.sha256(b"fixed-owner").hexdigest())
+        proof["xray"].update(config_sha256=adapter.get_runtime_config_sha256(),
+                             runtime_config_sha256=adapter.get_runtime_config_sha256())
+        proof["mihomo"].update(input_fingerprint_sha256=state["fingerprint_hash"],
+                               runtime_receipt_fingerprint_sha256=state["fingerprint_hash"],
+                               config_sha256=state["active_config_hash"], runtime_receipt_config_sha256=state["active_config_hash"])
+        if mismatch:
+            proof["mihomo"][mismatch] = "f" * 64
+        captures.append(proof)
+        return {"status": "PASS", "proof": proof}
+
+    monkeypatch.setattr(native_proof, "capture_native_generation_proof", capture)
+    for index, status in enumerate(("pending", "verified"), 1):
+        with db_session() as connection:
+            subscription._write_subscription_inventory_candidate(connection)
+        before = subscription.get_subscription_native_generation_state()
+        assert before["status"] == status and before["candidate_digest"] != marker["candidate_digest"]
+        result = subscription_pipeline.apply_prepared_subscription_refresh(
+            {"ok": True, "refresh": {"ok": True, "stage": "inventory_synced"}},
+        )
+        if mismatch:
+            assert len(captures) == 1 and not result["ok"] and checkpoint.exists(), result
+            assert result["error"]["code"] == "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
+            assert subscription.get_subscription_native_generation_state() == before
+            return
+        assert bootstrap._has_completed_staged_xray_publication(result["xray_profile_reconcile"])
+        assert len(captures) == index and not checkpoint.exists()
+        with db_session() as connection:
+            stored = subscription._read_subscription_native_generation(connection)
+        assert stored["verified_revision"] == before["candidate_revision"]
+        assert stored["verified_digest"] == before["candidate_digest"] and stored["native_proof"] == captures[-1]
+        if case == "provider_error":
+            assert attempts == ["provider"] and len(terminals) == len(logs) == 1
+            assert logs[0]["event_type"] == "subscription_refresh_partial"
+            assert terminals[0]["outcome"] == result["outcome"] == "partial"
+            assert not result["ok"] and not result["applied"] and not result["runtime_verified"]
+            assert result["runtime_outcome"] == "unverified" and result["reconcile_pending"]
+            return
+        assert result["ok"] and result["runtime_verified"], result
+        assert result["inventory_generation_promotion"] == result["xray_profile_reconcile"]["inventory_generation_promotion"]
 
 
 def test_staged_publication_promotes_the_exact_claimed_inventory_generation(
