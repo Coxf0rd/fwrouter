@@ -842,6 +842,68 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(elements.moduleDetail.innerHTML, "");
       assert.match(settings.innerHTML, /LAN-client/);
 
+      // An old accounting key can link only to its current profile, never a name match.
+      {
+        const { enterTraffic, setupTraffic } = await import("../static/js/core/traffic.js");
+        document.documentElement.dataset.view = "statistics";
+        setupTraffic();
+        const monthly = el("monthlyTrafficTable");
+        el("monthlyTrafficRefresh").focus = () => { focused = "monthly"; };
+        const opener = (index) => ({
+          ...node(), isConnected: true, dataset: { monthlyCard: String(index) },
+        });
+        const click = (button) => monthly.onclick({ target: { closest: () => button } });
+        replies.push(ok({ aggregation: "subject-calendar-month", complete: false,
+          items: ["n", "e", "m", "missing"].map((subject_id, i) => ({
+            subject_id, subjectName: "Twin", period_month: i ? "2026-06" : "2026-05",
+          })) }));
+        assert.equal(await enterTraffic(), true);
+        assert.match(monthly.innerHTML, /data-monthly-card="1">Текущая карточка/);
+        assert.match(el("monthlyTrafficStatus").textContent, /устройство могло быть другим/);
+
+        let resolveProfile;
+        replies.push(full, new Promise((resolve) => { resolveProfile = resolve; }));
+        const second = opener(1);
+        await Promise.all([click(opener(0)), click(second)]);
+        assert.equal(drawer.open, true);
+        assert.match(el("clientProfileStatus").textContent, /Загрузка/);
+        assert.doesNotMatch(el("clientDetailName").textContent, /Twin/);
+        resolveProfile(ok({ id: "e", name: "Current", category: "external" }));
+        await settle();
+        assert.equal(el("clientDetailName").textContent, "Current");
+        for (const response of [json(null, 404), ok({ id: "n", name: "Twin" }), json(null, 403)]) {
+          replies.push(response);
+          await el("clientProfileRefresh").onclick();
+          assert.doesNotMatch(el("clientDetailName").textContent, /Current|Twin/);
+          assert.match(el("clientProfileStatus").textContent, /недоступны/);
+        }
+        second.isConnected = false;
+        drawer.close();
+        assert.equal(focused, "monthly");
+        await click(opener(1)); // A denied profile cannot be revived by the monthly table.
+        assert.equal(drawer.open, false);
+
+        replies.push(ok({ items, complete: false }), ok({ items: [...items, client], complete: true }), full, full);
+        for (const index of [0, 0, 3, 2]) {
+          await click(opener(index));
+          assert.equal(drawer.open, false);
+        }
+        replies.push(full, full);
+        const first = opener(0);
+        const previous = click(first);
+        el("monthlyTrafficMonth").value = "2026-06";
+        el("monthlyTrafficMonth").onchange();
+        first.isConnected = false;
+        await previous;
+        assert.equal(drawer.open, false);
+        el("monthlyTrafficMonth").value = "";
+        el("monthlyTrafficMonth").onchange();
+        const leaving = click(opener(0));
+        document.documentElement.dataset.view = "admin";
+        await leaving;
+        assert.equal(drawer.open, false);
+      }
+
       // Only a native button opens a card from the overview. Same name, distinct IDs.
       const activate = (host, id, viaButton = true) => {
         const key = "id:" + id;
@@ -1293,6 +1355,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(11).fill("/api/v2/ui-next/api/subscriptions"),
       ...Array(13).fill("/api/v2/ui-next/api/rules"),
       ...Array(6).fill("/api/v2/ui-next/api/modules"),
+      "/api/v2/ui-next/api/traffic-monthly",
+      "/api/v2/ui-next/api/inventory?includeInactive=true",
+      ...Array(4).fill("/api/v2/ui-next/api/client/e"),
+      ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(9).fill("/api/v2/ui-next/api/health"),
