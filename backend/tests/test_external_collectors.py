@@ -188,6 +188,74 @@ def _healthy_monthly(*, source="minis_metrics"):
             "status": "ok", "page_complete": True, "next_offset": None, "traffic_monthly": []}
 
 
+def test_readonly_monthly_snapshot_keeps_one_owner_without_refresh(monkeypatch):
+    from types import SimpleNamespace
+    from fwrouter_api.services import traffic
+
+    owner = {"connection_id": "first", "runtime_type": "minis_metrics", "collector_config": {"interval_seconds": 60}}
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: owner)
+    monkeypatch.setattr(traffic, "get_live_probe_cache", lambda *a, **k: pytest.fail("unexpected refresh"))
+    monkeypatch.setattr(traffic, "read_metrics_response", lambda *a, **k: pytest.fail("unexpected HTTP"))
+    monkeypatch.setattr(traffic, "list_monthly_traffic", lambda **k: pytest.fail("unexpected local fallback"))
+    now = [1000.0]
+    monkeypatch.setattr(traffic, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    cache = {}
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", cache.get)
+    with pytest.raises(ExternalTrafficSourceUnavailable), traffic.readonly_monthly_snapshot():
+        pytest.fail("cold cache exposed a snapshot")
+
+    payload = _healthy_monthly()
+    rows = [{"subject_id": str(i), "period_month": "2026-12", "direct_rx_bytes": 0, "vpn_tx_bytes": None}
+            for i in range(501)]
+    payload["traffic_monthly"] = rows
+    key = "traffic.external_monthly." + traffic._traffic_owner_identity(owner)
+    cache[key] = (now[0], payload)
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["rows"] == rows[:500] and snapshot["complete"] is False
+        assert snapshot["source"] == "minis_metrics" and snapshot["period_timezone"] == "UTC"
+        assert snapshot["sampled_at"] == snapshot["coverage_started_at"] == payload["sampled_at"]
+        assert snapshot["freshness"] == "unknown"
+        first_epoch = snapshot["epoch_key"]
+
+    now[0] += 15
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["freshness"] == "stale"
+    now[0] += 105
+    with pytest.raises(ExternalTrafficSourceUnavailable), traffic.readonly_monthly_snapshot():
+        pytest.fail("expired cache exposed a snapshot")
+
+    cache[key] = (now[0], payload)
+    payload["sampled_at"] = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
+    with pytest.raises(ExternalTrafficSourceUnavailable, match="changed"), traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["freshness"] == "stale" and snapshot["coverage_started_at"] is None
+        owner = {**owner, "connection_id": "second"}
+    cache["traffic.external_monthly." + traffic._traffic_owner_identity(owner)] = (now[0], payload)
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["epoch_key"] != first_epoch
+    payload["source_complete"] = False
+    with pytest.raises(ExternalTrafficSourceUnavailable), traffic.readonly_monthly_snapshot():
+        pytest.fail("incomplete source exposed a snapshot")
+
+    owner = None
+
+    def native(*, source, limit):
+        assert source == "legacy" and limit == 500
+        return rows[:limit]
+
+    monkeypatch.setattr(traffic, "list_monthly_traffic", native)
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["source"] == "fwrouter" and snapshot["period_timezone"] == "UTC"
+        assert snapshot["complete"] is False and snapshot["freshness"] == "unknown"
+        assert snapshot["sampled_at"] is snapshot["coverage_started_at"] is snapshot["epoch_key"] is None
+
+    def conflict():
+        raise traffic.ExternalTrafficOwnerConflict()
+
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", conflict)
+    with pytest.raises(traffic.ExternalTrafficOwnerConflict), traffic.readonly_monthly_snapshot():
+        pytest.fail("conflicting owners exposed a snapshot")
+
+
 def _serve_monthly(monkeypatch, payload):
     from fwrouter_api.services import traffic
     monkeypatch.setattr(traffic, "read_metrics_response", lambda *a, **k: json.dumps(payload).encode())
