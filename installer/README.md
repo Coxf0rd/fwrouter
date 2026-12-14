@@ -28,13 +28,17 @@ Source-tree installer and validation tools.
 
 `deploy` installs the updater at `/usr/local/sbin/fwrouter-deploy` and its Python module under `/usr/local/libexec/fwrouter`. The deploy-only installer uses the common component lock and atomically publishes the module. It preserves the existing wrapper when its type, ownership, mode and bytes match the selected source.
 
-```sh
-sudo fwrouter-deploy --stable
-sudo fwrouter-deploy --rollback
-sudo fwrouter-deploy --dev --acknowledge-stable-replacement
-sudo fwrouter-deploy --dev --source /path/to/fwrouter
-sudo fwrouter-deploy --check
-```
+## Choose a deployment mode
+
+On an installed host, start with `sudo fwrouter-deploy --check`. This reads local state; it does not authorize or qualify a change. A Git branch named `dev` does not select a deployment mode.
+
+Choose **one** operation only after separate approval and the checks below:
+
+- **Stable release:** `sudo fwrouter-deploy --stable` requires Release Acceptance for the exact Main push, not a PR or preview run. See [Release sequence after merge](#release-sequence-after-merge) before replacing a backend.
+- **Development snapshot:** `sudo fwrouter-deploy --dev` uses the local checkout and replaces the running installation, not a sandbox. Replacing Stable or unknown provenance requires `--acknowledge-stable-replacement`. An explicit `--source` can supersede an incomplete DEV snapshot; do not add it as a retry shortcut.
+- **Recovery:** `sudo fwrouter-deploy --rollback` requires a qualified source for the accepted target, a verified lifecycle owner and compatible recovery resources. It is not the next step after a failed update.
+
+On `FAILED` or `INCOMPLETE`, review the first reported issue and the full report before any further change. A failed check takes priority over an incomplete one; the hint is not a root-cause diagnosis. `--json` and `--verbose` change the output, not the operation.
 
 `--stable` uses the fixed FWRouter GitHub origin for Main and the Actions API for the exact Main push, run attempt, jobs and sealed evidence. It requires working Git and `gh` access. The strict offline verifier runs against the exact temporary source after checking the downloaded archive's GitHub SHA-256. An unqualified current Main blocks deployment. Source and CI staging live in a private directory under `/tmp` and are cleaned up on exit. The durable admission record carries the exact previously qualified SHA and evidence identity for retry, so recovery can fetch that SHA and rebuild its source after the staging directory is gone. The original application and lifecycle owners retain custody of installed files and checkpoints. The updater uses the D1 module-only bootstrap when needed. A wrapper change requires the compatible installer procedure.
 
@@ -117,7 +121,7 @@ Deployment itself launches no tests or CI. For post-merge verification, inspect 
 
 DEV admission requires compatible installer, backend and schema contracts and the same recovery protections as Stable. Capturing a legacy lifecycle does not authorize it to control live timers. The deployment engine stages an independently pinned, qualified Stable owner when necessary, with no developer checkout writes. The admitted snapshot remains available in private deployment state while an operation is pending or DEV is installed. Recovery uses that snapshot even if the original checkout has changed or disappeared. The deployment owner retires superseded snapshots once their operation and installed-side references have been cleared. DEV leaves the accepted Stable pins available for a qualified return.
 
-Stable supports backend, UI and selective host publication. Database admission checks both the installed and selected schema contracts, SQLite integrity and foreign keys. The canonical schema and the exact `legacy_migrated_schema27_manual_ping_additive` fingerprint are supported. The legacy profile covers the historical additive declarations on `modules`, `server_custom_https_proxy`, `server_ping_state` and `server_preferences`. The command is read-only and other schema mismatches block publication.
+Stable supports backend, UI and selective host publication. Database admission checks both the installed and selected schema contracts, SQLite integrity and foreign keys. The canonical schema and the exact `legacy_migrated_schema27_manual_ping_additive` fingerprint are supported. The legacy profile covers the historical additive declarations on `modules`, `server_custom_https_proxy`, `server_ping_state` and `server_preferences`. The schema check is read-only; publication is not. Other schema mismatches block publication.
 
 When replacing a legacy `UNKNOWN` install, D2 verifies rollback resources against the recorded source and component hashes, exact historical Main CI evidence, and SQLite compatibility. Historical origin stays `UNKNOWN` and historical native acceptance stays `NOT_VERIFIED`. A qualified D2 owner provides the rollback lifecycle and timer contract. The first eligible DEV operation can pin these recovery resources without reinstalling the legacy application. A backend replacement still requires a verified SQLite recovery backup before publication.
 
@@ -128,8 +132,8 @@ Post-installation acceptance separately verifies installed content, API, UI, Gat
 #### Release sequence after merge
 
 1. Resolve current Main and wait for its exact push-to-Main Release Acceptance and sealed evidence. If D1 is installed, use the documented one-time bootstrap above and verify the D2 updater with `--stable --check --json`.
-2. Inspect installed state with `--check`. This does not qualify a transition. Before replacing a Stable backend, qualify the transition from the installed updater, including recovery after interruption. Under separate authorization for the selected mode, run `fwrouter-deploy --stable` or `fwrouter-deploy --dev --acknowledge-stable-replacement`. Confirm the final installed-content and native acceptance results.
-3. Use `fwrouter-deploy --rollback` only when a qualified rollback source, lifecycle owner and compatible recovery resources are available.
+2. Inspect installed state with `--check`. This does not qualify a transition. Before replacing a Stable backend, qualify the transition from the installed updater, including recovery after interruption.
+3. Only with separate authorization for this release, run `sudo fwrouter-deploy --stable`. Confirm the final installed-content and native acceptance results.
 
 The updater verifies schema, SQLite integrity, foreign keys and the content hash before backend publication. The managed snapshot uses SQLite's online backup and is bound to the preceding source and backend manifest. Before changing the backend in DEV, the deployment protects the accepted Stable baseline with an exact verified backup. It reuses an approved or managed backup when available. A new DEV baseline backup is reserved separately so that the previous Stable release keeps its recovery backup. The owner verifies retained recovery data before retiring a backup after accepted return to Stable. UI-only, NOOP and status checks create no database backup. An external backup remains under its owner's retention policy.
 

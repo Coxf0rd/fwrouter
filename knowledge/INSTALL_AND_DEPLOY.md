@@ -21,6 +21,9 @@ Component layout:
 
 `/opt`, `/etc`, `/usr/local`, `/var/lib`, `/var/log`, and `/run` are deployment/runtime targets, not the primary git working tree.
 
+For an existing installation, [choose a deployment mode](../installer/README.md#choose-a-deployment-mode).
+The fresh install and legacy procedures below are not fallbacks for a blocked update.
+
 ## Fresh Git Install
 
 On a new Debian/Ubuntu-like host, first create the source tree from Git:
@@ -33,8 +36,12 @@ sudo git clone https://github.com/Coxf0rd/fwrouter.git /srv/fwrouter
 cd /srv/fwrouter
 ```
 
-Prepare the host using the normal installer steps below. To add the small local
-deployment command, install its explicit component from that same checkout:
+Prepare the host using the [fresh component installation](#fresh-component-installation) below.
+
+## Legacy D1 configured source
+
+For a separately authorized D1 setup on a prepared host, install the explicit
+deploy component from the same checkout:
 
 ```bash
 sudo /srv/fwrouter/installer/install.sh --deploy --component deploy
@@ -61,8 +68,7 @@ units pass, `--check` reports `NOOP`, and a later selected source can start a ne
 owner-controlled update. If the selected source already matches but one of
 those runtime checks fails, the command reports the unhealthy state and stops
 without reinstalling. An earlier one-off rollout wrapper may intentionally
-refuse to create another operation after its first checkpoint completes; use
-this public entrypoint for repeatable local source updates.
+refuse to create another operation after its first checkpoint completes.
 
 The updater stores one root-owned `deployment-identity.json` beside the existing
 controlled-rollout checkpoint. It records requested Git source identity separately
@@ -108,14 +114,9 @@ and wrapper hash recorded in its root-owned pending identity. It cannot be rebas
 onto a newer Main or different pins. `--check` reports that transition as pending;
 normal application deployment refuses to overwrite it.
 
-If the repository is already present, update the source tree before deploying:
+## Fresh component installation
 
-```bash
-cd /srv/fwrouter
-sudo git pull --ff-only
-```
-
-Install the core control plane plus UI, without bundled Mihomo/Xray runtimes:
+Install the core control plane plus UI from the reviewed checkout, without bundled Mihomo/Xray runtimes:
 
 ```bash
 sudo /srv/fwrouter/installer/install.sh --component backend --component host --component ui
@@ -196,7 +197,8 @@ Deploy does not reload or restart Home Assistant. After a successful configurati
 
 At target `/`, the installer may also install component-scoped dependencies, prepare the backend venv, install systemd units/timers, install sysctl and policy-routing fragments, run backend bootstrap state setup, run `systemctl daemon-reload`, enable selected services/timers, and apply `sysctl --system`. Docker network creation is limited to selected managed runtime components (`mihomo` or `xray`) and uses `FWROUTER_DOCKER_PROXY_NETWORK`, defaulting to `fwrouter_proxy`.
 
-For a code-only rollout on an already prepared host, use deploy mode:
+For separately authorized manual code-only maintenance on a prepared host,
+the installer has a deploy mode. It is not an alternative to a blocked Stable update:
 
 ```bash
 /srv/fwrouter/installer/install.sh --deploy --component backend --component ui
@@ -223,7 +225,7 @@ The installer must not copy `.env`, `.venv`, SQLite databases, generated runtime
 
 ## Manual Deployment Minimum
 
-Core-only host:
+Fresh setup or separately approved legacy maintenance only. For a core-only host:
 
 ```bash
 /srv/fwrouter/installer/install-host-dependencies.sh --yes --component backend --component host
@@ -273,13 +275,10 @@ backup, policy and orchestrator artifacts stay outside the public repository.
 
 ## Safe Deployment Sequence
 
-1. Edit source in `/srv/fwrouter`.
-2. Run focused tests or validation.
-3. Run `/srv/fwrouter/installer/check-clean-tree-surface.sh`.
-4. Commit source changes.
-5. Deploy the affected component with `installer/install.sh --deploy`.
-6. Restart or reload only the affected services.
-7. Smoke-check runtime with boot/dataplane diagnostics.
+1. Edit source in `/srv/fwrouter` and complete the required tests or validation.
+2. Run `/srv/fwrouter/installer/check-clean-tree-surface.sh` and commit the reviewed source.
+3. Stop here for development. For a separately authorized deployment, [choose a deployment mode](../installer/README.md#choose-a-deployment-mode).
+4. After deployment, verify acceptance and smoke-check runtime with boot/dataplane diagnostics.
 
 ### UI publication behavior
 

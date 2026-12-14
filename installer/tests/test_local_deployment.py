@@ -445,6 +445,32 @@ def test_human_and_verbose_check_avoid_dumping_identity(deployment_fixture, monk
     assert "installed version is UNKNOWN" in rendered
     assert "deployment_identity" not in rendered
     assert not paths.state_dir.exists()
+    assert "Next:" not in rendered
+
+    report = {"mode": "DEV", "status": "FAILED", "warnings": ["keep checkpoint"],
+              "stages": {"Lifecycle": {"status": "INCOMPLETE", "detail": "pending"}},
+              "health": {"API": {"status": "FAIL", "detail": "probe detail"}}}
+    deploy._emit_result(report, as_json=False)
+    rendered = capsys.readouterr().out
+    assert rendered.splitlines()[1] == "First reported issue: API. Next: check the service readiness reported below."
+    assert rendered.count("Next:") == rendered.count("probe detail") == 1
+    assert "[INCOMPLETE] Lifecycle" in rendered and "Action: keep checkpoint" in rendered
+    deploy._emit_result(dict(report, result="NOOP"), as_json=False)
+    assert "Next:" not in capsys.readouterr().out
+
+    report = {"mode": "STABLE", "result": "INCOMPLETE",
+              "stages": {"Rollback database": {"status": "INCOMPLETE", "detail": "not verified"}}}
+    deploy._emit_result(report, as_json=False, heading=False)
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "First reported issue: Rollback database. Next: compare the backup identity with the return target."
+    )
+    report.update(result="FAILED", stages={"CI": {"status": "FAIL", "detail": "not verified"}})
+    deploy._emit_result(report, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "First reported issue: CI. Next: compare the Release Acceptance evidence with the selected SHA."
+    )
+    deploy._emit_result({"mode": "STABLE", "result": "FAILED"}, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == "Next: review the result and diagnostics in this report."
 
 
 def test_stable_report_separates_recorded_acceptance_from_current_identity(deployment_fixture, capsys) -> None:
@@ -3049,6 +3075,11 @@ def test_deployment_json_excludes_progress_and_failure_is_diagnostic_on_stderr(
     assert report["result"] == "FAILED"
     assert "fixture storage unavailable" in output.err
     assert "Checking storage preflight" not in output.out
+    assert "Next:" not in output.out + output.err
+    deploy._emit_result(report, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "First reported issue: Preflight. Next: review this check in the report below."
+    )
 
 
 def test_dev_cli_defaults_to_srv_and_passes_explicit_acknowledgement(
