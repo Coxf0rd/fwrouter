@@ -16,7 +16,7 @@ from fastapi.responses import RedirectResponse
 from fwrouter_api.db.connection import readonly_db_session_scope
 from fwrouter_api.services.server_inventory import list_servers
 from fwrouter_api.services.event_contract import sanitize_string
-from fwrouter_api.services.events import list_recent_events
+from fwrouter_api.services.events import list_recent_events, safe_human_label
 from fwrouter_api.services.external_connections_registry import list_external_connections
 from fwrouter_api.services.modules import fetch_modules
 from fwrouter_api.services.ordinary_event_read_model import project_recent_event_summary
@@ -64,7 +64,7 @@ def _category(item: dict[str, Any]) -> str:
         return "lan"
     if role in {"router_core", "routing_core", "infrastructure"}:
         return "network"
-    if role in {"external_client", "external_network_client", "external_ingress"}:
+    if role in {"external_client", "external_network_client", "external_ingress", "vless_client"}:
         return "external"
     if role in {"service", "service_runtime", "docker_runtime"}:
         return "services"
@@ -88,7 +88,13 @@ def _inventory_payload() -> dict[str, Any]:
         subject_id = row.get("subject_id")
         if not isinstance(subject_id, str) or not subject_id or len(subject_id) > 256:
             continue
-        name = _safe_name(row.get("display_name") or row.get("alias"), "Unnamed device")
+        if str(row.get("inventory_role") or row.get("kind") or "").lower() == "vless_client":
+            # Group labels, including alias, can be generated from the subscription token.
+            grouped = row.get("is_aggregate") or row.get("aggregate_kind") == "xray_subscription"
+            label = None if grouped else safe_human_label(row.get("alias"), entity_id=subject_id)
+        else:
+            label = row.get("display_name") or row.get("alias")
+        name = _safe_name(label, "Unnamed device")
         item: dict[str, Any] = {
             "id": _opaque_id("client", subject_id),
             "name": name,

@@ -81,6 +81,36 @@ def test_client_details_use_the_same_opaque_inventory_identity(monkeypatch) -> N
     assert "private-uuid" not in response.text
 
 
+def test_inventory_and_details_classify_vless_by_role_without_exposing_group_members(monkeypatch) -> None:
+    rows = [
+        {"subject_id": "single-example", "inventory_role": "vless_client", "display_name": "Desk tablet",
+         "alias": "Desk tablet", "client_uuid": "fixture-uuid", "subscription_url": "/s/fixture-only"},
+        {"subject_id": "unnamed-example", "inventory_role": "vless_client", "alias": None,
+         "display_name": "fixturelocalpart", "email": "fixturelocalpart@example.test"},
+        {"subject_id": "alias-example", "inventory_role": "vless_client", "alias": "alias-example"},
+        {"subject_id": "xray-subscription:example", "inventory_role": "vless_client",
+         "display_name": "Group Canary", "alias": "Group Canary", "is_aggregate": True,
+         "aggregate_kind": "xray_subscription", "subject_ids": ["member-a", "member-b"],
+         "subscription_client": {"display_name": "Group Canary", "token": "group-canary"}},
+        {"subject_id": "network-example", "inventory_role": "external_network_source", "display_name": "VLESS"},
+    ]
+    monkeypatch.setattr(ui_next, "list_ui_settings_inventory", lambda **_kwargs: rows)
+    monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
+    monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
+    client = _client()
+    items = client.get("/api/v2/ui-next/api/inventory").json()["data"]["items"]
+    assert len(items) == len(rows)
+    assert len({item["id"] for item in items}) == len(rows)
+    names = ("Desk tablet", "Unnamed device", "Unnamed device", "Unnamed device", "VLESS")
+    categories = ("external", "external", "external", "external", "network")
+    for row, item, name, category in zip(rows, items, names, categories, strict=True):
+        opaque_id = ui_next._opaque_id("client", row["subject_id"])
+        expected = {"id": opaque_id, "name": name, "category": category}
+        assert item == {**expected, "editable": False}
+        assert client.get(f"/api/v2/ui-next/api/client/{opaque_id}").json()["data"] == expected
+        assert client.get(f"/api/v2/ui-next/api/client/{row['subject_id']}").status_code == 404
+
+
 def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monkeypatch) -> None:
     raw_server_id = "provider-server-internal-id"
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{
