@@ -16,6 +16,8 @@ This file is a navigation map, not a complete dump of every artifact.
 
 ## Backend Hotspots
 
+Under `backend/fwrouter_api/`, `selector/`, `subscription/` and `watchdog/` contain only empty `__init__.py` files since `0b997b2`. Start in `services/selector.py`, `services/subscription.py` and `services/watchdog.py`, not those packages. See the [code index](CODE_INDEX/README.md) for ownership boundaries.
+
 - `backend/fwrouter_api/main.py`: FastAPI app, routes, startup/shutdown lifecycle.
 - `backend/fwrouter_api/core/paths.py`: canonical path layout for `/etc`, `/var/lib`, `/var/log`, and `/run`.
 - `backend/fwrouter_api/db/schema.sql`: SQLite schema for persistent intent, modules, jobs, subjects, servers, rules, subscriptions, and traffic accounting.
@@ -24,16 +26,17 @@ This file is a navigation map, not a complete dump of every artifact.
 - `backend/fwrouter_api/services/dataplane_global.py`: global routing contract, marks, table ids, protected networks, and dataplane profiles.
 - `backend/fwrouter_api/services/dataplane_nft.py`: compatibility facade for owned nftables table helpers.
 - `backend/fwrouter_api/services/dataplane_nft_{constants,sets,chains,render,artifacts}.py`: owned nftables table constants, set builders, chain builders, candidate renderer, and artifact lifecycle.
-- `backend/fwrouter_api/services/apply.py`: apply jobs, drift repair, runtime state updates.
+- `backend/fwrouter_api/services/apply.py`: `run_apply_pipeline` executes the guarded dataplane plan. Routing drift repair starts in `apply_orchestrator_public.py:reconcile_current_routing_if_drift`.
 - `backend/fwrouter_api/services/mihomo_config.py`: generated Mihomo config and contours.
 - `backend/fwrouter_api/services/mihomo_runtime.py`: Mihomo runtime inspection and selector state.
-- `backend/fwrouter_api/services/xray.py`: Xray clients, generated config, and bindings.
+- `backend/fwrouter_api/services/xray.py`: public service facade over `xray_clients.py`, `xray_status.py`, `xray_bindings.py`, `xray_materialize.py` and `xray_subscription_service.py`.
 - `backend/fwrouter_api/services/xray_handoff.py`: explicit Xray-to-Mihomo handoff.
 - `backend/fwrouter_api/services/runtime.py`: runtime summary assembly.
 - `backend/fwrouter_api/services/runtime_convergence.py`: lightweight runtime self-heal for selective/VPN dnsmasq/dataplane contracts.
 - `backend/fwrouter_api/services/runtime_convergence_scheduler.py`: periodic runtime convergence scheduler.
 - `backend/fwrouter_api/services/rules.py`: rule source refresh, list parsing, and generated rules state.
-- `backend/fwrouter_api/services/subscription_pipeline.py`: subscription refresh pipeline.
+- `backend/fwrouter_api/services/subscription.py`: `refresh_subscription` and `refresh_all_subscriptions` sync one or all saved sources into inventory. Inventory success is not runtime confirmation (`backend/tests/test_subscription_targeted_refresh.py`).
+- `backend/fwrouter_api/services/subscription_pipeline.py`: imports those functions as `refresh_one_subscription_inventory` and `refresh_all_subscription_inventory`. Its own `refresh_subscription` and `refresh_all_subscriptions` orchestrate preparation and apply. `provider_managed.py` calls the targeted wrapper; `subscription_refresh_job.py` calls `apply_subscription_refresh` directly (`backend/tests/test_subscription_lifecycle.py`).
 - `backend/fwrouter_api/services/traffic.py`: traffic accounting persistence and aggregation.
 - `backend/fwrouter_api/routes/`: `/api/v2` route handlers used by UI, jobs, and scripts.
 
