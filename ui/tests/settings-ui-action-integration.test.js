@@ -557,6 +557,175 @@ assert.doesNotMatch(
   "Settings item save should not keep manual pending lifecycle cleanup.",
 );
 
+async function lanDraftCases() {
+  // Rebuild controls from the actual inventory markup, not the pre-refresh objects.
+  let rows;
+  const wrap = {
+    querySelectorAll: () => rows,
+    set innerHTML(html) {
+      rows = html.split('data-settings-client-row="').slice(1).map(body => {
+        const id = body.split('"')[0];
+        const alias = { value: body.match(/data-settings-alias-for="[^"]+"\s+value="([^"]*)"/)[1] };
+        const [, original, attrs, choices] = body.match(/data-settings-mode-original="([^"]*)"([^>]*)>([\s\S]*?)<\/select>/);
+        const options = [...choices.matchAll(/<option value="([^"]*)"([^>]*)>([^<]*)/g)].map(([, value, flags, textContent]) =>
+          ({ value, textContent, selected: flags.includes("selected"), disabled: flags.includes("disabled") }));
+        const select = {
+          dataset: { settingsModeOriginal: original }, options, disabled: attrs.includes("disabled"),
+          value: options.find(option => option.selected)?.value, dispatchEvent() {},
+          get selectedOptions() { return options.filter(option => option.value === this.value); },
+        };
+        const buttons = [...body.matchAll(/data-settings-mode-value="[^"]+"\s+data-mode="([^"]+)"\s+aria-selected="([^"]+)"/g)]
+          .map(([, mode, selected]) => ({ dataset: { mode }, "aria-selected": selected,
+            classList: { toggle() {} }, setAttribute(key, value) { this[key] = value; } }));
+        const power = { pressed: body.match(/data-settings-power-toggle="[^"]+"[^>]*aria-pressed="([^"]+)"/)?.[1] };
+        const save = { classList: new Set() };
+        return {
+          dataset: { settingsClientRow: id }, alias, select, buttons, save, power,
+          label: { textContent: body.match(/data-settings-mode-label="[^"]+">([^<]*)/)[1] },
+          classList: new Set(), getAttribute: () => null, querySelectorAll: () => buttons,
+          querySelector: key => key.includes("alias-for") ? alias : key.includes("mode-for") ? select : save,
+        };
+      });
+    },
+  };
+  const row = id => rows.find(item => item.dataset.settingsClientRow === id);
+  const document = {
+    querySelectorAll: () => [],
+    querySelector(selector) {
+      const [, key, id] = selector.match(/^\[data-settings-([\w-]+)="([^"]+)"\]$/);
+      const item = row(id);
+      return { "client-row": item, "mode-root": item, "mode-label": item?.label, "power-toggle": item?.power,
+        "mode-for": item?.select, "alias-for": item?.alias, "save-item": item?.save }[key] || null;
+    },
+  };
+  const writes = [], errors = [];
+  let release;
+  const window = {
+    FwrouterUI: { escapeHtml: String, trafficMetricLabel: String, formatTrafficBytes: String },
+    FwrouterSettingsEvents: { freshnessFor: () => ({ text: '', state: 'unknown' }) },
+    FwrouterUIAction: { async runAction(opts) {
+      const action = await opts.action();
+      await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+    } },
+  };
+  for (const file of ["fwrouter-labels.js", "fwrouter-settings-inventory.js"]) {
+    new Function("window", fs.readFileSync(path.join(root, "static/js", file), "utf8"))(window);
+  }
+  const lan = { subject_id: "B", inventory_role: "lan_client", implementation_kind: "lan",
+    mac_address: "02:00:00:00:00:02", is_active: true, supports_expected_alias: true,
+    alias: null, display_name: "Laptop", committed_desired_mode: "DISABLED", effective_mode: "DIRECT" };
+  const a = { ...lan, subject_id: "A", mac_address: "02:00:00:00:00:01" };
+  const fetchApiV2 = async (url, opts) => {
+    if (url === "/ui/settings/workspace") return { workspace: {} };
+    if (url.startsWith("/ui/settings/inventory?")) return new Promise(resolve => { release = resolve; });
+    const data = JSON.parse(opts.body);
+    writes.push([url, data]);
+    if (opts.method === "POST") return { job: { job_id: "mode" } };
+    const client = url === "/subjects/A/alias" ? a : lan;
+    return { subject: { ...client, alias: data.alias, subject_role: client.inventory_role,
+      detail: { mac_address: client.mac_address } } };
+  };
+  const api = new Function("document", "window", "wrap", "fetchApiV2", "errors", [
+    bodyBetween("let vpnSubscriptionSavedOnServer =", "let settingsLogSearchTimer ="),
+    "const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected, subjectDomainCategory } = window.FwrouterLabels;",
+    "const { renderSettingsClientsHtml, settingsClientActionAdapter } = window.FwrouterSettingsInventory;",
+    'const modeLabel = window.FwrouterLabels.settingsModeLabel, escapeHtml = window.FwrouterUI.escapeHtml;',
+    'const CSS = { escape: id => id }, Event = class {}, el = id => id === "settingsClientsWrap" ? wrap : null;',
+    'const settingsReadCache = { inventory: new Map() }, settingsTab = "all", dataStore = null;',
+    'const noop = () => {}, t = key => key, actionMessage = String, setText = (_, msg) => errors.push(msg);',
+    'const syncSettingsClientTabs = noop, syncSettingsExternalClientCreate = noop, clearDynamicStatus = noop, setDynamicStatus = noop;',
+    'const normalizeSubscriptionPayload = noop, subscriptionMetadataUrls = () => [], renderVpnSubscriptionDeleteSources = noop;',
+    'const renderVpnAutoExclusiveControls = noop, renderProviderManagedControls = noop, syncVpnSubscriptionHint = noop;',
+    'const renderSubscriptionMeta = noop, applyDisplaySettings = noop;',
+    bodyBetween("function cacheNow(", "function updateRefreshStatus("),
+    bodyBetween("function renderSettingsClients()", "function closeSettingsModeDropdowns("),
+    bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
+    bodyBetween("function inventoryRolesForDomainTab(", "function mergeSettingsInventoryHealth("),
+    bodyBetween("async function loadSettingsInventory(", "async function loadSettingsProxyServers("),
+    bodyBetween("function markSettingsRowDirty(", "function toggleSettingsPower("),
+    saveSettingsItemBody,
+    'return { render: renderSettingsInventoryPayload, save: saveSettingsItem, choose: setSettingsModeValue, pending: () => getInventoryCacheEntry("all").promise };',
+  ].join("\n"))(document, window, wrap, fetchApiV2, errors);
+
+  api.render({ items: [{ ...a }, { ...lan }] });
+  row("A").alias.value = "Desk";
+  await api.save("A");
+  const pending = api.pending();
+  assert.ok(pending && release, "A's workspace refresh must have started the inventory read");
+  const old = row("B");
+  old.alias.value = "  Study  ";
+  api.choose("B", "vpn");
+  release({ items: [{ ...a, alias: "Desk" }, { ...lan, effective_mode: "VPN" }] });
+  await pending;
+  const b = row("B");
+  assert.notStrictEqual(b, old);
+  assert.strictEqual(b.alias.value, "  Study  ");
+  assert.strictEqual(b.select.value, "vpn");
+  assert.strictEqual(b.select.dataset.settingsModeOriginal, "disabled");
+  assert.strictEqual(b.select.dataset.settingsModeDirty, "1");
+  assert.strictEqual(b.label.textContent, "mode.vpn");
+  assert.deepStrictEqual(b.buttons.filter(button => button["aria-selected"] === "true").map(button => button.dataset.mode), ["vpn"]);
+  assert.strictEqual(b.power.pressed, "false");
+  assert.ok(b.classList.has("is-local-dirty") && b.save.classList.has("is-attention"));
+  assert.ok(!row("A").classList.has("is-local-dirty"));
+  await api.save("A");
+  assert.deepStrictEqual(writes, [["/subjects/A/alias", { alias: "Desk", expected_alias: null }]]);
+  await api.save("B");
+  assert.deepStrictEqual(writes.slice(1), [
+    ["/subjects/B/alias", { alias: "Study", expected_alias: null }],
+    ["/subjects/B/mode", { mode: "vpn", actor_scope: "admin", requested_by: "ui", run_now: false }],
+  ]);
+  const confirmed = api.pending();
+  assert.ok(confirmed && confirmed !== pending);
+  release({ items: [{ ...lan, alias: "Study", committed_desired_mode: "VPN" }] });
+  await confirmed;
+  await api.save("B");
+  assert.strictEqual(writes.length, 3);
+
+  function repaint(next, previous = [lan], prepare = () => {}) {
+    api.render({ items: [] });
+    api.render({ items: previous });
+    row("B").alias.value = "Draft";
+    api.choose("B", "vpn");
+    prepare(row("B"));
+    api.render({ items: next });
+    return row("B");
+  }
+  for (const next of [
+    [lan, lan], [{ ...lan, alias: undefined }], [{ ...lan, mac_address: a.mac_address }], [{ ...lan, supports_expected_alias: false }],
+    [{ ...lan, is_active: false }], [{ ...lan, inventory_role: "vless_client", implementation_kind: "xray" }],
+  ]) {
+    const current = repaint(next);
+    assert.strictEqual(current.alias.value, "");
+    assert.strictEqual(current.select.value, "disabled");
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  assert.strictEqual(repaint([]), undefined);
+  assert.ok(!repaint([lan], [lan, lan]).classList.has("is-local-dirty"));
+  assert.ok(!repaint([lan], [lan], item => { item.getAttribute = () => "true"; }).classList.has("is-local-dirty"));
+  const named = { ...lan, alias: "  Study  " };
+  const cleared = repaint([named], [named], item => { item.alias.value = ""; });
+  assert.strictEqual(cleared.alias.value, "");
+  const disabled = repaint([lan], [lan], item => { item.select.disabled = item.alias.disabled = true; });
+  assert.ok(!disabled.classList.has("is-local-dirty"));
+  const blocked = repaint([lan], [lan], item => { item.select.selectedOptions[0].disabled = true; });
+  assert.strictEqual(blocked.select.value, "disabled");
+  assert.strictEqual(blocked.alias.value, "Draft");
+  for (const alias of ["", " ", "Elsewhere"]) {
+    const changed = repaint([{ ...lan, alias }]);
+    assert.strictEqual(changed.alias.value, alias);
+    assert.strictEqual(changed.select.value, "vpn");
+  }
+  for (const patch of [{ committed_desired_mode: "DIRECT" }, { supported_admin_modes: ["disabled", "direct"] }]) {
+    const changed = repaint([{ ...lan, ...patch }]);
+    assert.strictEqual(changed.alias.value, "Draft");
+    assert.strictEqual(changed.select.value, changed.select.dataset.settingsModeOriginal);
+    assert.strictEqual(changed.select.dataset.settingsModeDirty, undefined);
+  }
+  assert.deepStrictEqual(errors, []);
+  assert.strictEqual(writes.length, 3);
+}
+
 async function trafficPreferenceCases() {
   const keys = ["direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes"];
   const rows = {};
@@ -1189,6 +1358,6 @@ async function manualEditorCases() {
 }
 
 const manualDeadline = setTimeout(() => assert.fail("Settings actions did not settle"), 5000);
-Promise.all([manualEditorCases(), trafficPreferenceCases()]).then(() => console.log("fwrouter settings UI action integration contract ok"))
+Promise.all([manualEditorCases(), trafficPreferenceCases(), lanDraftCases()]).then(() => console.log("fwrouter settings UI action integration contract ok"))
   .catch((error) => { console.error(error); process.exitCode = 1; })
   .finally(() => clearTimeout(manualDeadline));

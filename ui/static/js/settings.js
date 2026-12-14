@@ -1737,11 +1737,73 @@
     }[tab] || ["all"]);
   }
 
+  // Keep only unsent edits across this repaint. Never rebase an edit onto a
+  // different LAN identity or a newer server value for that field.
+  function settingsLanDrafts(nextItems) {
+    const drafts = [];
+    const wrap = el("settingsClientsWrap");
+    if (!wrap || !settingsInventoryItems.length) return drafts;
+
+    function uniqueClients(items) {
+      const byId = new Map();
+      for (const item of items) {
+        const id = item.subject_id;
+        byId.set(id, byId.has(id) ? null : item);
+      }
+      return byId;
+    }
+
+    const previous = uniqueClients(settingsInventoryItems);
+    const incoming = uniqueClients(nextItems);
+    for (const row of wrap.querySelectorAll("[data-settings-client-row]")) {
+      const id = row.dataset.settingsClientRow;
+      const old = previous.get(id);
+      const next = incoming.get(id);
+      if (!id || row.hidden || row.getAttribute("aria-busy") === "true"
+          || old?.supports_expected_alias !== true || next?.supports_expected_alias !== true
+          || !subjectAliasPayload("", old) || !subjectAliasPayload("", next)
+          || old.mac_address !== next.mac_address) continue;
+
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const draft = { id };
+      if (input && !input.disabled && old.alias === next.alias
+          && input.value.trim() !== (old.alias ?? "").trim()) {
+        draft.alias = input.value;
+      }
+      const committed = old.committed_desired_mode;
+      if (select && !select.disabled && select.dataset.settingsModeDirty === "1"
+          && typeof committed === "string" && committed && committed === next.committed_desired_mode
+          && select.dataset.settingsModeOriginal === committed.toLowerCase()
+          && select.value !== select.dataset.settingsModeOriginal
+          && settingsModeOptions(old).includes(select.value) && settingsModeOptions(next).includes(select.value)
+          && select.selectedOptions[0]?.disabled === false) {
+        draft.mode = select.value;
+      }
+      if (draft.alias !== undefined || draft.mode) drafts.push(draft);
+    }
+    return drafts;
+  }
+
   function renderSettingsInventoryPayload(payload) {
     const items = Array.isArray(payload?.items) ? payload.items : [];
-    settingsInventoryItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const nextItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const drafts = settingsLanDrafts(nextItems);
+    settingsInventoryItems = nextItems;
     renderSettingsClients();
     clearSettingsClientsDirty();
+    for (const { id, alias, mode } of drafts) {
+      const row = getSettingsClientRow(id);
+      if (!row || row.hidden) continue;
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const restoreAlias = alias !== undefined && input && !input.disabled;
+      const restoreMode = mode && select && !select.disabled
+        && Array.from(select.options).some(option => option.value === mode && !option.disabled);
+      if (restoreAlias) input.value = alias;
+      if (restoreMode) setSettingsModeValue(id, mode);
+      if (restoreAlias || restoreMode) markSettingsRowDirty(id);
+    }
   }
 
   function mergeSettingsInventoryHealth(targetItems, sourceItems) {
