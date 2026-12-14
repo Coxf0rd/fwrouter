@@ -26,6 +26,7 @@ import { state } from "../core/state.js";
 let current = null;
 // A revoked inventory clears current before the dialog's close event.
 let returnToOverview = false;
+let returnToMonthly = false;
 const dialog = () => $("clientDrawer");
 const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
@@ -139,7 +140,7 @@ function domainView() {
 export function renderClientDetails() {
   if (!current || !dialog().open) return;
   const {
-    row,
+    row: inventoryRow,
     profile,
     profileBusy,
     profileError,
@@ -149,11 +150,15 @@ export function renderClientDetails() {
     trafficError,
     report,
   } = current;
+  // A monthly ID can be reused. Only a confirmed, current profile may populate this drawer.
+  const row = returnToMonthly ? { id: inventoryRow.id } : inventoryRow;
   const denied = readDenied(profileKey(row));
   const get = (k) => profileVal(profile, row, k);
   const getTime = (k) => esc(stamp(get(k)));
-  $("clientDetailName").textContent = denied ? na() : get("name") || row.name;
-  $("clientDetailLabel").textContent = l("Карточка клиента", "Client details");
+  $("clientDetailName").textContent = denied ? na() : get("name") || row.name || na();
+  $("clientDetailLabel").textContent = returnToMonthly
+    ? l("Текущая карточка", "Current profile")
+    : l("Карточка клиента", "Client details");
   $("clientClose").title = l("Закрыть", "Close");
   $("clientClose").setAttribute("aria-label", $("clientClose").title);
   $("clientOverviewTitle").textContent = l("Устройство", "Device");
@@ -207,7 +212,7 @@ export function renderClientDetails() {
         : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
     ]),
   ]);
-  $("clientProfileStatus").textContent = denied
+  $("clientProfileStatus").textContent = denied || (returnToMonthly && profileError)
     ? l("Сведения о клиенте недоступны.", "Client details unavailable.")
     : profileError
       ? l(
@@ -379,6 +384,7 @@ async function loadProfile(manual = false) {
       return;
     }
     if (revision !== entry.profileRevision) return;
+    if (current === entry && returnToMonthly) entry.profile = null;
     entry.profileError = true;
     if (current === entry && manual)
       notify(
@@ -445,7 +451,7 @@ export function syncClientRow(row, stale) {
   if (readOnly && row !== current.row) {
     current.profileRevision++;
     current.profile = null;
-    current.profileError = false;
+    current.profileError = returnToMonthly;
   }
   if (row) current.row = visibleRow(row);
   current.inventoryStale = !!stale || (!row && !!current.row.id);
@@ -462,6 +468,7 @@ export function clearClientDetails() {
 export function openClientDetails(row, trigger, stale, fromOverview = false) {
   if (dialog().open || readDenied("inventory")) return;
   returnToOverview = fromOverview;
+  returnToMonthly = readOnly && trigger?.dataset?.monthlyCard !== undefined;
   current = {
     row: visibleRow(row),
     profileRevision: 0,
@@ -495,8 +502,10 @@ export function setupClientDetails() {
     else current = null;
     if (entry && window.scrollY !== entry.scrollY)
       window.scrollTo({ top: entry.scrollY, behavior: "instant" });
+    if (returnToMonthly && document.documentElement.dataset.view !== "statistics") return;
     if (entry?.trigger?.isConnected)
       entry.trigger.focus({ preventScroll: true });
+    else if (returnToMonthly) $("monthlyTrafficRefresh").focus({ preventScroll: true });
     else {
       const table = $(returnToOverview ? "adminDevicesWrap" : "settingsClientsWrap");
       const refresh = $(returnToOverview ? "adminDevicesRefresh" : "settingsClientsRefresh");
@@ -508,9 +517,12 @@ export function setupClientDetails() {
       });
     }
   });
+  window.addEventListener("hashchange", () => {
+    if (returnToMonthly && dialog().open && location.hash !== "#statistics") clearClientDetails();
+  });
   window.addEventListener("online", () => {
     if (current && dialog().open) {
-      if (current.profileError) loadProfile();
+      if (current.profileError && !returnToMonthly) loadProfile();
       if (current.trafficError) loadPeriod(current.weeks);
     }
   });

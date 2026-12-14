@@ -4,6 +4,8 @@ import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
 import { $, esc } from "./dom.js";
 import { formatBytes, na, number, stamp } from "./format.js";
+import { loadCurrentClientRow } from "../inventory.js";
+import { openClientDetails } from "../settings/client-details.js";
 import {
   drawPeriod,
   weekOptions,
@@ -193,6 +195,7 @@ function renderMonthlyTraffic() {
   const status = $("monthlyTrafficStatus"),
     table = $("monthlyTrafficTable"),
     refresh = $("monthlyTrafficRefresh");
+  table.onclick = null;
   refresh.setAttribute(
     "aria-label",
     l("Обновить месячную статистику", "Refresh monthly traffic"),
@@ -232,7 +235,33 @@ function renderMonthlyTraffic() {
   };
   const cell = (item, prefix, totalKey) =>
     `<td><strong>${esc(monthlyBytes(item[totalKey]))}</strong><small>${labels.rx}: ${esc(monthlyBytes(item[`${prefix}_rx_bytes`]))} · ${labels.tx}: ${esc(monthlyBytes(item[`${prefix}_tx_bytes`]))}</small></td>`;
-  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+  const subject = (item, index) => {
+    const name = esc(item.subjectName || l("Нет отображаемого имени", "No display name available"));
+    if (!readOnly) return name;
+    return `${name}<small><button type="button" class="btn" data-monthly-card="${index}">${l("Текущая карточка", "Current profile")}</button></small>`;
+  };
+  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item, index) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${subject(item, index)}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+  if (!readOnly) return;
+  status.textContent += l(
+    " · Карточка показывает текущую запись. В выбранном месяце устройство могло быть другим.",
+    " · Profiles show current records. The device may have been different in the selected month.",
+  );
+  let requested;
+  table.onclick = async (event) => {
+    const button = event.target.closest("[data-monthly-card]");
+    if (!button || button.disabled) return;
+    const item = items[button.dataset.monthlyCard];
+    if (!item) return;
+    requested = button;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    const row = await loadCurrentClientRow(item.subject_id);
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    if (requested !== button || !button.isConnected || document.documentElement.dataset.view !== "statistics") return;
+    if (row) openClientDetails(row, button, false);
+    else notify(l("Текущая карточка недоступна.", "Current profile unavailable."), { kind: "notice" });
+  };
 }
 
 function validMonthlyMetadata({ source, accountingEpoch, sampledAt, coverageStartedAt, periodTimezone, freshness }) {

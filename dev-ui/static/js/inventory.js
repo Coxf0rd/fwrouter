@@ -440,6 +440,12 @@ function renderBoth() {
     syncClientRow(readOnly && feedback && row ? cachedRow(row) : row, !!feedback && loaded);
   }
 }
+export async function loadCurrentClientRow(id) {
+  if (!readOnly || readDenied("inventory") || readDenied("client/" + id)) return null;
+  // loadInventory accepts only complete snapshots with unique IDs, never a cached fallback.
+  if (!(await loadInventory())) return null;
+  return rows.find((row) => row.id === id && hasClientCard(row));
+}
 export function loadInitialInventory() {
   if (!loaded && !feedback && !readDenied("inventory")) return loadInventory();
 }
