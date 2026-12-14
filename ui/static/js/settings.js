@@ -1081,9 +1081,14 @@
     `;
   }
 
-  // Serialize saves on this page; the server compares and updates only the selected row.
+  function queueDisplayWrite(save) {
+    const update = trafficWrite.then(save);
+    trafficWrite = update.catch(() => {});
+    return update;
+  }
+
   function saveTrafficPreference(subjectId, draft) {
-    const update = trafficWrite.then(async () => {
+    return queueDisplayWrite(async () => {
       const current = await fetchApiV2("/ui/settings/display", { cache: "no-store" });
       const preferences = current?.display_settings?.subject_traffic_preferences;
       if (!preferences || typeof preferences !== "object" || Array.isArray(preferences)) {
@@ -1116,8 +1121,6 @@
       else if (pending && changed) pending.base = selected;
       return display;
     });
-    trafficWrite = update.catch(() => {});
-    return update;
   }
 
   function renderSubscriptionMeta() {
@@ -3562,98 +3565,69 @@
     return saveSettingsItem(subjectId, mode, button);
   }
 
-  async function toggleSettingsAdminVisibility(button) {
-    if (!button) return;
+  async function toggleSettingsVisibility(button) {
     const subjectId = String(button.dataset.settingsAdminVisibility || "").trim();
-    if (!subjectId) return;
+    const systemId = slugifySystemId(button.dataset.settingsSystemToggle);
+    if (!subjectId && !systemId) return;
+    const visible = button.getAttribute("aria-pressed") === "false";
+    const row = systemId ? getSettingsSystemRow(systemId) : getSettingsClientRow(subjectId);
+    const selector = systemId
+      ? `[data-settings-system-toggle="${CSS.escape(systemId)}"]`
+      : `[data-settings-admin-visibility="${CSS.escape(subjectId)}"]`;
+    const payload = systemId
+      ? { system_visibility: [{ system_id: systemId, visible }] }
+      : { hidden_subject_ids: [{ subject_id: subjectId, hidden: !visible }] };
 
-    const nextHidden = !settingsHiddenSubjectIds.has(subjectId);
-    if (nextHidden) {
-      settingsHiddenSubjectIds.add(subjectId);
-    } else {
-      settingsHiddenSubjectIds.delete(subjectId);
-    }
-
-    renderSettingsClients();
-    const row = getSettingsClientRow(subjectId);
     await window.FwrouterUIAction.runAction({
-      id: "settings.display.subject_visibility",
+      id: systemId ? "settings.display.system_visibility" : "settings.display.subject_visibility",
       button,
       scope: row || button,
       resultTarget: el("settingsClientsState"),
       messageTarget: el("settingsClientsState"),
-      disable: [button],
+      disable: Array.from(document.querySelectorAll(selector)),
       pendingMessage: "status.saving",
-      successMessage: null,
+      successMessage: systemId ? "status.ok" : null,
       failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
+      action: () => queueDisplayWrite(() => fetchApiV2("/ui/settings/display", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hidden_subject_ids: Array.from(settingsHiddenSubjectIds) }),
-      }),
-      refresh: async (j) => {
-        if (!Array.isArray(j?.display_settings?.hidden_subject_ids)) throw new Error(t("settings.unsaved"));
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings;
-        applyDisplaySettings();
-        renderSettingsClients();
-        invalidateSettingsCaches(["workspace", "display"]);
+        body: JSON.stringify(payload),
+      })),
+      refresh: (result) => {
+        const display = result?.display_settings;
+        if (systemId) {
+          const systems = display?.system_visibility;
+          if (Array.isArray(systems) || systems?.[systemId] !== visible) throw new Error(t("settings.unsaved"));
+          settingsSystemVisibility[systemId] = visible;
+          const currentRow = getSettingsSystemRow(systemId);
+          currentRow?.classList.toggle("is-visible", visible);
+          currentRow?.classList.toggle("is-hidden", !visible);
+          syncSettingsClientTabs();
+        } else {
+          const hidden = display?.hidden_subject_ids;
+          if (!Array.isArray(hidden) || !hidden.every(id => typeof id === "string") || hidden.includes(subjectId) === visible) {
+            throw new Error(t("settings.unsaved"));
+          }
+          if (visible) settingsHiddenSubjectIds.delete(subjectId);
+          else settingsHiddenSubjectIds.add(subjectId);
+        }
+        for (const control of document.querySelectorAll(selector)) {
+          control.setAttribute("aria-pressed", String(visible));
+          control.classList.toggle("is-shown", visible);
+          control.classList.toggle("is-hidden", !visible);
+          if (!systemId) control.textContent = t(visible ? "inventory.in_admin" : "inventory.hidden");
+          else if (control.closest(".settings-connection-detail")) {
+            control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
+          } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
+        }
+        const workspace = settingsWorkspace;
+        invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
+        if (workspace) settingsWorkspace = { ...workspace, display_settings: display };
         document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
-        return { resultTarget: getSettingsClientRow(subjectId) || row || button };
-      },
-    }).catch(() => {
-      if (nextHidden) {
-        settingsHiddenSubjectIds.delete(subjectId);
-      } else {
-        settingsHiddenSubjectIds.add(subjectId);
-      }
-      renderSettingsClients();
-    });
-  }
-
-  async function saveSettingsDisplayFromSystems(triggerNode) {
-    await window.FwrouterUIAction.runAction({
-      id: "settings.display.system_visibility",
-      button: triggerNode,
-      scope: triggerNode,
-      resultTarget: el("settingsClientsState"),
-      messageTarget: el("settingsClientsState"),
-      disable: [triggerNode],
-      pendingMessage: "status.saving",
-      successMessage: "status.ok",
-      failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ system_visibility: settingsSystemVisibility }),
-      }),
-      refresh: async (j) => {
-        if (!j?.display_settings?.system_visibility) throw new Error(t("settings.unsaved"));
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings;
-        applyDisplaySettings();
-        invalidateSettingsCaches(["workspace", "inventory", "display"]);
-        await loadSettingsWorkspace();
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
+          detail: { display_settings: display },
         }));
       },
     }).catch(() => {});
-  }
-
-  function toggleSettingsSystemVisibility(button) {
-    const displayKey = slugifySystemId(button?.dataset.settingsSystemToggle);
-    if (!displayKey) return;
-    const openDetailKey = slugifySystemId(document.querySelector(".settings-connection-detail")?.dataset.settingsConnectionDetailSystem);
-    const nextVisible = !(settingsSystemVisibility[displayKey] !== false);
-    settingsSystemVisibility[displayKey] = nextVisible;
-    renderSettingsConnections();
-    if (openDetailKey === displayKey) {
-      openSettingsConnectionDetails(displayKey);
-    }
-    saveSettingsDisplayFromSystems(getSettingsSystemRow(displayKey) || button);
   }
 
   function getSettingsSystemRow(systemId) {
@@ -4391,15 +4365,9 @@
         return;
       }
 
-      const adminVisibilityToggle = ev.target.closest("[data-settings-admin-visibility]");
-      if (adminVisibilityToggle) {
-        toggleSettingsAdminVisibility(adminVisibilityToggle);
-        return;
-      }
-
-      const systemVisibilityToggle = ev.target.closest("[data-settings-system-toggle]");
-      if (systemVisibilityToggle) {
-        toggleSettingsSystemVisibility(systemVisibilityToggle);
+      const visibilityToggle = ev.target.closest("[data-settings-admin-visibility], [data-settings-system-toggle]");
+      if (visibilityToggle) {
+        toggleSettingsVisibility(visibilityToggle);
         return;
       }
 
