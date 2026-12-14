@@ -349,6 +349,7 @@
   }
 
   async function saveAdminGlobalMode(mode) {
+    clearDynamicStatus("adminSelectiveDenial");
     const next = resolveMode(mode);
     const controls = [
       el("adminModeDirectBtn"),
@@ -390,7 +391,15 @@
         dataStore?.invalidate?.("routerSummary");
         setAdminStatus("");
       },
-    }).catch(() => {}).finally(() => {
+    }).catch((error) => {
+      if (next !== "SELECTIVE" || error?.code !== "SELECTIVE_ENFORCEMENT_NOT_READY") return;
+      // The API envelope and a failed job carry the original failure at different levels.
+      const failure = error.job ? error.payload : error.payload?.error;
+      const dnsOnly = failure?.code === error.code
+        && failure.message === "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed.";
+      setDynamicStatus("adminSelectiveDenial", dnsOnly
+        ? "admin.action.selective_dns_unconfirmed" : "admin.action.selective_not_ready");
+    }).finally(() => {
       if (activeControl) activeControl.classList.remove("is-pending-target");
     });
   }
@@ -636,17 +645,26 @@
     syncAutolistApplyButton();
   }
 
+  const topologyMemberReads = new WeakMap();
+
   async function loadTopologyMembers(serverId, target) {
+    const read = Symbol();
+    topologyMemberReads.set(target, read);
     target.classList.add("is-loading");
     target.innerHTML = `<div class="admin-server-members__loading" role="status"><span class="ping-spinner" aria-hidden="true"></span>${escapeHtml(t("admin.autolist.members_loading"))}</div>`;
     try {
       const data = await fetchApiV2(`/servers/${encodeURIComponent(serverId)}/members`);
+      if (topologyMemberReads.get(target) !== read) return;
       const members = Array.isArray(data?.topology?.members) ? data.topology.members : [];
       target.innerHTML = window.FwrouterAdminAutolist.renderTopologyMembersHtml(members, manualCheckPending);
     } catch (error) {
+      if (topologyMemberReads.get(target) !== read) return;
       target.textContent = t("status.error_prefix", { message: actionMessage(error) });
     } finally {
-      target.classList.remove("is-loading");
+      if (topologyMemberReads.get(target) === read) {
+        topologyMemberReads.delete(target);
+        target.classList.remove("is-loading");
+      }
     }
   }
 
@@ -656,6 +674,8 @@
 
     if (!expanded) {
       expandedTopologyServerIds.delete(serverId);
+      topologyMemberReads.delete(target);
+      target.classList.remove("is-loading");
       target.hidden = true;
       toggle?.setAttribute("aria-expanded", "false");
       return;
@@ -1109,11 +1129,22 @@
     return changes;
   }
 
+  function rememberPreferenceMatches(id, edits, catalog) {
+    const meta = catalog.get(id);
+    for (const [field, edit] of Object.entries(edits)) {
+      const target = preferenceTarget(field, edit);
+      if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
+        edit.confirmed = target;
+      }
+    }
+  }
+
   async function saveAutolist(discard = false) {
     if (savingPreferences) return;
     clearTimeout(autolistSaveTimer);
     const batch = [...preferenceEdits];
     let failedId = null;
+    let failedEdits = null;
     ++catalogRead;
     savingPreferences = true;
     preferenceIssue = null;
@@ -1122,15 +1153,7 @@
       let catalog = await loadAutolistHistoryPingData(true);
       // A pre-read match is already confirmed. A later reversal is a conflict, not a pending write.
       if (!discard) {
-        for (const [id, edits] of batch) {
-          const meta = catalog.get(id);
-          for (const [field, edit] of Object.entries(edits)) {
-            const target = preferenceTarget(field, edit);
-            if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
-              edit.confirmed = target;
-            }
-          }
-        }
+        for (const [id, edits] of batch) rememberPreferenceMatches(id, edits, catalog);
       }
       let submitted = false;
       for (const [id, edits] of batch) {
@@ -1174,6 +1197,7 @@
           }
         } catch (error) {
           failedId = id;
+          failedEdits = edits;
           const group = error?.payload?.data?.server_preferences?.conflict_group;
           const field = group === "global_list" ? group : fields.find((key) => key !== "global_list");
           preferenceIssue = error?.code === "SERVER_PREFERENCES_CONFLICT" && field
@@ -1185,6 +1209,8 @@
       if (submitted) {
         dataStore?.invalidate?.("servers");
         catalog = await loadAutolistHistoryPingData(true);
+        // A lost PATCH reply still requires Retry, but never replay a target already seen here.
+        if (failedEdits) rememberPreferenceMatches(failedId, failedEdits, catalog);
       }
       for (const [id, edits] of preferenceEdits) {
         if (id === failedId) continue;
@@ -1272,7 +1298,54 @@
     wrap.innerHTML = renderAdminVlessClientsHtml(adminVlessClients);
   }
 
-  function renderAdminDevices() {
+  function guardedLanDevice(device) {
+    // The existing guard validates active LAN role, implementation, MAC and nullable alias.
+    return device.id.trim() && device.aliasGuard && subjectAliasPayload(null, device.aliasGuard)
+      && uniqueAdminDevice(adminDevicesData, device.id) === device;
+  }
+
+  function collectAdminLanDrafts() {
+    const drafts = new Map();
+    if (adminDevicesTab !== "lan" || !adminDevicesData.length) return drafts;
+    const { localClients } = splitDevices(adminDevicesData, adminClientDisplaySettings);
+    for (const device of localClients) {
+      if (!guardedLanDevice(device)) continue;
+      const edits = adminDeviceEdits(device.id, device);
+      if (!edits?.saveButton || edits.saveButton.disabled) continue;
+      const alias = edits.aliasDirty ? edits.aliasInput.value : undefined;
+      const mode = edits.modeDirty && device.committedMode ? edits.mode : undefined;
+      if (alias !== undefined || mode) {
+        drafts.set(device.id, { mac: device.mac, expectedAlias: device.aliasGuard.alias,
+          committedMode: device.committedMode, alias, mode });
+      }
+    }
+    return drafts;
+  }
+
+  function restoreAdminLanDrafts(localClients, drafts) {
+    for (const device of localClients) {
+      const draft = drafts.get(device.id);
+      if (!draft || draft.mac !== device.mac || !guardedLanDevice(device)) continue;
+      const edits = adminDeviceEdits(device.id, device);
+      if (!edits?.saveButton) continue;
+      const { aliasInput, modeSelect } = edits;
+      // Only carry the edited controls. The new row owns its baseline and guard.
+      if (draft.alias !== undefined && draft.expectedAlias === device.aliasGuard.alias
+          && aliasInput && !aliasInput.disabled && aliasInput.dataset.initialValue !== undefined
+          && draft.alias.trim() !== aliasInput.dataset.initialValue.trim()) {
+        aliasInput.value = draft.alias;
+        aliasInput.dataset.editedValue = draft.alias.trim();
+      }
+      if (draft.mode && draft.committedMode === device.committedMode && modeSelect
+          && adminDeviceModeOptions(device).includes(draft.mode)
+          && Array.from(modeSelect.options).some((option) => option.value === draft.mode && !option.disabled)) {
+        modeSelect.value = draft.mode;
+        modeSelect.dataset.editedValue = draft.mode;
+      }
+    }
+  }
+
+  function renderAdminDevices(drafts) {
     const wrap = el("adminDevicesWrap");
     if (!wrap) return;
 
@@ -1306,6 +1379,7 @@
           : localClients;
 
     wrap.innerHTML = renderAdminDeviceRows(items, cleanHostname);
+    if (drafts?.size && adminDevicesTab === "lan") restoreAdminLanDrafts(localClients, drafts);
 
     enhanceAdminSelects(wrap);
     syncAllAdminDeviceSaveStates();
@@ -1324,6 +1398,8 @@
         dataStore ? dataStore.getSettingsInventory({ role: "host_runtime", limit: 500, force: Boolean(refresh) }) : fetchApiV2("/ui/settings/inventory?role=host_runtime&limit=500", { cache: "no-store" }),
         dataStore ? dataStore.getSettingsInventory({ role: "router_core", limit: 500, force: Boolean(refresh) }) : fetchApiV2("/ui/settings/inventory?role=router_core&limit=500", { cache: "no-store" }),
       ]);
+      // Read the current controls after the await: another edit may have happened in flight.
+      const drafts = collectAdminLanDrafts();
       adminClientDisplaySettings = displayData.display_settings || adminClientDisplaySettings;
       const hiddenSubjectIds = new Set(
         Array.isArray(adminClientDisplaySettings.hidden_subject_ids)
@@ -1370,6 +1446,7 @@
             alias: item.alias, mac_address: item.mac_address, is_active: item.is_active,
             inventory_role: item.inventory_role, implementation_kind: item.implementation_kind,
           } : null,
+          committedMode: adminDeviceMode(item.committed_desired_mode),
           override: adminDeviceMode(item.committed_desired_mode === undefined
             ? item.desired_mode : item.committed_desired_mode),
           effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
@@ -1403,7 +1480,7 @@
       adminVlessLoaded = true;
       clearDynamicStatus("adminDevicesState");
       syncAdminDeviceTabs();
-      renderAdminDevices();
+      renderAdminDevices(drafts);
       return adminDevicesData;
     } catch (e) {
       setText("adminDevicesState", t("status.error_prefix", { message: actionMessage(e) }));

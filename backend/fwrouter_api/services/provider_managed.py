@@ -238,7 +238,7 @@ def fetch_provider_subscription(source_ref: str) -> Any | None:
 
 def _member_available(binding: dict[str, Any], member: dict[str, Any], now: float) -> bool:
     return bool(member["advertised"] and member["last_seen_revision"] == binding["binding_revision"]
-                and now-member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
+                and 0 <= now - member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
                 and member["location_id"] == binding["current_location_id"] and member["available_slots"]
                 and store.provider_status_allows_candidate(member.get("provider_status")))
 

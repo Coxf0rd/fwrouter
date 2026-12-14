@@ -508,7 +508,7 @@ def test_public_wrapper_deferred_staged_generation_finalizes_and_is_idempotent(m
     )
 
 
-def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False):
+def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False, prepare_fixed_target=False):
     from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, subscription
     from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
     from fwrouter_api.services.core_intent import CORE_INTENT_REVISION_KEY, read_core_intent_revision
@@ -517,6 +517,11 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False):
     checkpoint.unlink()
     with db_session() as connection:
         connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='server-1'")
+        if fixed or prepare_fixed_target:
+            connection.execute(
+                "UPDATE servers SET raw_json=? WHERE server_id='server-1'",
+                (json.dumps({"name": "server-1", "type": "socks5", "server": "198.18.0.9", "port": 12345}),),
+            )
         digest, count = subscription._subscription_inventory_digest(connection)
         assert count == 1
         marker = {
@@ -816,7 +821,7 @@ def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_invento
     from fwrouter_api.services.core_intent import read_core_intent_revision
 
     monkeypatch.setattr(subscription_pipeline, "resolve_mihomo_validator_image_id", lambda: None)
-    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path)
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path, prepare_fixed_target=True)
     _seed_server("new-peer", raw={"name": "new-peer", "type": "socks5", "server": "198.18.0.10", "port": 12345})
     with db_session() as connection:
         connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='new-peer'")

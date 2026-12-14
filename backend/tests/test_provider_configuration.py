@@ -365,6 +365,8 @@ def test_discovery_scope_and_age_gate_switch_only(db, monkeypatch, age, expected
     candidate = next(m for m in members if m['member_id'] == '902')
     assert candidate['fresh'] is expected and candidate['switch_eligible'] is expected
     assert candidate['available_slots'] == (1 if expected else None)
+    candidates = service.provider_candidates(ref, automatic=False)
+    assert [row['member_id'] for row in candidates] == (['902'] if expected else [])
 
 
 @pytest.mark.parametrize('change,expected', [

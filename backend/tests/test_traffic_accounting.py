@@ -230,8 +230,10 @@ def test_record_traffic_samples_accounts_named_vpn_tx_and_rx_deltas(
 
 @pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("repeat", [
-    {}, {"rx_bytes": 175}, {"counter_key": "  private-key  ", "rx_bytes": -1},
-    {"subject_id": "fwrouter:other", "path": "vpn"},
+    pytest.param({}, id="equal"),
+    pytest.param({"rx_bytes": 175}, id="different-value"),
+    pytest.param({"counter_key": "  private-key  ", "rx_bytes": -1}, id="trimmed-invalid"),
+    pytest.param({"subject_id": "fwrouter:other", "path": "vpn"}, id="different-subject-path"),
 ])
 def test_native_duplicate_rejects_whole_batch_before_writes(monkeypatch, tmp_path, dry_run, repeat):
     _configure_env(monkeypatch, tmp_path)

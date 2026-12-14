@@ -5713,6 +5713,9 @@ def _rollback_backup_status(paths: Paths, lifecycle, identity: dict, target: dic
                             policy: dict, result: dict) -> str:
     """Report protection for the selected return only, without reserving or adopting anything."""
     if target is None:
+        if (identity.get("stable_admission") and not identity.get("rollback_admission")
+                and _unaccepted_stable_backend(identity) is not None):
+            return "NOT_VERIFIED"
         return "NOT_VERIFIED" if identity.get("rollback_admission") else "NOT_REQUIRED"
     backend = target["installed_content"]["backend_sha256"]
     # Follow the recovery owner's order. A failed check must not fall through to another copy.
@@ -6420,7 +6423,10 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
                "installed version is UNKNOWN" if not last else "last verified install recorded, current content unverified")
     if recovery:
         command = "--rollback" if identity.get("rollback_admission") else "--stable"
-        _stage(result, "Recovery", "INCOMPLETE", f"rerun {command} to resume {recovery['source_sha'][:12]}")
+        detail = f"rerun {command} to resume {recovery['source_sha'][:12]}"
+        if not identity.get("rollback_admission") and _unaccepted_stable_backend(identity) is not None:
+            detail = "No rollback target is currently selected; return protection is not verified; " + detail
+        _stage(result, "Recovery", "INCOMPLETE", detail)
     elif dev_recovery:
         _stage(result, "Recovery", "INCOMPLETE",
                f"rerun --dev to finish the captured snapshot from {dev_recovery['base_git_sha'][:12]}")

@@ -1535,6 +1535,90 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
     assert items[0]["health"]["reason"] == "HEALTH_EVIDENCE_NOT_LOADED"
 
 
+def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.services import provider_recovery, subject_policy, ui_state_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_ui_clients()
+    _seed_expired_fixed_routing_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='selective',
+               fixed_server_until=datetime('now', '-1 hour') WHERE id=1"""
+        )
+        connection.execute("UPDATE subjects SET applied_mode='direct' WHERE subject_id='lan:aa-bb'")
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until)
+               VALUES ('lan:aa-bb', 'vpn', datetime('now', '+1 hour'))"""
+        )
+        connection.execute(
+            """UPDATE subjects SET desired_mode='selective', applied_mode='vpn', apply_state='pending'
+               WHERE subject_id='tailscale:node-1'"""
+        )
+        for desired in ("global", "direct", "disabled"):
+            subject_id = f"lan:{desired}"
+            connection.execute(
+                """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                          stable_key, desired_mode, applied_mode, is_active)
+                   VALUES (?, 'lan', 'lan_client', 'lan', ?, ?, ?, 1)""",
+                (subject_id, subject_id, desired, desired),
+            )
+            connection.execute("INSERT INTO subject_lan (subject_id) VALUES (?)", (subject_id,))
+
+    emergency = Mock(return_value=None)
+    forbidden = Mock(side_effect=AssertionError("unexpected per-subject read or runtime work"))
+    monkeypatch.setattr(provider_recovery, "emergency_override", emergency)
+    monkeypatch.setattr(subject_policy, "_load_active_user_override", forbidden)
+    monkeypatch.setattr(subject_policy, "_effective_binding", forbidden)
+    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", forbidden)
+    client = TestClient(create_app(enable_startup_tasks=False))
+
+    def inventory():
+        emergency.reset_mock()
+        before = database_table_snapshot()
+        response = client.get("/api/v2/ui/settings/inventory?live_observations=false")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        assert database_table_snapshot() == before
+        emergency.assert_called_once_with()
+        forbidden.assert_not_called()
+        rows = {item["subject_id"]: item for item in payload["data"]["items"]}
+        lan, external = rows["lan:aa-bb"], rows["tailscale:node-1"]
+        assert lan["committed_desired_mode"] == lan["desired_mode"] == "GLOBAL"
+        assert lan["applied_mode"] == "DIRECT"
+        assert external["committed_desired_mode"] == external["desired_mode"] == "SELECTIVE"
+        assert external["applied_mode"] == "VPN" and external["apply_state"] == "pending"
+        assert external["health"]["state"] == "unknown"
+        return {
+            key: (row["effective_mode"], row["mode_source"])
+            for key, row in rows.items()
+            if row["inventory_role"] in {"lan_client", "external_network_source"}
+        }
+
+    normal = {
+        "lan:aa-bb": ("VPN", "USER_OVERRIDE"),
+        "tailscale:node-1": ("SELECTIVE", "ADMIN_LOCKED"),
+        "lan:global": ("SELECTIVE", "GLOBAL"),
+        "lan:direct": ("DIRECT", "ADMIN_LOCKED"),
+        "lan:disabled": ("DISABLED", "ADMIN_LOCKED"),
+    }
+    assert inventory() == normal
+    emergency.return_value = {"provider_managed": True, "emergency_direct": True}
+    assert inventory() == {
+        **normal,
+        "lan:aa-bb": ("DIRECT", "EMERGENCY_DIRECT"),
+        "tailscale:node-1": ("DIRECT", "EMERGENCY_DIRECT"),
+        "lan:global": ("DIRECT", "EMERGENCY_DIRECT"),
+    }
+    emergency.return_value = None
+    assert inventory() == normal
+
+
 def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

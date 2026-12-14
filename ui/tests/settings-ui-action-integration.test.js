@@ -557,6 +557,401 @@ assert.doesNotMatch(
   "Settings item save should not keep manual pending lifecycle cleanup.",
 );
 
+async function lanDraftCases() {
+  // Rebuild controls from the actual inventory markup, not the pre-refresh objects.
+  let rows;
+  function getAttribute(key) {
+    if (key === "aria-busy") return this.busy ?? null;
+    return key === "aria-pressed" ? this.pressed : null;
+  }
+  function setPending(scope, controls, pending) {
+    scope.busy = String(pending);
+    for (const control of controls.filter(Boolean)) {
+      control.busy = pending ? "true" : null;
+      control.disabled = pending;
+    }
+  }
+  function visibilityButton(dataset, pressed) {
+    return { dataset, pressed, disabled: false, getAttribute, closest: () => null,
+      classList: { toggle() {} }, setAttribute(key, value) { if (key === "aria-pressed") this.pressed = value; } };
+  }
+  const docker = visibilityButton({ settingsSystemToggle: "docker" }, "true");
+  const wrap = {
+    querySelectorAll: () => rows,
+    set innerHTML(html) {
+      rows = html.split('data-settings-client-row="').slice(1).map(body => {
+        const id = body.split('"')[0];
+        const alias = { value: body.match(/data-settings-alias-for="[^"]+"\s+value="([^"]*)"/)[1] };
+        const [, original, attrs, choices] = body.match(/data-settings-mode-original="([^"]*)"([^>]*)>([\s\S]*?)<\/select>/);
+        const options = [...choices.matchAll(/<option value="([^"]*)"([^>]*)>([^<]*)/g)].map(([, value, flags, textContent]) =>
+          ({ value, textContent, selected: flags.includes("selected"), disabled: flags.includes("disabled") }));
+        const select = {
+          dataset: { settingsModeOriginal: original }, options, disabled: attrs.includes("disabled"),
+          value: options.find(option => option.selected)?.value, dispatchEvent() {},
+          get selectedOptions() { return options.filter(option => option.value === this.value); },
+        };
+        const buttons = [...body.matchAll(/data-settings-mode-value="[^"]+"\s+data-mode="([^"]+)"\s+aria-selected="([^"]+)"/g)]
+          .map(([, mode, selected]) => ({ dataset: { mode }, "aria-selected": selected,
+            classList: { toggle() {} }, setAttribute(key, value) { this[key] = value; } }));
+        const power = { pressed: body.match(/data-settings-power-toggle="[^"]+"[^>]*aria-pressed="([^"]+)"/)?.[1] };
+        const [, target, pressed] = body.match(/data-settings-admin-visibility="([^"]+)"[^>]*aria-pressed="([^"]+)"/);
+        const visibility = visibilityButton({ settingsAdminVisibility: target }, pressed);
+        const metrics = [...body.matchAll(/data-settings-traffic-choice="[^"]+"\s+data-metric="([^"]+)"\s+aria-pressed="([^"]+)"/g)]
+          .map(([, metric, pressed]) => ({ dataset: { settingsTrafficChoice: id, metric }, pressed,
+            setAttribute(key, value) { this.pressed = value; },
+            classList: { contains: () => pressed === "true", toggle: (_, value) => { pressed = String(value); } } }));
+        const save = { dataset: { settingsSaveItem: body.match(/data-settings-save-item="([^"]+)"/)[1] },
+          disabled: false, getAttribute, classList: new Set() };
+        return {
+          dataset: { settingsClientRow: id }, alias, select, buttons, save, power, visibility, metrics,
+          label: { textContent: body.match(/data-settings-mode-label="[^"]+">([^<]*)/)[1] },
+          classList: new Set(), getAttribute,
+          querySelectorAll: key => key.includes("traffic-choice") ? metrics : buttons,
+          querySelector(key) {
+            if (key.includes("admin-visibility")) return this.visibility;
+            if (key.includes("save-item")) return this.save;
+            return key.includes("alias-for") ? alias : key.includes("mode-for") ? select : null;
+          },
+        };
+      });
+    },
+  };
+  const row = id => rows.find(item => item.dataset.settingsClientRow === id);
+  const document = {
+    dispatchEvent() {},
+    querySelectorAll(selector) {
+      const item = row(selector.split('"')[1]);
+      if (selector.includes("traffic-choice")) return item?.metrics || [];
+      if (selector.includes("admin-visibility")) return [item.visibility];
+      return selector.includes("system-toggle") ? [docker] : [];
+    },
+    querySelector(selector) {
+      const [, key, id] = selector.match(/^\[data-settings-([\w-]+)="([^"]+)"\]$/);
+      const item = row(id);
+      return { "client-row": item, "mode-root": item, "mode-label": item?.label, "power-toggle": item?.power,
+        "mode-for": item?.select, "alias-for": item?.alias, "save-item": item?.save }[key] || null;
+    },
+  };
+  const writes = [], errors = [];
+  let release, delayVisibility, rejectVisibility = false;
+  let display = { hidden_subject_ids: [], system_visibility: { docker: true }, subject_traffic_preferences: {} };
+  let workspaceReads = 0, inventoryReads = 0;
+  const delayed = [];
+  function delayWorkspace() {
+    let start, finish;
+    const started = new Promise(resolve => { start = resolve; });
+    delayed.push(() => new Promise(resolve => {
+      const snapshot = display;
+      finish = () => resolve({ workspace: { display_settings: snapshot } });
+      start();
+    }));
+    return { started, release: () => finish() };
+  }
+  const window = {
+    FwrouterUI: { escapeHtml: String, trafficMetricLabel: String, formatTrafficBytes: String },
+    FwrouterSettingsEvents: { freshnessFor: () => ({ text: '', state: 'unknown' }) },
+    FwrouterUIAction: { async runAction(opts) {
+      setPending(opts.scope, opts.disable, true);
+      try {
+        const action = await opts.action();
+        await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+      } finally {
+        setPending(opts.scope, opts.disable, false);
+      }
+    } },
+  };
+  for (const file of ["fwrouter-labels.js", "fwrouter-settings-inventory.js"]) {
+    new Function("window", fs.readFileSync(path.join(root, "static/js", file), "utf8"))(window);
+  }
+  const lan = { subject_id: "B", inventory_role: "lan_client", implementation_kind: "lan",
+    mac_address: "02:00:00:00:00:02", is_active: true, supports_expected_alias: true,
+    alias: null, display_name: "Laptop", committed_desired_mode: "DISABLED", effective_mode: "DIRECT" };
+  const a = { ...lan, subject_id: "A", mac_address: "02:00:00:00:00:01" };
+  const fetchApiV2 = async (url, opts) => {
+    if (url === "/ui/settings/workspace") {
+      workspaceReads++;
+      return delayed.length ? delayed.shift()() : { workspace: { display_settings: display } };
+    }
+    if (url.startsWith("/ui/settings/inventory?")) {
+      inventoryReads++;
+      return new Promise(resolve => { release = resolve; });
+    }
+    if (url === "/ui/settings/display" && !opts.method) {
+      return { display_settings: display, supports_traffic_pair_update: true };
+    }
+    const data = JSON.parse(opts.body);
+    writes.push([url, data]);
+    if (url === "/ui/settings/display") {
+      assert.strictEqual(opts.method, "PUT");
+      const pair = data.subject_traffic_preferences?.[0];
+      const hidden = data.hidden_subject_ids?.[0];
+      const system = data.system_visibility?.[0];
+      if (pair) display = { ...display, subject_traffic_preferences: { [pair.subject_id]: pair.selected } };
+      if (hidden && delayVisibility) await delayVisibility();
+      if (hidden && !rejectVisibility) {
+        const ids = display.hidden_subject_ids.filter(id => id !== hidden.subject_id);
+        display = { ...display, hidden_subject_ids: hidden.hidden ? [...ids, hidden.subject_id] : ids };
+      }
+      if (system) display = { ...display, system_visibility: { [system.system_id]: system.visible } };
+      return { display_settings: display };
+    }
+    if (opts.method === "POST") return { job: { job_id: "mode" } };
+    const client = url === "/subjects/A/alias" ? a : lan;
+    return { subject: { ...client, alias: data.alias, subject_role: client.inventory_role,
+      detail: { mac_address: client.mac_address } } };
+  };
+  const api = new Function("document", "window", "wrap", "fetchApiV2", "errors", [
+    bodyBetween("let vpnSubscriptionSavedOnServer =", "let settingsLogSearchTimer ="),
+    "const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected, subjectDomainCategory } = window.FwrouterLabels;",
+    "const { renderSettingsClientsHtml, settingsClientActionAdapter, normalizeTrafficPreferences, TRAFFIC_METRIC_KEYS } = window.FwrouterSettingsInventory;",
+    'const modeLabel = window.FwrouterLabels.settingsModeLabel, escapeHtml = window.FwrouterUI.escapeHtml;',
+    'const CSS = { escape: id => id }, Event = class {}, el = id => id === "settingsClientsWrap" ? wrap : null;',
+    'const settingsReadCache = { inventory: new Map() }, settingsTab = "all", dataStore = null;',
+    'const noop = () => {}, t = key => key, actionMessage = String, setText = (_, msg) => errors.push(msg);',
+    'const syncSettingsClientTabs = noop, syncSettingsExternalClientCreate = noop, clearDynamicStatus = noop, setDynamicStatus = noop;',
+    'const normalizeSubscriptionPayload = noop, subscriptionMetadataUrls = () => [], renderVpnSubscriptionDeleteSources = noop;',
+    'const renderVpnAutoExclusiveControls = noop, renderProviderManagedControls = noop, syncVpnSubscriptionHint = noop;',
+    'const renderSubscriptionMeta = noop, CustomEvent = class {};',
+    bodyBetween("function slugifySystemId(", "function systemVisible("),
+    bodyBetween("function queueDisplayWrite(", "function renderSubscriptionMeta("),
+    bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
+    bodyBetween("function cacheNow(", "function updateRefreshStatus("),
+    bodyBetween("function renderSettingsClients()", "function closeSettingsModeDropdowns("),
+    bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
+    bodyBetween("function inventoryRolesForDomainTab(", "function mergeSettingsInventoryHealth("),
+    bodyBetween("async function loadSettingsInventory(", "async function loadSettingsProxyServers("),
+    bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
+    saveSettingsItemBody,
+    'return { render: renderSettingsInventoryPayload, save: saveSettingsItem, choose: setSettingsModeValue,',
+    '  pick: toggleSettingsTrafficChoice, toggle: toggleSettingsVisibility, load: loadSettingsWorkspace,',
+    '  repaint() { applyDisplaySettings(); renderSettingsClients(); }, system: () => settingsSystemVisibility.docker,',
+    '  pending: () => getInventoryCacheEntry("all").promise };',
+  ].join("\n"))(document, window, wrap, fetchApiV2, errors);
+
+  api.render({ items: [{ ...a }, { ...lan }] });
+  row("A").alias.value = "Desk";
+  await api.save("A");
+  const pending = api.pending();
+  assert.ok(pending && release, "A's workspace refresh must have started the inventory read");
+  const old = row("B");
+  old.alias.value = "  Study  ";
+  api.choose("B", "vpn");
+  release({ items: [{ ...a, alias: "Desk" }, { ...lan, effective_mode: "VPN" }] });
+  await pending;
+  const b = row("B");
+  assert.notStrictEqual(b, old);
+  assert.strictEqual(b.alias.value, "  Study  ");
+  assert.strictEqual(b.select.value, "vpn");
+  assert.strictEqual(b.select.dataset.settingsModeOriginal, "disabled");
+  assert.strictEqual(b.select.dataset.settingsModeDirty, "1");
+  assert.strictEqual(b.label.textContent, "mode.vpn");
+  assert.deepStrictEqual(b.buttons.filter(button => button["aria-selected"] === "true").map(button => button.dataset.mode), ["vpn"]);
+  assert.strictEqual(b.power.pressed, "false");
+  assert.ok(b.classList.has("is-local-dirty") && b.save.classList.has("is-attention"));
+  assert.ok(!row("A").classList.has("is-local-dirty"));
+  await api.save("A");
+  assert.deepStrictEqual(writes, [["/subjects/A/alias", { alias: "Desk", expected_alias: null }]]);
+  await api.save("B");
+  assert.deepStrictEqual(writes.slice(1), [
+    ["/subjects/B/alias", { alias: "Study", expected_alias: null }],
+    ["/subjects/B/mode", { mode: "vpn", actor_scope: "admin", requested_by: "ui", run_now: false }],
+  ]);
+  const confirmed = api.pending();
+  assert.ok(confirmed && confirmed !== pending);
+  release({ items: [{ ...lan, alias: "Study", committed_desired_mode: "VPN" }] });
+  await confirmed;
+  await api.save("B");
+  assert.strictEqual(writes.length, 3);
+
+  function repaint(next, previous = [lan], prepare = () => {}) {
+    api.render({ items: [] });
+    api.render({ items: previous });
+    row("B").alias.value = "Draft";
+    api.choose("B", "vpn");
+    prepare(row("B"));
+    api.render({ items: next });
+    return row("B");
+  }
+  for (const next of [
+    [lan, lan], [{ ...lan, alias: undefined }], [{ ...lan, mac_address: a.mac_address }], [{ ...lan, supports_expected_alias: false }],
+    [{ ...lan, is_active: false }], [{ ...lan, inventory_role: "vless_client", implementation_kind: "xray" }],
+  ]) {
+    const current = repaint(next);
+    assert.strictEqual(current.alias.value, "");
+    assert.strictEqual(current.select.value, "disabled");
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  assert.strictEqual(repaint([]), undefined);
+  assert.ok(!repaint([lan], [lan, lan]).classList.has("is-local-dirty"));
+  assert.ok(!repaint([lan], [lan], item => { item.getAttribute = () => "true"; }).classList.has("is-local-dirty"));
+  for (const change of [
+    item => { item.visibility = null; },
+    item => { item.visibility.disabled = false; },
+    item => { item.visibility.busy = null; },
+    item => { item.visibility.dataset.settingsAdminVisibility = "A"; },
+    item => { item.save = null; },
+    item => { item.save.disabled = true; },
+    item => { item.save.busy = "true"; },
+    item => { item.save.dataset.settingsSaveItem = "A"; },
+  ]) {
+    const current = repaint([lan], [lan], item => {
+      setPending(item, [item.visibility], true);
+      change(item);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  for (const saveFirst of [true, false]) {
+    const current = repaint([lan], [lan], item => {
+      const save = [item.save, item.alias, item.select], visibility = [item.visibility];
+      for (const controls of saveFirst ? [save, visibility] : [visibility, save]) setPending(item, controls, true);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  const named = { ...lan, alias: "  Study  " };
+  const cleared = repaint([named], [named], item => { item.alias.value = ""; });
+  assert.strictEqual(cleared.alias.value, "");
+  const disabled = repaint([lan], [lan], item => { item.select.disabled = item.alias.disabled = true; });
+  assert.ok(!disabled.classList.has("is-local-dirty"));
+  const blocked = repaint([lan], [lan], item => { item.select.selectedOptions[0].disabled = true; });
+  assert.strictEqual(blocked.select.value, "disabled");
+  assert.strictEqual(blocked.alias.value, "Draft");
+  for (const alias of ["", " ", "Elsewhere"]) {
+    const changed = repaint([{ ...lan, alias }]);
+    assert.strictEqual(changed.alias.value, alias);
+    assert.strictEqual(changed.select.value, "vpn");
+  }
+  for (const patch of [{ committed_desired_mode: "DIRECT" }, { supported_admin_modes: ["disabled", "direct"] }]) {
+    const changed = repaint([{ ...lan, ...patch }]);
+    assert.strictEqual(changed.alias.value, "Draft");
+    assert.strictEqual(changed.select.value, changed.select.dataset.settingsModeOriginal);
+    assert.strictEqual(changed.select.dataset.settingsModeDirty, undefined);
+  }
+  assert.deepStrictEqual(errors, []);
+  assert.strictEqual(writes.length, 3);
+
+  // A saves a pair. While its workspace response is in flight, B hides itself
+  // with only one metric selected. The obsolete display must never be rendered.
+  const items = [{ ...a }, { ...lan }];
+  api.render({ items: [] });
+  api.render({ items });
+  const selected = id => row(id).metrics.filter(m => m.pressed === "true").map(m => m.dataset.metric);
+  const oldB = row("B");
+  const reads = workspaceReads, inventories = inventoryReads;
+  const stale = delayWorkspace(), retry = delayWorkspace();
+  api.pick(row("A").metrics[2]);
+  api.pick(row("A").metrics[0]);
+  const saving = api.save("A");
+  await stale.started;
+  api.pick(oldB.metrics[2]);
+  await api.toggle(oldB.visibility);
+  assert.strictEqual(oldB.visibility.pressed, "false");
+  assert.strictEqual(workspaceReads, reads + 1);
+  stale.release();
+  await retry.started;
+  assert.strictEqual(inventoryReads, inventories);
+  retry.release();
+  await saving;
+  const refreshed = api.pending();
+  assert.ok(refreshed);
+  release({ items });
+  await refreshed;
+  assert.notStrictEqual(row("B"), oldB);
+  assert.strictEqual(row("B").visibility.pressed, "false");
+  assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+  assert.ok(row("B").classList.has("is-local-dirty"));
+  assert.deepStrictEqual(selected("A"), ["direct_rx_bytes", "vpn_tx_bytes"]);
+  assert.deepStrictEqual(writes.slice(3), [
+    ["/ui/settings/display", { subject_traffic_preferences: [{ subject_id: "A",
+      expected: ["vpn_rx_bytes", "vpn_tx_bytes"], selected: selected("A") }] }],
+    ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: true }] }],
+  ]);
+
+  // Both attempts conflict. A's invalidation left no workspace, but a locale
+  // repaint must still use the confirmed subject and system visibility.
+  const older = delayWorkspace(), newer = delayWorkspace();
+  api.pick(row("A").metrics[0]);
+  api.pick(row("A").metrics[2]);
+  const again = api.save("A");
+  await older.started;
+  await api.toggle(row("A").visibility);
+  older.release();
+  await newer.started;
+  await api.toggle(docker);
+  newer.release();
+  await again;
+  assert.strictEqual(workspaceReads, reads + 4);
+  assert.strictEqual(inventoryReads, inventories + 1);
+  api.repaint();
+  assert.strictEqual(row("A").visibility.pressed, "false");
+  assert.strictEqual(row("B").visibility.pressed, "false");
+  assert.strictEqual(api.system(), false);
+  assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+
+  // An unconfirmed echo must neither change visibility nor cause a retry.
+  const current = delayWorkspace();
+  const reading = api.load();
+  await current.started;
+  rejectVisibility = true;
+  await api.toggle(row("B").visibility);
+  assert.strictEqual(row("B").visibility.pressed, "false");
+  current.release();
+  await reading;
+  assert.strictEqual(workspaceReads, reads + 5);
+  const last = api.pending();
+  assert.ok(last);
+  release({ items });
+  await last;
+  assert.strictEqual(row("B").visibility.pressed, "false");
+  assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+  assert.strictEqual(writes.length, 9);
+  assert.deepStrictEqual(writes.at(-1), ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }]);
+
+  // Reverse the order: A's inventory finishes while B's visibility PUT is pending.
+  rejectVisibility = false;
+  for (const refused of [true, false]) {
+    const start = writes.length, before = inventoryReads;
+    const expected = selected("A");
+    const direct = expected.includes("direct_rx_bytes");
+    api.pick(row("A").metrics[direct ? 0 : 2]);
+    api.pick(row("A").metrics[direct ? 2 : 0]);
+    const goal = selected("A");
+    await api.save("A");
+    const inventory = api.pending();
+    assert.ok(inventory && inventoryReads === before + 1);
+    const b = row("B");
+    b.alias.value = "  Study  ";
+    api.choose("B", "vpn");
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    delayVisibility = () => { started.resolve(); return reply.promise; };
+    const toggle = api.toggle(b.visibility);
+    await started.promise;
+    assert.strictEqual(b.getAttribute("aria-busy"), "true");
+    assert.ok(b.visibility.disabled && !b.save.disabled && !b.alias.disabled && !b.select.disabled);
+    release({ items });
+    await inventory;
+    assert.notStrictEqual(row("B"), b);
+    assert.strictEqual(row("B").visibility.pressed, "false");
+    assert.strictEqual(row("B").getAttribute("aria-busy"), null);
+    assert.ok(!row("B").visibility.disabled && !row("B").save.disabled);
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    if (refused) reply.reject(new Error("visibility refused"));
+    else reply.resolve();
+    await toggle;
+    delayVisibility = null;
+    assert.strictEqual(row("B").visibility.pressed, String(!refused));
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    assert.strictEqual(row("B").select.dataset.settingsModeDirty, "1");
+    assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+    assert.deepStrictEqual(selected("A"), goal);
+    assert.deepStrictEqual(writes.slice(start), [
+      ["/ui/settings/display", { subject_traffic_preferences: [{ subject_id: "A", expected, selected: goal }] }],
+      ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }],
+    ]);
+  }
+}
+
 async function trafficPreferenceCases() {
   const keys = ["direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes"];
   const rows = {};
@@ -587,6 +982,11 @@ async function trafficPreferenceCases() {
   let systemButtons = [docker, detail];
   const events = [], actions = [];
   let reads = 0;
+  const stateClasses = new Set(["is-unsaved"]);
+  const clientsState = {
+    id: "settingsClientsState",
+    classList: { add: name => stateClasses.add(name), remove: name => stateClasses.delete(name) },
+  };
   const document = {
     querySelector: selector => ({
       '[data-settings-mode-for="B"]': mode, '[data-settings-alias-for="B"]': alias,
@@ -667,7 +1067,7 @@ async function trafficPreferenceCases() {
     finally { if (visibility) opts.disable.forEach(button => { button.disabled = false; }); }
   } } };
   new Function("window", fs.readFileSync(path.join(root, "static/js/fwrouter-labels.js"), "utf8"))(window);
-  const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", [
+  const api = new Function("document", "window", "fetchApiV2", "rows", "TRAFFIC_METRIC_KEYS", "clientsState", [
     bodyBetween("let settingsInventoryItems =", "let settingsInventoryRequestSeq ="),
     'settingsInventoryItems = Object.keys(rows).map(subject_id => ({ subject_id, inventory_role: "docker_runtime", alias: null }));',
     'const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected } = window.FwrouterLabels;',
@@ -675,7 +1075,7 @@ async function trafficPreferenceCases() {
     bodyBetween("function setSettingsModeValue(", "function toggleSettingsModeDropdown("),
     'let settingsWorkspace = {}, settingsClientsTab = "all";',
     'const CSS = { escape: id => id }, CustomEvent = class { constructor(type, opts) { this.type = type; this.detail = opts.detail; } }, t = key => key, noop = () => {};',
-    'const el = id => id === "settingsClientsState" ? id : null, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = () => { settingsWorkspace = null; };',
+    'const el = id => id === clientsState.id ? clientsState : null, setText = noop, settingsClientActionAdapter = noop, invalidateSettingsCaches = () => { settingsWorkspace = null; };',
     'const renderSettingsClients = noop, loadSettingsWorkspace = () => { document.reloads++; }, normalizeTrafficPreferences = value => value;',
     'const systemVisibilityFromSettings = settings => ({ ...settings.system_visibility }), syncSettingsClientTabs = noop;',
     'const getSettingsClientRow = id => ({ querySelectorAll: () => rows[id], querySelector: noop, classList: { add: noop } });',
@@ -685,7 +1085,7 @@ async function trafficPreferenceCases() {
     saveSettingsItemBody,
     bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
     'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsVisibility, toggleSettingsPower, setSettingsModeValue };',
-  ].join("\n"))(document, window, fetchApiV2, rows, keys);
+  ].join("\n"))(document, window, fetchApiV2, rows, keys, clientsState);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
   pick("B", 2);
@@ -696,6 +1096,7 @@ async function trafficPreferenceCases() {
   for (const capability of [undefined, false, "true"]) {
     supportsPairUpdate = capability;
     await api.saveSettingsItem("A");
+    assert.strictEqual(stateClasses.has("is-unsaved"), false);
     assert.deepStrictEqual(errors.splice(0), ["settings.unsaved"]);
     assert.ok(api.trafficDrafts.has("A"));
     assert.strictEqual(writes.length, 0);
@@ -724,8 +1125,8 @@ async function trafficPreferenceCases() {
   ]);
   for (const action of actions) {
     assert.ok(action.scope);
-    assert.strictEqual(action.resultTarget, "settingsClientsState");
-    assert.strictEqual(action.messageTarget, "settingsClientsState");
+    assert.strictEqual(action.resultTarget, clientsState);
+    assert.strictEqual(action.messageTarget, clientsState);
     assert.strictEqual(action.pendingMessage, "status.saving");
     assert.strictEqual(action.failedMessage, "status.error_prefix");
   }
@@ -935,16 +1336,23 @@ async function trafficPreferenceCases() {
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.
-function manualHarness() {
+function manualHarness(typed = false) {
   const nodes = {};
   const el = (id) => nodes[id] ||= { value: "", disabled: false };
   const requests = [];
   const replies = [];
+  const views = [], cards = [], reconciles = [];
+  let disclosure = null;
+  nodes.rulesPolicyView = {
+    querySelector: selector => selector === ".settings-policy-decisions" ? disclosure : null,
+    set innerHTML(_) { disclosure = { open: false }; },
+  };
   const listeners = {};
   const document = { documentElement: { dataset: { view: "settings" } },
     addEventListener(name, callback) { listeners[name] = callback; } };
   const window = {
     addEventListener: document.addEventListener,
+    setTimeout: callback => callback(), // Allow a deferred reconcile to arrive after the initial render.
     confirm: () => true,
     FwrouterUIAction: {
       async runAction(options) {
@@ -966,21 +1374,27 @@ function manualHarness() {
   };
   const code = bodyBetween("const rulesEditor =", "async function saveVpnSubscriptionUrl()") +
     bodyBetween("async function refreshSettingsOnReturn()", "function renderProxyList()");
-  const actions = new Function("el", "document", "window", "fetchApiV2", [
+  const actions = new Function("el", "document", "window", "fetchApiV2", "typed", "views", "cards", "reconciles", [
     'const t = key => key, setText = (id, value) => { el(id).value = value; };',
-    'const settingsReadCache = {rules:{}}, READ_CACHE_TTL_MS = {rules:0}, settingsTab = "rules";',
+    'const settingsReadCache = {rules:{}}, READ_CACHE_TTL_MS = {rules: typed ? 30000 : 0};',
+    'let settingsTab = "rules", lastRulesStatusPayload = null, lastRulesValidationMessage = "";',
     'let settingsAutoRefreshBusy = false, settingsAutoRefreshLastAt = 0, lastRulesPolicyPayload = null;',
     'const AUTO_REFRESH_MIN_INTERVAL_MS = 0, settingsHasPendingUi = () => false, isJournalTab = () => false;',
-    'const noop = () => {}, clearDynamicStatus = noop, renderRulesStatus = noop, renderRulesPolicy = noop;',
-    'const loadRoutingPolicyProjection = async () => ({}), loadSettingsWorkspace = noop;',
-    'const cacheFresh = () => false, rulesActionMessage = e => e.message;',
-    'const setCachePayload = (entry, payload) => { entry.payload = payload; };',
+    'const noop = () => {}, clearDynamicStatus = noop, loadSettingsWorkspace = noop, rulesActionMessage = e => e.message;',
+    'const toUnixSeconds = noop, formatLocaleNumber = String, rulesValidationMessage = () => "";',
+    'const renderRulesContext = status => cards.push(status.state), renderRoutingPolicyHtml = payload => views.push(payload);',
+    'const apiPathSupported = () => typed, fetchJson = () => Promise.resolve(reconciles.shift() || {items: []});',
     'const invalidateSettingsCaches = () => { settingsReadCache.rules = {}; };',
+    bodyBetween("function cacheNow()", "function inventoryCacheKey("),
+    bodyBetween("function restoreDisclosureOpen(", "function normalizeSettingsTab("),
+    bodyBetween("function renderRulesStatus(", "async function fetchDiagnosticsReport("),
     code,
     'bindSettingsRefreshOnReturn();',
-    'return {loadRules, saveRules, refreshRules, updateAllRules, reloadManualRules, manualEdited, renderRulesPayload};',
-  ].join("\n"))(el, document, window, fetchApiV2);
-  return { ...actions, el, window, document, replies, requests, listeners,
+    'return {loadRules, saveRules, refreshRules, updateAllRules, reloadManualRules, manualEdited, renderRulesPayload,',
+    '  details: ensureRulesPolicyDetailsLoaded, invalidate: invalidateSettingsCaches, tab: name => { settingsTab = name; }};',
+  ].join("\n"))(el, document, window, fetchApiV2, typed, views, cards, reconciles);
+  return { ...actions, el, window, document, replies, requests, listeners, views, cards, reconciles,
+    get disclosure() { return disclosure; },
     type(text) { el("rulesText").value = text; actions.manualEdited(); },
     posts() { return requests.filter(([, opts]) => opts.method === "POST"); },
   };
@@ -996,7 +1410,112 @@ function rulesReply(draft, active = "VPN active.example\n", normalized = draft |
   } };
 }
 
+async function manualSummaryCases() {
+  function summary(draft, action) {
+    const active = action + " active.example\n";
+    const reply = rulesReply(draft, active);
+    reply.rules.state.selective_default = "direct";
+    if (draft) reply.rules.manual.draft_validation.rules = [{ action, value: "saved.example" }];
+    reply.rules.metadata = [{ ruleset_type: "effective", status: "success",
+      last_success_at: "2026-03-16T12:00:00Z", metadata_json: { effective_counts: { total: 1 } } }];
+    reply.rules.manual.active_validation = { valid: true, normalized_text: active, errors: [],
+      rules: [{ action, value: "active.example" }] };
+    return reply;
+  }
+  const a = summary("VPN saved.example\n", "VPN");
+  const b = summary("", "DIRECT");
+  const typed = id => [{ rules: { reconcile: { state: "in_sync" } } },
+    { subjects: { items: [{ entity: { id } }] } }, { routing: {} }];
+  const assertSummaryB = h => {
+    const policy = h.views.at(-1);
+    assert.strictEqual(policy.rulesSummary, b.rules);
+    assert.deepStrictEqual(policy.subjects.items, []);
+    assert.strictEqual(policy.rulesSummary.manual.active_validation.rules[0].action, "DIRECT");
+    assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.unconfirmed");
+  };
+
+  for (const prior of ["closed", "loaded", "pending"]) {
+    const h = manualHarness(true);
+    h.replies.push(a);
+    await h.loadRules();
+    assert.strictEqual(h.views.at(-1).rulesSummary, a.rules);
+    let release, late;
+    if (prior === "loaded") {
+      h.disclosure.open = true;
+      late = new Promise(resolve => { release = resolve; });
+      h.reconciles.push(late);
+      h.replies.push(...typed("A"));
+      await h.details();
+      assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "A");
+      assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.applied");
+    } else if (prior === "pending") {
+      h.disclosure.open = true;
+      let notify;
+      const started = new Promise(resolve => { notify = resolve; });
+      const [rules, subjects, routing] = typed("A");
+      h.replies.push(() => { notify(); return new Promise(resolve => { release = () => resolve(rules); }); },
+        subjects, routing);
+      late = h.details();
+      await started;
+    }
+
+    h.replies.push(b);
+    await h.reloadManualRules();
+    assertSummaryB(h);
+    assert.strictEqual(h.disclosure.open, prior !== "closed");
+    assert.strictEqual(h.el("rulesText").value, "");
+    assert.match(h.el("rulesDraftInfo").value, /empty/);
+    h.type("DIRECT newer.example");
+    h.disclosure.open = true;
+    h.replies.push(...typed("B"));
+    const before = h.cards.length;
+    const details = h.details();
+    if (prior === "closed") {
+      await details;
+    } else {
+      h.tab("controls");
+      await details;
+      assert.strictEqual(h.cards.length, before, "A hidden Rules pane cannot replace the Controls card");
+      h.tab("rules");
+      await h.loadRules();
+    }
+    const rendered = h.views.length;
+    if (release) {
+      release({ items: [{ id: "late-A" }] });
+      await late;
+    }
+    assert.strictEqual(h.views.length, rendered);
+    assert.strictEqual((await h.loadRules()).rules, b.rules);
+    assert.strictEqual(h.views.at(-1).rulesSummary, b.rules);
+    assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "B");
+    assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.applied");
+    assert.strictEqual(h.disclosure.open, true);
+    assert.strictEqual(h.el("rulesText").value, "DIRECT newer.example");
+    assert.ok(h.el("rulesRefresh").disabled && !h.el("rulesSave").disabled);
+    assert.strictEqual(h.requests.filter(([url]) => url === "/rules/summary").length, 2);
+    assert.strictEqual(h.posts().length, 0);
+  }
+
+  for (const direct of [false, true]) {
+    const h = manualHarness(true);
+    h.replies.push(a, ...typed("A"));
+    await h.loadRules({ force: true });
+    h.invalidate();
+    h.replies.push(b, ...typed("B"));
+    if (!direct) {
+      await h.loadRules();
+      assertSummaryB(h);
+    }
+    await h.details();
+    assert.strictEqual(h.views.at(-1).rulesSummary, b.rules);
+    assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "B");
+    assert.strictEqual(h.requests.filter(([url]) => url === "/rules/summary").length, 2);
+    assert.strictEqual(h.posts().length, 0);
+  }
+}
+
 async function manualEditorCases() {
+  await manualSummaryCases();
   const existing = rulesReply("VPN saved.example\n");
   const empty = rulesReply("");
   const absent = rulesReply(null, null);
@@ -1189,6 +1708,6 @@ async function manualEditorCases() {
 }
 
 const manualDeadline = setTimeout(() => assert.fail("Settings actions did not settle"), 5000);
-Promise.all([manualEditorCases(), trafficPreferenceCases()]).then(() => console.log("fwrouter settings UI action integration contract ok"))
+Promise.all([manualEditorCases(), trafficPreferenceCases(), lanDraftCases()]).then(() => console.log("fwrouter settings UI action integration contract ok"))
   .catch((error) => { console.error(error); process.exitCode = 1; })
   .finally(() => clearTimeout(manualDeadline));

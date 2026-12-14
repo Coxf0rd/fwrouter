@@ -513,6 +513,70 @@ for (const failure of ["readback", "server_id", "nested"]) {
   app.initialError = false;
   await app.nodes.autolistRetry.click();
   assert.deepStrictEqual(app.writes, [patch("a", { global_list: false })]);
+  assert.ok(app.nodes.autolistPreferences.hidden);
+}
+
+for (const field of ["visible", "priority"]) {
+  const base = autoBase(true, 1, "auto");
+  const row = server("a", base);
+  const app = await editor([row]);
+  const visible = field === "visible";
+  app.alterReply = (saved) => {
+    if (visible) throw new Error("reply lost after write");
+    saved.server.server_id = "other";
+    row.preferences.global_list = false; // Independent of the priority group.
+  };
+  app.edit(field, "a", visible ? false : 3);
+  await app.flush();
+  assert.deepStrictEqual(app.reads, [false, true, true]);
+  assert.match(app.nodes.autolistPreferenceMessage.textContent, /Not all changes were confirmed/);
+  assert.ok(!app.nodes.autolistRetry.hidden && !app.nodes.autolistDiscard.hidden && !app.timer);
+  assert.strictEqual(row.preferences.global_list, false);
+  if (!visible) assert.strictEqual(row.preferences.vpn_auto_priority, 3);
+  app.alterReply = null;
+  if (visible) row.preferences.global_list = true;
+  else Object.assign(row.preferences, base);
+  await app.nodes.autolistRetry.click();
+  assert.deepStrictEqual(app.reads, [false, true, true, true]);
+  assert.deepStrictEqual(app.writes, [visible ? patch("a", { global_list: false })
+    : patch("a", { vpn_auto_priority: 3 }, base)]);
+  assert.match(app.nodes.autolistPreferenceMessage.textContent, visible
+    ? /In UI.*changed or is unavailable/ : /Priority.*changed or is unavailable/);
+  assert.ok(!app.timer && !app.nodes.autolistDiscard.hidden);
+}
+
+for (const reason of ["refused", "origin", "unsupported", "replaced"]) {
+  const base = autoBase(true, 1, "auto");
+  const row = server("a", base);
+  const app = await editor([row, server("b")]);
+  const late = reason === "replaced" ? Promise.withResolvers() : null;
+  if (reason === "refused") app.beforeWrite = () => { throw new Error("refused before write"); };
+  else app.alterReply = () => {
+    if (reason === "origin") row.preferences.vpn_auto_priority_origin = "auto";
+    if (reason === "unsupported") delete row.preferences_version_supported;
+    if (late) app.nextRead = late.promise;
+    throw new Error("reply lost");
+  };
+  app.edit("priority", "a", 3);
+  app.edit("visible", "b", false);
+  const saving = app.flush();
+  if (late) {
+    await nextTurn();
+    assert.deepStrictEqual(app.reads, [false, true, true]);
+    app.edit("priority", "a", 4);
+    app.edit("priority", "a", 3); // Same digit, new draft while the old readback is pending.
+    late.resolve();
+  }
+  await saving;
+  const priority = patch("a", { vpn_auto_priority: 3 }, base);
+  assert.deepStrictEqual(app.writes, [priority]);
+  assert.ok(!app.nodes.autolistRetry.hidden && !app.timer);
+  app.beforeWrite = app.alterReply = null;
+  row.preferences_version_supported = true;
+  Object.assign(row.preferences, base);
+  await app.nodes.autolistRetry.click();
+  assert.deepStrictEqual(app.writes, [priority, priority, patch("b", { global_list: false })]);
+  assert.ok(app.nodes.autolistPreferences.hidden);
 }
 
 {
