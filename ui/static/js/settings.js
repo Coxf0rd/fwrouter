@@ -26,6 +26,7 @@
   const trafficDrafts = new Map();
   let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
+  let settingsVisibilityRevision = 0;
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
   const settingsInventoryHydrations = new Map();
@@ -2056,9 +2057,17 @@
 
   async function loadSettingsWorkspace() {
     try {
-      const j = dataStore
-        ? await dataStore.getSettingsWorkspace()
-        : await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+      const readWorkspace = () => dataStore
+        ? dataStore.getSettingsWorkspace()
+        : fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+      let revision = settingsVisibilityRevision;
+      let j = await readWorkspace();
+      // Invalidating the cache does not cancel a read already in flight.
+      if (revision !== settingsVisibilityRevision) {
+        revision = settingsVisibilityRevision;
+        j = await readWorkspace();
+        if (revision !== settingsVisibilityRevision) return;
+      }
       settingsWorkspace = j.workspace || {};
       const subscription = settingsWorkspace.subscription || {};
       const backendUrl = normalizeSubscriptionPayload(subscription);
@@ -3682,9 +3691,10 @@
             control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
           } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
         }
+        settingsVisibilityRevision += 1;
         const workspace = settingsWorkspace;
         invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
-        if (workspace) settingsWorkspace = { ...workspace, display_settings: display };
+        settingsWorkspace = { ...workspace, display_settings: display };
         document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
           detail: { display_settings: display },
         }));
