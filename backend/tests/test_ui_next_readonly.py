@@ -128,7 +128,7 @@ def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monk
         "selective_default": "direct",
     })
     monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)
-    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda _key: None)
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: None)
 
     response = _client().get("/api/v2/ui-next/api/servers")
     assert response.status_code == 200
@@ -205,7 +205,24 @@ def _managed_health_modules(monkeypatch):
     return modules, connections, cached
 
 
-def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatch) -> None:
+def _xray_health_clock(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from fwrouter_api.services import live_probe_cache
+
+    elapsed = [0.0]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=elapsed[0])
+
+    monkeypatch.setattr(ui_next, "datetime", Clock)
+    monkeypatch.setattr(ui_next, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(live_probe_cache, "monotonic", ui_next.monotonic)
+    return elapsed
+
+
+def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatch, request) -> None:
     from fwrouter_api.adapters import mihomo, xray
 
     def forbidden(*_args, **_kwargs):
@@ -216,7 +233,11 @@ def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatc
     monkeypatch.setattr(xray.DEFAULT_XRAY_ADAPTER, "health", forbidden)
     monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
     monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
-    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda _key: None)
+    from fwrouter_api.services import live_probe_cache
+
+    elapsed = _xray_health_clock(monkeypatch)
+    live_probe_cache.clear_live_probe_cache()
+    request.addfinalizer(live_probe_cache.clear_live_probe_cache)
     response = _client().get("/api/v2/ui-next/api/health")
     assert response.status_code == 200
     components = response.json()["data"]["components"]
@@ -224,13 +245,42 @@ def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatc
     assert all(value["state"] == "unknown" for key, value in components.items() if key != "database")
     assert all("checkedAt" not in value for value in components.values())
 
-    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda key: {
-        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"
-    } if key == "state_snapshot.xray_health" else None)
-    components = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
-    assert components["clients"]["state"] == "ok"
-    assert components["clients"]["checkedAt"] == "2026-01-01T00:00:00Z"
-    assert components["vpn"]["state"] == "unknown"
+    key = "state_snapshot.xray_health"
+    value = {"runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}
+    elapsed[0] = 0.5
+    live_probe_cache.get_live_probe_cache(key, ttl_seconds=2, loader=lambda: value)
+    client = _client()
+
+    def read_clients():
+        components = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
+        assert components["vpn"]["state"] == "unknown"
+        return components["clients"]
+
+    for offset in (0.5, 1.5):
+        elapsed[0] = offset
+        assert read_clients() == {
+            "state": "ok", "checkedAt": value["checked_at"], "freshUntil": "2026-01-01T00:00:02Z",
+            "summary": "Xray runtime", "issues": [],
+        }
+    unknown = {"state": "unknown", "summary": "Xray runtime", "issues": []}
+    elapsed[0] = 2.0
+    assert live_probe_cache.peek_live_probe_cache(key) is value
+    assert read_clients() == unknown
+
+    value = {**value, "checked_at": "2026-01-01T00:00:02Z"}
+    live_probe_cache.get_live_probe_cache(key, ttl_seconds=1, loader=lambda: value, force_refresh=True)
+    assert read_clients()["freshUntil"] == "2026-01-01T00:00:03Z"
+    elapsed[0] = 3.0
+    assert read_clients() == unknown
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: (value, 3.0))
+    assert read_clients() == unknown  # Expired during the applicability guard.
+    for invalid in (
+        {"checked_at": "2026-02-30T00:00:03Z"}, {"checked_at": "2026-01-01T00:00:04Z"},
+        {"checked_at": "2026-01-01T00:00:03"}, {"runtime_state": "not_configured"},
+        {"runtime_state": "failed", "error_code": "RUNTIME_HEALTH_PROBE_FAILED"},
+    ):
+        monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({**value, **invalid}, 4.0))
+        assert read_clients() == unknown
 
 
 def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement(monkeypatch) -> None:
@@ -240,8 +290,9 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     modules, connections, cached = _managed_health_modules(monkeypatch)
     monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
     monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
-    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda _key: {
-        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"})
+    _xray_health_clock(monkeypatch)
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
+        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
         "runtime_state": "running", "active_server_id": "example"})
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
@@ -253,7 +304,7 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
         components = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
         for key in ("vpn", "clients"):
             assert components[key]["state"] == "unknown"
-            assert "checkedAt" not in components[key]
+            assert "checkedAt" not in components[key] and "freshUntil" not in components[key]
         servers = client.get("/api/v2/ui-next/api/servers").json()["data"]
         assert servers["activeServerId"] is None
         assert "vpnState" not in servers["routing"]

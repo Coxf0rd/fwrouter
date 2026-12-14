@@ -386,9 +386,15 @@ def get_live_probe_cache_many(
 
 
 def peek_live_probe_cache(key: str) -> Any | None:
-    now = monotonic()
+    entry = peek_live_probe_cache_with_expiry(key)
+    return entry[0] if entry is not None else None
+
+
+def peek_live_probe_cache_with_expiry(key: str) -> tuple[Any, float] | None:
+    """Read one completed value and its monotonic deadline without loading or waiting."""
     retired: list[tuple[float, Any, int]] = []
     with _CACHE_LOCK:
+        now = monotonic()
         _sweep_expired_locked(now, retired, requested_key=key)
         cached = _CACHE.get(key)
         if cached is None:
@@ -398,7 +404,7 @@ def peek_live_probe_cache(key: str) -> Any | None:
             _remove_cache_entry_locked(key, retired)
             return None
         _CACHE.move_to_end(key)
-        return value
+        return value, expires_at
 
 
 def clear_live_probe_cache() -> None:

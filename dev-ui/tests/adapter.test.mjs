@@ -999,6 +999,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const html = elements.healthComponents.innerHTML;
       assert.match(html, /В кэше Mihomo: Работает/);
       assert.match(html, /В кэше Xray: Не работает/);
+      assert.match(html, /Служба Xray/);
+      assert.doesNotMatch(html, /Клиенты и источники/);
       assert.doesNotMatch(html, /badge (green|error)/);
 
       const snapshot = json({ ok: true, data: {
@@ -1024,6 +1026,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await loadHealth(), true);
       assert.equal(elements.healthProgress.textContent, "");
       assert.match(elements.healthSummary.textContent, /Snapshot shown.*without running diagnostics/);
+      assert.match(elements.healthComponents.innerHTML, /Xray runtime/);
       assert.equal(await loadHealth(), false);
       assert.match(elements.healthProgress.textContent, /stale data/);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);
