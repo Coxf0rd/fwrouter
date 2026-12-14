@@ -407,14 +407,15 @@ function autoStatus(r) {
     return "unknown";
   return eligible ? "candidate" : enabled ? "excluded" : "off";
 }
-function autoLabel(r) {
-  switch (autoStatus(r)) {
+function autoStatusLabel(status) {
+  switch (status) {
     case "candidate": return l("Кандидат", "Candidate");
     case "excluded": return l("Включено, не кандидат", "Enabled, not a candidate");
     case "off": return l("Выключено", "Off");
     default: return l("Неизвестно", "Unknown");
   }
 }
+const autoLabel = (r) => autoStatusLabel(autoStatus(r));
 function snapshotTarget(r, sel) {
   return !stale && r?.present === true && r.id === sel.targetServerId &&
     (sel.mode === "manual" || (sel.mode === "auto" && autoStatus(r) === "candidate"));
@@ -523,16 +524,27 @@ const serverTable = createTable({
   filters: [
     {
       key: "availability",
-      label: () => l("Все состояния", "All statuses"),
+      label: () => readOnly ? l("Доступность: все", "Availability: all") : l("Все состояния", "All statuses"),
       options: () =>
         Object.entries(checks)
           .filter(([k]) => !readOnly || !["checking", "stale"].includes(k))
           .map(([k, [ru, en]]) => [
             k,
-            !readOnly && k === "unknown" ? l("Нет данных", "No data") : l(ru, en),
+            k === "unknown"
+              ? readOnly ? l("Доступность неизвестна", "Availability unknown") : l("Нет данных", "No data")
+              : l(ru, en),
           ]),
       test: (r, k) => rowCheckState(r) === k,
     },
+    ...(readOnly ? [{
+      key: "auto",
+      label: () => l("VPN-auto по снимку: все", "VPN-auto in snapshot: all"),
+      options: () => ["candidate", "excluded", "off", "unknown"].map((status) => [
+        status,
+        status === "unknown" ? l("VPN-auto: неизвестно", "VPN-auto: unknown") : autoStatusLabel(status),
+      ]),
+      test: (r, status) => autoStatus(r) === status,
+    }] : []),
   ],
   onRender: ({ total, count }) => {
     $("serverCount").textContent =
@@ -603,6 +615,11 @@ export function renderServerInventory() {
   $("admin-autolist").toggleAttribute("data-config-paused", !!job && !running);
   renderGlobal(s);
   $("demoAutoParams").hidden = !!api;
+  if (readOnly) {
+    const link = $("serverAdminLink");
+    link.hidden = !s;
+    link.textContent = l("Открыть VPN-auto в основном интерфейсе ↗", "Open VPN-auto in the main UI ↗");
+  }
   const scope = s?.vpnAuto?.scope;
   $("serverScope").textContent =
     (scope?.kind === "subscription"

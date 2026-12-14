@@ -618,6 +618,15 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const contains = (...ids) => ids.some((id) =>
         /private-/.test(el(id).textContent + el(id).innerHTML + el(id).value));
       const autoButton = el("serverAutoReturn"), serverTable = el("autoServerTable");
+      const adminLink = el("serverAdminLink");
+      const serverPage = await readFile(new URL("../index.html", import.meta.url), "utf8");
+      assert.match(serverPage, /<a id="serverAdminLink"[^>]* hidden href="\/\?view=admin#admin-autolist" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"/);
+      serverTable.before = (bar) => {
+        serverTable.bar = bar;
+        bar.addEventListener = (name, fn) => { bar[name] = fn; };
+      };
+      const serverFilter = (tableFilter, value) =>
+        serverTable.bar.change({ target: { dataset: { tableFilter }, value } });
       autoButton.setAttribute = (key, value) => { autoButton[key] = String(value); };
       autoButton.removeAttribute = (key) => { delete autoButton[key]; };
       await exercise("servers", loadServerInventory, renderServerInventory, {
@@ -626,12 +635,21 @@ test("read-only views interpret the actual facade projections", async (t) => {
         selection: { mode: "manual", targetServerId: "s" }, activeServerId: "s",
         routing: { mode: "VPN", vpnState: "up" },
         vpnAuto: { scope: { kind: "subscription", name: "private-scope" } },
-      }, () => contains("autoServerTable", "adminServerCurrent", "activeServerSource", "serverFeedback", "serverScope"),
+      }, () => {
+        const visible = contains("autoServerTable", "adminServerCurrent", "activeServerSource", "serverFeedback", "serverScope");
+        assert.equal(adminLink.hidden, !visible);
+        return visible;
+      },
       loadInitialServers);
       const feedback = el("serverFeedback"), source = el("activeServerSource");
       assert.match(serverTable.innerHTML, />Вручную<.*Выключено/s);
       assert.match(feedback.textContent, /Цель по снимку: private-server. Подключение не подтверждено/);
       assert.doesNotMatch(source.textContent, /private-source/);
+      assert.match(adminLink.textContent, /VPN-auto/);
+      assert.match(serverTable.bar.innerHTML, /data-table-filter="auto"/);
+      serverFilter("auto", "off");
+      assert.match(serverTable.innerHTML, /private-server/);
+      serverFilter("auto", "");
       const twin = { name: "Twin", present: true, canSelect: true, providerName: "Provider" };
       const servers = {
         routing: { mode: "GLOBAL" }, vpnAuto: { scope: { kind: "subscription", name: "Scope" } },
@@ -661,12 +679,33 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.doesNotMatch(serverTable.innerHTML, /role="switch"|>Доступен<|>Текущий</);
       assert.equal(autoButton["aria-pressed"], "true");
       assert.equal(source.textContent, "Выбор по снимку: Авто");
+      const serverReads = reads.length;
+      const listed = () => Array.from(serverTable.innerHTML.matchAll(/data-row-id="([^"]+)"/g), (m) => m[1]);
+      serverFilter("auto", "excluded");
+      assert.deepEqual(listed(), ["out"]);
+      serverFilter("auto", "unknown");
+      assert.deepEqual(listed(), ["bad", "gone"]);
+      serverFilter("auto", "candidate");
+      serverFilter("availability", "unavailable");
+      assert.deepEqual(listed(), []);
+      serverFilter("availability", "unknown");
+      assert.deepEqual(listed(), ["in"]);
+      assert.equal(el("serverCount").textContent, "1 / 4 в списке");
+      assert.equal(reads.length, serverReads);
+      serverFilter("auto", "");
+      serverFilter("availability", "");
       await loadServerInventory();
       noSelection();
+      assert.equal(adminLink.hidden, true);
+      serverFilter("auto", "candidate");
+      assert.deepEqual(listed(), []);
       const reloadServers = loadServerInventory();
       noSelection();
       assert.match(feedback.textContent, /устарели/);
       assert.equal(await reloadServers, true);
+      assert.equal(adminLink.hidden, false);
+      assert.deepEqual(listed(), ["in"]);
+      serverFilter("auto", "");
       assert.match(feedback.textContent, /Цель по снимку: Twin/);
       assert.equal(el("serverScope").textContent, "Источник: Scope");
       for (const targetServerId of ["out", "gone", "bad"]) {
