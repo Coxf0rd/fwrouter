@@ -76,21 +76,25 @@ export function renderHealth() {
     !has("getHealth") && !has("runHealthCheck")
       ? absent()
       : `${l("Компонентов с актуальным состоянием", "Components with current status")}: ${current.filter((x) => ["ok", "degraded", "failed"].includes(x)).length} / ${current.length}`;
-  $("runDiagnostics").disabled = healthBusy || !has("runHealthCheck");
-  $("runDiagnostics").title = !has("runHealthCheck")
-    ? l(
-        "Проверка требует подключения API.",
-        "The check requires an API connection.",
-      )
-    : "";
-  showPending($("runDiagnostics"), healthBusy);
+  if (readOnly && health)
+    $("healthSummary").textContent += l(
+      ". Показан снимок. «Обновить данные» перечитает его без запуска диагностики.",
+      ". Snapshot shown. “Refresh data” reloads it without running diagnostics.",
+    );
+  if (!readOnly) {
+    $("runDiagnostics").disabled = healthBusy || !has("runHealthCheck");
+    $("runDiagnostics").title = !has("runHealthCheck")
+      ? l("Проверка требует подключения API.", "The check requires an API connection.")
+      : "";
+    showPending($("runDiagnostics"), healthBusy);
+  }
   $("healthProgress").textContent = healthDenied
     ? l("Сведения о состоянии недоступны.", "Health data unavailable.")
     : healthError
       ? l("Не удалось получить данные: ", "Could not obtain data: ") +
         healthError +
         (stale ? l(" · устаревшие данные", " · stale data") : "")
-      : "";
+      : readOnly && healthBusy ? l("Чтение снимка…", "Reading snapshot…") : "";
   updateDetails(
     $("healthComponents"),
     Object.entries(healthKeys)
@@ -139,13 +143,14 @@ export async function loadHealth(run = false) {
   const method = run ? "runHealthCheck" : "getHealth";
   if (!has(method) || healthBusy) return;
   healthBusy = true;
-  healthError = "";
+  if (!readOnly || !stale) healthError = "";
 
   renderHealth();
   try {
     const data = await api[method]();
     if (!isObj(data?.components)) throw invalid();
     health = data;
+    healthError = "";
     healthLoaded = true;
     healthDenied = false;
     stale = false;
@@ -183,8 +188,12 @@ export function loadInitialHealth() {
   if (!healthLoaded && !healthDenied) loadHealth();
 }
 export function setupHealth(isVisible) {
+  if (readOnly) {
+    $("runDiagnostics").hidden = true;
+    $("runDiagnostics").disabled = true;
+    return;
+  }
   $("runDiagnostics").onclick = () => loadHealth(true);
-  if (readOnly) return;
   // Recompute expiry even when the tab remains visible.
   setInterval(() => {
     if (isVisible() && health && !healthBusy) renderHealth();

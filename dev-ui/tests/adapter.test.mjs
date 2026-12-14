@@ -838,12 +838,12 @@ test("read-only views interpret the actual facade projections", async (t) => {
     });
 
     await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
-      const { loadHealth, loadInitialHealth, renderHealth } = await import("../static/js/settings/health.js");
+      const { loadHealth, loadInitialHealth, renderHealth, setupHealth } = await import("../static/js/settings/health.js");
       const { setupRecovery } = await import("../static/js/core/interaction.js");
       const openDetail = { dataset: { block: "database" }, open: true };
       const elements = {
         healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
-        runDiagnostics: { toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
+        runDiagnostics: {},
         healthComponents: { querySelectorAll: () => [openDetail] },
       };
       let online, retry;
@@ -866,12 +866,16 @@ test("read-only views interpret the actual facade projections", async (t) => {
       t.mock.method(globalThis, "setTimeout", (fn) => { timers.add(fn); return fn; });
       t.mock.method(globalThis, "clearTimeout", (fn) => timers.delete(fn));
       setupRecovery();
+      setupHealth(() => true);
+      assert.equal(elements.runDiagnostics.hidden, true);
+      assert.equal(elements.runDiagnostics.onclick, undefined);
       const denied = async () => {
         const readsBefore = reads.length;
         assert.equal(timers.size, 0);
         renderHealth();
         assert.equal(elements.runDiagnostics.disabled, true);
         assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+        assert.doesNotMatch(elements.healthSummary.textContent, /Показан снимок|Snapshot shown/);
         assert.match(elements.healthProgress.textContent, /^(Сведения о состоянии недоступны|Health data unavailable)\.$/);
         assert.doesNotMatch(elements.healthComponents.innerHTML, /retained|В кэше|Cached|badge (green|error)/);
         assert.doesNotMatch(elements.healthTechnical.textContent, /retained/);
@@ -882,14 +886,19 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.equal(reads.length, readsBefore);
       };
       replies.push(json(null, 403));
-      assert.equal(await loadHealth(), false);
+      const firstHealth = loadHealth();
+      assert.match(elements.healthProgress.textContent, /Чтение снимка/);
+      assert.equal(await firstHealth, false);
       await denied();
       replies.push(json({ ok: true, data: { components: {
         vpn: { state: "ok" }, clients: { state: "failed", checkedAt: "2026-04-02T10:00:00Z" },
       } } }));
-      assert.equal(await loadHealth(), true);
+      const afterDenial = loadHealth();
+      assert.match(elements.healthProgress.textContent, /Сведения о состоянии недоступны/);
+      assert.equal(await afterDenial, true);
       assert.equal(elements.healthTitle.textContent, "Неизвестно");
       assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+      assert.match(elements.healthSummary.textContent, /Показан снимок.*без запуска диагностики/);
       const html = elements.healthComponents.innerHTML;
       assert.match(html, /В кэше Mihomo: Работает/);
       assert.match(html, /В кэше Xray: Не работает/);
@@ -917,10 +926,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       replies.push(snapshot, json(null, 503), json(null, 403));
       assert.equal(await loadHealth(), true);
       assert.equal(elements.healthProgress.textContent, "");
+      assert.match(elements.healthSummary.textContent, /Snapshot shown.*without running diagnostics/);
       assert.equal(await loadHealth(), false);
       assert.match(elements.healthProgress.textContent, /stale data/);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);
-      await retry(); // Ordinary transient failures still register recovery.
+      const retrying = retry(); // Ordinary transient failures still register recovery.
+      await Promise.resolve();
+      assert.match(elements.healthProgress.textContent, /stale data/);
+      await retrying;
       await denied();
       replies.push(json({ ok: true, data: { components: {} } }));
       assert.equal(await loadHealth(), true);
