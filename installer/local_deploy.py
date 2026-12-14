@@ -146,7 +146,10 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
             dev_current = dev_sha[:12] + (" (dirty)" if dev_current.get("dirty") else "")
         lines.append(f"Active DEV: {dev_current[:24] if dev_current else 'None'}")
         lines.append(f"Stable rollback: {rollback[:12] if rollback else 'Unavailable'}")
-        lines.append(f"Managed storage: {storage.get('managed_bytes', 0)} bytes. "
+        managed = "NOT_VERIFIED"
+        if "managed_bytes" in storage and storage.get("managed_bytes_status") != "NOT_VERIFIED":
+            managed = f"{storage['managed_bytes']} bytes"
+        lines.append(f"Managed storage: {managed}. "
                      f"Reclaimed: {storage.get('cleanup_reclaimed_bytes', 0)} bytes")
         if storage.get("dev_snapshot_bytes"):
             lines.append(f"DEV snapshot: {storage['dev_snapshot_bytes']} bytes")
@@ -5776,12 +5779,14 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None, *, iden
         try:
             managed += (_backup_directory(paths, backup) / backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Pinned rollback backup size could not be measured safely.")
     retired_backup = identity.get("database_rollback_retired")
     if retired_backup and _valid_managed_backup(retired_backup, complete=True):
         try:
             managed += (_backup_directory(paths, retired_backup) / retired_backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Retained rollback backup size could not be measured safely.")
     baseline_backup = identity.get("dev_baseline_backup")
     if baseline_backup is not None:

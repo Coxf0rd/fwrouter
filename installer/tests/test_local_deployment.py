@@ -2718,6 +2718,24 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
     assert len(created) == 1 and len(writes) == 2
 
 
+def test_managed_storage_distinguishes_zero_from_missing_or_partial_totals(deployment_fixture, capsys) -> None:
+    deploy, paths, *_ = deployment_fixture
+
+    def show(storage):
+        deploy._emit_result({"storage": storage}, as_json=False)
+        return capsys.readouterr().out
+
+    assert "Managed storage: NOT_VERIFIED. Reclaimed: 0 bytes" in show({"managed_release_bytes": 64})
+    assert "Managed storage: 0 bytes. Reclaimed: 0 bytes" in show({"managed_bytes": 0})
+    missing = {"id": "c" * 32, "source_sha": "a" * 40, "backend_sha256": "b" * 64, "schema": 27,
+               "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    for key in ("database_rollback", "database_rollback_retired"):
+        result = {}
+        deploy._refresh_storage_summary(paths, result, identity={key: missing})
+        assert result["storage"]["managed_bytes"] > 0
+        assert "Managed storage: NOT_VERIFIED." in show(result["storage"])
+
+
 def test_rollback_report_follows_selected_generation_and_checks_only_its_pin(
         deployment_fixture, monkeypatch) -> None:
     deploy, paths, *_ = deployment_fixture
