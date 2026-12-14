@@ -60,6 +60,31 @@ canonical topology/evidence is absent; manual-only checks cannot qualify an
 automatic candidate. Priority weights and on-demand checks keep their existing
 behavior.
 
+## Manual VPN watchdog check (v1 proposal)
+
+`POST /api/v2/watchdog/vpn/check` delegates to `watchdog.run_vpn_watchdog_check`.
+The route rejects `allow_switch=true` without `confirm_switch=true` before runtime
+selection (`error.code=WATCHDOG_SWITCH_CONFIRMATION_REQUIRED`, empty data).
+Otherwise `ok` mirrors `data.watchdog.ok`; the outcomes below are in `data.watchdog`,
+not the envelope error. Permission to switch is not evidence of a switch.
+
+Core selects the active `vpn_dataplane` adapter. A ready external replacement for
+Mihomo takes priority; its controller uses the connection's own target and
+capabilities, never Mihomo's selector. External selector support requires
+`source.capabilities.supports_selector_api` and both state and failover URLs.
+It does not provide a per-target quality probe.
+
+| Active target, no recent successful ping | Manual outcome with switching confirmed |
+| --- | --- |
+| Enabled Mihomo, running, traffic attempts and successful target probe | `healthy`, no switch |
+| Enabled Mihomo reports not configured, or external selector state read raises an I/O error | Adapter ready but controller not ready: `ok=false`, `runtime_unavailable`, `error_code=WATCHDOG_RUNTIME_UNAVAILABLE`; requested switch permission retained, no action |
+| External without selector support, idle | `no_failure_no_traffic`, no probe |
+| Same external runtime, traffic attempts | `external_runtime_active`; `external_runtime_ready` describes readiness, not measured quality |
+| External selector state identifies a target, traffic attempts | `selection_deferred`, `active_check.error_code=WATCHDOG_PROBE_UNAVAILABLE`; no failover request |
+
+The last three cases report `allow_switch=false`. None changes Core's selection
+fence. These are manual decisions, not automatic recovery or native path proof.
+
 ## VPN-auto Selection Ownership (Source Checkpoint)
 
 Core owns the global `vpn-auto` selector target, `routing_global_state.active_auto_server_id`, and selection provenance. Watchdog and manual recovery provide a revision-bound decision snapshot; they do not write selection state directly. Core snapshots intent, eligibility, active/provenance, and runtime identity, then performs bounded network probes outside the shared writer guard. It reacquires the guard, revalidates the snapshot and candidate path, applies and reads back the exact target, and commits selection with a revision CAS.
