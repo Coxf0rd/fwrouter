@@ -330,7 +330,16 @@ def find_active_lock_conflict(
         return None
 
     cleanup_stale_running_jobs()
+    with db_session() as connection:
+        return _find_active_lock_conflict(connection, wanted_tokens, exclude_job_id=exclude_job_id)
 
+
+def _find_active_lock_conflict(
+    connection: sqlite3.Connection,
+    wanted_tokens: set[str],
+    *,
+    exclude_job_id: str | None = None,
+) -> dict[str, Any] | None:
     query = """
         SELECT *
         FROM jobs
@@ -347,8 +356,7 @@ def find_active_lock_conflict(
 
     query += " ORDER BY created_at ASC"
 
-    with db_session() as connection:
-        rows = connection.execute(query, tuple(params)).fetchall()
+    rows = connection.execute(query, tuple(params)).fetchall()
 
     for row in rows:
         active_job = _row_to_job(row)
@@ -370,22 +378,22 @@ def create_job(
 ) -> dict[str, Any]:
     """Create a queued job in SQLite and return its DTO.
 
-    If lock_key is set, another queued/running job with the same lock_key blocks
-    creation and raises JobLockConflictError.
+    A queued or running job holding any requested lock scope blocks creation
+    and raises JobLockConflictError.
     """
 
     cleanup_stale_running_jobs()
-
-    if lock_key:
-        active_lease = get_active_lock_lease(lock_key)
-        if active_lease is not None:
-            active_job = get_job_without_cleanup(str(active_lease["owner_job_id"])) or active_lease
-            raise JobLockConflictError(lock_key, active_job)
-
+    wanted_tokens = _lock_tokens(lock_key)
     job_id = str(uuid4())
 
     try:
         with db_session() as connection:
+            if lock_key and wanted_tokens:
+                connection.execute("BEGIN IMMEDIATE")
+                active_job = _find_active_lock_conflict(connection, wanted_tokens)
+                if active_job is not None:
+                    raise JobLockConflictError(lock_key, active_job)
+
             connection.execute(
                 """
                 INSERT INTO jobs (

@@ -232,6 +232,20 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
         execution["terminal_report_count"] += 1
     if report.when == "call":
         execution["call_report_count"] += 1
+    # Pytest repeats properties across phases. Read only the final report for this exact node.
+    if (report.when == "teardown"
+            and nodeid == "backend/tests/test_database_backup.py::test_schema27_wal_jobs_snapshot_visibility"):
+        key = "sqlite_wal_v1"
+        if key in execution or previous != "passed" or not report.passed:
+            execution[key] = None
+            return
+        properties = [pair[1] for pair in getattr(report, "user_properties", ())
+                      if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] == key]
+        sample = properties[0] if len(properties) == 1 else None
+        execution[key] = (
+            sample if type(sample) is list and len(sample) == 8
+            and all(type(value) is int and 0 <= value < 2**31 for value in sample) else None
+        )
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
