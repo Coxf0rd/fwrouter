@@ -1224,6 +1224,15 @@ def _deployment_seed(tmp_path_factory, request) -> tuple[Path, str]:
 
 @pytest.fixture
 def deployment_fixture(tmp_path: Path, request, _deployment_seed):
+    return _prepare_deployment(tmp_path, request, _deployment_seed, with_old_source=True)
+
+
+@pytest.fixture
+def deployment_target_only(tmp_path: Path, request, _deployment_seed):
+    return _prepare_deployment(tmp_path, request, _deployment_seed, with_old_source=False)
+
+
+def _prepare_deployment(tmp_path: Path, request, _deployment_seed, *, with_old_source: bool):
     target = tmp_path / "host"
     release_root = target / "opt/.fwrouter-ui-releases"
 
@@ -1240,9 +1249,10 @@ def deployment_fixture(tmp_path: Path, request, _deployment_seed):
 
     request.addfinalizer(cleanup_immutable_releases)
     source = ROOT
-    old_source = pristine_checkout(tmp_path)
+    old_source = pristine_checkout(tmp_path) if with_old_source else None
     seed, revision = _deployment_seed
-    assert command(["/usr/bin/git", "-C", str(old_source), "rev-parse", "HEAD"]).stdout.strip() == revision
+    revision_root = old_source if old_source is not None else source
+    assert command(["/usr/bin/git", "-C", str(revision_root), "rev-parse", "HEAD"]).stdout.strip() == revision
     shutil.copytree(seed, target, symlinks=True, copy_function=shutil.copy2)
     lock = "opt/.fwrouter-component-install.lock"
     original = (seed / lock).lstat()
@@ -1666,8 +1676,8 @@ def test_schema2_checkpoint_transfers_through_real_owner_compatibility(
     ids=("active", "inactive", "failed", "malformed", "nonzero", "command-error", "timeout"),
 )
 def test_production_check_observes_xray_read_only_and_fails_closed(
-        deployment_fixture, monkeypatch, xray_result, expected_status) -> None:
-    deploy, paths, source, _old_source, _marker, _backend_env, _active, _calls, _owner_driver, _system_driver = deployment_fixture
+        deployment_target_only, monkeypatch, xray_result, expected_status) -> None:
+    deploy, paths, source, _old_source, _marker, _backend_env, _active, _calls, _owner_driver, _system_driver = deployment_target_only
     from dataclasses import replace
 
     paths = replace(paths, test_driver=False)
@@ -2670,10 +2680,10 @@ def test_retired_backup_is_preserved_while_configured_recovery_references_it(
                                       "current_baseline", "completed_updater", "pending_updater",
                                       "failed_updater", "unknown_complete"])
 def test_obsolete_dev_baseline_backup_is_removed_after_valid_stable_rollback(
-        deployment_fixture, monkeypatch, scenario) -> None:
+        deployment_target_only, monkeypatch, scenario) -> None:
     import sqlite3
 
-    deploy, paths, *_ = deployment_fixture
+    deploy, paths, *_ = deployment_target_only
     paths.state_dir.mkdir(mode=0o700, parents=True)
     root = paths.state_dir / "deploy-rollback-backups"
     root.mkdir(mode=0o700)
@@ -2817,10 +2827,10 @@ def test_backup_storage_alias_matches_complete_and_reservation_pins(deployment_f
                                       "wrong_replacement", "missing_replacement",
                                       "interrupted_alias_write", "interrupted_final_write"])
 def test_retired_backup_cleanup_retires_stale_baseline_alias_before_deletion(
-        deployment_fixture, monkeypatch, scenario) -> None:
+        deployment_target_only, monkeypatch, scenario) -> None:
     import sqlite3
 
-    deploy, paths, *_ = deployment_fixture
+    deploy, paths, *_ = deployment_target_only
     paths.state_dir.mkdir(mode=0o700, parents=True)
     root = paths.state_dir / "deploy-rollback-backups"
     root.mkdir(mode=0o700)
