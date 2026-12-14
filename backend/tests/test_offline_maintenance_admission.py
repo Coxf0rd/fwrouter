@@ -966,10 +966,16 @@ def test_offline_rebuild_refuses_missing_or_changed_pinned_backup_on_forward_ret
 
 
 @pytest.mark.no_database_autoinit
-@pytest.mark.parametrize("add_future_table", [False, True])
+@pytest.mark.parametrize("scenario", [
+    pytest.param("existing", id="False"),
+    pytest.param("future", id="True"),
+    pytest.param("historical-marker", id="historical-marker"),
+])
 def test_offline_rebuild_rejects_unexported_durable_rows_before_backup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, add_future_table: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str,
 ) -> None:
+    from contextlib import closing
+
     from fwrouter_api.core.config import get_settings
     from fwrouter_api.db.connection import get_db_path, initialize_database
     from fwrouter_api.services.control_plane_transfer import export_control_plane_snapshot
@@ -978,43 +984,58 @@ def test_offline_rebuild_rejects_unexported_durable_rows_before_backup(
     monkeypatch.setenv("FWROUTER_STATE_DIR", str(state_root))
     get_settings.cache_clear()
     state_root.mkdir(mode=0o700)
-    _state_root, operation_id, lifecycle_fd, maintenance_fd, _checkpoint_path = _fixture(
+    _state_root, operation_id, lifecycle_fd, maintenance_fd, checkpoint_path = _fixture(
         monkeypatch, tmp_path, state_root=state_root,
     )
-    monkeypatch.setattr(
-        "fwrouter_api.adapters.xray_common._default_xray_config_path",
-        lambda: str(tmp_path / "owned-xray" / "config.json"),
-    )
-    initialize_database()
-    db_path = get_db_path()
-    connection = sqlite3.connect(db_path)
     try:
-        connection.execute(
-            "INSERT INTO provider_bindings(source_ref,provider_id,resource_id,logical_server_id,"
-            "protocol,updated_at) VALUES ('test-source','test-provider','test-resource',"
-            "'test-logical','vless',0)",
+        monkeypatch.setattr(
+            "fwrouter_api.adapters.xray_common._default_xray_config_path",
+            lambda: str(tmp_path / "owned-xray" / "config.json"),
         )
-        connection.execute(
-            "INSERT INTO provider_credentials(source_ref,api_key) VALUES ('test-source','synthetic-secret')",
+        initialize_database()
+        db_path = get_db_path()
+        ledger_only = scenario == "historical-marker"
+        marker = ("bootstrap_discovered_tailscale_v1", "2026-08-27 12:00:00")
+        with closing(sqlite3.connect(db_path)) as connection:
+            if ledger_only:
+                connection.execute(
+                    "INSERT INTO external_connection_migrations(migration_key, applied_at) VALUES (?, ?)", marker,
+                )
+                expected_tables = ["external_connection_migrations"]
+            else:
+                connection.execute(
+                    "INSERT INTO provider_bindings(source_ref,provider_id,resource_id,logical_server_id,"
+                    "protocol,updated_at) VALUES ('test-source','test-provider','test-resource',"
+                    "'test-logical','vless',0)",
+                )
+                connection.execute(
+                    "INSERT INTO provider_credentials(source_ref,api_key) VALUES ('test-source','synthetic-secret')",
+                )
+                connection.execute(
+                    "INSERT INTO subscription_accounts(slug,display_name) VALUES ('test-account','synthetic')"
+                )
+                expected_tables = [
+                    "provider_bindings", "provider_credentials", "sqlite_sequence", "subscription_accounts",
+                ]
+            connection.commit()
+
+        # Export the canonical schema before introducing any unknown object.
+        source_snapshot = export_control_plane_snapshot(include_secrets=False, write_file=False)["snapshot"]
+        if scenario == "future":
+            with closing(sqlite3.connect(db_path)) as connection:
+                connection.execute("CREATE TABLE future_managed_state (value TEXT NOT NULL)")
+                connection.execute("INSERT INTO future_managed_state(value) VALUES ('must-not-be-lost')")
+                connection.commit()
+            expected_tables.append("future_managed_state")
+        if ledger_only:
+            source_before = db_path.stat()
+            digest_before = database_admin._logical_database_digest(db_path)
+            checkpoint_before = checkpoint_path.read_bytes()
+            assert json.loads(checkpoint_before)["maintenance_operation"]["status"] == "pending"
+        monkeypatch.setattr(
+            database_admin, "_operation_backup",
+            lambda *_args, **_kwargs: pytest.fail("must reject unsupported state before backup"),
         )
-        connection.execute("INSERT INTO subscription_accounts(slug,display_name) VALUES ('test-account','synthetic')")
-        connection.commit()
-    finally:
-        connection.close()
-    # Export while the source has canonical schema, then introduce the
-    # unknown object whose durable rows must be refused before backup.
-    source_snapshot = export_control_plane_snapshot(
-        include_secrets=False, write_file=False,
-    )["snapshot"]
-    if add_future_table:
-        with sqlite3.connect(db_path) as connection:
-            connection.execute("CREATE TABLE future_managed_state (value TEXT NOT NULL)")
-            connection.execute("INSERT INTO future_managed_state(value) VALUES ('must-not-be-lost')")
-    monkeypatch.setattr(
-        database_admin, "_operation_backup",
-        lambda *_args, **_kwargs: pytest.fail("must reject unsupported state before backup"),
-    )
-    try:
         with admission.offline_rebuild_lease(
             maintenance_fd, lifecycle_fd, state_root=state_root,
         ):
@@ -1022,15 +1043,22 @@ def test_offline_rebuild_rejects_unexported_durable_rows_before_backup(
                 snapshot=source_snapshot, operation_id=operation_id,
             )
         assert result["ok"] is False
+        assert result["stage"] == "restore_eligibility"
         assert result["error"]["code"] == "DATABASE_REBUILD_UNSUPPORTED_DURABLE_TABLES"
-        expected_tables = [
-            "provider_bindings", "provider_credentials", "sqlite_sequence", "subscription_accounts",
-        ]
-        if add_future_table:
-            expected_tables.append("future_managed_state")
         assert result["error"]["tables"] == sorted(expected_tables)
-        assert "synthetic-secret" not in json.dumps(result)
+        response = json.dumps(result)
+        assert "synthetic-secret" not in response
         assert not (state_root / "backups").exists()
+        if ledger_only:
+            assert all(value not in response for value in marker)
+            source_after = db_path.stat()
+            assert (source_after.st_dev, source_after.st_ino) == (source_before.st_dev, source_before.st_ino)
+            assert database_admin._logical_database_digest(db_path) == digest_before
+            assert checkpoint_path.read_bytes() == checkpoint_before
+            assert admission.startup_allowed(state_root) is False
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as connection:
+                rows = connection.execute("SELECT migration_key, applied_at FROM external_connection_migrations")
+                assert rows.fetchall() == [marker]
     finally:
         os.close(maintenance_fd)
         os.close(lifecycle_fd)
