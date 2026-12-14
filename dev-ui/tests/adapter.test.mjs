@@ -280,14 +280,15 @@ test("read-only views interpret the actual facade projections", async (t) => {
     });
 
     await t.test("monthly failure clears rows and waits for explicit refresh, unlike other reads", async (t) => {
-      const { enterTraffic, setupTraffic } = await import("../static/js/core/traffic.js");
+      const { enterTraffic, setupTraffic, renderTraffic } = await import("../static/js/core/traffic.js");
       const { setupRecovery, reportRead } = await import("../static/js/core/interaction.js");
       const table = { innerHTML: "", replaceChildren() { this.innerHTML = ""; } };
       const status = {};
       const elements = {
         monthlyTrafficPanel: {}, monthlyTrafficStatus: status,
         monthlyTrafficTable: table, monthlyTrafficRefresh: { setAttribute() {} },
-        trafficPeriod: {}, trafficRefresh: {}, connectionWarning: {},
+        trafficPeriodControls: {}, trafficPeriod: { innerHTML: "" }, trafficRefresh: {},
+        trafficStatus: {}, trafficMetrics: {}, trafficRange: {}, connectionWarning: {},
         toast: { classList: { add() {}, remove() {} }, append(node) { this.message = node.textContent; } },
       };
       let retry, online, retries = 0;
@@ -308,6 +309,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
       setupRecovery();
       setupTraffic();
+      renderTraffic();
+      assert.equal(elements.trafficPeriodControls.hidden, true);
+      assert.equal(elements.trafficPeriod.innerHTML, "");
+      assert.equal(elements.trafficPeriod.onchange, undefined);
+      assert.equal(elements.trafficRefresh.onclick, undefined);
+      assert.equal(elements.trafficStatus.textContent, "");
+      assert.equal(elements.monthlyTrafficPanel.hidden, false);
+      assert.equal(reads.length, 0);
       const snapshot = {
         aggregation: "subject-calendar-month", complete: true,
         items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
@@ -735,8 +744,18 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.match(settings.innerHTML, /LAN-client/);
       };
       replies.push(ok(profile), json(null, 403));
+      const beforeCard = reads.length;
       activate(settings, "c");
       await settle();
+      assert.equal(reads.length, beforeCard + 1);
+      assert.equal(el("clientPeriodControls").hidden, true);
+      assert.equal(el("clientPeriod").innerHTML, "");
+      assert.equal(el("clientPeriod").onchange, undefined);
+      assert.equal(el("clientRefresh").onclick, undefined);
+      assert.equal(el("clientProfileRefresh").hidden, false);
+      assert.match(el("clientTrafficStatus").textContent, /Детализация трафика для этого клиента недоступна/);
+      assert.equal(el("clientTrafficBody").innerHTML, "");
+      assert.match(el("clientDomainRows").innerHTML, /Статистика DNS для этого клиента недоступна/);
       assert.equal(el("clientDetailName").textContent, profile.name);
       assert.match(el("clientOverview").innerHTML, /Сети и прочие/);
       state.locale = "en";

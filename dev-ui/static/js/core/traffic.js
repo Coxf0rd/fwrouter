@@ -40,10 +40,12 @@ export function renderTraffic() {
   const status = $("trafficStatus"),
     body = $("trafficMetrics");
   status.textContent = !available()
-    ? l(
-        "Статистика за выбранный период недоступна: API отчётов не подключён.",
-        "Period statistics are unavailable: the reporting API is not connected.",
-      )
+    ? readOnly
+      ? monthlyAvailable() ? "" : l("Источник данных недоступен", "Data source unavailable")
+      : l(
+          "Статистика за выбранный период недоступна: API отчётов не подключён.",
+          "Period statistics are unavailable: the reporting API is not connected.",
+        )
     : failed
       ? snapshot
         ? l(
@@ -283,10 +285,11 @@ export function enterTraffic() {
   if (readOnly || !monthlySnapshot || monthlyFailed) return loadMonthlyTraffic();
 }
 export function setupTraffic() {
+  $("monthlyTrafficRefresh").onclick = () => loadMonthlyTraffic({ manual: true });
+  if (readOnly) return;
   $("trafficPeriod").onchange = (e) => {
     const next = Number(e.target.value);
     if (next !== weeks) loadReport(next, { manual: true });
   };
   $("trafficRefresh").onclick = () => loadReport(weeks, { manual: true });
-  $("monthlyTrafficRefresh").onclick = () => loadMonthlyTraffic({ manual: true });
 }

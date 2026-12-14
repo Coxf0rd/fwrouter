@@ -87,10 +87,12 @@ function domainView() {
             "За этот период DNS-запросы не зафиксированы.",
             "No DNS queries were recorded for this period.",
           )
-        : l(
-            "Статистика DNS за этот период недоступна.",
-            "DNS statistics are unavailable for this period.",
-          ),
+        : readOnly
+          ? l("Статистика DNS для этого клиента недоступна.", "DNS statistics are unavailable for this client.")
+          : l(
+              "Статистика DNS за этот период недоступна.",
+              "DNS statistics are unavailable for this period.",
+            ),
     );
     return;
   }
@@ -252,10 +254,12 @@ export function renderClientDetails() {
           "Снимок инвентаря за 7 дней · детализация и выбор периода недоступны.",
           "7-day inventory snapshot · breakdown and period selection unavailable.",
         )
-      : l(
-          "Статистика за выбранный период для этого клиента недоступна.",
-          "Period statistics are unavailable for this client.",
-        )
+      : readOnly
+        ? l("Детализация трафика для этого клиента недоступна.", "Traffic details are unavailable for this client.")
+        : l(
+            "Статистика за выбранный период для этого клиента недоступна.",
+            "Period statistics are unavailable for this client.",
+          )
     : trafficError
       ? report
         ? l(
@@ -511,8 +515,10 @@ export function setupClientDetails() {
     }
   });
   $("clientProfileRefresh").onclick = () => loadProfile(true);
-  $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
-  $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  if (!readOnly) {
+    $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
+    $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  }
   $("clientDnsLimit").onchange = (e) => {
     if (current) {
       current.limit = Number(e.target.value);
