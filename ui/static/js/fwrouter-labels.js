@@ -257,6 +257,21 @@
     return choices.filter(mode => supported.includes(mode));
   }
 
+  function subjectAliasPayload(alias, guard) {
+    const payload = { alias: alias || null };
+    if (!guard) return payload;
+    if ((guard.alias !== null && typeof guard.alias !== "string") || typeof guard.mac_address !== "string" || !guard.mac_address
+        || guard.is_active !== true || guard.inventory_role !== "lan_client" || guard.implementation_kind !== "lan") return null;
+    payload.expected_alias = guard.alias;
+    return payload;
+  }
+
+  function subjectAliasConfirmed(subject, id, payload, guard) {
+    return subject?.subject_id === id && subject.alias === payload.alias
+      && subject.detail?.mac_address === guard.mac_address && subject.subject_role === guard.inventory_role
+      && subject.implementation_kind === guard.implementation_kind;
+  }
+
   function subjectModeRejected(error) {
     // POST may return a conflict in an HTTP 200 envelope. Poll failures carry the terminal job.
     const status = error.job?.status || error.payload?.data?.status;
@@ -291,6 +306,8 @@
     presentationState,
     presentationLevelClass,
     settingsModeOptions,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
     subjectModeRejected,
     defaultEnabledModeFor,
     safeHumanServerLabel,
