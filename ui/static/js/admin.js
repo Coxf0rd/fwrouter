@@ -1292,7 +1292,54 @@
     wrap.innerHTML = renderAdminVlessClientsHtml(adminVlessClients);
   }
 
-  function renderAdminDevices() {
+  function guardedLanDevice(device) {
+    // The existing guard validates active LAN role, implementation, MAC and nullable alias.
+    return device.id.trim() && device.aliasGuard && subjectAliasPayload(null, device.aliasGuard)
+      && uniqueAdminDevice(adminDevicesData, device.id) === device;
+  }
+
+  function collectAdminLanDrafts() {
+    const drafts = new Map();
+    if (adminDevicesTab !== "lan" || !adminDevicesData.length) return drafts;
+    const { localClients } = splitDevices(adminDevicesData, adminClientDisplaySettings);
+    for (const device of localClients) {
+      if (!guardedLanDevice(device)) continue;
+      const edits = adminDeviceEdits(device.id, device);
+      if (!edits?.saveButton || edits.saveButton.disabled) continue;
+      const alias = edits.aliasDirty ? edits.aliasInput.value : undefined;
+      const mode = edits.modeDirty && device.committedMode ? edits.mode : undefined;
+      if (alias !== undefined || mode) {
+        drafts.set(device.id, { mac: device.mac, expectedAlias: device.aliasGuard.alias,
+          committedMode: device.committedMode, alias, mode });
+      }
+    }
+    return drafts;
+  }
+
+  function restoreAdminLanDrafts(localClients, drafts) {
+    for (const device of localClients) {
+      const draft = drafts.get(device.id);
+      if (!draft || draft.mac !== device.mac || !guardedLanDevice(device)) continue;
+      const edits = adminDeviceEdits(device.id, device);
+      if (!edits?.saveButton) continue;
+      const { aliasInput, modeSelect } = edits;
+      // Only carry the edited controls. The new row owns its baseline and guard.
+      if (draft.alias !== undefined && draft.expectedAlias === device.aliasGuard.alias
+          && aliasInput && !aliasInput.disabled && aliasInput.dataset.initialValue !== undefined
+          && draft.alias.trim() !== aliasInput.dataset.initialValue.trim()) {
+        aliasInput.value = draft.alias;
+        aliasInput.dataset.editedValue = draft.alias.trim();
+      }
+      if (draft.mode && draft.committedMode === device.committedMode && modeSelect
+          && adminDeviceModeOptions(device).includes(draft.mode)
+          && Array.from(modeSelect.options).some((option) => option.value === draft.mode && !option.disabled)) {
+        modeSelect.value = draft.mode;
+        modeSelect.dataset.editedValue = draft.mode;
+      }
+    }
+  }
+
+  function renderAdminDevices(drafts) {
     const wrap = el("adminDevicesWrap");
     if (!wrap) return;
 
@@ -1326,6 +1373,7 @@
           : localClients;
 
     wrap.innerHTML = renderAdminDeviceRows(items, cleanHostname);
+    if (drafts?.size && adminDevicesTab === "lan") restoreAdminLanDrafts(localClients, drafts);
 
     enhanceAdminSelects(wrap);
     syncAllAdminDeviceSaveStates();
@@ -1344,6 +1392,8 @@
         dataStore ? dataStore.getSettingsInventory({ role: "host_runtime", limit: 500, force: Boolean(refresh) }) : fetchApiV2("/ui/settings/inventory?role=host_runtime&limit=500", { cache: "no-store" }),
         dataStore ? dataStore.getSettingsInventory({ role: "router_core", limit: 500, force: Boolean(refresh) }) : fetchApiV2("/ui/settings/inventory?role=router_core&limit=500", { cache: "no-store" }),
       ]);
+      // Read the current controls after the await: another edit may have happened in flight.
+      const drafts = collectAdminLanDrafts();
       adminClientDisplaySettings = displayData.display_settings || adminClientDisplaySettings;
       const hiddenSubjectIds = new Set(
         Array.isArray(adminClientDisplaySettings.hidden_subject_ids)
@@ -1390,6 +1440,7 @@
             alias: item.alias, mac_address: item.mac_address, is_active: item.is_active,
             inventory_role: item.inventory_role, implementation_kind: item.implementation_kind,
           } : null,
+          committedMode: adminDeviceMode(item.committed_desired_mode),
           override: adminDeviceMode(item.committed_desired_mode === undefined
             ? item.desired_mode : item.committed_desired_mode),
           effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
@@ -1423,7 +1474,7 @@
       adminVlessLoaded = true;
       clearDynamicStatus("adminDevicesState");
       syncAdminDeviceTabs();
-      renderAdminDevices();
+      renderAdminDevices(drafts);
       return adminDevicesData;
     } catch (e) {
       setText("adminDevicesState", t("status.error_prefix", { message: actionMessage(e) }));
