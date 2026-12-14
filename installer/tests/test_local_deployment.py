@@ -24,6 +24,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "installer" / "install.sh"
 MODULE = ROOT / "installer" / "local_deploy.py"
+INSTALLED_UPDATER_REVISION = "f919e27f182293b8c395096fe2cca7d3615f30d2"
 
 
 def command(argv: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
@@ -743,7 +744,7 @@ def _load_checked_updater(module_path, name, expected, monkeypatch):
 
 
 def _load_f919e27(deploy, module_path, monkeypatch):
-    revision = "f919e27f182293b8c395096fe2cca7d3615f30d2"
+    revision = INSTALLED_UPDATER_REVISION
     old_digest = "df84518437eca6359ab80d247d636b8ff370dd79381c15a1f2ecd44101c4433e"
     blob = deploy._run_bytes(["/usr/bin/git", "-C", str(ROOT), "cat-file", "blob",
                               f"{revision}:installer/local_deploy.py"], timeout=20)
@@ -1879,14 +1880,20 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     candidate = deploy._git_blob_bytes(ROOT, "HEAD", "installer/local_deploy.py")
     if deploy._git_blob_bytes(origin, sha, "installer/local_deploy.py") != candidate:
         pytest.fail("Disposable Stable candidate differs from the Git checkout")
+    wrapper_source = "host/sbin/fwrouter-deploy"
+    expected_wrapper = deploy._git_blob_bytes(ROOT, "HEAD", wrapper_source)
+    if deploy._git_blob_bytes(origin, sha, wrapper_source) != expected_wrapper:
+        pytest.fail("Disposable Stable wrapper differs from the Git checkout")
     candidate_digest = hashlib.sha256(candidate).hexdigest()
     module_path = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
     old, old_digest = _load_f919e27(deploy, module_path, monkeypatch)
     module_path.chmod(0o644)
     assert candidate_digest != old_digest
+    if deploy._git_blob_bytes(ROOT, INSTALLED_UPDATER_REVISION, wrapper_source) != expected_wrapper:
+        pytest.fail("Historical updater wrapper differs from the Git checkout")
     wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
     wrapper.parent.mkdir(exist_ok=True)
-    wrapper.write_bytes(deploy._git_blob_bytes(origin, sha, "host/sbin/fwrouter-deploy"))
+    wrapper.write_bytes(expected_wrapper)
     wrapper.chmod(0o755)
 
     backup = tmp_path / "external.bak"
