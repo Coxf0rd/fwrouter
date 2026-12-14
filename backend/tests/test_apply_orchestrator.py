@@ -755,6 +755,92 @@ def test_core_only_direct_server_mode_commits_through_http_job_readback(
     }]
 
 
+@pytest.mark.parametrize(
+    ("kind", "role", "desired", "applied", "prior_state", "requested", "code"),
+    [
+        ("lan", "lan_client", "disabled", "disabled", "clean", "unknown", "SUBJECT_MODE_INVALID"),
+        ("host", "host_runtime", "disabled", "direct", "pending", "selective", "SUBJECT_MODE_INVALID"),
+        ("docker", "docker_runtime", "direct", "disabled", "failed", "selective", "SUBJECT_MODE_INVALID"),
+        ("fwrouter", "router_core", "direct", "direct", "clean", "vpn", "FWROUTER_DIRECT_ONLY"),
+    ],
+)
+def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations, kind, role, desired, applied, prior_state, requested, code,
+):
+    from fastapi.testclient import TestClient
+
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import apply_orchestrator_subject_handlers as handlers
+    from fwrouter_api.services import dataplane_global, dnsmasq
+
+    _seed_clean_direct_server_mode_intent()
+    subject_id = f"{kind}:admin-rejection"
+    with db_session() as connection:
+        connection.execute("DELETE FROM external_connections")
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+               stable_key, desired_mode, applied_mode, apply_state, is_active, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, '2000-01-01 00:00:00')""",
+            (subject_id, kind, role, kind, subject_id, desired, applied, prior_state),
+        )
+        before = dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone())
+
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr("fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+                        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"))
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    calls = []
+
+    def forbidden(**kwargs):
+        calls.append("stage or apply")
+        raise AssertionError("an invalid mode must fail before staging")
+
+    monkeypatch.setattr(handlers, "_stage_subject_admin_mode", forbidden)
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", forbidden)
+    client = TestClient(create_app(enable_startup_tasks=False))
+    manager = public_api.get_default_job_manager()
+    started = []
+    monkeypatch.setattr(manager, "start_job", started.append)
+    if kind == "lan":
+        assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False
+
+    path = f"/api/v2/subjects/{kind}%3Aadmin-rejection"
+    response = client.post(f"{path}/mode", json={
+        "mode": requested, "actor_scope": "admin", "requested_by": "ui", "run_now": False,
+    })
+    assert response.status_code == 200 and response.json()["ok"] is True
+    job_id = response.json()["data"]["job"]["job_id"]
+    assert started == [job_id]
+    manager.run_job(job_id)
+    detail = client.get(f"/api/v2/jobs/{job_id}")
+    assert detail.status_code == 200 and detail.json()["ok"] is True
+    job = detail.json()["data"]
+    assert job["status"] == "failed" and job["job"]["job_id"] == job_id
+    mutation = job["job"]["result"]["mutation"]
+    assert mutation["ok"] is False and mutation["stage"] == "validate" and mutation["code"] == code
+    assert mutation["apply_id"] is None and mutation["runtime_state_unchanged"] is True
+    readback = client.get(path)
+    assert readback.status_code == 200 and readback.json()["ok"] is True
+    subject = readback.json()["data"]["subject"]
+    for key in ("subject_id", "alias", "desired_mode", "applied_mode", "apply_state", "updated_at"):
+        assert subject[key] == before[key]
+    assert calls == []
+    with db_session() as connection:
+        assert dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone()) == before
+        assert connection.execute("SELECT 1 FROM apply_versions WHERE job_id=?", (job_id,)).fetchone() is None
+    if kind == "lan":
+        assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False
+
+
 def _insert_global_direct_lan_subject(*, applied_mode: str = "global") -> None:
     from fwrouter_api.db.connection import db_session
 
