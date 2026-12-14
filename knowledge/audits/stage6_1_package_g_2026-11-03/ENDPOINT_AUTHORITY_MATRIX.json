@@ -1674,7 +1674,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/subjects.py",
-      "sha256": "1ee24ac637b48a8a859397ecfad9da571772526763194780abcc332ff8999a58"
+      "sha256": "67990cf61bf1460967323a2af9f8755df6e38bd04ee6f49a354bbf017f52448c"
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "9312b9cd286499260e39cde601188f47edf6ccd1242d30368114478dd7368546",
+  "authority_projection_sha256": "45eba5b6ad1b2915ad28e212212af82d24177da467ff82f425c5952e3a3466cd",
   "routes": [
     {
       "order": 0,
@@ -2306,7 +2306,7 @@
         "PATCH"
       ],
       "handler": "fwrouter_api.routes.subjects:set_subject_alias_endpoint",
-      "handler_source_sha256": "cd3b9fa89620b16d21c4d506e67d854d46f3363bc74165e50a998a630d612e39",
+      "handler_source_sha256": "b14226103eb8dd4b66b71a24b828ad153854ccaabd7a7e0ad544e7d5813a09da",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
