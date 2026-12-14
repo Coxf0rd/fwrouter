@@ -643,6 +643,72 @@ def test_self_upgrade_retries_atomic_replacement_left_pending_after_interruption
     assert deploy._read_identity(paths)["operation"]["status"] == "COMPLETE"
 
 
+def test_self_upgrade_resumes_d1_pending_record_from_replaced_module(self_upgrade_fixture, monkeypatch) -> None:
+    """Exercise the saved D1 handoff, not qualification or execution of a historical updater."""
+    import importlib.util
+
+    deploy, paths, source, sha, module_path, wrapper_path, args, _api_calls = self_upgrade_fixture
+    wrapper = wrapper_path.read_bytes()
+    candidate = (source / "installer/local_deploy.py").read_bytes()
+    assert candidate == MODULE.read_bytes() + b"\n# exact self-upgrade candidate\n"
+    wrapper_digest = hashlib.sha256(wrapper).hexdigest()
+    candidate_digest = hashlib.sha256(candidate).hexdigest()
+    old_digest = args.expected_installed_module_sha256
+    assert old_digest != candidate_digest
+
+    # D1 (96b6f7b): the module rename succeeded, but COMPLETE was never written.
+    operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+        f"fwrouter-updater:{sha}:{args.run_id}:{args.run_attempt}:{args.artifact_id}:"
+        f"{args.artifact_digest}:{old_digest}:{wrapper_digest}:{candidate_digest}"))
+    pending = {
+        "schema": "fwrouter-deployment-identity/v1", "last_verified_install": None,
+        "components": {"backend": None, "ui": None, "host_pair": None, "updater": None},
+        "operation": {
+            "kind": "self_upgrade", "status": "PENDING", "operation_id": operation_id,
+            "source_sha": sha, "source_path": str(source), "source_mode": "UNKNOWN",
+            "provenance": "verified_actual_main_ci", "run_id": args.run_id,
+            "run_attempt": args.run_attempt, "artifact_id": args.artifact_id,
+            "artifact_digest": args.artifact_digest, "old_module_sha256": old_digest,
+            "candidate_module_sha256": candidate_digest, "wrapper": "unchanged",
+            "wrapper_sha256": wrapper_digest,
+            "verifier_sources": deploy._verify_candidate_tree(source, sha, paths.owner_uid),
+            "acceptance": {"status": "NOT_VERIFIED", "scope": "updater_self_upgrade_only"},
+        },
+    }
+    identity = paths.state_dir / "deployment-identity.json"
+    identity.write_text(json.dumps(pending, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    identity.chmod(0o600)
+    before = identity.read_bytes()
+    deploy._atomic_replace_module(module_path, candidate, paths.owner_uid)
+    assert module_path.read_bytes() == candidate
+
+    spec = importlib.util.spec_from_file_location("test_resumed_d2_updater", module_path)
+    resumed = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, resumed)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec.loader.exec_module(resumed)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("post-rename resume must not fetch evidence or replace the module again")
+
+    for name in ("_gh_api", "_gh_artifact_zip", "_atomic_replace_module"):
+        monkeypatch.setattr(resumed, name, unexpected)
+    wrong = SimpleNamespace(**{**vars(args), "expected_installed_module_sha256": candidate_digest})
+    with pytest.raises(resumed.DeploymentError, match="unfinished deployment operation"):
+        resumed._self_upgrade(paths, source, sha, wrong)
+    assert identity.read_bytes() == before
+
+    result = resumed._self_upgrade(paths, source, sha, args)
+    assert result["status"] == "UPDATER_UPGRADED" and result["operation_id"] == operation_id
+    assert result["native_proof"] == result["acceptance"] == "NOT_VERIFIED"
+    final = resumed._read_identity(paths)
+    assert final["operation"]["status"] == "COMPLETE" and final["operation"]["operation_id"] == operation_id
+    assert final["operation"]["old_module_sha256"] == old_digest
+    assert final["components"]["updater"]["installed_sha256"] == candidate_digest
+    assert final["last_verified_install"] is None
+    assert module_path.read_bytes() == candidate and wrapper_path.read_bytes() == wrapper
+
+
 def test_self_upgrade_interruption_before_rename_keeps_old_module_and_resumes(
         self_upgrade_fixture, monkeypatch) -> None:
     deploy, paths, source, sha, module_path, _wrapper_path, args, _api_calls = self_upgrade_fixture
