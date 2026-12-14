@@ -649,9 +649,7 @@ def test_self_upgrade_requires_actual_main_pins_and_replaces_only_module(self_up
     assert identity_path.read_bytes() == identity_before_check
 
 
-def test_app_identity_and_updater_provenance_survive_both_transition_directions(
-        self_upgrade_fixture) -> None:
-    deploy, paths, source, sha, _module_path, _wrapper_path, args, _api_calls = self_upgrade_fixture
+def _install_local_app(deploy, paths, source, sha):
     install_env = os.environ.copy()
     install_env["PYTHONDONTWRITEBYTECODE"] = "1"
     result = subprocess.run(["sh", str(source / "installer/install.sh"), "--deploy", "--component", "backend",
@@ -662,6 +660,13 @@ def test_app_identity_and_updater_provenance_survive_both_transition_directions(
     first_app_operation = str(uuid.uuid4())
     deploy._record_operation(paths, lock, source, sha, lifecycle, ui, first_app_operation,
                              "complete", "VERIFIED_CONTENT")
+    return lifecycle, lock, ui
+
+
+def test_app_identity_and_updater_provenance_survive_both_transition_directions(
+        self_upgrade_fixture) -> None:
+    deploy, paths, source, sha, _module_path, _wrapper_path, args, _api_calls = self_upgrade_fixture
+    lifecycle, lock, ui = _install_local_app(deploy, paths, source, sha)
     first_app_identity = deploy._read_identity(paths)["last_verified_install"]
 
     deploy._self_upgrade(paths, source, sha, args)
@@ -719,6 +724,101 @@ def test_self_upgrade_retries_atomic_replacement_left_pending_after_interruption
     recovered = deploy._self_upgrade(paths, source, sha, args)
     assert recovered["status"] == "UPDATER_UPGRADED"
     assert deploy._read_identity(paths)["operation"]["status"] == "COMPLETE"
+
+
+def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
+        self_upgrade_fixture, tmp_path, monkeypatch) -> None:
+    """Explicit updater handoff only; no Stable admission, live backup or native qualification."""
+    from types import ModuleType
+
+    deploy, paths, source, sha, module_path, wrapper_path, args, api_calls = self_upgrade_fixture
+    revision = "f919e27f182293b8c395096fe2cca7d3615f30d2"
+    old_digest = "df84518437eca6359ab80d247d636b8ff370dd79381c15a1f2ecd44101c4433e"
+    blob = deploy._run_bytes(["/usr/bin/git", "-C", str(ROOT), "cat-file", "blob",
+                              f"{revision}:installer/local_deploy.py"], timeout=20)
+    if blob.returncode:
+        pytest.fail(f"Full local Git history containing {revision} is required for this updater test")
+    if hashlib.sha256(blob.stdout).hexdigest() != old_digest:
+        pytest.fail("Historical updater differs from the pinned installed module")
+    module_path.write_bytes(blob.stdout)
+    wrapper = wrapper_path.read_bytes()
+    candidate_digest = deploy._digest(source / "installer/local_deploy.py")
+    assert candidate_digest != old_digest
+    args.expected_installed_module_sha256 = old_digest
+
+    def load_installed(name, expected):
+        # Execute exactly the checked bytes, never a cached module or a second disk read.
+        payload = module_path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != expected:
+            pytest.fail("Unexpected installed updater bytes")
+        module = ModuleType(name)
+        module.__file__ = str(module_path)
+        monkeypatch.setitem(sys.modules, name, module)
+        exec(compile(payload, str(module_path), "exec"), module.__dict__)
+        return module
+
+    old = load_installed("test_installed_f919e27", old_digest)
+    for name in ("_gh_api", "_gh_artifact_zip", "_run"):
+        monkeypatch.setattr(old, name, getattr(deploy, name))
+    app = pristine_checkout(tmp_path / "app")
+    app_sha = old._source_commit(app, paths.owner_uid)
+    assert app_sha != sha
+    old._write_config(paths.config, app, app_sha, paths.owner_uid)
+    lifecycle, _, ui = _install_local_app(old, paths, app, app_sha)
+    original = old._read_identity(paths)
+    installed = original["last_verified_install"]
+    assert installed["git_sha"] == app_sha and installed["mode"] == "UNKNOWN"
+    assert installed["provenance"] == "local_git" and installed["acceptance"]["status"] == "NOT_VERIFIED"
+    old._write_config(paths.config, source, sha, paths.owner_uid)
+    write_identity = old._write_identity
+
+    def interrupt_completion(target, record):
+        operation = record["operation"]
+        if operation["kind"] == "self_upgrade" and operation["status"] == "COMPLETE":
+            raise KeyboardInterrupt
+        return write_identity(target, record)
+
+    monkeypatch.setattr(old, "_write_identity", interrupt_completion)
+    with pytest.raises(KeyboardInterrupt):
+        old._self_upgrade(paths, source, sha, args)
+    pending = old._read_identity(paths)
+    transition = pending["operation"]
+    assert transition["kind"] == "self_upgrade" and transition["status"] == "PENDING"
+    assert transition["old_module_sha256"] == old_digest
+    assert transition["candidate_module_sha256"] == candidate_digest
+    assert pending["last_verified_install"] == installed and pending["components"] == original["components"]
+    assert api_calls["main"] == 2 and wrapper_path.read_bytes() == wrapper
+
+    resumed = load_installed("test_handoff_candidate", candidate_digest)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Offline resume must not fetch, replace or write on a rejected transition")
+
+    for name in ("_gh_api", "_gh_artifact_zip", "_atomic_replace_module"):
+        monkeypatch.setattr(resumed, name, unexpected)
+    wrong = SimpleNamespace(**{**vars(args), "expected_installed_module_sha256": candidate_digest})
+    with monkeypatch.context() as rejected:
+        rejected.setattr(resumed, "_write_identity", unexpected)
+        with pytest.raises(resumed.DeploymentError, match="unfinished deployment operation"):
+            resumed._self_upgrade(paths, source, sha, wrong)
+    assert resumed._read_identity(paths) == pending
+
+    result = resumed._self_upgrade(paths, source, sha, args)
+    assert result["status"] == "UPDATER_UPGRADED" and result["operation_id"] == transition["operation_id"]
+    assert result["native_proof"] == result["acceptance"] == "NOT_VERIFIED"
+    final = resumed._read_identity(paths)
+    assert final["operation"]["status"] == "COMPLETE"
+    assert final["operation"]["operation_id"] == transition["operation_id"]
+    assert final["components"]["updater"]["installed_sha256"] == candidate_digest
+    assert final["last_verified_install"] == installed
+    for component in ("backend", "ui", "host_pair"):
+        assert final["components"][component] == original["components"][component]
+    assert resumed._installed_content_identity(app, paths, lifecycle, ui) == installed["installed_content"]
+    monkeypatch.setattr(resumed, "_write_identity", unexpected)
+    retry = resumed._self_upgrade(paths, source, sha, args)
+    assert retry["status"] == "UPDATER_ALREADY_INSTALLED" and retry["operation_id"] == transition["operation_id"]
+    assert resumed._read_identity(paths) == final
+    assert resumed._digest(module_path) == candidate_digest and wrapper_path.read_bytes() == wrapper
 
 
 def test_self_upgrade_resumes_d1_pending_record_from_replaced_module(self_upgrade_fixture, monkeypatch) -> None:
