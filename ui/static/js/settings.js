@@ -23,7 +23,10 @@
   let settingsInventoryItems = [];
   let settingsHiddenSubjectIds = new Set();
   let settingsTrafficPreferences = {};
+  const trafficDrafts = new Map();
+  let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
+  let settingsVisibilityRevision = 0;
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
   const settingsInventoryHydrations = new Map();
@@ -112,6 +115,10 @@
   const {
     settingsModeLabel: modeLabel,
     subjectDomainCategory,
+    settingsModeOptions,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
+    subjectModeRejected,
   } = window.FwrouterLabels;
 
   const VALIDATION_RESULT_FLASH_MS = 4500;
@@ -1075,28 +1082,46 @@
     `;
   }
 
-  function getSettingsDisplayPayload() {
-    const current = (settingsWorkspace && settingsWorkspace.display_settings) || {};
-    const systemVisibility = {
-      ...systemVisibilityFromSettings(current),
-      ...settingsSystemVisibility,
-    };
-    document.querySelectorAll("[data-settings-system-toggle]").forEach((node) => {
-      const displayKey = slugifySystemId(node.dataset.settingsSystemToggle);
-      if (displayKey) systemVisibility[displayKey] = node.getAttribute("aria-pressed") !== "false";
-    });
+  function queueDisplayWrite(save) {
+    const update = trafficWrite.then(save);
+    trafficWrite = update.catch(() => {});
+    return update;
+  }
 
-    return window.FwrouterClientListSetting?.legacyDisplayPayload({
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    }) || {
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    };
+  function saveTrafficPreference(subjectId, draft) {
+    return queueDisplayWrite(async () => {
+      const current = await fetchApiV2("/ui/settings/display", { cache: "no-store" });
+      const preferences = current?.display_settings?.subject_traffic_preferences;
+      if (!preferences || typeof preferences !== "object" || Array.isArray(preferences)) {
+        throw new Error(t("settings.unsaved"));
+      }
+      const { base, selected } = draft;
+      const samePair = (pair, other) => Array.isArray(pair) && pair.length === 2 && other.every(key => pair.includes(key));
+      const changed = !samePair(base, selected);
+      const latest = Object.hasOwn(preferences, subjectId) ? preferences[subjectId] : ["vpn_rx_bytes", "vpn_tx_bytes"];
+      let display = current.display_settings;
+      if (changed && !samePair(latest, selected)) {
+        if (current.supports_traffic_pair_update !== true) throw new Error(t("settings.unsaved"));
+        if (!samePair(latest, base)) throw new Error(t("settings.client_list.conflict"));
+        const result = await fetchApiV2("/ui/settings/display", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject_traffic_preferences: [{ subject_id: subjectId, expected: base, selected }] }),
+        }).catch((error) => {
+          if (error.status === 409) throw new Error(t("settings.client_list.conflict"));
+          throw error;
+        });
+        display = result?.display_settings;
+        const saved = display?.subject_traffic_preferences;
+        if (!saved || Array.isArray(saved) || !Object.hasOwn(saved, subjectId) || !samePair(saved[subjectId], selected)) {
+          throw new Error(t("settings.unsaved"));
+        }
+      }
+      const pending = trafficDrafts.get(subjectId);
+      if (pending === draft) trafficDrafts.delete(subjectId);
+      else if (pending && changed) pending.base = selected;
+      return display;
+    });
   }
 
   function renderSubscriptionMeta() {
@@ -1583,7 +1608,9 @@
     wrap.innerHTML = renderSettingsClientsHtml(items, {
       hiddenSubjectIds: settingsHiddenSubjectIds,
       trafficPreferences: settingsTrafficPreferences,
+      trafficDrafts,
     });
+    trafficDrafts.forEach((_, id) => markSettingsRowDirty(id));
 
     syncSettingsClientTabs();
   }
@@ -1612,10 +1639,11 @@
     const label = document.querySelector(`[data-settings-mode-label="${CSS.escape(normalized)}"]`);
     if (select) {
       select.value = nextMode;
-      select.dataset.settingsModeDirty = "1";
+      if (nextMode === select.dataset.settingsModeOriginal) delete select.dataset.settingsModeDirty;
+      else select.dataset.settingsModeDirty = "1";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (label) label.textContent = modeLabel(nextMode);
+    if (label) label.textContent = select?.selectedOptions?.[0]?.textContent || modeLabel(nextMode);
     root?.querySelectorAll("[data-settings-mode-value]").forEach((option) => {
       const active = String(option.dataset.mode || "").toLowerCase() === nextMode;
       option.classList.toggle("is-active", active);
@@ -1692,7 +1720,8 @@
   function chooseSettingsMode(option) {
     const subjectId = String(option?.dataset.settingsModeValue || "").trim();
     const mode = String(option?.dataset.mode || "").trim().toLowerCase();
-    if (!subjectId || !mode) return;
+    const client = settingsInventoryItems.find(item => item.subject_id === subjectId);
+    if (!client || !settingsModeOptions(client).includes(mode)) return;
     setSettingsModeValue(subjectId, mode);
     closeSettingsModeDropdowns();
     markSettingsClientsDirty();
@@ -1709,11 +1738,73 @@
     }[tab] || ["all"]);
   }
 
+  // Keep only unsent edits across this repaint. Never rebase an edit onto a
+  // different LAN identity or a newer server value for that field.
+  function settingsLanDrafts(nextItems) {
+    const drafts = [];
+    const wrap = el("settingsClientsWrap");
+    if (!wrap || !settingsInventoryItems.length) return drafts;
+
+    function uniqueClients(items) {
+      const byId = new Map();
+      for (const item of items) {
+        const id = item.subject_id;
+        byId.set(id, byId.has(id) ? null : item);
+      }
+      return byId;
+    }
+
+    const previous = uniqueClients(settingsInventoryItems);
+    const incoming = uniqueClients(nextItems);
+    for (const row of wrap.querySelectorAll("[data-settings-client-row]")) {
+      const id = row.dataset.settingsClientRow;
+      const old = previous.get(id);
+      const next = incoming.get(id);
+      if (!id || row.hidden || row.getAttribute("aria-busy") === "true"
+          || old?.supports_expected_alias !== true || next?.supports_expected_alias !== true
+          || !subjectAliasPayload("", old) || !subjectAliasPayload("", next)
+          || old.mac_address !== next.mac_address) continue;
+
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const draft = { id };
+      if (input && !input.disabled && old.alias === next.alias
+          && input.value.trim() !== (old.alias ?? "").trim()) {
+        draft.alias = input.value;
+      }
+      const committed = old.committed_desired_mode;
+      if (select && !select.disabled && select.dataset.settingsModeDirty === "1"
+          && typeof committed === "string" && committed && committed === next.committed_desired_mode
+          && select.dataset.settingsModeOriginal === committed.toLowerCase()
+          && select.value !== select.dataset.settingsModeOriginal
+          && settingsModeOptions(old).includes(select.value) && settingsModeOptions(next).includes(select.value)
+          && select.selectedOptions[0]?.disabled === false) {
+        draft.mode = select.value;
+      }
+      if (draft.alias !== undefined || draft.mode) drafts.push(draft);
+    }
+    return drafts;
+  }
+
   function renderSettingsInventoryPayload(payload) {
     const items = Array.isArray(payload?.items) ? payload.items : [];
-    settingsInventoryItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const nextItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const drafts = settingsLanDrafts(nextItems);
+    settingsInventoryItems = nextItems;
     renderSettingsClients();
     clearSettingsClientsDirty();
+    for (const { id, alias, mode } of drafts) {
+      const row = getSettingsClientRow(id);
+      if (!row || row.hidden) continue;
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const restoreAlias = alias !== undefined && input && !input.disabled;
+      const restoreMode = mode && select && !select.disabled
+        && Array.from(select.options).some(option => option.value === mode && !option.disabled);
+      if (restoreAlias) input.value = alias;
+      if (restoreMode) setSettingsModeValue(id, mode);
+      if (restoreAlias || restoreMode) markSettingsRowDirty(id);
+    }
   }
 
   function mergeSettingsInventoryHealth(targetItems, sourceItems) {
@@ -1966,9 +2057,17 @@
 
   async function loadSettingsWorkspace() {
     try {
-      const j = dataStore
-        ? await dataStore.getSettingsWorkspace()
-        : await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+      const readWorkspace = () => dataStore
+        ? dataStore.getSettingsWorkspace()
+        : fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+      let revision = settingsVisibilityRevision;
+      let j = await readWorkspace();
+      // Invalidating the cache does not cancel a read already in flight.
+      if (revision !== settingsVisibilityRevision) {
+        revision = settingsVisibilityRevision;
+        j = await readWorkspace();
+        if (revision !== settingsVisibilityRevision) return;
+      }
       settingsWorkspace = j.workspace || {};
       const subscription = settingsWorkspace.subscription || {};
       const backendUrl = normalizeSubscriptionPayload(subscription);
@@ -2437,8 +2536,8 @@
         const rulesCache = settingsReadCache.rules;
         if (rulesCache.payload?.policyPayload === payload) {
           rulesCache.payload = { ...rulesCache.payload, policyPayload: nextPayload };
+          renderRulesPolicy(nextPayload);
         }
-        renderRulesPolicy(nextPayload);
       }).catch(() => {});
     }
     return payload;
@@ -2561,11 +2660,152 @@
     return rulesValidationMessage(error) || lastRulesValidationMessage || actionMessage(error);
   }
 
+  // Only fresh summaries and confirmed saves own the editor. Cached and
+  // policy-only renders can update status but never write into the textarea.
+  const rulesEditor = { base: null, issue: "", revision: 0, busy: "", reading: null };
+
+  function manualSnapshot(rules) {
+    const manual = rules?.manual;
+    const validation = manual?.draft_validation;
+    const status = rules?.state?.status;
+    if (!["not_configured", "pending", "success", "failed", "idle", "clean", "active",
+        "running", "queued", "applying"].includes(status) ||
+        typeof manual?.draft_present !== "boolean" ||
+        typeof manual.draft_version !== "string" || !/^[0-9a-f]{64}$/.test(manual.draft_version) ||
+        (manual.draft_present ? typeof manual.draft_text !== "string" : manual.draft_text !== null) ||
+        (manual.active_text !== null && typeof manual.active_text !== "string") ||
+        typeof validation?.valid !== "boolean" || typeof validation.normalized_text !== "string" ||
+        !Array.isArray(validation.errors) || validation.valid !== (validation.errors.length === 0) ||
+        !Array.isArray(validation.rules) || Boolean(validation.rules.length) !== Boolean(validation.normalized_text) ||
+        (!manual.draft_text && (!validation.valid || validation.normalized_text))) return null;
+    return {
+      version: manual.draft_version,
+      present: manual.draft_present,
+      text: manual.draft_present ? manual.draft_text : (manual.active_text ?? ""),
+      active: manual.active_text ?? "",
+      valid: validation.valid,
+      normalized: validation.normalized_text,
+      running: ["running", "queued", "applying"].includes(status),
+    };
+  }
+
+  function sameManualSource(a, b) {
+    return Boolean(a && b && a.version === b.version && a.present === b.present && a.text === b.text &&
+      a.valid === b.valid && a.normalized === b.normalized);
+  }
+
+  function manualEdited() {
+    rulesEditor.revision += 1;
+    syncRulesEditor();
+  }
+
+  function manualDirty() {
+    return rulesEditor.base
+      ? el("rulesText").value !== rulesEditor.base.text
+      : rulesEditor.revision > 0;
+  }
+
+  function syncRulesEditor() {
+    if (!el("rulesText")) return;
+    const { base, issue, busy, reading } = rulesEditor;
+    const pending = Boolean(busy) || reading === settingsReadCache.rules;
+    const blocked = pending || !base || Boolean(issue) || base.running;
+    const dirty = manualDirty();
+    el("rulesSave").disabled = blocked || (base.present && !dirty);
+    el("rulesRefresh").disabled = blocked || !base.present || dirty || !base.valid;
+    el("rulesReload").disabled = pending;
+    el("rulesRefreshAll").disabled = pending || Boolean(base?.running) || issue === "running";
+    const label = issue || (!base ? "unknown" : base.running ? "running" : dirty ? "dirty"
+      : !base.present ? "absent" : !base.valid ? "invalid" : !base.text ? "empty"
+      : !base.normalized ? "clear" : "draft");
+    setText("rulesDraftInfo", t("settings.rules.editor." + label));
+  }
+
+  function observeManualRules(rules) {
+    const next = manualSnapshot(rules);
+    const input = el("rulesText");
+    if (!next) rulesEditor.issue = "unknown";
+    else if (!rulesEditor.issue) {
+      if (sameManualSource(rulesEditor.base, next)) {
+        rulesEditor.base = next;
+      } else if (rulesEditor.base || manualDirty() || document.activeElement === input) {
+        rulesEditor.issue = "conflict";
+      } else {
+        rulesEditor.base = next;
+        input.value = next.text;
+      }
+    }
+    syncRulesEditor();
+  }
+
+  function beginRulesAction(kind, button) {
+    syncRulesEditor();
+    if (el(button).disabled) return null;
+    rulesEditor.busy = kind;
+    syncRulesEditor();
+    return { base: rulesEditor.base, revision: rulesEditor.revision, text: el("rulesText").value,
+      cache: settingsReadCache.rules };
+  }
+
+  function finishRulesAction() {
+    rulesEditor.busy = "";
+    syncRulesEditor();
+  }
+
+  function editorUnchanged(start) {
+    return start.cache === settingsReadCache.rules && start.revision === rulesEditor.revision &&
+      start.text === el("rulesText").value;
+  }
+
+  async function reloadManualRules() {
+    const start = beginRulesAction("reload", "rulesReload");
+    if (!start) return;
+    try {
+      const result = await fetchApiV2("/rules/summary", { cache: "no-store" });
+      const next = manualSnapshot(result.rules);
+      if (!next) {
+        rulesEditor.issue = "unknown";
+        return;
+      }
+      if (!editorUnchanged(start)) return;
+      if (manualDirty() && !window.confirm(t("settings.rules.editor.discard"))) return;
+      if (!editorUnchanged(start)) return;
+      invalidateSettingsCaches(["rules"]);
+      rulesEditor.base = next;
+      rulesEditor.issue = "";
+      el("rulesText").value = next.text;
+      renderRulesStatus(result.rules, lastRulesPolicyPayload || {});
+      clearDynamicStatus("rulesState");
+    } catch (_) {
+      rulesEditor.issue = "unknown";
+    } finally {
+      finishRulesAction();
+    }
+  }
+
+  async function checkManualSource(start) {
+    let next;
+    try {
+      next = manualSnapshot((await fetchApiV2("/rules/summary", { cache: "no-store" })).rules);
+    } catch (_) {
+      next = null;
+    }
+    // Never rebase a reviewed edit onto the version returned by this preflight.
+    if (!next) rulesEditor.issue = "unknown";
+    else if (next.running) rulesEditor.issue = "running";
+    else if (!sameManualSource(start.base, next)) rulesEditor.issue = "conflict";
+    else if (editorUnchanged(start)) return;
+    throw new Error(t("settings.rules.editor." + (rulesEditor.issue || "dirty")));
+  }
+
+  function requireRulesReadback(ok) {
+    if (ok) return;
+    rulesEditor.issue = "unverified";
+    throw new Error(t("settings.rules.editor.unverified"));
+  }
+
   function renderRulesPayload(payload) {
     const rules = payload?.rules || {};
-    if (el("rulesText")) {
-      el("rulesText").value = String(rules?.manual?.draft_text || rules?.manual?.active_text || "");
-    }
     if (payload?.policyPayload) renderRulesPolicy(payload.policyPayload);
     renderRulesStatus(rules, payload?.policyPayload || {});
   }
@@ -2573,6 +2813,7 @@
   async function refreshRulesPolicyPayload(rules, cacheEntry) {
     try {
       const policyPayload = await loadRoutingPolicyProjection(rules || {});
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return null;
       const payload = { rules: rules || {}, policyPayload };
       setCachePayload(cacheEntry, payload);
       if (settingsTab === "rules") {
@@ -2581,7 +2822,7 @@
       }
       return payload;
     } catch (e) {
-      if (settingsTab === "rules") {
+      if (cacheEntry === settingsReadCache.rules && settingsTab === "rules" && !rulesEditor.busy) {
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
       }
       return null;
@@ -2596,6 +2837,7 @@
     rulesPolicyRefreshTimer = window.setTimeout(() => {
       rulesPolicyRefreshTimer = null;
       if (settingsTab !== "rules") return;
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return;
       if (cacheEntry.promise) return;
       cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
         cacheEntry.promise = null;
@@ -2609,7 +2851,7 @@
   }
 
   function ensureRulesPolicyDetailsLoaded() {
-    if (settingsTab !== "rules" || rulesPolicyDetailsLoaded()) return;
+    if (settingsTab !== "rules" || rulesEditor.busy || rulesPolicyDetailsLoaded()) return;
     const cacheEntry = settingsReadCache.rules;
     if (cacheEntry.promise) return;
     const rules = cacheEntry.payload?.rules || lastRulesStatusPayload || {};
@@ -2619,7 +2861,7 @@
     });
   }
 
-  async function fetchRulesPayload({ renderSummary, summaryOnly } = {}) {
+  async function fetchRulesPayload({ summaryOnly }) {
     const j = await fetchApiV2("/rules/summary", { cache: "no-store" });
     const rules = j.rules || {};
     const summaryPolicyPayload = {
@@ -2628,9 +2870,6 @@
       routing: {},
       reconcile: {},
     };
-    if (renderSummary) {
-      renderRulesPayload({ rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload });
-    }
     if (summaryOnly) return { rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload };
     const policyPayload = await loadRoutingPolicyProjection(rules);
     return { rules, policyPayload };
@@ -2638,51 +2877,58 @@
 
   async function loadRules(options) {
     const opts = options || {};
+    if (rulesEditor.busy && !opts.force) return null;
+    // A forced read supersedes both pending summary and policy-only requests.
+    if (opts.force) settingsReadCache.rules = { payload: null, loadedAt: 0, promise: null };
     const cacheEntry = settingsReadCache.rules;
     clearDynamicStatus("rulesState");
 
-    if (!opts.force && cacheEntry.payload) {
+    if (cacheEntry.payload) {
       renderRulesPayload(cacheEntry.payload);
-      clearDynamicStatus("rulesState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.rules)) return cacheEntry.payload;
-      if (cacheEntry.promise) return cacheEntry.promise;
       setText("rulesState", t("status.refreshing"));
     }
-
-    if (!opts.force && cacheEntry.promise) return cacheEntry.promise;
+    if (cacheEntry.promise) return cacheEntry.promise;
 
     const summaryOnly = !opts.force && !cacheEntry.payload;
-    cacheEntry.promise = fetchRulesPayload({ renderSummary: !cacheEntry.payload, summaryOnly })
+    rulesEditor.reading = cacheEntry;
+    syncRulesEditor();
+    cacheEntry.promise = fetchRulesPayload({ summaryOnly })
       .then((payload) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
         setCachePayload(cacheEntry, payload);
+        if (!rulesEditor.busy || rulesEditor.busy === "full") observeManualRules(payload.rules);
         renderRulesPayload(payload);
         clearDynamicStatus("rulesState");
         return payload;
       })
       .catch((e) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
+        rulesEditor.issue = "unknown";
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
         return null;
       })
       .finally(() => {
         cacheEntry.promise = null;
+        if (rulesEditor.reading === cacheEntry) {
+          rulesEditor.reading = null;
+          syncRulesEditor();
+        }
       });
     return cacheEntry.promise;
   }
 
   async function loadRulesUpstreamStatus() {
-    try {
-      const payload = await fetchRulesPayload({ renderSummary: true });
-      setCachePayload(settingsReadCache.rules, payload);
-      renderRulesPayload(payload);
-      return lastRulesStatusPayload;
-    } catch (e) {
-      setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-
-      return null;
-    }
+    return loadRules({ force: true });
   }
 
   async function refreshRules() {
+    const start = beginRulesAction("apply", "rulesRefresh");
+    if (!start) return;
+    if (!start.base.normalized && !window.confirm(t("settings.rules.editor.confirm"))) {
+      finishRulesAction();
+      return;
+    }
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.apply",
       button: el("rulesRefresh"),
@@ -2695,10 +2941,12 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual/apply", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              expected_draft_version: start.base.version,
               requested_by: "ui",
               run_now: true,
             }),
@@ -2708,18 +2956,28 @@
           throw e;
         }
       },
-      refresh: async () => {
+      refresh: async (response) => {
         invalidateSettingsCaches(["rules", "health"]);
-        await loadRules({ force: true });
+        const payload = await loadRules({ force: true });
+        const next = manualSnapshot(payload?.rules);
+        const state = payload?.rules?.state;
+        requireRulesReadback(sameManualSource(start.base, next) && next.active === start.base.normalized &&
+          state.status === "success" && response.job?.job_id && state.last_apply_job_id === response.job.job_id);
+        rulesEditor.base = next;
       },
     }).catch(async (e) => {
-      await loadRulesUpstreamStatus();
-      renderRulesStatus(e?.payload?.data?.rules || {});
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
+      if (!rulesEditor.issue) {
+        const payload = await loadRulesUpstreamStatus();
+        if (payload) observeManualRules(payload.rules);
+        renderRulesStatus(e?.payload?.data?.rules || payload?.rules || {});
+      }
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function updateAllRules() {
+    if (!beginRulesAction("full", "rulesRefreshAll")) return;
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.full_update",
       button: el("rulesRefreshAll"),
@@ -2763,10 +3021,25 @@
     }).catch(async (e) => {
       await loadRulesUpstreamStatus();
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function saveRules() {
+    const start = beginRulesAction("save", "rulesSave");
+    if (!start) return;
+
+    async function confirmSave(response, valid) {
+      clearDynamicStatus("rulesState");
+      invalidateSettingsCaches(["rules", "health"]);
+      const saved = manualSnapshot(response?.rules);
+      const payload = await loadRulesUpstreamStatus();
+      const next = manualSnapshot(payload?.rules);
+      requireRulesReadback(saved?.present && saved.text === start.text && saved.valid === valid &&
+        sameManualSource(saved, next));
+      // Leave any newer input alone. Dirtiness is relative to what was saved.
+      rulesEditor.base = next;
+    }
+
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.save",
       button: el("rulesSave"),
@@ -2779,24 +3052,31 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: el("rulesText")?.value || "", requested_by: "ui" }),
+            body: JSON.stringify({ text: start.text, expected_draft_version: start.base.version, requested_by: "ui" }),
           });
         } catch (e) {
           e.message = rulesActionMessage(e);
           throw e;
         }
       },
-      refresh: async () => {
-        clearDynamicStatus("rulesState");
-        invalidateSettingsCaches(["rules", "health"]);
-        await loadRulesUpstreamStatus();
-      },
-    }).catch((e) => {
-      renderRulesStatus(e?.payload?.data?.rules || {});
-    });
+      refresh: async (response) => confirmSave(response, true),
+    }).catch(async (e) => {
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
+      else if (e.code === "RULES_VALIDATION_FAILED") {
+        // This API reports a saved, invalid draft as ok:false.
+        try {
+          await confirmSave(e.payload?.data, false);
+        } catch (error) {
+          setText("rulesState", t("status.error_prefix", { message: error.message }));
+        }
+      } else if (!rulesEditor.issue && editorUnchanged(start)) {
+        rulesEditor.issue = "unknown";
+      }
+    }).finally(finishRulesAction);
   }
 
   async function saveVpnSubscriptionUrl() {
@@ -3076,8 +3356,13 @@
     if (!normalized) return;
 
     const items = Array.isArray(settingsInventoryItems) ? settingsInventoryItems : [];
-    const client = items.find((item) => String(item.subject_id || "") === normalized);
+    const matches = items.filter((item) => String(item.subject_id || "") === normalized);
+    const [client] = matches;
     if (!client) return;
+    if (matches.length > 1 && matches.some(item => item.supports_expected_alias === true)) {
+      setText("settingsClientsState", t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+      return;
+    }
 
     const aliasInput = document.querySelector(`[data-settings-alias-for="${CSS.escape(normalized)}"]`);
     const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
@@ -3086,13 +3371,15 @@
     const saveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
     const quickButtons = Array.from(document.querySelectorAll(`[data-settings-quick-mode="${CSS.escape(normalized)}"]`));
     const alias = aliasInput ? String(aliasInput.value || "").trim() : "";
-    const mode = String(forcedMode || (modeSelect ? modeSelect.value : "") || "").trim().toLowerCase();
-    const selectedTraffic = trafficChoiceButtons
-      .filter((button) => button.classList.contains("is-selected"))
-      .map((button) => String(button.dataset.metric || "").trim())
-      .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-
-    if (selectedTraffic.length !== 2) {
+    const aliasDirty = aliasInput && alias !== String(client.alias ?? "").trim();
+    const submittedValue = modeSelect?.value;
+    const mode = String(forcedMode ?? submittedValue ?? "").trim().toLowerCase();
+    const original = modeSelect?.dataset.settingsModeOriginal;
+    const shouldWriteMode = (forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1") && mode !== original;
+    if (shouldWriteMode && (!original || !settingsModeOptions(client).includes(mode))) return;
+    const selectedTraffic = trafficDrafts.get(normalized);
+    if (!aliasDirty && !shouldWriteMode && !selectedTraffic) return;
+    if (selectedTraffic && selectedTraffic.selected.length !== 2) {
       setText("settingsClientsState", t("status.error_prefix", { message: t("settings.traffic.pick_two") }));
       return;
     }
@@ -3110,6 +3397,7 @@
       ...quickButtons,
     ];
 
+    let modePending = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.client.save",
       button: actionButton,
@@ -3122,7 +3410,8 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         const actionAdapter = settingsClientActionAdapter(client);
-        if (actionAdapter?.action === "xray_client") {
+        const guard = client.supports_expected_alias === true ? client : null;
+        if (aliasDirty && !guard && actionAdapter?.action === "xray_client") {
           const clientId = String(client.client_id || client.client_uuid || "").trim();
           if (clientId) {
             await fetchApiV2(`/xray/clients/${encodeURIComponent(clientId)}`, {
@@ -3134,17 +3423,24 @@
               }),
             });
           }
-        } else {
-          await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
+        } else if (aliasDirty) {
+          const payload = subjectAliasPayload(alias, guard);
+          if (!payload) throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+          const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ alias: alias || null }),
+            body: JSON.stringify(payload),
           });
+          if (guard) invalidateSettingsCaches(["inventory"]);
+          if (guard ? !subjectAliasConfirmed(saved.subject, normalized, payload, guard)
+              : saved.subject?.subject_id !== normalized || saved.subject.alias === undefined || (saved.subject.alias ?? "") !== alias) {
+            throw new Error(t("state.apply_unconfirmed"));
+          }
+          client.alias = saved.subject.alias;
         }
 
-        const shouldWriteMode = forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1";
         if (!shouldWriteMode) return { alias_only: true };
-
+        modePending = true;
         return fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/mode`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3158,32 +3454,47 @@
       },
       job: (modeAction) => modeAction?.job?.job_id,
       onProgress: (status) => status === "queued" ? "status.queued" : "status.applying",
-      refresh: async () => {
-        settingsTrafficPreferences[normalized] = selectedTraffic;
-
-        const payload = getSettingsDisplayPayload();
-        const j = await fetchApiV2("/ui/settings/display", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || payload;
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsTrafficPreferences = normalizeTrafficPreferences(settingsWorkspace.display_settings.subject_traffic_preferences);
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
+      refresh: async (action, job) => {
+        modePending = false;
+        const modeSaved = job?.job_id && job.status === "success" && job.job_id === action?.job?.job_id;
+        if (modeSaved && modeSelect) {
+          modeSelect.dataset.settingsModeOriginal = mode;
+          if (modeSelect.value !== submittedValue && modeSelect.value !== mode) modeSelect.dataset.settingsModeDirty = "1";
+          else delete modeSelect.dataset.settingsModeDirty;
+        }
+        let trafficError;
+        if (selectedTraffic) {
+          const display = await saveTrafficPreference(normalized, selectedTraffic).catch((error) => {
+            trafficError = error;
+          });
+          if (display) {
+            settingsWorkspace = settingsWorkspace || {};
+            settingsWorkspace.display_settings = display;
+            applyDisplaySettings();
+            document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
+              detail: { display_settings: display },
+            }));
+          }
+        }
         invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
-        await loadSettingsWorkspace();
-        clearSettingsClientsDirty();
+        const currentMode = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
+        if (!currentMode?.dataset.settingsModeDirty && (!trafficError || modeSaved)) {
+          await loadSettingsWorkspace();
+          clearSettingsClientsDirty();
+        }
+        if (trafficError) throw trafficError;
 
         const freshRow = getSettingsClientRow(normalized);
         const freshModeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
         const freshSaveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
         return { resultTarget: freshRow || freshSaveButton || freshModeSelect || actionButton };
       },
-    }).catch(() => {});
+    }).catch((error) => {
+      if (modePending && subjectModeRejected(error) && submittedValue === mode && modeSelect.value === mode
+          && document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`) === modeSelect) {
+        setSettingsModeValue(normalized, original);
+      }
+    });
   }
 
   async function deleteSettingsExternalClient(clientId, triggerNode) {
@@ -3293,7 +3604,9 @@
       .filter((item) => item.classList.contains("is-selected"))
       .map((item) => String(item.dataset.metric || "").trim())
       .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-    settingsTrafficPreferences[subjectId] = nextSelected;
+    const base = trafficDrafts.get(subjectId)?.base || selected.map(item => item.dataset.metric);
+    trafficDrafts.set(subjectId, { base, selected: nextSelected });
+    markSettingsRowDirty(subjectId);
     setText("settingsClientsState", nextSelected.length === 2 ? "" : t("settings.traffic.pick_two"));
   }
 
@@ -3317,130 +3630,76 @@
   }
 
   function toggleSettingsPower(button) {
-    if (!button) return "";
-    const subjectId = String(button.dataset.settingsPowerToggle || "").trim();
-    if (!subjectId) return "";
-
-    const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-    const enabled = String(button.dataset.enabled || "1") !== "0";
-    const nextEnabled = !enabled;
-    const restoreMode = String(button.dataset.restoreMode || "").trim().toLowerCase() || "global";
-    const nextMode = nextEnabled ? restoreMode : "disabled";
-
-    if (modeSelect) {
-      if (!nextEnabled && modeSelect.value !== "disabled") {
-        button.dataset.restoreMode = String(modeSelect.value || restoreMode).toLowerCase();
-      }
-      setSettingsModeValue(subjectId, nextMode);
-    }
-
-    button.dataset.enabled = nextEnabled ? "1" : "0";
-    button.setAttribute("aria-pressed", nextEnabled ? "true" : "false");
-    button.classList.toggle("is-on", nextEnabled);
-    button.classList.toggle("is-off", !nextEnabled);
-    button.textContent = nextEnabled ? t("inventory.power_on") : t("inventory.power_off");
-    markSettingsClientsDirty();
-    markSettingsRowDirty(subjectId);
-    return subjectId;
+    const subjectId = button.dataset.settingsPowerToggle;
+    const mode = button.dataset.enabled === "0" ? button.dataset.restoreMode : "disabled";
+    // Keep power and ARIA at the last confirmed state until the normal inventory refresh.
+    return saveSettingsItem(subjectId, mode, button);
   }
 
-  async function toggleSettingsAdminVisibility(button) {
-    if (!button) return;
+  async function toggleSettingsVisibility(button) {
     const subjectId = String(button.dataset.settingsAdminVisibility || "").trim();
-    if (!subjectId) return;
+    const systemId = slugifySystemId(button.dataset.settingsSystemToggle);
+    if (!subjectId && !systemId) return;
+    const visible = button.getAttribute("aria-pressed") === "false";
+    const row = systemId ? getSettingsSystemRow(systemId) : getSettingsClientRow(subjectId);
+    const selector = systemId
+      ? `[data-settings-system-toggle="${CSS.escape(systemId)}"]`
+      : `[data-settings-admin-visibility="${CSS.escape(subjectId)}"]`;
+    const payload = systemId
+      ? { system_visibility: [{ system_id: systemId, visible }] }
+      : { hidden_subject_ids: [{ subject_id: subjectId, hidden: !visible }] };
 
-    const nextHidden = !settingsHiddenSubjectIds.has(subjectId);
-    if (nextHidden) {
-      settingsHiddenSubjectIds.add(subjectId);
-    } else {
-      settingsHiddenSubjectIds.delete(subjectId);
-    }
-
-    renderSettingsClients();
-    const row = getSettingsClientRow(subjectId);
     await window.FwrouterUIAction.runAction({
-      id: "settings.display.subject_visibility",
+      id: systemId ? "settings.display.system_visibility" : "settings.display.subject_visibility",
       button,
       scope: row || button,
       resultTarget: el("settingsClientsState"),
       messageTarget: el("settingsClientsState"),
-      disable: [button],
+      disable: Array.from(document.querySelectorAll(selector)),
       pendingMessage: "status.saving",
-      successMessage: null,
+      successMessage: systemId ? "status.ok" : null,
       failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
+      action: () => queueDisplayWrite(() => fetchApiV2("/ui/settings/display", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
-      }),
-      refresh: async (j) => {
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsHiddenSubjectIds = new Set(
-          Array.isArray(settingsWorkspace.display_settings.hidden_subject_ids)
-            ? settingsWorkspace.display_settings.hidden_subject_ids.map((item) => String(item || "").trim()).filter(Boolean)
-            : []
-        );
-        applyDisplaySettings();
-        renderSettingsClients();
-        invalidateSettingsCaches(["workspace", "display"]);
+        body: JSON.stringify(payload),
+      })),
+      refresh: (result) => {
+        const display = result?.display_settings;
+        if (systemId) {
+          const systems = display?.system_visibility;
+          if (Array.isArray(systems) || systems?.[systemId] !== visible) throw new Error(t("settings.unsaved"));
+          settingsSystemVisibility[systemId] = visible;
+          const currentRow = getSettingsSystemRow(systemId);
+          currentRow?.classList.toggle("is-visible", visible);
+          currentRow?.classList.toggle("is-hidden", !visible);
+          syncSettingsClientTabs();
+        } else {
+          const hidden = display?.hidden_subject_ids;
+          if (!Array.isArray(hidden) || !hidden.every(id => typeof id === "string") || hidden.includes(subjectId) === visible) {
+            throw new Error(t("settings.unsaved"));
+          }
+          if (visible) settingsHiddenSubjectIds.delete(subjectId);
+          else settingsHiddenSubjectIds.add(subjectId);
+        }
+        for (const control of document.querySelectorAll(selector)) {
+          control.setAttribute("aria-pressed", String(visible));
+          control.classList.toggle("is-shown", visible);
+          control.classList.toggle("is-hidden", !visible);
+          if (!systemId) control.textContent = t(visible ? "inventory.in_admin" : "inventory.hidden");
+          else if (control.closest(".settings-connection-detail")) {
+            control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
+          } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
+        }
+        settingsVisibilityRevision += 1;
+        const workspace = settingsWorkspace;
+        invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
+        settingsWorkspace = { ...workspace, display_settings: display };
         document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
-        return { resultTarget: getSettingsClientRow(subjectId) || row || button };
-      },
-    }).catch(() => {
-      if (nextHidden) {
-        settingsHiddenSubjectIds.delete(subjectId);
-      } else {
-        settingsHiddenSubjectIds.add(subjectId);
-      }
-      renderSettingsClients();
-    });
-  }
-
-  async function saveSettingsDisplayFromSystems(triggerNode) {
-    await window.FwrouterUIAction.runAction({
-      id: "settings.display.system_visibility",
-      button: triggerNode,
-      scope: triggerNode,
-      resultTarget: el("settingsClientsState"),
-      messageTarget: el("settingsClientsState"),
-      disable: [triggerNode],
-      pendingMessage: "status.saving",
-      successMessage: "status.ok",
-      failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
-      }),
-      refresh: async (j) => {
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        applyDisplaySettings();
-        invalidateSettingsCaches(["workspace", "inventory", "display"]);
-        await loadSettingsWorkspace();
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
+          detail: { display_settings: display },
         }));
       },
     }).catch(() => {});
-  }
-
-  function toggleSettingsSystemVisibility(button) {
-    const displayKey = slugifySystemId(button?.dataset.settingsSystemToggle);
-    if (!displayKey) return;
-    const openDetailKey = slugifySystemId(document.querySelector(".settings-connection-detail")?.dataset.settingsConnectionDetailSystem);
-    const nextVisible = !(settingsSystemVisibility[displayKey] !== false);
-    settingsSystemVisibility[displayKey] = nextVisible;
-    renderSettingsConnections();
-    if (openDetailKey === displayKey) {
-      openSettingsConnectionDetails(displayKey);
-    }
-    saveSettingsDisplayFromSystems(getSettingsSystemRow(displayKey) || button);
   }
 
   function getSettingsSystemRow(systemId) {
@@ -3947,7 +4206,7 @@
 
     el("adminLogsRefresh")?.addEventListener("click", () => {
       if (settingsTab === "rules") {
-        loadRules({ force: true });
+        if (!rulesEditor.busy) loadRules({ force: true });
         return;
       }
       if (settingsTab === "diagnostics") {
@@ -4078,6 +4337,8 @@
       });
     });
 
+    el("rulesText")?.addEventListener("input", manualEdited);
+    el("rulesReload")?.addEventListener("click", reloadManualRules);
     el("rulesRefresh")?.addEventListener("click", refreshRules);
     el("rulesRefreshAll")?.addEventListener("click", updateAllRules);
     el("rulesSave")?.addEventListener("click", saveRules);
@@ -4172,23 +4433,13 @@
 
       const powerToggle = ev.target.closest("[data-settings-power-toggle]");
       if (powerToggle) {
-        const subjectId = toggleSettingsPower(powerToggle);
-        if (subjectId) {
-          const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-          saveSettingsItem(subjectId, modeSelect?.value || undefined, powerToggle);
-        }
+        toggleSettingsPower(powerToggle);
         return;
       }
 
-      const adminVisibilityToggle = ev.target.closest("[data-settings-admin-visibility]");
-      if (adminVisibilityToggle) {
-        toggleSettingsAdminVisibility(adminVisibilityToggle);
-        return;
-      }
-
-      const systemVisibilityToggle = ev.target.closest("[data-settings-system-toggle]");
-      if (systemVisibilityToggle) {
-        toggleSettingsSystemVisibility(systemVisibilityToggle);
+      const visibilityToggle = ev.target.closest("[data-settings-admin-visibility], [data-settings-system-toggle]");
+      if (visibilityToggle) {
+        toggleSettingsVisibility(visibilityToggle);
         return;
       }
 
@@ -4412,6 +4663,7 @@
         loadDiagnostics();
       }
     } else if (settingsTab === "rules") {
+      syncRulesEditor();
       if (lastRulesPolicyPayload) renderRulesPolicy(lastRulesPolicyPayload);
       if (lastRulesStatusPayload) renderRulesContext(lastRulesStatusPayload);
     } else {

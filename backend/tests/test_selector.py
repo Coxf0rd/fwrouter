@@ -2259,6 +2259,92 @@ def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path:
     assert applied_targets == [("vpn-global", "Fixed Display [ab12cd34]")]
 
 
+def test_exact_server_lookup_precedes_limit_and_preserves_override_errors(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import server_inventory
+    from fwrouter_api.services.server_subject_overrides import set_subject_server_override
+    from fwrouter_api.services.apply_orchestrator_commits import _validate_subject_server_override_request
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("zzz", vpn_auto=False, global_list=True)
+    subject_id = "lan:inventory"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(f"early-{n}", f"early-{n}") for n in range(1000)],
+        )
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('inactive', 'A', 'missing')"
+        )
+        connection.execute(
+            "INSERT INTO server_preferences (server_id, vpn_auto, global_list) VALUES ('early-0', 0, 0)"
+        )
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                      stable_key, desired_mode, is_active)
+               VALUES (?, 'lan', 'lan_client', 'lan', ?, 'global', 1)""",
+            (subject_id, subject_id),
+        )
+
+    observed = []
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", lambda ids: observed.append(ids) or {})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _id: None)
+    for invalid in ("", "   ", " zzz "):
+        assert server_inventory.get_server(invalid, observe_runtime=True) is None
+    assert observed == []
+
+    server = server_inventory.get_server("zzz", observe_runtime=True)
+    assert observed == [["zzz"]]
+    assert server["server_id"] == "zzz" and server["selectable"] is True
+    assert server["preferences"]["vpn_auto"] is False and server["preferences"]["global_list"] is True
+    assert server_inventory.get_server("inactive")["selectable"] is False
+    assert server_inventory.get_server("absent") is None
+
+    subject = {"subject_type": "lan"}
+    assert _validate_subject_server_override_request(subject, "zzz") is None
+    assert _validate_subject_server_override_request(subject, "inactive")["code"] == "SERVER_NOT_ACTIVE"
+    assert _validate_subject_server_override_request(subject, "absent")["code"] == "SERVER_NOT_FOUND"
+    assert observed == [["zzz"]]
+
+    client = _client()
+    for server_id, state, selectable in (
+        ("zzz", "active", True), ("inactive", "missing", False), ("early-0", "active", False),
+    ):
+        response = client.get(f"/api/v2/servers/{server_id}")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        detail = payload["data"]["server"]
+        assert detail["server_id"] == server_id and detail["inventory_state"] == state
+        assert detail["selectable"] is selectable
+    absent = client.get("/api/v2/servers/absent").json()
+    assert absent["ok"] is False and absent["error"]["code"] == "SERVER_NOT_FOUND"
+
+    def read_override():
+        response = client.get(f"/api/v2/subjects/{subject_id}/server-override")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        return payload["data"]["server_override"]
+
+    # Exercise the persistence owner, not a runtime apply job.
+    assert read_override() is None
+    saved = set_subject_server_override(subject_id, "zzz")
+    assert saved["ok"] is True
+    override = saved["override"]
+    assert override["subject_id"] == subject_id and override["selected_server_id"] == "zzz"
+    assert override["selected_target_kind"] == "server" and override["apply_state"] == "pending"
+    assert read_override() == override
+    for target, code in (
+        ("early-0", "SERVER_NOT_USER_SELECTABLE"),
+        ("inactive", "SERVER_NOT_FOUND_OR_INACTIVE"),
+        ("absent", "SERVER_NOT_FOUND_OR_INACTIVE"),
+    ):
+        rejected = set_subject_server_override(subject_id, target)
+        assert rejected["ok"] is False and rejected["error_code"] == code
+        assert read_override() == override
+
+
 def test_enabling_vpn_auto_without_explicit_priority_defaults_to_one(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

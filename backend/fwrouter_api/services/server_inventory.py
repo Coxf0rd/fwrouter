@@ -265,7 +265,9 @@ def list_servers(
 def get_server(server_id: str, *, observe_runtime: bool = False) -> dict[str, Any] | None:
     """Return one server by server_id."""
 
-    servers = list_servers(limit=1000, observe_runtime=observe_runtime)
+    if not server_id or server_id != server_id.strip():
+        return None
+    servers = list_servers(server_ids=[server_id], limit=1, observe_runtime=observe_runtime)
     for server in servers:
         if server["server_id"] == server_id:
             return server
