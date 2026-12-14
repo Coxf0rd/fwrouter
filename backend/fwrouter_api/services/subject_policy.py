@@ -443,6 +443,13 @@ def _effective_binding(
     }
 
 
+def project_emergency_mode(effective_mode: str, mode_source: str, *, emergency: bool) -> tuple[str, str]:
+    """Project the temporary policy without changing intent or consulting runtime."""
+    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
+        return "direct", "emergency_direct"
+    return effective_mode, mode_source
+
+
 def _resolve_subject_policy(
     subject: dict[str, Any],
     *,
@@ -469,8 +476,9 @@ def _resolve_subject_policy(
         from fwrouter_api.services.provider_recovery import emergency_override
 
         emergency = emergency_override()
-    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
-        effective_mode, mode_source = "direct", "emergency_direct"
+    bound_mode = effective_mode
+    effective_mode, mode_source = project_emergency_mode(bound_mode, mode_source, emergency=bool(emergency))
+    if effective_mode != bound_mode:
         binding = _effective_binding(
             effective_mode, subject_type=str(subject.get("subject_type") or ""),
             subject_server_override=None, routing=routing_snapshot,
