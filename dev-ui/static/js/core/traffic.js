@@ -115,15 +115,36 @@ export const monthlyBytes = (value) =>
   Number.isSafeInteger(value) && value >= 0 ? formatBytes(value) : na();
 export function monthlyStamp(value) {
   if (!readOnly || Number.isFinite(observationTime(value))) return stamp(value);
-  // Source ownership is absent. Validate the calendar fields only, never
-  // convert an unzoned value to browser time or assert that it denotes UTC.
+  // A row timestamp may lack a zone even when the calendar period uses UTC.
+  // Validate the calendar fields only, never convert a wall time to browser time.
   if (typeof value === "string" &&
       /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(value) &&
       Number.isFinite(observationTime(value.replace(" ", "T") + "Z")))
     return value + l(" (пояс не указан)", " (zone unspecified)");
   return na();
 }
-export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, signalAuthority }) {
+export function monthlyStatus(data) {
+  const { complete, lastCollectedAt, retentionMonths, signalAuthority,
+    source, sampledAt, coverageStartedAt, periodTimezone, freshness } = data;
+  const limit = complete === false
+    ? readOnly
+      ? l("Достигнут лимит выборки, возможны другие строки.", "Row limit reached. More rows may exist.")
+      : l("Показана только часть строк.", "Only part of the rows is shown.")
+    : "";
+  if (readOnly && [source, sampledAt, coverageStartedAt, periodTimezone, freshness, data.accountingEpoch]
+    .some((value) => value !== undefined)) {
+    return [
+      l("Источник: ", "Source: ") + (source === "fwrouter" ? "FWRouter" : source || na()),
+      freshness === "stale"
+        ? l("Кэш, данные могут быть устаревшими.", "Cached data may be stale.")
+        : l("Актуальность не подтверждена.", "Freshness is unconfirmed."),
+      sampledAt && l("Снимок (местное время): ", "Sampled (local time): ") + stamp(sampledAt),
+      coverageStartedAt && l("Начало покрытия (местное время): ", "Coverage starts (local time): ") + stamp(coverageStartedAt),
+      periodTimezone && l("Часовой пояс месяца: UTC", "Month time zone: UTC"),
+      l("Полнота данных за месяц не подтверждена.", "Full month coverage is unconfirmed."),
+      limit,
+    ].filter(Boolean).join(" · ");
+  }
   const signal = {
     authoritative: l("подтверждён", "authoritative"),
     best_effort: l("оценочный", "best effort"),
@@ -146,12 +167,23 @@ export function monthlyStatus({ complete, lastCollectedAt, retentionMonths, sign
     Number.isSafeInteger(retentionMonths) && retentionMonths > 0
       ? l(`Хранение в системе учёта: до ${retentionMonths} мес.`,
           `Accounting retention: up to ${retentionMonths} months`) : "",
-    complete === false
-      ? readOnly
-        ? l("Достигнут лимит выборки, возможны другие строки.", "Row limit reached. More rows may exist.")
-        : l("Показана только часть строк.", "Only part of the rows is shown.")
-      : "",
+    limit,
   ].filter(Boolean).join(" · ");
+}
+
+function filterMonthlyRows(items) {
+  const select = $("monthlyTrafficMonth");
+  const months = [...new Set(items.map((item) => item.period_month))].sort().reverse();
+  const enabled = months.length >= 2;
+  const month = enabled && months.includes(select.value) ? select.value : "";
+  $("monthlyTrafficFilter").hidden = !enabled;
+  $("monthlyTrafficMonthLabel").textContent = l("Месяц в выборке", "Month in snapshot");
+  select.innerHTML = enabled
+    ? `<option value="">${l("Все месяцы", "All months")}</option>` +
+      months.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")
+    : "";
+  select.value = month;
+  return month ? items.filter((item) => item.period_month === month) : items;
 }
 
 function renderMonthlyTraffic() {
@@ -173,11 +205,16 @@ function renderMonthlyTraffic() {
       : monthlyFailed
         ? l("Не удалось загрузить месячные данные.", "Monthly data could not be loaded.")
         : l("Месячные данные ещё не загружены.", "Monthly data has not been loaded yet.");
+    if (readOnly) filterMonthlyRows([]);
     table.replaceChildren();
     return;
   }
-  const { items } = monthlySnapshot;
+  const rows = monthlySnapshot.items;
+  const items = readOnly ? filterMonthlyRows(rows) : rows;
   status.textContent = monthlyStatus(monthlySnapshot);
+  if (readOnly)
+    status.textContent += l(` · Показано строк: ${items.length} из ${rows.length}`,
+                            ` · Rows shown: ${items.length} of ${rows.length}`);
   if (!items.length) {
     table.innerHTML = empty(l("В этой выборке нет строк.", "No rows in this snapshot."));
     return;
@@ -198,12 +235,25 @@ function renderMonthlyTraffic() {
   table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${esc(item.subjectName || l("Нет отображаемого имени", "No display name available"))}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
 }
 
+function validMonthlyMetadata({ source, accountingEpoch, sampledAt, coverageStartedAt, periodTimezone, freshness }) {
+  const sample = observationTime(sampledAt);
+  const start = observationTime(coverageStartedAt);
+  return (source == null || (typeof source === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(source))) &&
+    (accountingEpoch == null || (typeof accountingEpoch === "string" && accountingEpoch.trim() !== "")) &&
+    (periodTimezone == null || periodTimezone === "UTC") &&
+    (freshness === undefined || freshness === "unknown" || freshness === "stale") &&
+    (sampledAt == null || Number.isFinite(sample)) &&
+    (coverageStartedAt == null || Number.isFinite(start)) &&
+    (sampledAt == null || coverageStartedAt == null || start <= sample);
+}
+
 export function validateMonthlyTraffic(data) {
   if (
     !isObj(data) ||
     !Array.isArray(data.items) ||
     typeof data.complete !== "boolean" ||
     data.aggregation !== "subject-calendar-month" ||
+    (readOnly && !validMonthlyMetadata(data)) ||
     data.items.some(
       (item) =>
         !isObj(item) ||
@@ -226,6 +276,8 @@ async function loadMonthlyTraffic({ manual = false } = {}) {
   if (!monthlyAvailable() || monthlyBusy) return;
   monthlyBusy = true;
   monthlyFailed = false;
+  // A new read can select a different owner. Drop the entire previous snapshot.
+  if (readOnly) monthlySnapshot = null;
   renderMonthlyTraffic();
   try {
     monthlySnapshot = validateMonthlyTraffic(await api.getMonthlyTraffic());
@@ -233,8 +285,6 @@ async function loadMonthlyTraffic({ manual = false } = {}) {
     if (manual) notify(l("Получена месячная выборка", "Monthly snapshot received"));
     return true;
   } catch (error) {
-    // The facade does not identify the selected owner. Never retain a previous
-    // owner's rows as the result of a failed refresh.
     monthlySnapshot = null;
     monthlyFailed = true;
     // A cache miss can make the facade read external metrics. Retry only on explicit entry or refresh.
@@ -286,7 +336,10 @@ export function enterTraffic() {
 }
 export function setupTraffic() {
   $("monthlyTrafficRefresh").onclick = () => loadMonthlyTraffic({ manual: true });
-  if (readOnly) return;
+  if (readOnly) {
+    $("monthlyTrafficMonth").onchange = renderMonthlyTraffic;
+    return;
+  }
   $("trafficPeriod").onchange = (e) => {
     const next = Number(e.target.value);
     if (next !== weeks) loadReport(next, { manual: true });
