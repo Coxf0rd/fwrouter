@@ -105,12 +105,15 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     for name, row in value.get("health", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     lines.append(f"Result: {value.get('result', status)}")
+    identity_unverified = value.get("stages", {}).get("Identity", {}).get("status") in {"FAIL", "INCOMPLETE"}
     if value.get("installed_version"):
         last = (value.get("deployment_identity") or {}).get("last_verified_install") or {}
         installed = last.get("base_git_sha") or last.get("base_sha") or last.get("git_sha") or value["installed_version"]
         suffix = " + local changes" if last.get("dirty") is True else ""
         installed_mode = last.get("mode")
         label = f"Installed {installed_mode}" if installed_mode in {"STABLE", "DEV"} else "Installed version"
+        if identity_unverified and installed_mode == "STABLE":
+            label = "Last recorded STABLE"
         lines.append(f"{label}: {installed[:12]}{suffix}")
     if value.get("previous_version"):
         previous = value.get("previous_base_git_sha") or value["previous_version"]
@@ -132,15 +135,26 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
         rollback = storage.get("stable_rollback")
         if "stable_rollback" not in storage:
             rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
-        label = "Active Stable" if stable == value.get("installed_version") else "Last accepted Stable"
+        identity = value.get("deployment_identity") or {}
+        active = (not identity_unverified and stable == value.get("installed_version")
+                  and _installed_stable_accepted(identity))
+        label = "Active Stable" if active else "Last accepted Stable"
+        if (identity.get("stable_current") or {}).get("native_acceptance") == "NOT_VERIFIED":
+            label = "Historical Stable (acceptance not verified)"
         lines.append(f"{label}: {stable[:12] if stable != 'UNKNOWN' else stable}")
+        if "acceptance" in value and (identity.get("last_verified_install") or {}).get("mode") == "STABLE":
+            label = "Recorded" if identity_unverified else "Installed"
+            lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
         dev_current = storage.get("dev_current")
         if isinstance(dev_current, dict):
             dev_sha = dev_current.get("base_git_sha") or dev_current.get("base_sha") or dev_current.get("git_sha") or "UNKNOWN"
             dev_current = dev_sha[:12] + (" (dirty)" if dev_current.get("dirty") else "")
         lines.append(f"Active DEV: {dev_current[:24] if dev_current else 'None'}")
         lines.append(f"Stable rollback: {rollback[:12] if rollback else 'Unavailable'}")
-        lines.append(f"Managed storage: {storage.get('managed_bytes', 0)} bytes. "
+        managed = "NOT_VERIFIED"
+        if "managed_bytes" in storage and storage.get("managed_bytes_status") != "NOT_VERIFIED":
+            managed = f"{storage['managed_bytes']} bytes"
+        lines.append(f"Managed storage: {managed}. "
                      f"Reclaimed: {storage.get('cleanup_reclaimed_bytes', 0)} bytes")
         if storage.get("dev_snapshot_bytes"):
             lines.append(f"DEV snapshot: {storage['dev_snapshot_bytes']} bytes")
@@ -2199,7 +2213,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
                 result.setdefault("storage", {})["cleanup_reclaimed_bytes"] = (
                     result["storage"].get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"])
                 result["storage"].setdefault("cleanup_failures", []).extend(cleanup["failures"])
-        _refresh_storage_summary(paths, result, lifecycle=lifecycle)
+        _refresh_storage_summary(paths, result, lifecycle=lifecycle, policy=policy)
 
 
 def _development_deploy(paths: Paths, result: dict, *, source_path: Path,
@@ -4626,7 +4640,7 @@ def _recovery_backup_stamp(paths: Paths, policy: dict, old_manifest: str) -> tup
                 or stat.S_IMODE(info.st_mode) != 0o600):
             raise DeploymentError("recovery backup is not an owner-only standalone database")
         for suffix in ("-wal", "-shm", "-journal"):
-            if path.with_name(path.name + suffix).exists():
+            if os.path.lexists(path.with_name(path.name + suffix)):
                 raise DeploymentError("recovery backup has a SQLite sidecar")
         return tuple(getattr(info, key) for key in _RECOVERY_FILE_FIELDS)
     except OSError as exc:
@@ -4649,8 +4663,8 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
         )
         verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
                         timeout=180, host_environment=True)
-        after = path.lstat()
-        if verified.returncode or tuple(getattr(after, key) for key in _RECOVERY_FILE_FIELDS) != before:
+        after = _recovery_backup_stamp(paths, policy, old_manifest)
+        if verified.returncode or after != before:
             raise DeploymentError("recovery backup failed structural or pinned content verification")
     except OSError as exc:
         raise DeploymentError("recovery backup could not be read safely") from exc
@@ -5350,6 +5364,13 @@ def _accepted_stable_pin(last: object) -> dict | None:
             "accepted_at": last["acceptance"]["verified_at"], "proof_sha256": proof[0]}
 
 
+def _installed_stable_accepted(identity: dict) -> bool:
+    """Only the recorded application pin can attest acceptance, not today's health or updater."""
+    accepted = _accepted_stable_pin(identity.get("last_verified_install"))
+    current = identity.get("stable_current") or {}
+    return accepted is not None and all(current.get(key) == value for key, value in accepted.items())
+
+
 def _rollback_target(identity: dict) -> dict | None:
     """An admitted target stays pinned through publication and native acceptance."""
     admission = identity.get("rollback_admission")
@@ -5688,13 +5709,57 @@ def _cleanup_retired_ui(paths: Paths, ui, result: dict) -> None:
         {"digest": key, "reason": reason} for key, reason in outcome["failed"].items())
 
 
-def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None:
-    identity = _read_identity(paths)
+def _rollback_backup_status(paths: Paths, lifecycle, identity: dict, target: dict | None,
+                            policy: dict, result: dict) -> str:
+    """Report protection for the selected return only, without reserving or adopting anything."""
+    if target is None:
+        return "NOT_VERIFIED" if identity.get("rollback_admission") else "NOT_REQUIRED"
+    backend = target["installed_content"]["backend_sha256"]
+    # Follow the recovery owner's order. A failed check must not fall through to another copy.
+    for key in ("database_rollback", "dev_baseline_backup", "database_rollback_candidate"):
+        pin = identity.get(key)
+        if not _stable_rollback_replacement_matches(target, pin):
+            continue
+        if pin == identity.get("dev_baseline_backup"):
+            return result["dev_baseline_database_backup"]
+        if lifecycle is None:
+            return "NOT_VERIFIED"
+        try:
+            _validate_managed_backup(paths, lifecycle, pin)
+        except (RuntimeError, OSError):
+            result.setdefault("warnings", []).append("Selected rollback database backup failed verification.")
+            return "INCOMPLETE"
+        return "VERIFIED"
+    external = policy.get("recovery")
+    if isinstance(external, dict) and external.get("installed_backend_sha256") == backend:
+        if lifecycle is None or paths.test_driver:
+            return "NOT_VERIFIED"
+        try:
+            check = _verify_backend_recovery(paths, lifecycle, policy, backend)
+        except (RuntimeError, OSError):
+            result.setdefault("warnings", []).append("External rollback backup could not be verified.")
+            return "NOT_VERIFIED"
+        return "VERIFIED" if check.get("status") == "REUSED" else "NOT_VERIFIED"
+    last = identity.get("last_verified_install") or {}
+    installed = (last.get("installed_content") or {}).get("backend_sha256")
+    if last.get("mode") not in {"STABLE", "DEV"} or not _hex(installed, 64):
+        return "NOT_VERIFIED"
+    if (installed != backend or identity.get("rollback_admission")
+            or any(_valid_managed_backup(pin, complete=False) and _stable_identity_matches_backup(target, pin)
+                   for pin in (identity.get("database_rollback_candidate"), identity.get("dev_baseline_backup")))):
+        return "INCOMPLETE"
+    return "NOT_REQUIRED"
+
+
+def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None, *, identity=None, policy=None) -> None:
+    if identity is None:
+        identity = _read_identity(paths)
+    target = _rollback_target(identity)
     storage = result.setdefault("storage", {})
     storage["stable_current"] = (identity.get("stable_current") or {}).get("source_sha")
     storage["stable_previous"] = (identity.get("stable_previous") or {}).get("source_sha")
     storage["dev_current"] = identity.get("dev_current")
-    storage["stable_rollback"] = (_rollback_target(identity) or {}).get("source_sha")
+    storage["stable_rollback"] = (target or {}).get("source_sha")
     storage.setdefault("cleanup_reclaimed_bytes", 0)
     storage.setdefault("retained", [])
     try:
@@ -5719,12 +5784,14 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
         try:
             managed += (_backup_directory(paths, backup) / backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Pinned rollback backup size could not be measured safely.")
     retired_backup = identity.get("database_rollback_retired")
     if retired_backup and _valid_managed_backup(retired_backup, complete=True):
         try:
             managed += (_backup_directory(paths, retired_backup) / retired_backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Retained rollback backup size could not be measured safely.")
     baseline_backup = identity.get("dev_baseline_backup")
     if baseline_backup is not None:
@@ -5735,7 +5802,7 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
             try:
                 _validate_managed_backup(paths, lifecycle, baseline_backup)
                 result["dev_baseline_database_backup"] = "VERIFIED"
-            except (OSError, DeploymentError):
+            except (OSError, RuntimeError):
                 result["dev_baseline_database_backup"] = "INCOMPLETE"
                 result.setdefault("warnings", []).append("Pinned DEV baseline database backup failed verification.")
         try:
@@ -5762,18 +5829,8 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
             result.setdefault("warnings", []).append("Pinned DEV snapshot size could not be measured safely.")
     storage["dev_snapshot_bytes"] = capsule_bytes
     storage["managed_bytes"] = managed + capsule_bytes
-    if backup:
-        if lifecycle is None:
-            result["rollback_database_backup"] = "NOT_VERIFIED"
-        else:
-            try:
-                _validate_managed_backup(paths, lifecycle, backup)
-                result["rollback_database_backup"] = "VERIFIED"
-            except (DeploymentError, OSError):
-                result["rollback_database_backup"] = "INCOMPLETE"
-                result.setdefault("warnings", []).append("Pinned rollback database backup failed verification.")
-    else:
-        result["rollback_database_backup"] = "NOT_REQUIRED"
+    result["rollback_database_backup"] = _rollback_backup_status(
+        paths, lifecycle, identity, target, policy or {}, result)
 
 
 def _cleanup_retired_backup(paths: Paths, lifecycle, result: dict) -> None:
@@ -6231,7 +6288,8 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         _installed_version(result, _read_identity(paths))
         _report_lifecycle(result, paths, lifecycle)
         result["health"] = _read_health(paths, lifecycle, policy)
-        manifest = _source_content_identity(source.root, lifecycle, ui, selected)["backend_sha256"]
+        selected_content = _source_content_identity(source.root, lifecycle, ui, selected)
+        manifest = selected_content["backend_sha256"]
         progress("Verifying Stable health and native acceptance")
         proof = (_native_acceptance(paths, lifecycle, manifest, policy) if matches and not publication_error
                  else {"status": "NOT_VERIFIED", "reason": "component publication or lifecycle is incomplete"})
@@ -6264,9 +6322,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                     _cleanup_dev_baseline_backup(paths, lifecycle, result)
                 if identity.get("dev_current") is not None:
                     _cleanup_development_snapshots(paths, result)
-        result["status"] = result["result"]
         result["content_noop"] = not deploying
-        result["acceptance"] = {"status": "VERIFIED" if result["result"] in {"SUCCESS", "NOOP"} else "NOT_VERIFIED"}
         if not paths.test_driver and result["result"] in {"SUCCESS", "NOOP"}:
             cleanup = _cleanup_expired_staging(paths)
             storage = result.setdefault("storage", {})
@@ -6277,14 +6333,33 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         except (OSError, DeploymentError) as exc:
             result.setdefault("storage", {})["temporary_staging_status"] = "INCOMPLETE"
             result.setdefault("warnings", []).append(f"Temporary staging usage could not be measured: {type(exc).__name__}.")
-        _refresh_storage_summary(paths, result, lifecycle=lifecycle)
+        # A docs-only or updater-only source can match the application without owning it.
+        final = _read_identity(paths)
+        _installed_version(result, final)
+        _refresh_storage_summary(paths, result, lifecycle=lifecycle, identity=final, policy=policy)
+        if result["result"] in {"SUCCESS", "NOOP"} and (
+                not _installed_stable_accepted(final)
+                or final["stable_current"]["installed_content"] != selected_content):
+            result["result"] = "INCOMPLETE"
+            _stage(result, "Acceptance", "INCOMPLETE", "installed application lacks a matching accepted Stable pin")
+        elif result["result"] in {"SUCCESS", "NOOP"} and result["installed_version"] != commit:
+            _stage(result, "Acceptance", "PASS",
+                   f"retained installed Stable {result['installed_version'][:12]}; selected source not promoted")
+        result["status"] = result["result"]
+        result["acceptance"] = {"status": "VERIFIED" if result["result"] in {"SUCCESS", "NOOP"} else "NOT_VERIFIED"}
 
 
 def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]:
     _installed_version(result, identity)
     last = identity.get("last_verified_install") or {}
+    if last.get("mode") == "STABLE":
+        result["acceptance"] = {"status": "VERIFIED" if _installed_stable_accepted(identity) else "NOT_VERIFIED"}
     operation = identity.get("operation") or {}
-    if operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
+    recovery = identity.get("stable_admission")
+    if operation.get("kind") == "self_upgrade" and operation.get("status") == "PENDING":
+        _stage(result, "Updater", "INCOMPLETE", "updater transition pending" if recovery else
+               "rerun --self-upgrade with the original pins and the same configured source")
+    elif operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
         try:
             verified = all(hashlib.sha256(_read_stable_source_file(paths.target(path), paths.owner_uid))
                            .hexdigest() == operation[key] for path, key in (
@@ -6296,15 +6371,14 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
             _stage(result, "Updater", "PASS" if verified else "FAIL",
                    "installed updater and wrapper match the completed transition" if verified
                    else "installed updater or wrapper differs from the completed transition")
-    recovery = identity.get("stable_admission")
     dev_recovery = identity.get("dev_admission")
     configured = None
     lifecycle = None
     if paths.config.exists():
         configured, _ = _read_config(paths.config, paths.owner_uid)
         lifecycle, _lock, ui = _source_modules(configured, paths)
-    _refresh_storage_summary(paths, result, lifecycle=lifecycle)
     policy = _read_acceptance_policy(paths)
+    _refresh_storage_summary(paths, result, lifecycle=lifecycle, identity=identity, policy=policy)
     policy_status, policy_detail, policy = _runtime_image_evidence(paths, policy)
     _stage(result, "Runtime images", policy_status, policy_detail)
     if result.get("mode") == "DEV" and not paths.test_driver and last.get("mode") != "DEV":
@@ -6323,9 +6397,10 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
         backup_status = result["rollback_database_backup"]
         _stage(result, "Rollback database", "PASS" if backup_status == "VERIFIED" else
                "INCOMPLETE" if backup_status in {"INCOMPLETE", "NOT_VERIFIED"} else "SKIP",
-               "verified pinned schema-27 backup" if backup_status == "VERIFIED" else
-               "pinned backup verification failed" if backup_status == "INCOMPLETE" else
-               "no database migration or compatibility change requires a backup")
+               "verified schema-27 backup for the selected return target" if backup_status == "VERIFIED" else
+               "required return backup is missing or invalid" if backup_status == "INCOMPLETE" else
+               "return backup verification is unavailable" if backup_status == "NOT_VERIFIED" else
+               "no return target or no backend change")
         if last:
             installed = _installed_content_identity(configured, paths, lifecycle, ui)
             matches = installed == last.get("installed_content")
