@@ -202,7 +202,8 @@ def test_fixed_history_requires_exact_provenance_and_typed_runtime(tmp_path: Pat
 
 
 @pytest.mark.parametrize("case", [
-    "history", "stale", "receipt_changed", "active_changed", "candidate_changed", "bad_copy", "union", "equal",
+    "history", "stale", "receipt_changed", "active_changed", "candidate_changed",
+    "receipt_and_candidate_changed", "bad_copy", "union", "equal",
 ])
 def test_fixed_history_reuse_requires_runtime_and_exact_stage_fences(monkeypatch, tmp_path: Path, case: str) -> None:
     from types import SimpleNamespace
@@ -234,11 +235,11 @@ def test_fixed_history_reuse_requires_runtime_and_exact_stage_fences(monkeypatch
     transition = tmp_path / ".generation" / "mihomo-transition.candidate.yaml"
 
     def readback():
-        if case == "receipt_changed":
+        if case in {"receipt_changed", "receipt_and_candidate_changed"}:
             receipt.write_text(json.dumps({**state, "updated_at": "changed"}), encoding="utf-8")
         if case == "active_changed":
             active.write_bytes(before + b"# changed\n")
-        if case == "candidate_changed":
+        if case in {"candidate_changed", "receipt_and_candidate_changed"}:
             transition.write_bytes(rendered + b"# changed\n")
         return {"ok": True, "native_top_level_rules_match": True,
                 "selector_membership_matches": True, "guarded_rules_match": True}
@@ -248,6 +249,8 @@ def test_fixed_history_reuse_requires_runtime_and_exact_stage_fences(monkeypatch
         return {"_candidate_config": parse_mihomo_yaml_mapping(rendered)}
 
     def validate(*, candidate_path, candidate_config, **_):
+        if case == "receipt_and_candidate_changed":
+            pytest.fail("refused reuse must reject the changed render before validation")
         assert candidate_config == parse_mihomo_yaml_mapping(candidate_path.read_bytes())
         return {"ok": True}
 
@@ -277,6 +280,10 @@ def test_fixed_history_reuse_requires_runtime_and_exact_stage_fences(monkeypatch
             prepare()
         return
     result = prepare()
+    if case == "receipt_and_candidate_changed":
+        assert not result["ok"] and result["error_code"] == "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"
+        assert result["stage"] == "mihomo_transition_candidate" and active.read_bytes() == before
+        return
     if case == "active_changed":
         assert not result["ok"] and result["error_code"] == "MIHOMO_STAGE_INPUTS_CHANGED_AFTER_VALIDATION"
         assert transition.read_bytes() == rendered

@@ -205,9 +205,11 @@ def prepare_native_candidates(
     transition_candidate_config: dict[str, Any] | None = None
     transition_local_validation: dict[str, Any] | None = None
     transition_history_reused = False
+    expected_history_hash: str | None = None
 
     def reuse_active_bytes_when_proven(candidate_path: Path) -> dict[str, Any] | None:
         """Return a runtime fence only when the current exact active config is proven loaded."""
+        nonlocal expected_history_hash
         from fwrouter_api.services.mihomo_config_paths import _resolved_base_config_path
         from fwrouter_api.services.mihomo_config_yaml import compare_mihomo_yaml_files, hash_mihomo_yaml_file
         from fwrouter_api.services.mihomo_reconcile import _native_udp_policy_proof
@@ -225,6 +227,8 @@ def prepare_native_candidates(
             history = _fixed_listener_history_match(active_path, candidate_path)
             if history is None:
                 return None
+            # A refused reuse must still validate exactly the original render.
+            expected_history_hash = history[1]
         state = _load_state()
         if not isinstance(state, dict) or not mihomo_input_receipt_snapshot_matches(state):
             return None
@@ -332,6 +336,7 @@ def prepare_native_candidates(
         if name == "transition":
             if active_reuse_fence is not None and active_reuse_fence["history_config"] is not None:
                 transition_history_reused = True
+                expected_history_hash = active_reuse_fence["active_hash"]
                 candidate_config = active_reuse_fence.pop("history_config")
                 written = dict(written)
                 written.pop("_candidate_config", None)
@@ -348,7 +353,7 @@ def prepare_native_candidates(
         candidate_hash = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
         if write_reused and candidate_hash != expected_transition_hash:
             return {"ok": False, "stage": "mihomo_final_candidate", "error_code": "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"}
-        if name == "transition" and transition_history_reused and candidate_hash != active_reuse_fence["active_hash"]:
+        if name == "transition" and expected_history_hash is not None and candidate_hash != expected_history_hash:
             return {"ok": False, "stage": "mihomo_transition_candidate", "error_code": "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"}
         # Reuse only the transition result for its exact copied bytes and input-owned config.
         cached_local_validation = (
