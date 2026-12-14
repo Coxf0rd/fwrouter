@@ -831,7 +831,7 @@ def selective_convergence(monkeypatch, isolated_host_observations):
     from fwrouter_api.adapters.dataplane import NftOwnedTableAdapter
     from fwrouter_api.core.config import get_settings
     from fwrouter_api.db.connection import db_session
-    from fwrouter_api.services import apply, dataplane_global, dnsmasq, native_proof
+    from fwrouter_api.services import apply, dataplane_global, dataplane_status, dnsmasq, native_proof
     from fwrouter_api.services import apply_orchestrator_drift as drift
     from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
     from fwrouter_api.services import apply_orchestrator_results as results
@@ -867,6 +867,7 @@ def selective_convergence(monkeypatch, isolated_host_observations):
     })
     monkeypatch.setattr(apply, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=runner))
     monkeypatch.setattr(dataplane_global, "DEFAULT_MIHOMO_ADAPTER", adapter)
+    monkeypatch.setattr(dataplane_status, "_read_live_dataplane_payload", lambda: None)
     monkeypatch.setattr(native_proof, "write_core_native_apply_receipt", lambda **kwargs: None)
     monkeypatch.setattr(apply, "prime_runtime_read_models_async", lambda **kwargs: None)
     monkeypatch.setattr(apply, "reconcile_dnsmasq_rules", lambda **kwargs: {"ok": True})
