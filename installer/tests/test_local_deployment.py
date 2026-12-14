@@ -1855,8 +1855,9 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
 
 def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(
         deployment_fixture, monkeypatch, capsys) -> None:
-    deploy, paths, _, _source, _marker, _env, active, calls, *_ = deployment_fixture
-    invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys)
+    deploy, paths, _, _source, marker, env, active, calls, *_ = deployment_fixture
+    database_bytes, env_bytes = marker.read_bytes(), env.read_bytes()
+    invoke, shas, proof = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys)
     accepted = deploy._read_identity(paths)
     assert accepted["stable_current"]["source_sha"] == shas[2]
     assert accepted["stable_previous"]["source_sha"] == shas[1]
@@ -1901,6 +1902,43 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     assert not paths.target("opt/fwrouter-api/fwrouter_api/new-a.json").exists()
     assert not paths.target("opt/fwrouter-api/fwrouter_api/new-b.json").exists()
     assert active["fwrouter-xray.service"] and active["fwrouter-mihomo.service"]
+
+    # Reinstall C after the rollback to B. The old C content is reusable, not its proof.
+    rolled_back = deploy._read_identity(paths)["stable_current"]
+    assert rolled_back["source_sha"] == shas[1]
+    proof["proof_sha256"] = "d" * 64
+    code, restored = invoke("--stable")
+    assert code == 0 and restored["result"] == "SUCCESS", restored["stages"]
+    assert restored["source_commit"] == restored["installed_version"] == shas[2]
+    assert restored["storage"]["stable_rollback"] == shas[1]
+    assert restored["acceptance"]["status"] == "VERIFIED"
+    final = deploy._read_identity(paths)
+    assert final == restored["deployment_identity"]
+    assert "stable_admission" not in final and "rollback_admission" not in final
+    assert final["stable_previous"] == rolled_back
+    current = final["stable_current"]
+    last = final["last_verified_install"]
+    assert current["source_sha"] == last["git_sha"] == shas[2]
+    assert current["proof_sha256"] == proof["proof_sha256"] != accepted["stable_current"]["proof_sha256"]
+    assert last["native_proof"]["evidence_refs"] == [proof["proof_sha256"]]
+
+    origin = Path(deploy.MAIN_ORIGIN)
+    lifecycle, _, ui = deploy._source_modules(origin, paths)
+    expected = deploy._source_content_identity(origin, lifecycle, ui, paths)
+    assert expected == accepted["stable_current"]["installed_content"] == current["installed_content"]
+    assert last["source_content"] == last["installed_content"] == expected
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+    assert paths.target("opt/fwrouter-ui/index.html").read_text() == "stable-c"
+    assert "# newer backend content" in paths.target("opt/fwrouter-api/fwrouter_api/__init__.py").read_text()
+
+    identity_file = paths.state_dir / "deployment-identity.json"
+    before_noop = identity_file.read_bytes()
+    before = calls.copy()
+    code, noop = invoke("--stable")
+    assert code == 0 and noop["result"] == "NOOP" and noop["content_noop"], noop["stages"]
+    assert not noop["components"]["updated"] and calls == before
+    assert noop["deployment_identity"] == final and identity_file.read_bytes() == before_noop
+    assert marker.read_bytes() == database_bytes and env.read_bytes() == env_bytes
 
 
 def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollback(
