@@ -6,9 +6,11 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -577,10 +579,40 @@ def test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_can
                 runtime_before = json.loads(response.read(256 * 1024))
             runtime_targets_before = sorted(str(item) for item in runtime_before.get("all", []))
 
-            page.locator(".seg__btn[data-view='admin']").click()
-            provider_candidate = page.locator(f'[data-auto-candidate="{logical_id}"]')
-            ordinary_candidate = page.locator(f'[data-auto-candidate="{ordinary_id}"]')
-            ordinary_candidate.wait_for(state="visible", timeout=15000)
+            # First Admin visit after Settings. Include background API GETs observed in this window.
+            started = api_gets = None
+
+            def count_get(req):
+                nonlocal api_gets
+                try:
+                    if api_gets is not None and req.method == "GET" and req.url.startswith(browser_origin + "/api/v2/"):
+                        api_gets += 1
+                except Exception:
+                    api_gets = None
+
+            admin = page.locator(".seg__btn[data-view='admin']")
+            with suppress(Exception):
+                page.on("request", count_get)
+                started = time.monotonic_ns()
+                api_gets = 0
+            try:
+                admin.click()
+                provider_candidate = page.locator(f'[data-auto-candidate="{logical_id}"]')
+                ordinary_candidate = page.locator(f'[data-auto-candidate="{ordinary_id}"]')
+                ordinary_candidate.wait_for(state="visible", timeout=15000)
+            finally:
+                observed, api_gets = api_gets, None
+                finished = None
+                with suppress(Exception):
+                    finished = time.monotonic_ns()
+                with suppress(Exception):
+                    page.remove_listener("request", count_get)
+            if started is not None and finished is not None and observed is not None:
+                with suppress(Exception):
+                    rows = page.locator("[data-auto-server-row]").count()
+                    values = [(finished - started) // 1_000_000, observed, rows]
+                    if all(type(n) is int and 0 <= n < 2**31 for n in values):
+                        record_property("admin_autolist_v1", json.dumps(values, separators=(",", ":")))
             assert provider_candidate.is_checked(), logical_id
             assert ordinary_candidate.is_checked() and ordinary_candidate.is_enabled(), ordinary_id
             with page.expect_response(

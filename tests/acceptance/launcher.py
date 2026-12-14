@@ -2656,6 +2656,23 @@ def _browser_resource_diagnostic(case: ET.Element, nodeid: str) -> dict[str, Any
             "samples": projected}
 
 
+def _admin_autolist_sample(case: ET.Element) -> dict[str, int] | None:
+    properties = case.findall("properties/property[@name='admin_autolist_v1']")
+    if len(properties) != 1:
+        return None
+    raw = properties[0].get("value", "")
+    if len(raw) > 64 or not raw.isascii():
+        return None
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        return None
+    if (not isinstance(values, list) or len(values) != 3
+            or not all(type(n) is int and 0 <= n < 2**31 for n in values)):
+        return None
+    return dict(zip(("click_to_candidate_visible_ms", "api_gets", "dom_rows"), values, strict=True))
+
+
 def validate_junit(path: Path, suite: str) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_RECEIPT_BYTES:
         raise NotRun("acceptance JUnit receipt is missing or exceeds its bound")
@@ -2672,6 +2689,7 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
     nodeids: list[str] = []
     statuses: dict[str, str] = {}
     browser_resources: dict[str, Any] = {}
+    admin_sample = None
     for case in cases:
         module = case.get("classname", "").strip()
         name = case.get("name", "").strip()
@@ -2685,6 +2703,10 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
         diagnostic = _browser_resource_diagnostic(case, nodeid)
         if diagnostic is not None:
             browser_resources[nodeid] = diagnostic
+        if (suite == "provider-cohort" and statuses[nodeid] == "passed"
+                and nodeid == "tests/application_acceptance/test_browser_locale.py::"
+                              "test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate"):
+            admin_sample = _admin_autolist_sample(case)
     expected = expected_acceptance_nodeids(suite)
     if len(nodeids) != len(set(nodeids)) or set(nodeids) != expected:
         raise NotRun("JUnit acceptance node IDs do not match the selected suite contract")
@@ -2692,6 +2714,8 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
               "skipped": skipped, "nodeids": sorted(nodeids), "node_status": statuses}
     if browser_resources:
         result["browser_resource_diagnostics"] = browser_resources
+    if admin_sample is not None:
+        result["admin_autolist_v1"] = admin_sample
     return result
 
 
