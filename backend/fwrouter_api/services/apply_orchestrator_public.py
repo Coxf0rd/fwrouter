@@ -201,11 +201,13 @@ def set_global_mode(
     expected_selection_revision: int | None = None,
     expected_core_revision: int | None = None,
     expected_core_snapshot: list[str] | tuple[str, ...] | None = None,
+    check_policy_readiness: bool = False,
 ) -> dict[str, Any]:
     return run_apply_mutation(
         intent=INTENT_SET_GLOBAL_MODE,
         payload={
             "mode": mode,
+            **({"check_policy_readiness": True} if check_policy_readiness is True else {}),
             "expected_selection_revision": expected_selection_revision,
             "expected_core_revision": expected_core_revision,
             "expected_core_snapshot": list(expected_core_snapshot) if expected_core_snapshot is not None else None,
@@ -247,19 +249,34 @@ def reconcile_current_routing_if_drift(
         or (routing or {}).get("applied_mode")
         or "direct"
     ).strip().lower()
-    mutation = set_global_mode(mode, requested_by=requested_by)
+    policy = drift.get("policy_readiness_drift") or {}
+    if policy.get("detected") is True:
+        if not isinstance(policy.get("current_ready"), bool):
+            message = "Selective VPN policy readiness is unavailable; routing was not reapplied."
+            return {
+                "ok": False, "action": "none", "drift_detected": True,
+                "drift": drift, "routing": routing, "message": message,
+                "error_code": "SELECTIVE_ENFORCEMENT_NOT_READY", "error_message": message,
+            }
+        mutation = set_global_mode(mode, requested_by=requested_by, check_policy_readiness=True)
+    else:
+        mutation = set_global_mode(mode, requested_by=requested_by)
+
+    unchanged = mutation.get("runtime_state_unchanged") is True and not mutation.get("apply_id")
+    if not mutation.get("ok"):
+        message = "Live dataplane drift detected, but reapply failed."
+    elif unchanged:
+        message = "Drift cleared before apply; routing was not reapplied."
+    else:
+        message = "Live dataplane drift detected; persisted routing intent was reapplied."
     return {
         "ok": bool(mutation.get("ok")),
-        "action": "reapply_global_mode",
+        "action": "none" if unchanged else "reapply_global_mode",
         "drift_detected": True,
         "drift": drift,
         "routing": routing,
         "mutation": mutation,
-        "message": (
-            "Live dataplane drift detected; persisted routing intent was reapplied."
-            if mutation.get("ok")
-            else "Live dataplane drift detected, but reapply failed."
-        ),
+        "message": message,
         "error_code": None if mutation.get("ok") else mutation.get("code"),
         "error_message": None if mutation.get("ok") else mutation.get("message"),
     }
