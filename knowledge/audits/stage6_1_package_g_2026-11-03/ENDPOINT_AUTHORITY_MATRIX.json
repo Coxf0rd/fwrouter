@@ -1678,7 +1678,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
-      "sha256": "f41dd30b57ac97348a43a62bf9f51b155ae7b7eaab6c8125adda4869c9fc1b75"
+      "sha256": "f715356eca9945c717e7889271f4c65dcd1ca5cb03d8f50284b85bd35124420f"
     },
     {
       "path": "backend/fwrouter_api/routes/system.py",
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "fcd3eff6a6300cb2d25bbc1d748176a3ab1bb22252926f849f616b67adc5606b",
+  "authority_projection_sha256": "9312b9cd286499260e39cde601188f47edf6ccd1242d30368114478dd7368546",
   "routes": [
     {
       "order": 0,
@@ -3101,7 +3101,7 @@
         "DELETE"
       ],
       "handler": "fwrouter_api.routes.subscription:delete_subscription_source_endpoint",
-      "handler_source_sha256": "0184abb8217aa418a724d497f10ca6f838b7f71260eeafb1460ac48864faafa6",
+      "handler_source_sha256": "e7f1d07012566e8dc5bd2028bd2950f03d9572be8338948bfe25c2459bd9858c",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

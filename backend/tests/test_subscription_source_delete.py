@@ -15,6 +15,7 @@ from fwrouter_api.adapters.subscription import (
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.services import subscription as subscription_service
+from fwrouter_api.services import jobs, subscription_refresh_job as refresh_job
 from fwrouter_api.services.server_state import ensure_routing_global_state
 from fwrouter_api.services.subscription import (
     _source_id,
@@ -51,6 +52,19 @@ def _setup(monkeypatch, tmp_path: Path) -> None:
 def _import(monkeypatch, sources: dict[str, tuple[str, ...]]) -> None:
     monkeypatch.setattr(adapter_module, "DEFAULT_SUBSCRIPTION_ADAPTER", _Adapter(sources))
     refresh_subscription_inventory_batch(list(sources))
+
+
+def _start_delete(source_ref: str, *, resume: str | None = None) -> dict:
+    inputs = {"source_ref": source_ref}
+    if resume is not None:
+        inputs["resume_job_id"] = resume
+    queued = jobs.create_job(
+        refresh_job.SUBSCRIPTION_SOURCE_DELETE_OPERATION, lock_key=refresh_job.SUBSCRIPTION_REFRESH_LOCK_KEY,
+        requested_by="api.subscription.source.delete", input_data=inputs,
+    )
+    job = jobs.mark_job_running(queued["job_id"])
+    assert job["status"] == "running"
+    return job
 
 
 def _add_xray_server_override(server_id: str, *, subject_id: str = "xray:test", active: bool = True, deleted: bool = False, expires: str = "+1 day") -> None:
@@ -305,7 +319,6 @@ def test_source_delete_rejects_concurrent_registry_save_before_intent(
     monkeypatch, tmp_path: Path, change: str,
 ) -> None:
     from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
-    from fwrouter_api.services import subscription_refresh_job as refresh_job
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence, selection_pool_signature
 
     _setup(monkeypatch, tmp_path)
@@ -354,7 +367,7 @@ def test_source_delete_rejects_concurrent_registry_save_before_intent(
     monkeypatch.setattr("fwrouter_api.services.selector.get_vpn_auto_state", save_during_probe)
     monkeypatch.setattr(subscription_service, "_upsert_subscription_servers", unexpected_reconcile)
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", unexpected_reconcile)
-    result = refresh_job.run_subscription_source_delete_job({"job_id": "delete-race", "input": {"source_ref": source_ref}})
+    result = refresh_job.run_subscription_source_delete_job(_start_delete(source_ref))
 
     assert result["job_status"] == "failed" and result["stage"] == "preflight"
     assert result["error_code"] == "SUBSCRIPTION_STATE_SNAPSHOT_STALE"
@@ -485,7 +498,7 @@ def test_source_delete_apply_failure_is_partial_and_never_exposes_source_url(mon
     )
 
     from fwrouter_api.services.subscription_refresh_job import run_subscription_source_delete_job
-    result = run_subscription_source_delete_job({"job_id": "test-delete", "input": {"source_ref": _source_id(url)}})
+    result = run_subscription_source_delete_job(_start_delete(_source_id(url)))
 
     assert result["job_status"] == "failed"
     assert result["reconcile_pending"] is True
@@ -501,7 +514,6 @@ def test_source_delete_apply_failure_is_partial_and_never_exposes_source_url(mon
 def test_source_delete_commits_inventory_and_pending_marker_together(
     monkeypatch, tmp_path: Path, interrupt: str,
 ) -> None:
-    from fwrouter_api.services import subscription_refresh_job as refresh_job
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision, selection_pool_signature
 
     _setup(monkeypatch, tmp_path)
@@ -530,9 +542,8 @@ def test_source_delete_commits_inventory_and_pending_marker_together(
         monkeypatch.setattr(subscription_service, "_write_subscription_inventory_candidate", stop_after_marker)
     monkeypatch.setattr("fwrouter_api.services.jobs.update_job_running_result", stop_before_apply)
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", lambda _: pytest.fail("unexpected apply"))
-    result = refresh_job.run_subscription_source_delete_job({
-        "job_id": "interrupted-delete", "input": {"source_ref": source_ref},
-    })
+    job = _start_delete(source_ref)
+    result = refresh_job.run_subscription_source_delete_job(job)
 
     committed = interrupt == "after_commit"
     assert interruptions == [interrupt]
@@ -556,11 +567,127 @@ def test_source_delete_commits_inventory_and_pending_marker_together(
         assert tuple(membership) == (0, f"deleted:{source_ref}") and server[0] == "missing"
         assert marker["status"] == "pending" and marker["candidate_digest"] == marker["inventory_digest"]
         assert marker["candidate_revision"] == generation["candidate_revision"] + 1
+        assert marker["delete_owner"]["job_id"] == job["job_id"]
+        assert marker["delete_owner"]["source_ref"] == source_ref
+        assert url not in repr(marker["delete_owner"])
+        assert "delete_owner" not in subscription_service.get_subscription_native_generation_state()
         assert marker["candidate_digest"] not in repr(result)
     else:
         assert get_subscription_state() == before
         assert tuple(membership) == (1, url) and server[0] == "active"
         assert subscription_service.get_subscription_native_generation_state() == generation
+
+
+@pytest.mark.parametrize("remaining", [False, True])
+def test_delete_resume_transfers_only_the_interrupted_publication(monkeypatch, tmp_path, remaining):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+
+    _setup(monkeypatch, tmp_path)
+    url, other = "https://one.example/sub", "https://two.example/sub"
+    ref = _source_id(url)
+    _import(monkeypatch, {url: ("only",), **({other: ("other",)} if remaining else {})})
+    original = _start_delete(ref)
+    intent = delete_subscription_source_intent(ref, job_id=original["job_id"])
+    generation = subscription_service.get_subscription_native_generation_state()
+    assert generation["status"] == "pending" and generation["inventory_count"] > 0  # history remains
+    jobs.mark_job_failed(original["job_id"], error_code="JOB_STALE_TIMEOUT", error_message="interrupted")
+    monkeypatch.setattr(subscription_service, "_upsert_subscription_servers", lambda *a, **k: pytest.fail("rewritten"))
+    monkeypatch.setattr(refresh_job, "delete_subscription_source_intent", lambda *a, **k: pytest.fail("repeated delete"))
+
+    attempts = []
+
+    def publish(refresh):
+        assert refresh["state"]["url"] == (other if remaining else None)
+        assert refresh["_delete_generation"] == intent["_delete_generation"]
+        with xray_writer_guard():
+            admission = subscription_service._claim_subscription_inventory_admission()
+            admission = subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            if not attempts:
+                attempts.append((refresh, admission))
+                return {"ok": False, "stage": "apply_runtime"}
+            previous, stale = attempts[0]
+            with pytest.raises(subscription_service.SubscriptionInventoryGenerationBlocked):
+                subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": previous})
+            assert not subscription_service._subscription_inventory_generation_gate(stale)["ok"]
+            assert not subscription_service._commit_inventory_promotion(stale, None)["ok"]
+            promotion = subscription_service._commit_inventory_promotion(admission, None)
+            assert not subscription_service._commit_inventory_promotion(stale, None)["ok"]
+            return {"ok": True, "runtime_verified": True, "inventory_generation_promotion": promotion}
+
+    monkeypatch.setattr(refresh_job, "apply_subscription_import_result", publish)
+    second = _start_delete(ref, resume=original["job_id"])
+    failed = refresh_job.run_subscription_source_delete_job(second)
+    assert failed["job_status"] == "failed" and failed["reconcile_pending"] is True
+    assert subscription_service.get_subscription_native_generation_state() == generation
+    jobs.mark_job_failed(second["job_id"], error_code=failed["error_code"], error_message="failed", result=failed)
+    third = _start_delete(ref, resume=second["job_id"])
+    result = refresh_job.run_subscription_source_delete_job(third)
+    assert result["job_status"] == "success" and result["orphaned_servers_count"] == 1
+    jobs.mark_job_success(third["job_id"], result=result)
+    with subscription_service.db_session() as connection:
+        final = subscription_service._read_subscription_native_generation(connection)
+        assert final["status"] == "verified" and "delete_owner" not in final
+        assert (final["verified_digest"], final["verified_revision"]) == intent["_delete_generation"]
+        assert connection.execute("SELECT COUNT(*) FROM operational_logs WHERE event_type="
+                                  "'subscription.source_delete_requested'").fetchone()[0] == 1
+    retry = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=third["job_id"]))
+    assert retry["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
+
+
+@pytest.mark.parametrize("change", [
+    "wrong_id", "queue_timeout", "failed_without_evidence", "untyped", "legacy", "checkpoint",
+    "readded", "metadata", "selection", "revision", "digest", "before_bind",
+])
+def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+
+    _setup(monkeypatch, tmp_path)
+    url = "https://one.example/sub"
+    ref = _source_id(url)
+    _import(monkeypatch, {url: ("only",)})
+    original = _start_delete(ref)["job_id"]
+    assert delete_subscription_source_intent(ref, job_id=None if change == "legacy" else original)["ok"]
+    code = {"queue_timeout": "JOB_STALE_QUEUE_TIMEOUT", "failed_without_evidence": "JOB_HANDLER_FAILED"}
+    jobs.mark_job_failed(original, error_code=code.get(change, "JOB_STALE_TIMEOUT"), error_message="interrupted")
+    if change == "readded":
+        assert subscription_service.save_subscription_url(url)["saved"]
+    if change == "checkpoint":
+        monkeypatch.setattr(subscription_service, "_subscription_inventory_checkpoint_write_gate",
+                            lambda: {"ok": False, "status": "pending"})
+    with subscription_service.db_session() as connection:
+        if change == "untyped":
+            connection.execute("UPDATE jobs SET job_type='subscription_refresh' WHERE job_id=?", (original,))
+        if change == "metadata":
+            connection.execute("UPDATE subscription_state SET metadata_json='{}' WHERE id=1")
+        if change == "selection":
+            connection.execute("UPDATE routing_global_state SET active_auto_server_id='changed' WHERE id=1")
+        if change == "revision":
+            subscription_service._write_subscription_inventory_candidate(connection, force_pending=True)
+        if change == "digest":
+            connection.execute("UPDATE servers SET server_name='changed' WHERE server_id='only'")
+        before = subscription_service._read_subscription_native_generation(connection)
+
+    def publish(refresh):
+        assert change == "before_bind"
+        with subscription_service.db_session() as connection:
+            connection.execute("UPDATE routing_global_state SET active_auto_server_id='changed' WHERE id=1")
+        with xray_writer_guard(), pytest.raises(subscription_service.SubscriptionInventoryGenerationBlocked):
+            admission = subscription_service._claim_subscription_inventory_admission()
+            subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+        return {"ok": False, "stage": "inventory_generation_admission"}
+
+    monkeypatch.setattr(refresh_job, "apply_subscription_import_result", publish)
+    previous = "00000000-0000-4000-8000-000000000001" if change == "wrong_id" else original
+    result = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=previous))
+    assert result["job_status"] == "failed" and result["runtime_verified"] is False
+    if change == "before_bind":
+        assert result["stage"] == "inventory_generation_admission" and result["reconcile_pending"] is True
+    else:
+        assert result["source"]["deleted"] is False and result["stage"] == "preflight"
+        with subscription_service.db_session() as connection:
+            assert subscription_service._read_subscription_native_generation(connection) == before
+    if change == "readded":
+        assert get_subscription_state()["url"] == url
 
 
 def test_source_delete_requires_publication_even_for_same_verified_digest(monkeypatch, tmp_path: Path) -> None:
@@ -587,7 +714,6 @@ def test_source_delete_requires_publication_even_for_same_verified_digest(monkey
 @pytest.mark.parametrize("publication", ["superseded", "missing", "wrong_revision", "unverified_runtime"])
 def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_path: Path, publication: str) -> None:
     from fwrouter_api.adapters.xray_common import xray_writer_guard
-    from fwrouter_api.services import subscription_refresh_job as refresh_job
 
     _setup(monkeypatch, tmp_path)
     url = "https://one.example/sub"
@@ -611,9 +737,7 @@ def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_pa
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", apply)
     monkeypatch.setattr(pipeline_module, "_apply_prepared_subscription_refresh_under_xray_guard",
                         lambda *_args, **_kwargs: pytest.fail("unexpected native publication"))
-    result = refresh_job.run_subscription_source_delete_job({
-        "job_id": "unverified-delete", "input": {"source_ref": _source_id(url)},
-    })
+    result = refresh_job.run_subscription_source_delete_job(_start_delete(_source_id(url)))
 
     assert result["job_status"] == "failed" and result["runtime_verified"] is False
     assert result["source"]["deleted"] is True and result["reconcile_pending"] is True
@@ -621,7 +745,8 @@ def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_pa
                                else "inventory_generation_promotion")
 
 
-def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("resume", [False, True])
+def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(monkeypatch, tmp_path: Path, resume: bool) -> None:
     _setup(monkeypatch, tmp_path)
     removed_url, remaining_url = "https://one.example/sub", "https://two.example/sub"
     _import(monkeypatch, {removed_url: ("current",), remaining_url: ("alternative",)})
@@ -662,18 +787,26 @@ def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(
 
     def publish(refresh):
         from fwrouter_api.adapters.xray_common import xray_writer_guard
-        selected = pipeline_module._maybe_select_vpn_auto_after_refresh()["ok"]
         with xray_writer_guard():
             admission = subscription_service._claim_subscription_inventory_admission()
             admission = subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            selected = pipeline_module._maybe_select_vpn_auto_after_refresh()["ok"]
+            assert subscription_service._subscription_inventory_generation_gate(admission)["ok"]
             promotion = subscription_service._commit_inventory_promotion(admission, None)
+            assert subscription_service._commit_inventory_promotion(admission, None)["already_promoted"]
         return {"ok": selected, "stage": "verified", "runtime_verified": selected,
                 "inventory_generation_promotion": promotion}
 
     monkeypatch.setattr("fwrouter_api.services.subscription_refresh_job.apply_subscription_import_result", publish)
 
     from fwrouter_api.services.subscription_refresh_job import run_subscription_source_delete_job
-    result = run_subscription_source_delete_job({"job_id": "test-auto-delete", "input": {"source_ref": _source_id(removed_url)}})
+    ref = _source_id(removed_url)
+    job = _start_delete(ref)
+    if resume:
+        assert delete_subscription_source_intent(ref, job_id=job["job_id"])["ok"]
+        jobs.mark_job_failed(job["job_id"], error_code="JOB_STALE_TIMEOUT", error_message="interrupted")
+        job = _start_delete(ref, resume=job["job_id"])
+    result = run_subscription_source_delete_job(job)
 
     assert result["job_status"] == "success"
     assert result["runtime_verified"] is True
@@ -712,6 +845,15 @@ def test_refresh_preparation_runs_outside_shared_writer_guard(monkeypatch, tmp_p
     refresh_thread.join(2)
     writer_thread.join(2)
     assert acquired_writer.is_set()
+
+
+@pytest.mark.parametrize("ids", [[], [""], ["not-a-job"], ["00000000-0000-4000-8000-000000000001"] * 2])
+def test_delete_rejects_bad_resume_before_job_creation(monkeypatch, ids) -> None:
+    from fwrouter_api.routes.subscription import delete_subscription_source_endpoint
+
+    monkeypatch.setattr("fwrouter_api.routes.subscription.get_default_job_manager", lambda: pytest.fail("unexpected job"))
+    response = delete_subscription_source_endpoint(_source_id("https://one.example/sub"), resume_job_id=ids)
+    assert response.ok is False and response.error["code"] == "SUBSCRIPTION_DELETE_RESUME_INVALID"
 
 
 def test_delete_endpoint_rejects_malformed_source_ref_before_job_creation(monkeypatch) -> None:
