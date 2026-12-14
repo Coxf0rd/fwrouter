@@ -2491,8 +2491,10 @@
   function renderRulesPolicy(payload) {
     const wrap = el("rulesPolicyView");
     if (!wrap) return;
+    const wasOpen = wrap.querySelector(".settings-policy-decisions")?.open;
     lastRulesPolicyPayload = payload || {};
     wrap.innerHTML = renderRoutingPolicyHtml(payload || {});
+    if (wasOpen) restoreDisclosureOpen(wrap.querySelector(".settings-policy-decisions"));
   }
 
   async function loadRoutingPolicyProjection(rulesSummary) {
@@ -2771,10 +2773,12 @@
       if (manualDirty() && !window.confirm(t("settings.rules.editor.discard"))) return;
       if (!editorUnchanged(start)) return;
       invalidateSettingsCaches(["rules"]);
+      const payload = rulesSummaryPayload(result.rules);
+      setCachePayload(settingsReadCache.rules, payload);
       rulesEditor.base = next;
       rulesEditor.issue = "";
       el("rulesText").value = next.text;
-      renderRulesStatus(result.rules, lastRulesPolicyPayload || {});
+      renderRulesPayload(payload);
       clearDynamicStatus("rulesState");
     } catch (_) {
       rulesEditor.issue = "unknown";
@@ -2846,31 +2850,34 @@
   }
 
   function rulesPolicyDetailsLoaded() {
-    const items = lastRulesPolicyPayload?.subjects?.items;
+    const items = settingsReadCache.rules.payload?.policyPayload?.subjects?.items;
     return Array.isArray(items) && items.length > 0;
   }
 
   function ensureRulesPolicyDetailsLoaded() {
     if (settingsTab !== "rules" || rulesEditor.busy || rulesPolicyDetailsLoaded()) return;
     const cacheEntry = settingsReadCache.rules;
-    if (cacheEntry.promise) return;
-    const rules = cacheEntry.payload?.rules || lastRulesStatusPayload || {};
+    if (cacheEntry.promise) return cacheEntry.promise;
+    const rules = cacheEntry.payload?.rules;
+    if (!rules) return loadRules({ force: true });
     setText("rulesState", t("status.refreshing"));
     cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
       cacheEntry.promise = null;
     });
+    return cacheEntry.promise;
+  }
+
+  function rulesSummaryPayload(rules) {
+    return {
+      rules,
+      policyPayload: { rulesSummary: rules, subjects: { items: [] }, routing: {}, reconcile: {} },
+    };
   }
 
   async function fetchRulesPayload({ summaryOnly }) {
     const j = await fetchApiV2("/rules/summary", { cache: "no-store" });
     const rules = j.rules || {};
-    const summaryPolicyPayload = {
-      rulesSummary: rules,
-      subjects: { items: [] },
-      routing: {},
-      reconcile: {},
-    };
-    if (summaryOnly) return { rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload };
+    if (summaryOnly) return rulesSummaryPayload(rules);
     const policyPayload = await loadRoutingPolicyProjection(rules);
     return { rules, policyPayload };
   }
