@@ -1816,17 +1816,32 @@ def _isolate_forward_host(monkeypatch, deploy):
 
 def test_forward_admission_from_f919e27_blocks_unaccepted_return_without_recovery_pin(
         deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, missing_backup=False)
+
+
+def test_forward_admission_from_f919e27_blocks_unaccepted_return_with_missing_pinned_backup(
+        deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, missing_backup=True)
+
+
+def _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, *, missing_backup: bool) -> None:
     deploy, paths, _, _, marker, env, _, calls, *_ = deployment_fixture
     invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, accept_latest=False)
     origin = Path(deploy.MAIN_ORIGIN)
     deploy._write_config(paths.config, origin, shas[2], paths.owner_uid)
     policy = paths.target("etc/fwrouter/deploy-acceptance.json")
-    policy.write_text(json.dumps({"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
-                                  "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/"}))
-    policy.chmod(0o600)
     owner, _, ui = deploy._source_modules(origin, paths)
     original = deploy._read_identity(paths)
     last = original["last_verified_install"]
+    acceptance = {"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+                  "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/"}
+    backup = tmp_path / "external.bak"
+    if missing_backup:
+        assert not os.path.lexists(backup)
+        acceptance["recovery"] = {"backup_path": str(backup), "backup_sha256": hashlib.sha256(b"snapshot").hexdigest(),
+                                  "installed_backend_sha256": last["installed_content"]["backend_sha256"]}
+    policy.write_text(json.dumps(acceptance))
+    policy.chmod(0o600)
     operation = original["operation"]
     identity_file = deploy._identity_path(paths)
     before = identity_file.read_bytes()
@@ -1865,9 +1880,18 @@ def test_forward_admission_from_f919e27_blocks_unaccepted_return_without_recover
                 isolated.setattr(module, name, forbidden)
             if module is deploy:
                 isolated.setattr(module, "_write_identity", forbidden)
-            with pytest.raises(module.DeploymentIncomplete, match=reason):
+            error = module.DeploymentIncomplete
+            if missing_backup:
+                isolated.setattr(module, "_managed_rollback_backup", forbidden)
+                error = module.DeploymentError
+                reason = "recovery backup could not be read safely"
+            with pytest.raises(error, match=reason) as failure:
                 module._stable_deploy(deploy.replace(paths, test_driver=False), {"stages": {}},
                                       owner_driver=forbidden, system_driver=forbidden, progress=lambda _: None)
+            if missing_backup:
+                assert isinstance(failure.value.__cause__, FileNotFoundError)
+                assert failure.value.__cause__.filename == str(backup)
+                assert not os.path.lexists(backup)
         if module is deploy:
             assert identity_file.read_bytes() == before
             assert deploy._rollback_target(deploy._read_identity(paths)) == original["stable_current"]
