@@ -19,7 +19,7 @@ const healthKeys = {
   database: ["База данных", "Database"],
   routing: ["Маршрутизация", "Routing"],
   vpn: ["VPN", "VPN"],
-  clients: ["Клиенты и источники", "Clients and sources"],
+  clients: readOnly ? ["Служба Xray", "Xray runtime"] : ["Клиенты и источники", "Clients and sources"],
   integrations: ["Внешние интеграции", "External integrations"],
   vpnWatchdog: ["Автоконтроль VPN", "VPN watchdog"],
 };

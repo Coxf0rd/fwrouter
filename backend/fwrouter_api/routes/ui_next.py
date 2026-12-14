@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 import hashlib
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -29,8 +30,9 @@ from fwrouter_api.services.runtime_adapters import (
     default_health_cache_applicable,
 )
 from fwrouter_api.services.server_state import get_routing_global_state
+from fwrouter_api.services.state_snapshot import LIVE_HEALTH_TTL_SECONDS
 from fwrouter_api.services.live_probe_cache import (
-    peek_live_probe_cache,
+    peek_live_probe_cache_with_expiry,
     peek_readonly_mihomo_health,
 )
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth
@@ -150,7 +152,7 @@ def _peek_default_health(role: str) -> Any:
     if role == RUNTIME_ROLE_VPN_DATAPLANE:
         value = peek_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
     elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
-        value = peek_live_probe_cache("state_snapshot.xray_health")
+        value = peek_live_probe_cache_with_expiry("state_snapshot.xray_health")
     else:
         return None
     return value if value is not None and default_health_cache_applicable(role) else None
@@ -347,24 +349,49 @@ def _health() -> dict[str, Any]:
     # The general system projection starts adapter/dataplane probes on cache
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
-    xray = _cached_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
+    xray = _cached_xray_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
     vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),
         "vpn": _health_component("vpn", vpn),
-        "clients": _health_component("clients", xray),
+        "clients": _health_component("Xray runtime", xray),
         "integrations": _health_component("integrations", {}),
         "vpnWatchdog": _health_component("watchdog", {}),
     }
     return {"components": values}
 
 
-def _cached_health_projection(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict):
+def _cached_xray_health_projection(entry: tuple[Any, float] | None) -> dict[str, Any]:
+    if entry is None:
         return {}
-    return {"observation": {"state": str(value.get("runtime_state") or "unknown").lower(),
-                            "observed_at": value.get("checked_at")}}
+    value, expires_at = entry
+    if not isinstance(value, dict) or value.get("error_code") == "RUNTIME_HEALTH_PROBE_FAILED":
+        return {}
+    state = value.get("runtime_state")
+    checked_at = value.get("checked_at")
+    if state not in ("running", "degraded", "failed") or not isinstance(checked_at, str):
+        return {}
+    try:
+        checked = datetime.fromisoformat(checked_at)
+    except ValueError:
+        return {}
+    if checked.tzinfo != UTC or checked_at != checked.isoformat(timespec="seconds").replace("+00:00", "Z"):
+        return {}
+
+    # The applicability guard can outlast the cached entry. Neither clock may extend it.
+    now = datetime.now(UTC)
+    remaining = expires_at - monotonic()
+    if remaining <= 0 or checked > now:
+        return {}
+    until = min(checked + timedelta(seconds=LIVE_HEALTH_TTL_SECONDS), now + timedelta(seconds=remaining))
+    if until <= now:
+        return {}
+    return {"observation": {
+        "state": state,
+        "observed_at": checked_at,
+        "fresh_until": until.isoformat().replace("+00:00", "Z"),
+    }}
 
 
 def _mihomo_health_fields(value: Any) -> tuple[Any, Any]:
@@ -402,6 +429,7 @@ def _health_component(name: str, projection: dict[str, Any]) -> dict[str, Any]:
     return {
         "state": state,
         **({"checkedAt": observed_at} if isinstance(observed_at, str) and observed_at else {}),
+        **({"freshUntil": observation["fresh_until"]} if observation.get("fresh_until") else {}),
         "summary": safe_summary,
         "issues": issues,
     }
