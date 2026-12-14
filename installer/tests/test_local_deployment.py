@@ -2101,9 +2101,41 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     updater = final["components"]["updater"]
     assert updater["source_sha"] == sha and updater["installed_sha256"] == candidate_digest
     assert final == {**pending, "operation": operation, "components": {**original["components"], "updater": updater}}
-    assert resumed._installed_content_identity(origin, paths, owner, ui) == installed["installed_content"]
-    assert module_path.read_bytes() == candidate and calls == previous_calls
-    assert all(p.read_bytes() == content for p, content in protected.items())
+
+    # D's updater is complete, but C is still installed. A retry must recheck C without repeating D1.
+    completed = identity.read_bytes()
+    prior_events = events.copy()
+
+    def assert_unchanged():
+        assert identity.read_bytes() == completed and backup.stat().st_ino == backup_inode
+        assert resumed._installed_content_identity(origin, paths, owner, ui) == installed["installed_content"]
+        assert module_path.read_bytes() == candidate and calls == previous_calls
+        assert all(p.read_bytes() == content for p, content in protected.items())
+
+    assert_unchanged()
+    monkeypatch.setattr(resumed, "_write_identity", forbidden)
+    monkeypatch.setattr(resumed, "_self_upgrade", forbidden)
+    refused = {"stages": {}}
+    held = backup.rename(tmp_path / "held.bak")
+    try:
+        with pytest.raises(resumed.DeploymentError) as error:
+            forward(resumed, refused)
+        assert str(error.value) == "recovery backup could not be read safely"
+        cause = error.value.__cause__
+        assert isinstance(cause, FileNotFoundError) and cause.filename == str(backup)
+        assert "backup" not in refused and "Updater" not in refused["stages"]
+        assert events == prior_events
+    finally:
+        held.rename(backup)
+    assert_unchanged()
+
+    restored = {"stages": {}}
+    with pytest.raises(BeforeApply):
+        forward(resumed, restored)
+    assert events == prior_events + ["verified C", "before apply"]
+    assert restored["backup"]["status"] == "REUSED" and "Updater" not in restored["stages"]
+    assert restored["source_commit"] == sha and restored["qualification"] == source.qualification
+    assert_unchanged()
 
 
 @pytest.mark.parametrize(("case", "expected"), [
