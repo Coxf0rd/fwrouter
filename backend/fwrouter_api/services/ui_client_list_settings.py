@@ -120,12 +120,30 @@ def _write_row(connection: sqlite3.Connection, row: dict[str, Any]) -> None:
     )
 
 
+def _is_traffic_pair(value: object) -> bool:
+    from fwrouter_api.services.ui_state_common import TRAFFIC_METRIC_KEYS
+
+    return (isinstance(value, list) and len(value) == 2
+            and all(isinstance(key, str) and key in TRAFFIC_METRIC_KEYS for key in value) and value[0] != value[1])
+
+
+def save_subject_traffic_pair(update: object) -> dict[str, Any]:
+    if not isinstance(update, dict) or set(update) != {"subject_id", "expected", "selected"}:
+        raise ClientListSettingsError("UI_TRAFFIC_PAIR_INVALID", 422)
+    subject_id = update["subject_id"]
+    if (not isinstance(subject_id, str) or not subject_id or subject_id.strip() != subject_id or not subject_id.isprintable()
+            or not _is_traffic_pair(update["expected"]) or not _is_traffic_pair(update["selected"])):
+        raise ClientListSettingsError("UI_TRAFFIC_PAIR_INVALID", 422)
+    return _run_write({}, traffic_pair=update)
+
+
 def _commit_display_delta(
     connection: sqlite3.Connection,
     delta: dict[str, Any],
     *,
     protected_value: bool | None = None,
     expected_etag: str | None = None,
+    traffic_pair: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw = _read_raw(connection)
     current = _decode(raw)
@@ -136,6 +154,22 @@ def _commit_display_delta(
             raise ClientListSettingsError("CLIENT_LIST_REVISION_STALE", 412)
     row = dict(current["row"])
     row.update(delta)
+    if traffic_pair is not None:
+        from fwrouter_api.services.ui_state_common import DEFAULT_TRAFFIC_PANEL_KEYS
+
+        subject_id = traffic_pair["subject_id"]
+        preferences = row.get("subject_traffic_preferences", {})
+        if not isinstance(preferences, dict) or any(
+            key != subject_id and key.strip() == subject_id for key in preferences
+        ):
+            raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+        previous = preferences.get(subject_id, DEFAULT_TRAFFIC_PANEL_KEYS)
+        if not _is_traffic_pair(previous):
+            raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+        if set(previous) != set(traffic_pair["selected"]):
+            if set(previous) != set(traffic_pair["expected"]):
+                raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+            row["subject_traffic_preferences"] = {**preferences, subject_id: traffic_pair["selected"]}
     protected_changed = False
     if protected_value is not None:
         old_contract = _validated_contract(row.get(CONTRACT_KEY))
@@ -215,7 +249,8 @@ def _record_client_list_denial(
 
 
 def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
-               expected_etag: str | None = None) -> dict[str, Any]:
+               expected_etag: str | None = None,
+               traffic_pair: dict[str, Any] | None = None) -> dict[str, Any]:
     connection = connect()
     try:
         connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
@@ -228,7 +263,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         if protected_value is not None:
             _require_grant()
         result = _commit_display_delta(connection, delta, protected_value=protected_value,
-                                       expected_etag=expected_etag)
+                                       expected_etag=expected_etag, traffic_pair=traffic_pair)
         if result["protected_changed"]:
             from fwrouter_api.services.api_client_attribution import current_attribution_snapshot
             from fwrouter_api.services.events import write_audit_event
@@ -266,7 +301,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         raise
     except Exception as exc:
         connection.rollback()
-        if isinstance(exc, ClientListSettingsError):
+        if isinstance(exc, ClientListSettingsError) and traffic_pair is None:
             _record_client_list_denial(
                 exc.code,
                 conflict=exc.status_code in {409, 412, 428},

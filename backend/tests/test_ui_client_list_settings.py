@@ -219,6 +219,87 @@ def test_legacy_display_put_uses_same_capability_and_stale_token_is_rejected(mon
         assert row["show_internal_vless"] is True
 
 
+def test_traffic_pair_updates_only_the_compared_subject(monkeypatch, tmp_path):
+    from fwrouter_api.services import ui_client_list_settings as owner
+
+    token, client = _api(monkeypatch, tmp_path)
+    path = "/api/v2/ui/settings/display"
+    field = "subject_traffic_preferences"
+    default = ["vpn_rx_bytes", "vpn_tx_bytes"]
+    direct = ["direct_rx_bytes", "direct_tx_bytes"]
+    other = ["direct_rx_bytes", "vpn_tx_bytes"]
+    update = {"subject_id": "A", "expected": default[::-1], "selected": direct}
+    with client:
+        before = client.get("/api/v2/ui/settings/client-list").headers["etag"]
+        assert client.put(path, json={"show_inactive": True}, headers={
+            "Authorization": f"Bearer {token}", "Origin": "https://router.example.test", "If-Match": before,
+        }).status_code == 200
+        snapshot = client.get(path).json()["data"]
+        assert snapshot["supports_traffic_pair_update"] is True
+        assert snapshot["display_settings"][field] == {}
+
+        # Another client saved B and changed visibility after A's read.
+        assert client.put(path, json={field: {"B": other}, "hidden_subject_ids": ["B"]}).status_code == 200
+        baseline = _raw_row()
+        result = client.put(path, json={field: [update]})
+        assert result.status_code == 200
+        assert result.json()["data"]["display_settings"][field] == {"A": direct, "B": other}
+        saved = {**baseline, field: {"A": direct, "B": other}}
+        assert _raw_row() == saved
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "_write_row", lambda *_: pytest.fail("unexpected rewrite"))
+            patch.setattr(owner, "_record_client_list_denial", lambda *a, **k: pytest.fail("not show_inactive"))
+            assert client.put(path, json={field: [update]}).status_code == 200
+            conflict = client.put(path, json={field: [{**update, "selected": other}]})
+            assert conflict.status_code == 409
+            assert conflict.json()["error"]["code"] == "UI_TRAFFIC_PAIR_CONFLICT"
+            assert _raw_row() == saved
+
+        # A disappeared between read and write. The default is effective but remains implicit.
+        assert client.put(path, json={field: {"B": other}}).status_code == 200
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "_write_row", lambda *_: pytest.fail("must not materialize the default"))
+            response = client.put(path, json={field: [{**update, "expected": direct, "selected": default}]})
+            assert response.json()["data"]["display_settings"][field] == {"A": default, "B": other}
+            assert _raw_row() == baseline
+
+
+def test_traffic_pair_rejects_mixed_invalid_and_ambiguous_writes(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+    from fwrouter_api.routes.ui import UiDisplaySettingsRequest
+
+    token, client = _api(monkeypatch, tmp_path)
+    path = "/api/v2/ui/settings/display"
+    field = "subject_traffic_preferences"
+    update = {"subject_id": "A", "expected": ["vpn_rx_bytes", "vpn_tx_bytes"],
+              "selected": ["direct_rx_bytes", "vpn_tx_bytes"]}
+    with pytest.raises(ValidationError):
+        UiDisplaySettingsRequest.model_validate({field: [update]})
+    with client:
+        baseline = _raw_row()
+        for body in (
+            {field: []}, {field: [update, update]}, {field: [update], "hidden_subject_ids": []},
+            {field: [{**update, "subject_id": " A"}]}, {field: [{**update, "extra": False}]},
+            {field: [{**update, "expected": ["vpn_rx_bytes"]}]},
+            {field: [{**update, "selected": ["vpn_tx_bytes", "vpn_tx_bytes"]}]},
+            {field: [{**update, "selected": ["unknown", "vpn_tx_bytes"]}]},
+        ):
+            assert client.put(path, json=body).status_code == 422
+        mixed = {field: [update], "show_inactive": True}
+        assert client.put(path, json=mixed).status_code == 401
+        before = client.get("/api/v2/ui/settings/client-list").headers["etag"]
+        assert client.put(path, json=mixed, headers={
+            "Authorization": f"Bearer {token}", "Origin": "https://router.example.test", "If-Match": before,
+        }).status_code == 422
+        assert _raw_row() == baseline
+
+        for malformed in ([], {"A": ["unknown"]}, {" A": update["expected"]}):
+            _save_setting(SETTINGS_KEY, {field: malformed})
+            assert client.put(path, json={field: [update]}).status_code == 409
+            assert _raw_row()[field] == malformed
+
+
 def test_shared_row_writers_preserve_managed_field_and_latest_siblings(monkeypatch, tmp_path):
     import pytest
 
