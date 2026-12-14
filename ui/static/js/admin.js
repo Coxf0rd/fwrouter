@@ -1129,11 +1129,22 @@
     return changes;
   }
 
+  function rememberPreferenceMatches(id, edits, catalog) {
+    const meta = catalog.get(id);
+    for (const [field, edit] of Object.entries(edits)) {
+      const target = preferenceTarget(field, edit);
+      if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
+        edit.confirmed = target;
+      }
+    }
+  }
+
   async function saveAutolist(discard = false) {
     if (savingPreferences) return;
     clearTimeout(autolistSaveTimer);
     const batch = [...preferenceEdits];
     let failedId = null;
+    let failedEdits = null;
     ++catalogRead;
     savingPreferences = true;
     preferenceIssue = null;
@@ -1142,15 +1153,7 @@
       let catalog = await loadAutolistHistoryPingData(true);
       // A pre-read match is already confirmed. A later reversal is a conflict, not a pending write.
       if (!discard) {
-        for (const [id, edits] of batch) {
-          const meta = catalog.get(id);
-          for (const [field, edit] of Object.entries(edits)) {
-            const target = preferenceTarget(field, edit);
-            if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
-              edit.confirmed = target;
-            }
-          }
-        }
+        for (const [id, edits] of batch) rememberPreferenceMatches(id, edits, catalog);
       }
       let submitted = false;
       for (const [id, edits] of batch) {
@@ -1194,6 +1197,7 @@
           }
         } catch (error) {
           failedId = id;
+          failedEdits = edits;
           const group = error?.payload?.data?.server_preferences?.conflict_group;
           const field = group === "global_list" ? group : fields.find((key) => key !== "global_list");
           preferenceIssue = error?.code === "SERVER_PREFERENCES_CONFLICT" && field
@@ -1205,6 +1209,8 @@
       if (submitted) {
         dataStore?.invalidate?.("servers");
         catalog = await loadAutolistHistoryPingData(true);
+        // A lost PATCH reply still requires Retry, but never replay a target already seen here.
+        if (failedEdits) rememberPreferenceMatches(failedId, failedEdits, catalog);
       }
       for (const [id, edits] of preferenceEdits) {
         if (id === failedId) continue;
