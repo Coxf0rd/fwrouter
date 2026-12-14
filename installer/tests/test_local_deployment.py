@@ -1724,7 +1724,7 @@ def test_staging_cleanup_requires_expired_owner_marker_and_unlocked_lease(
     assert deploy._cleanup_expired_staging(paths) == {"reclaimed_bytes": 0, "failures": []}
 
 
-def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, accept_latest=True):
+def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, accept_latest=True, change_backend=True):
     deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
     origin = pristine_checkout(old_source.parent / "rollback-origin")
     monkeypatch.setattr(deploy, "MAIN_ORIGIN", str(origin))
@@ -1743,7 +1743,7 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
     for version in ("stable-a", "stable-b", "stable-c"):
         (origin / "ui/index.html").write_text(version)
         command(["/usr/bin/git", "-C", str(origin), "add", "ui/index.html"])
-        if version == "stable-c":
+        if version == "stable-c" and change_backend:
             marker = origin / "backend/fwrouter_api/__init__.py"
             with marker.open("a", encoding="utf-8") as stream:
                 stream.write("\n# newer backend content\n")
@@ -1751,8 +1751,8 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
                 (marker.parent / name).write_text("{}\n")
             command(["/usr/bin/git", "-C", str(origin), "add", "backend/fwrouter_api/__init__.py",
                      "backend/fwrouter_api/new-a.json", "backend/fwrouter_api/new-b.json"])
-            if not accept_latest:
-                proof.update(status="NOT_VERIFIED", reason="awaiting native proof")
+        if version == "stable-c" and not accept_latest:
+            proof.update(status="NOT_VERIFIED", reason="awaiting native proof")
         command(["/usr/bin/git", "-C", str(origin), "-c", "user.name=FWRouter Test",
                  "-c", "user.email=fwrouter-test@example.invalid", "commit", "--quiet", "-m", version])
         sha = command(["/usr/bin/git", "-C", str(origin), "rev-parse", "HEAD"]).stdout.strip()
@@ -1766,7 +1766,7 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
         assert code == 0, result["stages"]
         assert result["status"] == "SUCCESS"
         assert result["storage"]["stable_current"] == sha
-        assert result["backup"]["status"] == ("SKIP" if version == "stable-c" else "NOT_CREATED")
+        assert result["backup"]["status"] == ("SKIP" if version == "stable-c" and change_backend else "NOT_CREATED")
     return invoke, shas, proof
 
 
@@ -2203,23 +2203,34 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
         assert deploy._rollback_target(identity) == identity["stable_current"]
 
 
-@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize(("accepted", "change_backend"), [
+    pytest.param(False, True, id="False"),
+    pytest.param(True, True, id="True"),
+    pytest.param(False, False, id="unaccepted-ui-only"),
+])
 def test_stable_content_noop_reports_only_the_installed_application_pin(
-        deployment_fixture, monkeypatch, capsys, accepted) -> None:
+        deployment_fixture, monkeypatch, capsys, accepted, change_backend) -> None:
     deploy, paths, _, _, _, _, _, calls, *_ = deployment_fixture
     invoke, shas, proof = _stable_rollback_generations(
-        deployment_fixture, monkeypatch, capsys, accept_latest=accepted)
+        deployment_fixture, monkeypatch, capsys, accept_latest=accepted, change_backend=change_backend)
     proof.update(status="PASS", reason=None)
     initial = deploy._read_identity(paths)
     before = calls.copy()
     origin = Path(deploy.MAIN_ORIGIN)
 
-    def updater(_paths, _source, commit, _args):
+    def updater(_paths, source, commit, _args):
+        module = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+        wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+        wrapper.parent.mkdir(exist_ok=True)
+        module.write_bytes((source / "installer/local_deploy.py").read_bytes())
+        module.chmod(0o644)
+        wrapper.write_bytes((source / "host/sbin/fwrouter-deploy").read_bytes())
+        wrapper.chmod(0o755)
         record = deploy._read_identity(paths)
         record["operation"] = {
             "kind": "self_upgrade", "status": "COMPLETE", "source_sha": commit,
-            "operation_id": str(uuid.uuid4()), "candidate_module_sha256": "a" * 64,
-            "old_module_sha256": "b" * 64, "wrapper_sha256": "c" * 64, "verifier_sources": [],
+            "operation_id": str(uuid.uuid4()), "candidate_module_sha256": deploy._digest(module),
+            "old_module_sha256": "b" * 64, "wrapper_sha256": deploy._digest(wrapper), "verifier_sources": [],
             "acceptance": {"status": "NOT_VERIFIED"}}
         deploy._write_identity(paths, record)
 
@@ -2253,6 +2264,45 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
         assert ("Active Stable: " + shas[2][:12] in output) is accepted
         assert "Active Stable: " + selected[:12] not in output
         assert "Installed Stable acceptance: " + result["acceptance"]["status"] in output
+
+    # A verified copy for B (or no backend change) does not prove that C can be retired.
+    deploy._write_config(paths.config, origin, selected, paths.owner_uid)
+    target = deploy._rollback_target(final)
+    assert target["source_sha"] == shas[1]
+    backend = target["installed_content"]["backend_sha256"]
+    assert (backend != final["last_verified_install"]["installed_content"]["backend_sha256"]) is change_backend
+    verified = []
+    if change_backend:
+        candidate = {"id": "c" * 32, "source_sha": shas[1], "schema": 27, "backend_sha256": backend,
+                     "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+        final["database_rollback_candidate"] = candidate
+        deploy._write_identity(paths, final)
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, pin: verified.append(pin))
+    monkeypatch.setattr(deploy, "_write_identity", lambda *_: pytest.fail("unexpected identity write"))
+    identity = deploy._identity_path(paths).read_bytes()
+    code, report = invoke("--stable", "--check")
+    stages = report["stages"]
+    assert report["deployment_identity"] == final and report["installed_version"] == shas[2]
+    assert report["acceptance"]["status"] == ("VERIFIED" if accepted else "NOT_VERIFIED")
+    assert report["storage"]["stable_rollback"] == shas[1]
+    assert all(stages[name]["status"] == "PASS" for name in ("Identity", "Updater", "Native proof"))
+    assert report["rollback_database_backup"] == ("VERIFIED" if change_backend else "NOT_REQUIRED")
+    assert stages["Rollback database"]["status"] == ("PASS" if change_backend else "SKIP")
+    assert verified == ([candidate] if change_backend else [])
+    assert all(row["status"] in {"PASS", "SKIP"} for name, row in stages.items() if name != "Stable rollback")
+    assert all(row["status"] == "PASS" for row in report["health"].values())
+    assert deploy._identity_path(paths).read_bytes() == identity and calls == before
+    if accepted:
+        assert code == 0 and report["status"] == "CHECKED" and "Stable rollback" not in stages
+        return
+    assert code == 3 and report["status"] == report["result"] == "INCOMPLETE"
+    assert stages["Stable rollback"]["status"] == "INCOMPLETE"
+    assert "VERIFIED_CONTENT" in stages["Stable rollback"]["detail"]
+    code, blocked = invoke("--rollback")
+    assert code == 3 and blocked["source_commit"] == shas[1]
+    assert blocked["stages"]["CI"] == {
+        "status": "INCOMPLETE", "detail": "Stable rollback requires a completed, content-verified installation."}
+    assert deploy._identity_path(paths).read_bytes() == identity and calls == before
 
 
 def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(

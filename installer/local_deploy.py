@@ -6436,6 +6436,13 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
     elif dev_recovery:
         _stage(result, "Recovery", "INCOMPLETE",
                f"rerun --dev to finish the captured snapshot from {dev_recovery['base_git_sha'][:12]}")
+    elif (not identity.get("rollback_admission") and last.get("mode") == "STABLE"
+          and last["acceptance"]["status"] == "NOT_VERIFIED"
+          and identity.get("stable_current") and _rollback_target(identity) == identity["stable_current"]
+          and operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE"):
+        # A selected target and its backup cannot replace the install record required by rollback.
+        _stage(result, "Stable rollback", "INCOMPLETE",
+               "rollback blocked: no VERIFIED_CONTENT record for the current installation after updater transition")
     if result.get("dev_baseline_database_backup") == "INCOMPLETE":
         _stage(result, "DEV rollback database", "INCOMPLETE", "accepted Stable database protection needs verification")
     states = {row["status"] for row in (*result["stages"].values(), *result.get("health", {}).values())}
