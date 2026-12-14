@@ -8705,6 +8705,48 @@ class AcceptanceContractTests(unittest.TestCase):
         })
         return root, nodeid, selected, prop, value
 
+    def test_admin_autolist_sample_only_for_successful_provider_browser(self):
+        nodeid = ("tests/application_acceptance/test_browser_locale.py::"
+                  "test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate")
+        key = "admin_autolist_v1"
+        root = ET.Element("testsuite")
+        cases = {}
+        for expected in launcher.expected_acceptance_nodeids("provider-cohort"):
+            path, _, name = expected.partition("::")
+            cases[expected] = ET.SubElement(root, "testcase", {
+                "classname": path[:-3].replace("/", "."), "name": name,
+            })
+        case = cases.pop(nodeid)
+        with tempfile.TemporaryDirectory() as temp:
+            junit = Path(temp) / "suite.xml"
+
+            def report():
+                ET.ElementTree(root).write(junit, encoding="utf-8")
+                return launcher.validate_junit(junit, "provider-cohort")
+
+            baseline = report()
+            attrs = {"name": key, "value": "[127,0,2]"}
+            ET.SubElement(ET.SubElement(next(iter(cases.values())), "properties"), "property", attrs)
+            self.assertEqual(report(), baseline)
+            props = ET.SubElement(case, "properties")
+            prop = ET.SubElement(props, "property", attrs)
+            sample = {"click_to_candidate_visible_ms": 127, "api_gets": 0, "dom_rows": 2}
+            self.assertEqual(report(), {**baseline, key: sample})
+            for bad in ("[", "[1,2]", "[1,2,3,4]", "[true,2,3]", "[1,-1,3]", "[1,2,1.5]",
+                        "[1,2,2147483648]", '["SECRET_SENTINEL",1,2]', " " * 64 + "[1,2,3]"):
+                prop.set("value", bad)
+                self.assertEqual(report(), baseline)
+            prop.set("value", attrs["value"])
+            duplicate = ET.SubElement(props, "property", attrs)
+            self.assertEqual(report(), baseline)
+            props.remove(duplicate)
+            for tag, status in (("skipped", "skipped"), ("failure", "failed"), ("error", "failed")):
+                outcome = ET.SubElement(case, tag)
+                tests = report()
+                self.assertNotIn(key, tests)
+                self.assertEqual(tests["node_status"][nodeid], status)
+                case.remove(outcome)
+
     def test_browser_resource_junit_survives_receipt_and_failed_diagnostic_projection(self):
         import evidence_bundle
         root, nodeid, _case, _prop, _value = self._browser_junit_fixture()

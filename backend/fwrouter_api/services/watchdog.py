@@ -59,6 +59,7 @@ from fwrouter_api.services.watchdog_status import (
     update_watchdog_module,
 )
 from fwrouter_api.services.watchdog_traffic_signal import (
+    _parse_timestamp,
     detect_recent_vpn_traffic_attempts as _detect_recent_vpn_traffic_attempts,
 )
 
@@ -112,18 +113,6 @@ def _utc_now() -> datetime:
 
 def _utc_timestamp() -> str:
     return _utc_now().isoformat()
-
-
-def _parse_timestamp(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed
-    except ValueError:
-        return None
 
 
 def _load_watchdog_module() -> dict[str, Any] | None:
