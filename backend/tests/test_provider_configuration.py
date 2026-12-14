@@ -235,6 +235,162 @@ def test_one_config_auto_select_and_multiple_configs_require_choice(db, ids, sel
         assert dto['resource_id']==22
 
 
+def _discovery_fixture(db, monkeypatch):
+    dto, _, clears = _saved_provider(db, monkeypatch)
+    ref, revision = dto['source_ref'], dto['binding_revision']
+    for source in (ref, 'other'):
+        store.record_discovery(db, source, store.get_binding(db, source)['binding_revision'], 6, 'hysteria2',
+                               [{'server_id': 901, 'available_slots': 2}, {'server_id': 902, 'available_slots': 1}],
+                               observed_at=100)
+    store.update_member_preference(db, ref, 901, 6, 'hysteria2', auto_enabled=False, priority=3,
+                                   expected_binding_revision=revision)
+    local = {'member_id': service.provider_runtime_member_id(dto, 901, 'hysteria2'),
+             'is_active': True, 'status': 'healthy', 'freshness': 'fresh', 'latency_ms': 17}
+    monkeypatch.setattr(service, 'time', SimpleNamespace(time=lambda: 110))
+    monkeypatch.setattr('fwrouter_api.services.subscription.get_subscription_state', lambda: {})
+    monkeypatch.setattr('fwrouter_api.services.provider_recovery.emergency_override', lambda: None)
+    monkeypatch.setattr('fwrouter_api.services.logical_topology.get_logical_topology', lambda _: {'members': [local]})
+
+    def project():
+        return next(b for b in service.provider_projection()['bindings'] if b['source_ref'] == ref)
+
+    return ref, revision, clears, local, project
+
+
+@pytest.mark.parametrize('payload', [{}, {'enabled': True, 'resource_id': 11, 'protocol': 'hysteria2'}])
+def test_switch_policy_refreshes_warm_settings_without_flushing_health(db, monkeypatch, payload):
+    from fwrouter_api.services import live_probe_cache, ui_state_summary
+
+    ref, revision, clears, _, project = _discovery_fixture(db, monkeypatch)
+    selection = read_selection_revision(db)
+    monkeypatch.setattr(live_probe_cache, 'monotonic', lambda: 100.0)
+    monkeypatch.setattr(ui_state_summary, 'get_ui_display_snapshot', lambda: {'etag': 'same', 'display_settings': {}})
+    monkeypatch.setattr(ui_state_summary, 'read_client_list_settings', lambda: {'etag': 'same'})
+    monkeypatch.setattr(ui_state_summary, '_build_ui_settings_workspace', lambda *, display_settings: project())
+    adapter = object()
+    health = live_probe_cache.get_readonly_mihomo_health(adapter, loader=lambda: {'ok': True})
+    workspace = ui_state_summary.get_ui_settings_workspace
+    before = workspace()
+    assert before['allow_automatic_member_switch'] is False and workspace() is before
+
+    service.save_provider_configuration(ref, allow_automatic_member_switch=True, **payload)
+    after = workspace()
+    assert after['allow_automatic_member_switch'] is True
+    assert after['binding_revision'] == after['applied_revision'] == revision
+    assert read_selection_revision(db) == selection
+    service.save_provider_configuration(ref, allow_automatic_member_switch=True, **payload)
+    assert workspace() is after
+    assert not clears and live_probe_cache.peek_readonly_mihomo_health(adapter) is health
+
+
+def test_same_resource_discovery_preserves_applied_health(db, monkeypatch):
+    ref, _, clears, _, project = _discovery_fixture(db, monkeypatch)
+    before, selection = store.get_binding(db, ref), read_selection_revision(db)
+    for ids in ([11], [11, 22], [11]):
+        adapter = Configs([{'id': i, 'name': 'Public label'} for i in ids])
+        result = service.discover_provider_configs(ref, _adapter=adapter)
+        assert result['selected_resource_id'] == 11
+        assert store.get_binding(db, ref) == {**before, 'available_configs_json': json.dumps(result['configs'])}
+        writes = db.total_changes
+        assert service.discover_provider_configs(ref, _adapter=adapter) == result
+        assert db.total_changes == writes and adapter.calls == 2
+        current = next(m for m in project()['members'] if m['current'])
+        assert current['local_health'] == 'healthy' and current['latency_ms'] == 17
+    assert read_selection_revision(db) == selection and not clears
+
+
+@pytest.mark.parametrize('ids,selected', [([22], 22), ([], None), ([22, 33], None)])
+def test_discovery_retires_only_replaced_resource(db, monkeypatch, ids, selected):
+    ref, revision, clears, local, project = _discovery_fixture(db, monkeypatch)
+    before, members = store.get_binding(db, ref), store.list_members(db, ref)
+    other = store.get_binding(db, 'other'), store.list_members(db, 'other')
+    selection = read_selection_revision(db)
+    result = service.discover_provider_configs(ref, _adapter=Configs([{'id': i} for i in ids]))
+    assert result['selected_resource_id'] == selected
+    after = store.get_binding(db, ref)
+    assert after['resource_id'] == str(selected or '') and after['binding_revision'] == revision + 1
+    assert all(after[k] is None for k in ('current_member_id', 'current_location_id', 'observed_protocol', 'observed_at'))
+    assert all(after[k] == before[k] for k in ('applied_member_id', 'applied_protocol', 'applied_revision', 'applied_at'))
+    assert store.list_members(db, ref) == [dict(m, advertised=0) for m in members]
+    assert (store.get_binding(db, 'other'), store.list_members(db, 'other')) == other
+    assert read_selection_revision(db) == selection + 1 and clears == [True]
+    assert not any(m['current'] or m['fresh'] or m['switch_eligible'] for m in project()['members'])
+    if selected:
+        store.record_config(db, ref, revision + 1, {'server_id': 901, 'location_id': 6, 'protocol': 'hysteria2'}, observed_at=105)
+        store.record_discovery(db, ref, revision + 1, 6, 'hysteria2', [{'server_id': 901}], observed_at=106)
+        current = next(m for m in project()['members'] if m['current'])
+        assert current['fresh'] and current['local_health'] == 'unknown' and current['latency_ms'] is None
+        local['is_active'] = False
+        store.record_applied(db, ref, revision=revision + 1, member_id=901, protocol='hysteria2', applied_at=107)
+        assert project()['members'][0]['local_health'] == 'unknown'
+        local['is_active'] = True
+        assert project()['members'][0]['local_health'] == 'healthy'
+
+
+def test_discovery_late_selection_conflict_rolls_back(db, monkeypatch):
+    ref, _, clears, _, _ = _discovery_fixture(db, monkeypatch)
+    db.commit()
+
+    @contextmanager
+    def transaction():
+        with db:
+            yield db
+
+    def snapshot():
+        return store.list_bindings(db), store.list_members(db, ref), store.list_members(db, 'other'), read_selection_revision(db)
+
+    def conflict(conn, *, expected_revision):
+        assert expected_revision == read_selection_revision(conn)
+        assert store.get_binding(conn, ref)['resource_id'] == '22'
+        assert not any(m['advertised'] for m in store.list_members(conn, ref))
+        return None
+
+    before = snapshot()
+    monkeypatch.setattr(service, 'db_session', transaction)
+    monkeypatch.setattr('fwrouter_api.services.vpn_auto_selection_state.advance_selection_revision', conflict)
+    with pytest.raises(service.ProviderError, match='VPN_AUTO_SELECTION_STALE_STATE'):
+        service.discover_provider_configs(ref, _adapter=Configs([{'id': 22}]))
+    assert snapshot() == before and not clears
+
+
+@pytest.mark.parametrize('age,expected', [(0, True), (10, True), (-1, False), (11, False)])
+def test_discovery_scope_and_age_gate_switch_only(db, monkeypatch, age, expected):
+    ref, revision, _, _, project = _discovery_fixture(db, monkeypatch)
+    for location, protocol in [(7, 'hysteria2'), (6, 'vless')]:
+        store.record_discovery(db, ref, revision, location, protocol, [{'server_id': 901}], observed_at=110)
+    store.record_discovery(db, ref, revision, 6, 'hysteria2', [{'server_id': 902, 'available_slots': 1}], observed_at=110 - age)
+    members = project()['members']
+    current, = [m for m in members if m['current']]
+    assert (current['location_id'], current['protocol'], current['local_health']) == ('6', 'hysteria2', 'healthy')
+    candidate = next(m for m in members if m['member_id'] == '902')
+    assert candidate['fresh'] is expected and candidate['switch_eligible'] is expected
+    assert candidate['available_slots'] == (1 if expected else None)
+    candidates = service.provider_candidates(ref, automatic=False)
+    assert [row['member_id'] for row in candidates] == (['902'] if expected else [])
+
+
+@pytest.mark.parametrize('change,expected', [
+    ({}, 'up'), ({'age': 15, 'status': 'down'}, 'down'), ({'status': 'unavailable'}, 'unavailable'),
+    ({'age': -1}, 'unknown'), ({'age': 16}, 'unknown'), ({'member_id': '902'}, 'unknown'),
+    ({'protocol': 'vless'}, 'unknown'), ({'scope': '902:hysteria2'}, 'unknown'), ({'other': True}, 'unknown'),
+    ({'old': True}, 'unknown'), ({'outcome': 'failed'}, 'unknown'), ({'status': 'unknown'}, 'unknown'),
+    ({'status': None}, 'unknown'), ({'enabled': False}, 'unknown'), ({'selected': 'vless'}, 'unknown'),
+])
+def test_provider_status_requires_matching_fresh_evidence(db, monkeypatch, change, expected):
+    ref, revision, _, _, project = _discovery_fixture(db, monkeypatch)
+    db.execute('UPDATE provider_bindings SET enabled=?, protocol=? WHERE source_ref=?',
+               (change.get('enabled', True), change.get('selected', 'hysteria2'), ref))
+    data = {'member_id': change.get('member_id', '901'), 'protocol': change.get('protocol', 'hysteria2')}
+    if change.get('status', 'up') is not None:
+        data['status'] = change.get('status', 'up')
+    store.update_observation(db, 'other' if change.get('other') else ref, kind='recovery_status',
+                             safe_data=data, scope_key=change.get('scope', '901:hysteria2'),
+                             observed_at=110 - change.get('age', 0), outcome=change.get('outcome', 'success'),
+                             revision=revision - 1 if change.get('old') else revision)
+    evidence = project()['provider_evidence']
+    assert evidence['status'] == expected and evidence['fresh'] is (expected != 'unknown')
+
+
 def test_disabled_discovery_never_calls_provider(db):
     service.save_provider_configuration('a',enabled=False,api_key='test')
     adapter=Configs([])

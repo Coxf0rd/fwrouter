@@ -432,7 +432,7 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
                         COALESCE(vpn_tx_bytes, 0) +
                         COALESCE(blocked_rx_bytes, 0) +
                         COALESCE(blocked_tx_bytes, 0)
-                    ELSE 0 END
+                    END
                 ) AS current_month_bytes
             FROM traffic_monthly
             GROUP BY subject_id
@@ -446,7 +446,8 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
     for row in rows:
         subject_id = str(row["subject_id"])
         total_map[subject_id] = int(row["total_bytes"] or 0)
-        month_map[subject_id] = int(row["current_month_bytes"] or 0)
+        if row["current_month_bytes"] is not None:
+            month_map[subject_id] = int(row["current_month_bytes"])
         month_breakdown_map[subject_id] = {
             "direct_rx_bytes": int(row["direct_rx_month_bytes"] or 0),
             "direct_tx_bytes": int(row["direct_tx_month_bytes"] or 0),
@@ -469,14 +470,11 @@ def _populate_traffic(
     item: dict[str, Any], display_settings: dict[str, Any],
     total_map: dict[str, int], month_map: dict[str, int], breakdowns: dict[str, dict[str, Any]],
 ) -> None:
-    """Project one subject or subscription without turning missing external counters into zero."""
+    """Keep missing external and system counters distinct from recorded zeroes."""
     subject_id = item["subject_id"]
     members = item.get("subject_ids") or [subject_id]
     meta = dict(_traffic_source_meta(breakdowns))
     external = meta.get("traffic_external", False)
-    if not external and "traffic_panel_metrics" in item:  # Existing system-only inventory placeholders.
-        item.update(meta)
-        return
     breakdown = (_sum_month_breakdowns(members, breakdowns) if item.get("subject_ids")
                  else dict(breakdowns.get(subject_id, {})))
 
@@ -485,7 +483,13 @@ def _populate_traffic(
             return None
         return sum(values.get(key, 0) for key in members)
 
-    total, month = aggregate(total_map), aggregate(month_map)
+    if not external and item.get("inventory_role") in {"docker_runtime", "host_runtime", "router_core"}:
+        total, month = total_map.get(subject_id), month_map.get(subject_id)
+        meta["traffic_available"] = month is not None or total is not None
+        if month is None:
+            breakdown.update(dict.fromkeys(TRAFFIC_METRIC_KEYS))
+    else:
+        total, month = aggregate(total_map), aggregate(month_map)
     if external:
         meta["traffic_available"] = month is not None or total is not None
         meta["traffic_blocked_observed"] = all(

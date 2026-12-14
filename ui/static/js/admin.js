@@ -924,6 +924,8 @@
         || [...catalog.values()].find((meta) => meta.vpnAutoExclusiveSourceRef)?.vpnAutoExclusiveSourceRef || "";
       adminVpnAutoExclusiveSourceLabel = String(exclusiveSource?.display_label || "").trim();
       acceptAutolist(catalog);
+      // A later catalog can witness a lost write, not acknowledge it or clear Retry.
+      for (const [id, edits] of preferenceEdits) rememberPreferenceMatches(id, edits, catalog, true);
       if (preferenceIssue?.key === "admin.autolist.load_failed") {
         preferenceIssue = null;
         showPreferenceState();
@@ -1129,11 +1131,23 @@
     return changes;
   }
 
+  function rememberPreferenceMatches(id, edits, catalog, uncertainOnly = false) {
+    const meta = catalog.get(id);
+    for (const [field, edit] of Object.entries(edits)) {
+      if (uncertainOnly && !edit.uncertainWrite) continue;
+      const target = preferenceTarget(field, edit);
+      if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
+        edit.confirmed = target;
+      }
+    }
+  }
+
   async function saveAutolist(discard = false) {
     if (savingPreferences) return;
     clearTimeout(autolistSaveTimer);
     const batch = [...preferenceEdits];
     let failedId = null;
+    let failedEdits = null;
     ++catalogRead;
     savingPreferences = true;
     preferenceIssue = null;
@@ -1142,15 +1156,7 @@
       let catalog = await loadAutolistHistoryPingData(true);
       // A pre-read match is already confirmed. A later reversal is a conflict, not a pending write.
       if (!discard) {
-        for (const [id, edits] of batch) {
-          const meta = catalog.get(id);
-          for (const [field, edit] of Object.entries(edits)) {
-            const target = preferenceTarget(field, edit);
-            if (preferenceEdits.get(id)?.[field] === edit && meta?.editable && matchesPreference(meta.preferences, target)) {
-              edit.confirmed = target;
-            }
-          }
-        }
+        for (const [id, edits] of batch) rememberPreferenceMatches(id, edits, catalog);
       }
       let submitted = false;
       for (const [id, edits] of batch) {
@@ -1194,9 +1200,18 @@
           }
         } catch (error) {
           failedId = id;
-          const group = error?.payload?.data?.server_preferences?.conflict_group;
+          failedEdits = edits;
+          const result = error?.payload?.data?.server_preferences;
+          const conflict = error?.code === "SERVER_PREFERENCES_CONFLICT";
+          const rejected = result?.server_id === id && result.ok === false && result.changed === false;
+          if (!conflict && !rejected) {
+            for (const field of fields) {
+              if (preferenceEdits.get(id)?.[field] === edits[field]) edits[field].uncertainWrite = true;
+            }
+          }
+          const group = result?.conflict_group;
           const field = group === "global_list" ? group : fields.find((key) => key !== "global_list");
-          preferenceIssue = error?.code === "SERVER_PREFERENCES_CONFLICT" && field
+          preferenceIssue = conflict && field
             ? preferenceConflict(id, field, catalog.get(id))
             : { key: "admin.autolist.save_failed" };
           break;
@@ -1205,6 +1220,8 @@
       if (submitted) {
         dataStore?.invalidate?.("servers");
         catalog = await loadAutolistHistoryPingData(true);
+        // A lost PATCH reply still requires Retry, but never replay a target already seen here.
+        if (failedEdits) rememberPreferenceMatches(failedId, failedEdits, catalog);
       }
       for (const [id, edits] of preferenceEdits) {
         if (id === failedId) continue;

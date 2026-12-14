@@ -333,3 +333,90 @@ def test_servers_and_logical_members_endpoints_project_provider_intent_locally(m
     assert member["latency_ms"] is None
     assert member["is_provider_applied"] is False
     assert member["is_effective_active"] is False
+
+
+def test_members_get_readvertises_previous_provider_member_without_reactivating_it(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from _test_support import configure_test_state_dir_without_schedulers, database_table_snapshot
+    from fwrouter_api.db import provider_managed as store
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import logical_topology
+    from fwrouter_api.services.provider_managed import provider_runtime_member_id
+
+    configure_test_state_dir_without_schedulers(monkeypatch, tmp_path)
+    initialize_database()
+    ref, logical_id, protocol, location = "src:" + "d" * 64, "logical-provider-api", "hysteria2", "6"
+    previous, current, alternative = "901", "902", "903"
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES (?, 'Provider vpn')", (logical_id,))
+        binding = store.save_binding(connection, ref, "stealthsurf", "123", logical_id, protocol, True)
+        revision = binding["binding_revision"]
+        identities = {
+            member: provider_runtime_member_id(binding, member, protocol)
+            for member in (previous, current, alternative)
+        }
+        # Real topology sync retires A when B replaces it; A's old measurement survives.
+        for member, latency in ((previous, 12), (current, 91)):
+            store.record_config(connection, ref, revision, {
+                "server_id": member, "location_id": location, "protocol": protocol,
+            })
+            logical_topology.sync_logical_topology(connection, [{
+                "server_id": logical_id,
+                "raw": {"_fwrouter_topology": {
+                    "kind": "logical_profile", "source_semantic": "provider_managed",
+                    "endpoints": [{"identity": identities[member], "runtime": {"name": logical_id}}],
+                }},
+            }])
+            store.record_applied(connection, ref, revision=revision, member_id=member, protocol=protocol)
+            connection.execute(
+                """INSERT INTO logical_server_member_health
+                   (logical_server_id, member_id, provider_role, status, latency_ms, checked_at)
+                   VALUES (?, ?, ?, 'healthy', ?, CURRENT_TIMESTAMP)""",
+                (logical_id, identities[member], logical_topology.PROVIDER_ROLE_VPN_DATAPLANE, latency),
+            )
+        runtime_name = connection.execute(
+            "SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=?",
+            (logical_id, identities[current]),
+        ).fetchone()[0]
+
+    operations = SimpleNamespace(list_servers=lambda: [{"server_name": runtime_name}])
+    monkeypatch.setattr(logical_topology, "_runtime_context", lambda: (
+        {"adapter_id": "local"}, operations, {logical_topology.RUNTIME_CAPABILITY_LIST_SERVERS},
+    ))
+    client = TestClient(create_app(enable_startup_tasks=False))
+    for window in ((alternative,), (previous, alternative)):
+        with db_session() as connection:
+            store.record_discovery(connection, ref, revision, location, protocol, [
+                {"server_id": member, "available_slots": 1} for member in window
+            ])
+        before = database_table_snapshot()
+        response = client.get(f"/api/v2/servers/{logical_id}/members")
+        assert database_table_snapshot() == before
+        assert response.status_code == 200 and response.json()["ok"] is True
+        topology = response.json()["data"]["topology"]
+        assert topology["runtime_observation_ok"] is True and topology["active_member_source"] == "runtime_inventory"
+        assert topology["active_member_id"] == identities[current] and topology["effective_latency_ms"] == 91
+        assert topology["health"] == {"status": "usable", "usable_members": 1, "total_members": 2}
+        assert topology["breakdown"] == {"healthy": 1, "failed": 0, "stale": 0, "unknown": 1, "unsupported": 0}
+        rows = topology["members"]
+        assert len(rows) == len({row["member_id"] for row in rows}) == 3
+        assert {row["provider_member_id"]: row["member_id"] for row in rows} == identities
+        by_id = {row["provider_member_id"]: row for row in rows}
+        for flag in ("is_effective_active", "is_provider_current", "is_provider_applied"):
+            assert [member for member, row in by_id.items() if row[flag]] == [current]
+        assert by_id[current]["status"] == "healthy" and by_id[current]["latency_ms"] == 91
+        assert by_id[current]["provider_advertised"] is False
+        assert by_id[previous]["provider_advertised"] is (previous in window)
+        assert by_id[previous]["is_active"] is False
+        assert by_id[alternative]["provider_advertised"] is True
+        for member in (previous, alternative):
+            assert by_id[member]["status"] == "unknown"
+            assert by_id[member]["latency_ms"] is None and by_id[member]["checked_at"] is None
+        assert any(row["member_id"] == identities[previous] and row["latency_ms"] == 12
+                   for row in before["logical_server_member_health"])

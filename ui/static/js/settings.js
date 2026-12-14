@@ -26,7 +26,7 @@
   const trafficDrafts = new Map();
   let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
-  let settingsVisibilityRevision = 0;
+  let settingsWorkspaceRevision = 0;
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
   const settingsInventoryHydrations = new Map();
@@ -1212,7 +1212,9 @@
         setText("vpnAutoExclusiveState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("vpnAutoExclusiveState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1378,7 +1380,9 @@
         setText("providerManagedState", t(enabled ? "settings.provider.intent_enabled_pending" : "settings.provider.intent_disabled"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1389,6 +1393,7 @@
     if (!sourceRef) return;
     const enabled = Boolean(toggle?.checked);
     const status = el("providerManagedState");
+    let saved = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.provider.auto_switch",
       button: toggle,
@@ -1405,19 +1410,33 @@
         body: JSON.stringify({ allow_automatic_member_switch: enabled }),
       }),
       refresh: async () => {
-        invalidateSettingsCaches(["workspace"]);
+        saved = true;
+        settingsWorkspaceRevision += 1;
         await reloadSubscriptionProjection();
         setText("providerManagedState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (!saved) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
 
   async function reloadSubscriptionProjection() {
     invalidateSettingsCaches(["workspace"]);
-    const response = await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const readWorkspace = () => fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    let revision = settingsWorkspaceRevision;
+    let response = await readWorkspace();
+    if (revision !== settingsWorkspaceRevision) {
+      revision = settingsWorkspaceRevision;
+      response = await readWorkspace();
+      if (revision !== settingsWorkspaceRevision) {
+        const error = new Error(t("settings.subscription.outcome.unconfirmed"));
+        error.settingsWorkspaceSuperseded = true;
+        throw error;
+      }
+    }
     settingsWorkspace = response.workspace || {};
     const subscription = settingsWorkspace.subscription || {};
     vpnSubscriptionSavedOnServer = Boolean(subscription.url_saved || normalizeSubscriptionPayload(subscription));
@@ -1760,10 +1779,18 @@
       const id = row.dataset.settingsClientRow;
       const old = previous.get(id);
       const next = incoming.get(id);
-      if (!id || row.hidden || row.getAttribute("aria-busy") === "true"
+      if (!id || row.hidden
           || old?.supports_expected_alias !== true || next?.supports_expected_alias !== true
           || !subjectAliasPayload("", old) || !subjectAliasPayload("", next)
           || old.mac_address !== next.mac_address) continue;
+      if (row.getAttribute("aria-busy") === "true") {
+        // Visibility marks the whole row busy but submits none of its draft fields.
+        const visibility = row.querySelector("button[data-settings-admin-visibility]");
+        const save = row.querySelector("button[data-settings-save-item]");
+        if (visibility?.dataset.settingsAdminVisibility !== id || visibility.disabled !== true
+            || visibility.getAttribute("aria-busy") !== "true" || save?.dataset.settingsSaveItem !== id
+            || save.disabled !== false || save.getAttribute("aria-busy") === "true") continue;
+      }
 
       const input = row.querySelector("[data-settings-alias-for]");
       const select = row.querySelector("[data-settings-mode-for]");
@@ -2060,13 +2087,13 @@
       const readWorkspace = () => dataStore
         ? dataStore.getSettingsWorkspace()
         : fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
-      let revision = settingsVisibilityRevision;
+      let revision = settingsWorkspaceRevision;
       let j = await readWorkspace();
       // Invalidating the cache does not cancel a read already in flight.
-      if (revision !== settingsVisibilityRevision) {
-        revision = settingsVisibilityRevision;
+      if (revision !== settingsWorkspaceRevision) {
+        revision = settingsWorkspaceRevision;
         j = await readWorkspace();
-        if (revision !== settingsVisibilityRevision) return;
+        if (revision !== settingsWorkspaceRevision) return;
       }
       settingsWorkspace = j.workspace || {};
       const subscription = settingsWorkspace.subscription || {};
@@ -2491,8 +2518,10 @@
   function renderRulesPolicy(payload) {
     const wrap = el("rulesPolicyView");
     if (!wrap) return;
+    const wasOpen = wrap.querySelector(".settings-policy-decisions")?.open;
     lastRulesPolicyPayload = payload || {};
     wrap.innerHTML = renderRoutingPolicyHtml(payload || {});
+    if (wasOpen) restoreDisclosureOpen(wrap.querySelector(".settings-policy-decisions"));
   }
 
   async function loadRoutingPolicyProjection(rulesSummary) {
@@ -2771,10 +2800,12 @@
       if (manualDirty() && !window.confirm(t("settings.rules.editor.discard"))) return;
       if (!editorUnchanged(start)) return;
       invalidateSettingsCaches(["rules"]);
+      const payload = rulesSummaryPayload(result.rules);
+      setCachePayload(settingsReadCache.rules, payload);
       rulesEditor.base = next;
       rulesEditor.issue = "";
       el("rulesText").value = next.text;
-      renderRulesStatus(result.rules, lastRulesPolicyPayload || {});
+      renderRulesPayload(payload);
       clearDynamicStatus("rulesState");
     } catch (_) {
       rulesEditor.issue = "unknown";
@@ -2846,31 +2877,34 @@
   }
 
   function rulesPolicyDetailsLoaded() {
-    const items = lastRulesPolicyPayload?.subjects?.items;
+    const items = settingsReadCache.rules.payload?.policyPayload?.subjects?.items;
     return Array.isArray(items) && items.length > 0;
   }
 
   function ensureRulesPolicyDetailsLoaded() {
     if (settingsTab !== "rules" || rulesEditor.busy || rulesPolicyDetailsLoaded()) return;
     const cacheEntry = settingsReadCache.rules;
-    if (cacheEntry.promise) return;
-    const rules = cacheEntry.payload?.rules || lastRulesStatusPayload || {};
+    if (cacheEntry.promise) return cacheEntry.promise;
+    const rules = cacheEntry.payload?.rules;
+    if (!rules) return loadRules({ force: true });
     setText("rulesState", t("status.refreshing"));
     cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
       cacheEntry.promise = null;
     });
+    return cacheEntry.promise;
+  }
+
+  function rulesSummaryPayload(rules) {
+    return {
+      rules,
+      policyPayload: { rulesSummary: rules, subjects: { items: [] }, routing: {}, reconcile: {} },
+    };
   }
 
   async function fetchRulesPayload({ summaryOnly }) {
     const j = await fetchApiV2("/rules/summary", { cache: "no-store" });
     const rules = j.rules || {};
-    const summaryPolicyPayload = {
-      rulesSummary: rules,
-      subjects: { items: [] },
-      routing: {},
-      reconcile: {},
-    };
-    if (summaryOnly) return { rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload };
+    if (summaryOnly) return rulesSummaryPayload(rules);
     const policyPayload = await loadRoutingPolicyProjection(rules);
     return { rules, policyPayload };
   }
@@ -3691,7 +3725,7 @@
             control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
           } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
         }
-        settingsVisibilityRevision += 1;
+        settingsWorkspaceRevision += 1;
         const workspace = settingsWorkspace;
         invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
         settingsWorkspace = { ...workspace, display_settings: display };

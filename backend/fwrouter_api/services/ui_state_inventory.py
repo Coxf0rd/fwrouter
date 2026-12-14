@@ -9,9 +9,14 @@ from fwrouter_api.services.external_source_observations import (
 )
 from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
+from fwrouter_api.services.subject_policy import (
+    ADMIN_MODES_BY_SUBJECT_TYPE,
+    project_emergency_mode,
+    resolve_effective_capture_mode,
+)
+from fwrouter_api.services.subjects import supports_expected_alias
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
-    DEFAULT_TRAFFIC_PANEL_KEYS,
     KINDS_BY_INVENTORY_ROLE,
     _active_user_override_modes,
     _activity_state,
@@ -38,7 +43,6 @@ from fwrouter_api.services.ui_state_common import (
     _xray_service_subject,
     _xray_subscription_group,
 )
-from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.ui_state_settings import get_ui_display_settings
 
 
@@ -83,8 +87,12 @@ def list_ui_settings_inventory(
     else:
         include_client_kinds = True
         include_system_kinds = True
-    routing = get_routing_global_state(expire_ttl=False) or {}
-    global_effective_mode = str(routing.get("desired_mode") or routing.get("applied_mode") or "direct").upper()
+    routing = get_routing_global_state(expire_ttl=False) or {"desired_mode": "direct"}
+    emergency = False
+    if normalized_role in {"all", "lan_client", "external_network_source"}:
+        from fwrouter_api.services.provider_recovery import emergency_override
+
+        emergency = bool(emergency_override())
 
     def subject_health(subject_id: str, *, desired_mode: Any, is_active: Any) -> dict[str, Any]:
         current = health_by_subject.get(subject_id)
@@ -102,29 +110,15 @@ def list_ui_settings_inventory(
     def mode_source_for(desired_mode: str | None) -> str:
         return "GLOBAL" if str(desired_mode or "").lower() == "global" else "ADMIN_LOCKED"
 
-    def effective_mode_for(
-        *,
-        subject_id: str,
-        desired_mode: str | None,
-        applied_mode: str,
-        user_override_modes: dict[str, str],
-    ) -> str:
-        if str(desired_mode or "").lower() != "global":
-            return applied_mode
-        override_mode = user_override_modes.get(subject_id)
-        if override_mode:
-            return str(override_mode).upper()
-        return global_effective_mode
-
-    def mode_source_with_user_override(
-        *,
-        subject_id: str,
-        desired_mode: str | None,
-        user_override_modes: dict[str, str],
-    ) -> str:
-        if str(desired_mode or "").lower() == "global" and subject_id in user_override_modes:
-            return "USER_OVERRIDE"
-        return mode_source_for(desired_mode)
+    def ingress_policy(row: Any, user_override_modes: dict[str, str]) -> dict[str, str]:
+        override = user_override_modes.get(row["subject_id"])
+        mode, source = resolve_effective_capture_mode(
+            {"subject_type": row["subject_type"], "desired_mode": row["desired_mode"]},
+            routing,
+            user_override={"override_mode": override} if override else None,
+        )
+        mode, source = project_emergency_mode(mode, source, emergency=emergency)
+        return {"effective_mode": mode.upper(), "mode_source": source.upper()}
 
     items: list[dict[str, Any]] = []
     with db_session() as connection:
@@ -137,6 +131,7 @@ def list_ui_settings_inventory(
                 rows = connection.execute(
                     """
                     SELECT
+                        s.subject_type, s.stable_key, s.is_deleted,
                         s.subject_id, s.subject_role, s.implementation_kind, s.display_name, s.alias, s.desired_mode, s.applied_mode,
                         s.apply_state, s.runtime_state, s.is_active, s.last_seen_at, s.last_traffic_at,
                         sl.ip_address, sl.mac_address, sl.hostname
@@ -161,20 +156,11 @@ def list_ui_settings_inventory(
                             "implementation_kind": str(row["implementation_kind"] or "lan"),
                             "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or row["ip_address"] or subject_id),
                             "alias": row["alias"],
+                            **({"supports_expected_alias": True} if supports_expected_alias(row, row["mac_address"]) else {}),
                             "hostname": row["hostname"],
                             "ip_address": row["ip_address"],
                             "mac_address": row["mac_address"],
-                            "mode_source": mode_source_with_user_override(
-                                subject_id=subject_id,
-                                desired_mode=row["desired_mode"],
-                                user_override_modes=user_override_modes,
-                            ),
-                            "effective_mode": effective_mode_for(
-                                subject_id=subject_id,
-                                desired_mode=row["desired_mode"],
-                                applied_mode=applied,
-                                user_override_modes=user_override_modes,
-                            ),
+                            **ingress_policy(row, user_override_modes),
                             "committed_desired_mode": desired,
                             "desired_mode": desired,
                             "applied_mode": applied,
@@ -271,17 +257,7 @@ def list_ui_settings_inventory(
                                 if live_online is False
                                 else "unknown"
                             ),
-                            "mode_source": mode_source_with_user_override(
-                                subject_id=subject_id,
-                                desired_mode=row["desired_mode"],
-                                user_override_modes=user_override_modes,
-                            ),
-                            "effective_mode": effective_mode_for(
-                                subject_id=subject_id,
-                                desired_mode=row["desired_mode"],
-                                applied_mode=applied,
-                                user_override_modes=user_override_modes,
-                            ),
+                            **ingress_policy(row, user_override_modes),
                             "committed_desired_mode": desired,
                             "desired_mode": desired,
                             "applied_mode": applied,
@@ -574,9 +550,8 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
-                            "supported_admin_modes": ["vpn", "disabled"],
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["docker"]),
                             "desired_mode_mixed": False,
-                            "mode_support_state": _xray_mode_support(row["desired_mode"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -584,14 +559,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": not _row_bool(row, "is_active"),
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 
@@ -637,6 +604,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["host"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -644,14 +612,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": not _row_bool(row, "is_active"),
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 
@@ -696,6 +656,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
                             "desired_mode": desired,
+                            "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["fwrouter"]),
                             "runtime_state": str(row["runtime_state"] or ""),
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -703,14 +664,6 @@ def list_ui_settings_inventory(
                             "last_seen_at": str(row["last_seen_at"] or ""),
                             "visibility": "active" if _row_bool(row, "is_active") else "inactive",
                             "can_delete": False,
-                            "traffic_month_bytes": 0,
-                            "traffic_total_bytes": 0,
-                            "traffic_month": {},
-                            "traffic_panel_metric_keys": list(DEFAULT_TRAFFIC_PANEL_KEYS),
-                            "traffic_panel_metrics": [
-                                {"key": key, "label": _ui_text_title("traffic.metric", key) or key, "bytes": 0}
-                                for key in DEFAULT_TRAFFIC_PANEL_KEYS
-                            ],
                         }
                     )
 

@@ -560,8 +560,19 @@ assert.doesNotMatch(
 async function lanDraftCases() {
   // Rebuild controls from the actual inventory markup, not the pre-refresh objects.
   let rows;
+  function getAttribute(key) {
+    if (key === "aria-busy") return this.busy ?? null;
+    return key === "aria-pressed" ? this.pressed : null;
+  }
+  function setPending(scope, controls, pending) {
+    scope.busy = String(pending);
+    for (const control of controls.filter(Boolean)) {
+      control.busy = pending ? "true" : null;
+      control.disabled = pending;
+    }
+  }
   function visibilityButton(dataset, pressed) {
-    return { dataset, pressed, getAttribute() { return this.pressed; }, closest: () => null,
+    return { dataset, pressed, disabled: false, getAttribute, closest: () => null,
       classList: { toggle() {} }, setAttribute(key, value) { if (key === "aria-pressed") this.pressed = value; } };
   }
   const docker = visibilityButton({ settingsSystemToggle: "docker" }, "true");
@@ -583,19 +594,24 @@ async function lanDraftCases() {
           .map(([, mode, selected]) => ({ dataset: { mode }, "aria-selected": selected,
             classList: { toggle() {} }, setAttribute(key, value) { this[key] = value; } }));
         const power = { pressed: body.match(/data-settings-power-toggle="[^"]+"[^>]*aria-pressed="([^"]+)"/)?.[1] };
-        const visibility = visibilityButton({ settingsAdminVisibility: id },
-          body.match(/data-settings-admin-visibility="[^"]+"[^>]*aria-pressed="([^"]+)"/)[1]);
+        const [, target, pressed] = body.match(/data-settings-admin-visibility="([^"]+)"[^>]*aria-pressed="([^"]+)"/);
+        const visibility = visibilityButton({ settingsAdminVisibility: target }, pressed);
         const metrics = [...body.matchAll(/data-settings-traffic-choice="[^"]+"\s+data-metric="([^"]+)"\s+aria-pressed="([^"]+)"/g)]
           .map(([, metric, pressed]) => ({ dataset: { settingsTrafficChoice: id, metric }, pressed,
             setAttribute(key, value) { this.pressed = value; },
             classList: { contains: () => pressed === "true", toggle: (_, value) => { pressed = String(value); } } }));
-        const save = { classList: new Set() };
+        const save = { dataset: { settingsSaveItem: body.match(/data-settings-save-item="([^"]+)"/)[1] },
+          disabled: false, getAttribute, classList: new Set() };
         return {
           dataset: { settingsClientRow: id }, alias, select, buttons, save, power, visibility, metrics,
           label: { textContent: body.match(/data-settings-mode-label="[^"]+">([^<]*)/)[1] },
-          classList: new Set(), getAttribute: () => null,
+          classList: new Set(), getAttribute,
           querySelectorAll: key => key.includes("traffic-choice") ? metrics : buttons,
-          querySelector: key => key.includes("alias-for") ? alias : key.includes("mode-for") ? select : save,
+          querySelector(key) {
+            if (key.includes("admin-visibility")) return this.visibility;
+            if (key.includes("save-item")) return this.save;
+            return key.includes("alias-for") ? alias : key.includes("mode-for") ? select : null;
+          },
         };
       });
     },
@@ -617,7 +633,7 @@ async function lanDraftCases() {
     },
   };
   const writes = [], errors = [];
-  let release, rejectVisibility = false;
+  let release, delayVisibility, rejectVisibility = false;
   let display = { hidden_subject_ids: [], system_visibility: { docker: true }, subject_traffic_preferences: {} };
   let workspaceReads = 0, inventoryReads = 0;
   const delayed = [];
@@ -635,8 +651,13 @@ async function lanDraftCases() {
     FwrouterUI: { escapeHtml: String, trafficMetricLabel: String, formatTrafficBytes: String },
     FwrouterSettingsEvents: { freshnessFor: () => ({ text: '', state: 'unknown' }) },
     FwrouterUIAction: { async runAction(opts) {
-      const action = await opts.action();
-      await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+      setPending(opts.scope, opts.disable, true);
+      try {
+        const action = await opts.action();
+        await opts.refresh(action, action.job && { job_id: action.job.job_id, status: "success" });
+      } finally {
+        setPending(opts.scope, opts.disable, false);
+      }
     } },
   };
   for (const file of ["fwrouter-labels.js", "fwrouter-settings-inventory.js"]) {
@@ -666,6 +687,7 @@ async function lanDraftCases() {
       const hidden = data.hidden_subject_ids?.[0];
       const system = data.system_visibility?.[0];
       if (pair) display = { ...display, subject_traffic_preferences: { [pair.subject_id]: pair.selected } };
+      if (hidden && delayVisibility) await delayVisibility();
       if (hidden && !rejectVisibility) {
         const ids = display.hidden_subject_ids.filter(id => id !== hidden.subject_id);
         display = { ...display, hidden_subject_ids: hidden.hidden ? [...ids, hidden.subject_id] : ids };
@@ -762,6 +784,29 @@ async function lanDraftCases() {
   assert.strictEqual(repaint([]), undefined);
   assert.ok(!repaint([lan], [lan, lan]).classList.has("is-local-dirty"));
   assert.ok(!repaint([lan], [lan], item => { item.getAttribute = () => "true"; }).classList.has("is-local-dirty"));
+  for (const change of [
+    item => { item.visibility = null; },
+    item => { item.visibility.disabled = false; },
+    item => { item.visibility.busy = null; },
+    item => { item.visibility.dataset.settingsAdminVisibility = "A"; },
+    item => { item.save = null; },
+    item => { item.save.disabled = true; },
+    item => { item.save.busy = "true"; },
+    item => { item.save.dataset.settingsSaveItem = "A"; },
+  ]) {
+    const current = repaint([lan], [lan], item => {
+      setPending(item, [item.visibility], true);
+      change(item);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
+  for (const saveFirst of [true, false]) {
+    const current = repaint([lan], [lan], item => {
+      const save = [item.save, item.alias, item.select], visibility = [item.visibility];
+      for (const controls of saveFirst ? [save, visibility] : [visibility, save]) setPending(item, controls, true);
+    });
+    assert.ok(!current.classList.has("is-local-dirty"));
+  }
   const named = { ...lan, alias: "  Study  " };
   const cleared = repaint([named], [named], item => { item.alias.value = ""; });
   assert.strictEqual(cleared.alias.value, "");
@@ -860,6 +905,51 @@ async function lanDraftCases() {
   assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
   assert.strictEqual(writes.length, 9);
   assert.deepStrictEqual(writes.at(-1), ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }]);
+
+  // Reverse the order: A's inventory finishes while B's visibility PUT is pending.
+  rejectVisibility = false;
+  for (const refused of [true, false]) {
+    const start = writes.length, before = inventoryReads;
+    const expected = selected("A");
+    const direct = expected.includes("direct_rx_bytes");
+    api.pick(row("A").metrics[direct ? 0 : 2]);
+    api.pick(row("A").metrics[direct ? 2 : 0]);
+    const goal = selected("A");
+    await api.save("A");
+    const inventory = api.pending();
+    assert.ok(inventory && inventoryReads === before + 1);
+    const b = row("B");
+    b.alias.value = "  Study  ";
+    api.choose("B", "vpn");
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    delayVisibility = () => { started.resolve(); return reply.promise; };
+    const toggle = api.toggle(b.visibility);
+    await started.promise;
+    assert.strictEqual(b.getAttribute("aria-busy"), "true");
+    assert.ok(b.visibility.disabled && !b.save.disabled && !b.alias.disabled && !b.select.disabled);
+    release({ items });
+    await inventory;
+    assert.notStrictEqual(row("B"), b);
+    assert.strictEqual(row("B").visibility.pressed, "false");
+    assert.strictEqual(row("B").getAttribute("aria-busy"), null);
+    assert.ok(!row("B").visibility.disabled && !row("B").save.disabled);
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    if (refused) reply.reject(new Error("visibility refused"));
+    else reply.resolve();
+    await toggle;
+    delayVisibility = null;
+    assert.strictEqual(row("B").visibility.pressed, String(!refused));
+    assert.strictEqual(row("B").alias.value, "  Study  ");
+    assert.strictEqual(row("B").select.value, "vpn");
+    assert.strictEqual(row("B").select.dataset.settingsModeDirty, "1");
+    assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+    assert.deepStrictEqual(selected("A"), goal);
+    assert.deepStrictEqual(writes.slice(start), [
+      ["/ui/settings/display", { subject_traffic_preferences: [{ subject_id: "A", expected, selected: goal }] }],
+      ["/ui/settings/display", { hidden_subject_ids: [{ subject_id: "B", hidden: false }] }],
+    ]);
+  }
 }
 
 async function trafficPreferenceCases() {
@@ -1246,16 +1336,23 @@ async function trafficPreferenceCases() {
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.
-function manualHarness() {
+function manualHarness(typed = false) {
   const nodes = {};
   const el = (id) => nodes[id] ||= { value: "", disabled: false };
   const requests = [];
   const replies = [];
+  const views = [], cards = [], reconciles = [];
+  let disclosure = null;
+  nodes.rulesPolicyView = {
+    querySelector: selector => selector === ".settings-policy-decisions" ? disclosure : null,
+    set innerHTML(_) { disclosure = { open: false }; },
+  };
   const listeners = {};
   const document = { documentElement: { dataset: { view: "settings" } },
     addEventListener(name, callback) { listeners[name] = callback; } };
   const window = {
     addEventListener: document.addEventListener,
+    setTimeout: callback => callback(), // Allow a deferred reconcile to arrive after the initial render.
     confirm: () => true,
     FwrouterUIAction: {
       async runAction(options) {
@@ -1277,21 +1374,27 @@ function manualHarness() {
   };
   const code = bodyBetween("const rulesEditor =", "async function saveVpnSubscriptionUrl()") +
     bodyBetween("async function refreshSettingsOnReturn()", "function renderProxyList()");
-  const actions = new Function("el", "document", "window", "fetchApiV2", [
+  const actions = new Function("el", "document", "window", "fetchApiV2", "typed", "views", "cards", "reconciles", [
     'const t = key => key, setText = (id, value) => { el(id).value = value; };',
-    'const settingsReadCache = {rules:{}}, READ_CACHE_TTL_MS = {rules:0}, settingsTab = "rules";',
+    'const settingsReadCache = {rules:{}}, READ_CACHE_TTL_MS = {rules: typed ? 30000 : 0};',
+    'let settingsTab = "rules", lastRulesStatusPayload = null, lastRulesValidationMessage = "";',
     'let settingsAutoRefreshBusy = false, settingsAutoRefreshLastAt = 0, lastRulesPolicyPayload = null;',
     'const AUTO_REFRESH_MIN_INTERVAL_MS = 0, settingsHasPendingUi = () => false, isJournalTab = () => false;',
-    'const noop = () => {}, clearDynamicStatus = noop, renderRulesStatus = noop, renderRulesPolicy = noop;',
-    'const loadRoutingPolicyProjection = async () => ({}), loadSettingsWorkspace = noop;',
-    'const cacheFresh = () => false, rulesActionMessage = e => e.message;',
-    'const setCachePayload = (entry, payload) => { entry.payload = payload; };',
+    'const noop = () => {}, clearDynamicStatus = noop, loadSettingsWorkspace = noop, rulesActionMessage = e => e.message;',
+    'const toUnixSeconds = noop, formatLocaleNumber = String, rulesValidationMessage = () => "";',
+    'const renderRulesContext = status => cards.push(status.state), renderRoutingPolicyHtml = payload => views.push(payload);',
+    'const apiPathSupported = () => typed, fetchJson = () => Promise.resolve(reconciles.shift() || {items: []});',
     'const invalidateSettingsCaches = () => { settingsReadCache.rules = {}; };',
+    bodyBetween("function cacheNow()", "function inventoryCacheKey("),
+    bodyBetween("function restoreDisclosureOpen(", "function normalizeSettingsTab("),
+    bodyBetween("function renderRulesStatus(", "async function fetchDiagnosticsReport("),
     code,
     'bindSettingsRefreshOnReturn();',
-    'return {loadRules, saveRules, refreshRules, updateAllRules, reloadManualRules, manualEdited, renderRulesPayload};',
-  ].join("\n"))(el, document, window, fetchApiV2);
-  return { ...actions, el, window, document, replies, requests, listeners,
+    'return {loadRules, saveRules, refreshRules, updateAllRules, reloadManualRules, manualEdited, renderRulesPayload,',
+    '  details: ensureRulesPolicyDetailsLoaded, invalidate: invalidateSettingsCaches, tab: name => { settingsTab = name; }};',
+  ].join("\n"))(el, document, window, fetchApiV2, typed, views, cards, reconciles);
+  return { ...actions, el, window, document, replies, requests, listeners, views, cards, reconciles,
+    get disclosure() { return disclosure; },
     type(text) { el("rulesText").value = text; actions.manualEdited(); },
     posts() { return requests.filter(([, opts]) => opts.method === "POST"); },
   };
@@ -1307,7 +1410,112 @@ function rulesReply(draft, active = "VPN active.example\n", normalized = draft |
   } };
 }
 
+async function manualSummaryCases() {
+  function summary(draft, action) {
+    const active = action + " active.example\n";
+    const reply = rulesReply(draft, active);
+    reply.rules.state.selective_default = "direct";
+    if (draft) reply.rules.manual.draft_validation.rules = [{ action, value: "saved.example" }];
+    reply.rules.metadata = [{ ruleset_type: "effective", status: "success",
+      last_success_at: "2026-03-16T12:00:00Z", metadata_json: { effective_counts: { total: 1 } } }];
+    reply.rules.manual.active_validation = { valid: true, normalized_text: active, errors: [],
+      rules: [{ action, value: "active.example" }] };
+    return reply;
+  }
+  const a = summary("VPN saved.example\n", "VPN");
+  const b = summary("", "DIRECT");
+  const typed = id => [{ rules: { reconcile: { state: "in_sync" } } },
+    { subjects: { items: [{ entity: { id } }] } }, { routing: {} }];
+  const assertSummaryB = h => {
+    const policy = h.views.at(-1);
+    assert.strictEqual(policy.rulesSummary, b.rules);
+    assert.deepStrictEqual(policy.subjects.items, []);
+    assert.strictEqual(policy.rulesSummary.manual.active_validation.rules[0].action, "DIRECT");
+    assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.unconfirmed");
+  };
+
+  for (const prior of ["closed", "loaded", "pending"]) {
+    const h = manualHarness(true);
+    h.replies.push(a);
+    await h.loadRules();
+    assert.strictEqual(h.views.at(-1).rulesSummary, a.rules);
+    let release, late;
+    if (prior === "loaded") {
+      h.disclosure.open = true;
+      late = new Promise(resolve => { release = resolve; });
+      h.reconciles.push(late);
+      h.replies.push(...typed("A"));
+      await h.details();
+      assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "A");
+      assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.applied");
+    } else if (prior === "pending") {
+      h.disclosure.open = true;
+      let notify;
+      const started = new Promise(resolve => { notify = resolve; });
+      const [rules, subjects, routing] = typed("A");
+      h.replies.push(() => { notify(); return new Promise(resolve => { release = () => resolve(rules); }); },
+        subjects, routing);
+      late = h.details();
+      await started;
+    }
+
+    h.replies.push(b);
+    await h.reloadManualRules();
+    assertSummaryB(h);
+    assert.strictEqual(h.disclosure.open, prior !== "closed");
+    assert.strictEqual(h.el("rulesText").value, "");
+    assert.match(h.el("rulesDraftInfo").value, /empty/);
+    h.type("DIRECT newer.example");
+    h.disclosure.open = true;
+    h.replies.push(...typed("B"));
+    const before = h.cards.length;
+    const details = h.details();
+    if (prior === "closed") {
+      await details;
+    } else {
+      h.tab("controls");
+      await details;
+      assert.strictEqual(h.cards.length, before, "A hidden Rules pane cannot replace the Controls card");
+      h.tab("rules");
+      await h.loadRules();
+    }
+    const rendered = h.views.length;
+    if (release) {
+      release({ items: [{ id: "late-A" }] });
+      await late;
+    }
+    assert.strictEqual(h.views.length, rendered);
+    assert.strictEqual((await h.loadRules()).rules, b.rules);
+    assert.strictEqual(h.views.at(-1).rulesSummary, b.rules);
+    assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "B");
+    assert.strictEqual(h.cards.at(-1).active_status, "settings.rules.active.applied");
+    assert.strictEqual(h.disclosure.open, true);
+    assert.strictEqual(h.el("rulesText").value, "DIRECT newer.example");
+    assert.ok(h.el("rulesRefresh").disabled && !h.el("rulesSave").disabled);
+    assert.strictEqual(h.requests.filter(([url]) => url === "/rules/summary").length, 2);
+    assert.strictEqual(h.posts().length, 0);
+  }
+
+  for (const direct of [false, true]) {
+    const h = manualHarness(true);
+    h.replies.push(a, ...typed("A"));
+    await h.loadRules({ force: true });
+    h.invalidate();
+    h.replies.push(b, ...typed("B"));
+    if (!direct) {
+      await h.loadRules();
+      assertSummaryB(h);
+    }
+    await h.details();
+    assert.strictEqual(h.views.at(-1).rulesSummary, b.rules);
+    assert.strictEqual(h.views.at(-1).subjects.items[0].entity.id, "B");
+    assert.strictEqual(h.requests.filter(([url]) => url === "/rules/summary").length, 2);
+    assert.strictEqual(h.posts().length, 0);
+  }
+}
+
 async function manualEditorCases() {
+  await manualSummaryCases();
   const existing = rulesReply("VPN saved.example\n");
   const empty = rulesReply("");
   const absent = rulesReply(null, null);

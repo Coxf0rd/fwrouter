@@ -1650,7 +1650,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/rules.py",
-      "sha256": "885c001f22789390457e3436737a5f4e7fa081b9f700deeb19b5558d27d8f756"
+      "sha256": "ec8ad4f6220821385d833d8fdc5f7ac1890f686cc9ecc6b843a03eb23892d0a2"
     },
     {
       "path": "backend/fwrouter_api/routes/runtime.py",
@@ -1674,7 +1674,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/subjects.py",
-      "sha256": "1ee24ac637b48a8a859397ecfad9da571772526763194780abcc332ff8999a58"
+      "sha256": "67990cf61bf1460967323a2af9f8755df6e38bd04ee6f49a354bbf017f52448c"
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "fccf43d10a1dbbd44ad2173cbd2c92926f2952cbee75c960c779e7793835089b",
+  "authority_projection_sha256": "75d44767434e510bda35b2d4461c8cbb4fbac4bf8e8ee587cb338a06f26d28d9",
   "routes": [
     {
       "order": 0,
@@ -2306,7 +2306,7 @@
         "PATCH"
       ],
       "handler": "fwrouter_api.routes.subjects:set_subject_alias_endpoint",
-      "handler_source_sha256": "cd3b9fa89620b16d21c4d506e67d854d46f3363bc74165e50a998a630d612e39",
+      "handler_source_sha256": "b14226103eb8dd4b66b71a24b828ad153854ccaabd7a7e0ad544e7d5813a09da",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -2951,7 +2951,7 @@
         "POST"
       ],
       "handler": "fwrouter_api.routes.rules:save_manual_rules_draft_endpoint",
-      "handler_source_sha256": "45c56aa270e30b04418eb94c20b5e275210fef9da7978fb69e869c6d74dc286a",
+      "handler_source_sha256": "6c36a8e1da0a2216589e11ae028ca718b88b5efd566383445c114961cfa27570",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -2966,7 +2966,7 @@
         "POST"
       ],
       "handler": "fwrouter_api.routes.rules:apply_manual_rules_endpoint",
-      "handler_source_sha256": "ff1926128588fdaf32393d2bb2f74da54e7fe9067479cf5418d4f11b959fe173",
+      "handler_source_sha256": "e8f9a9e742a657377ef770429e41094a830c10475dc29d14149a4ba964ca328e",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

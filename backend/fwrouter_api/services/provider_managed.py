@@ -238,44 +238,59 @@ def fetch_provider_subscription(source_ref: str) -> Any | None:
 
 def _member_available(binding: dict[str, Any], member: dict[str, Any], now: float) -> bool:
     return bool(member["advertised"] and member["last_seen_revision"] == binding["binding_revision"]
-                and now-member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
+                and 0 <= now - member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
                 and member["location_id"] == binding["current_location_id"] and member["available_slots"]
                 and store.provider_status_allows_candidate(member.get("provider_status")))
 
 
 def provider_projection() -> dict[str, Any]:
-    from fwrouter_api.services.provider_recovery import emergency_override
+    from fwrouter_api.services.provider_recovery import _provider_down_evidence_is_fresh, emergency_override
     now = time.time()
     with db_session() as conn:
         bindings = []
         for binding in store.list_bindings(conn):
             members = []
+            member_id = binding["current_member_id"]
+            protocol = binding["observed_protocol"]
+            resolved = bool(binding["enabled"] and binding["resource_id"] and member_id
+                            and protocol and protocol == binding["protocol"])
             for member in store.list_members(conn, binding["source_ref"]):
-                fresh = bool(member["advertised"] and member["last_seen_revision"] == binding["binding_revision"] and now - member["last_seen_at"] <= 10)
+                in_scope = (resolved and member["protocol"] == protocol
+                            and member["location_id"] == binding["current_location_id"])
+                fresh = bool(in_scope and member["advertised"] and member["last_seen_revision"] == binding["binding_revision"]
+                             and 0 <= now - member["last_seen_at"] <= 10)
                 members.append({"member_id": member["provider_member_id"], "label": f"VPN {member['provider_member_id']}",
                                 "location_id": member["location_id"], "protocol": member["protocol"],
-                                "available_slots": member["available_slots"], "fresh": fresh,
+                                "available_slots": member["available_slots"] if fresh else None, "fresh": fresh,
                                 "auto": bool(member.get("auto_enabled", True)), "priority": member.get("priority", 0),
-                                "current": member["provider_member_id"] == binding["current_member_id"],
+                                "current": in_scope and member["provider_member_id"] == member_id,
                                 "local_health": "unknown", "latency_ms": None,
-                                "switch_eligible": bool(binding["enabled"] and _member_available(binding, member, now) and member["provider_member_id"] != binding["current_member_id"])})
+                                "switch_eligible": fresh and _member_available(binding, member, now) and member["provider_member_id"] != member_id})
             from fwrouter_api.services.logical_topology import get_logical_topology
             topology = get_logical_topology(binding["logical_server_id"])
             expected = provider_runtime_member_id(binding, binding["current_member_id"], binding["observed_protocol"])
             local = next((m for m in (topology or {}).get("members", []) if m.get("member_id") == expected and m.get("is_active")), None)
             if local and binding["applied_member_id"] == binding["current_member_id"] and binding["applied_protocol"] == binding["observed_protocol"] and binding["applied_revision"] == binding["binding_revision"]:
-                current = next((m for m in members if m["current"] and m["protocol"] == binding["observed_protocol"]), None)
+                current = next((m for m in members if m["current"]), None)
                 if current is not None:
                     current["local_health"] = local.get("status", "unknown")
                     current["latency_ms"] = local.get("latency_ms") if local.get("status") == "healthy" and local.get("freshness") == "fresh" else None
             status_evidence = store.latest_evidence(conn, binding["source_ref"], "recovery_status")
             public = {k: binding[k] for k in ("source_ref", "enabled", "binding_revision", "protocol", "current_member_id", "current_location_id", "observed_protocol", "observed_at", "last_outcome", "applied_member_id", "applied_protocol", "applied_at", "applied_revision")}
             public["allow_automatic_member_switch"] = bool(binding.get("allow_automatic_member_switch", False))
-            status_matches = bool(status_evidence and status_evidence["data"].get("member_id") == binding["current_member_id"] and status_evidence["data"].get("protocol") == binding["observed_protocol"])
+            data = (status_evidence or {}).get("data", {})
+            status_matches = bool(
+                resolved and status_evidence and status_evidence["outcome"] == "success"
+                and status_evidence["binding_revision"] == binding["binding_revision"]
+                and status_evidence["scope_key"] == f"{member_id}:{protocol}"
+                and data.get("member_id") == member_id and data.get("protocol") == protocol
+                and data.get("status") in ("up", "down", "unavailable")
+                and _provider_down_evidence_is_fresh(status_evidence["observed_at"], now=now)
+            )
             public.update(members=members, supported_protocols=list(SUPPORTED_PROTOCOLS.get(binding["provider_id"], ())),
-                          provider_evidence={"status": (status_evidence or {}).get("data", {}).get("status", "unknown"),
+                          provider_evidence={"status": data["status"] if status_matches else "unknown",
                                              "observed_at": (status_evidence or {}).get("observed_at"),
-                                             "fresh": bool(status_matches and status_evidence["binding_revision"] == binding["binding_revision"] and now-status_evidence["observed_at"] <= 15)})
+                                             "fresh": status_matches})
             public.update(public_binding_configuration(conn, binding))
             bindings.append(public)
     from fwrouter_api.services.subscription import get_subscription_state, _subscription_sources, _source_id
@@ -1026,11 +1041,11 @@ def public_binding_configuration(conn: Any, binding: dict[str, Any]) -> dict[str
             "supported_protocols": list(SUPPORTED_PROTOCOLS.get(binding["provider_id"], ()))}
 
 
-def _save_member_switch_policy(conn: Any, binding: dict[str, Any], requested: bool | None) -> dict[str, Any]:
+def _save_member_switch_policy(conn: Any, binding: dict[str, Any], requested: bool | None) -> tuple[dict[str, Any], bool]:
     old_value = bool(binding.get("allow_automatic_member_switch", False))
     new_value = old_value if requested is None else bool(requested)
     if old_value == new_value:
-        return public_binding_configuration(conn, binding)
+        return public_binding_configuration(conn, binding), False
     source_ref = binding["source_ref"]
     conn.execute(
         "UPDATE provider_bindings SET allow_automatic_member_switch=?, updated_at=? WHERE source_ref=?",
@@ -1044,7 +1059,7 @@ def _save_member_switch_policy(conn: Any, binding: dict[str, Any], requested: bo
         previous_value={"allow_automatic_member_switch": old_value},
         new_value={"allow_automatic_member_switch": new_value},
         connection=conn)
-    return public_binding_configuration(conn, store.get_binding(conn, source_ref))
+    return public_binding_configuration(conn, store.get_binding(conn, source_ref)), True
 
 
 def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
@@ -1069,53 +1084,61 @@ def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
             policy_only = (allow_automatic_member_switch is not None and enabled is None
                            and provider_id is None and api_key is None and resource_id is None
                            and protocol is None)
+            if not policy_only:
+                provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
+                if provider not in SUPPORTED_PROTOCOLS:
+                    raise ProviderError("PROVIDER_NOT_CONFIGURED")
+                selected_protocol = protocol or (previous or {}).get("protocol") or SUPPORTED_PROTOCOLS[provider][0]
+                if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
+                    raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
+                chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))
+                selected_enabled = enabled if enabled is not None else bool((previous or {}).get("enabled", False))
+                effective_before = (
+                    bool((previous or {}).get("enabled")),
+                    str((previous or {}).get("provider_id") or ""),
+                    str((previous or {}).get("resource_id") or ""),
+                    str((previous or {}).get("protocol") or ""),
+                )
+                effective_after = (selected_enabled, provider, chosen_resource, selected_protocol)
+                # A supplied key always replaces the credential, even when the selection is unchanged.
+                policy_only = previous is not None and api_key is None and effective_before == effective_after
             if policy_only:
                 if previous is None:
                     raise ProviderError("PROVIDER_BINDING_NOT_FOUND")
-                return _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
-            provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
-            if provider not in SUPPORTED_PROTOCOLS:
-                raise ProviderError("PROVIDER_NOT_CONFIGURED")
-            selected_protocol = protocol or (previous or {}).get("protocol") or SUPPORTED_PROTOCOLS[provider][0]
-            if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
-                raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
-            chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))
-            selected_enabled = enabled if enabled is not None else bool((previous or {}).get("enabled", False))
-            effective_before = (
-                bool((previous or {}).get("enabled")),
-                str((previous or {}).get("provider_id") or ""),
-                str((previous or {}).get("resource_id") or ""),
-                str((previous or {}).get("protocol") or ""),
+                public, policy_changed = _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
+            else:
+                store.save_binding(conn, source_ref, provider, chosen_resource,
+                    (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
+                    selected_protocol, selected_enabled)
+                if allow_automatic_member_switch is not None:
+                    conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
+                                 (int(bool(allow_automatic_member_switch)), source_ref))
+                if effective_before != effective_after:
+                    advance_selection_revision(conn)
+                account_changed = api_key is not None or bool(previous and (previous["provider_id"] != provider or previous["resource_id"] != chosen_resource))
+                if account_changed:
+                    conn.execute("UPDATE provider_bindings SET current_member_id=NULL,current_location_id=NULL,observed_protocol=NULL,observed_at=NULL WHERE source_ref=?", (source_ref,))
+                    _mark_members_unadvertised(conn, source_ref)
+                if api_key is not None:
+                    store.set_credential(conn, source_ref, api_key)
+                    conn.execute("UPDATE provider_bindings SET available_configs_json='[]' WHERE source_ref=?", (source_ref,))
+                public = public_binding_configuration(conn, store.get_binding(conn, source_ref))
+                from fwrouter_api.services.events import write_audit_event
+                write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
+                    action="provider_configuration_changed", event_code="subscription.provider_configuration_changed",
+                    entity_type="subscription", entity_id=source_ref,
+                    previous_value={k: (previous or {}).get(k) for k in ("enabled", "provider_id", "resource_id", "protocol")},
+                    new_value={k: public.get(k) for k in ("enabled", "provider_id", "resource_id", "protocol", "configured")},
+                    details={"credential_replaced": api_key is not None}, connection=conn)
+        if not policy_only:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+            clear_live_probe_cache()
+        elif policy_changed:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
+            clear_live_probe_cache_matching(
+                lambda key: key == "ui_state.settings_workspace"
+                or key.startswith("ui_state.settings_workspace.")
             )
-            effective_after = (selected_enabled, provider, chosen_resource, selected_protocol)
-            # A supplied key always replaces the credential, even when the selection is unchanged.
-            if previous is not None and api_key is None and effective_before == effective_after:
-                return _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
-            store.save_binding(conn, source_ref, provider, chosen_resource,
-                (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
-                selected_protocol, selected_enabled)
-            if allow_automatic_member_switch is not None:
-                conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
-                             (int(bool(allow_automatic_member_switch)), source_ref))
-            if effective_before != effective_after:
-                advance_selection_revision(conn)
-            account_changed = api_key is not None or bool(previous and (previous["provider_id"] != provider or previous["resource_id"] != chosen_resource))
-            if account_changed:
-                conn.execute("UPDATE provider_bindings SET current_member_id=NULL,current_location_id=NULL,observed_protocol=NULL,observed_at=NULL WHERE source_ref=?", (source_ref,))
-                _mark_members_unadvertised(conn, source_ref)
-            if api_key is not None:
-                store.set_credential(conn, source_ref, api_key)
-                conn.execute("UPDATE provider_bindings SET available_configs_json='[]' WHERE source_ref=?", (source_ref,))
-            public = public_binding_configuration(conn, store.get_binding(conn, source_ref))
-            from fwrouter_api.services.events import write_audit_event
-            write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
-                action="provider_configuration_changed", event_code="subscription.provider_configuration_changed",
-                entity_type="subscription", entity_id=source_ref,
-                previous_value={k: (previous or {}).get(k) for k in ("enabled", "provider_id", "resource_id", "protocol")},
-                new_value={k: public.get(k) for k in ("enabled", "provider_id", "resource_id", "protocol", "configured")},
-                details={"credential_replaced": api_key is not None}, connection=conn)
-        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
-        clear_live_probe_cache()
         return public
 
 
@@ -1157,25 +1180,28 @@ def discover_provider_configs(source_ref: str, *, _adapter: Any = None) -> dict[
                 current = store.get_binding(conn, source_ref)
                 if current is None or current["binding_revision"] != binding["binding_revision"] or not current["enabled"]:
                     raise ProviderError("PROVIDER_BINDING_REVISION_CONFLICT")
-                previous_eligibility = (current["enabled"], current["provider_id"], current["resource_id"],
-                                        current["protocol"], current["logical_server_id"])
+                selected = current["resource_id"]
                 if len(public) == 1:
-                    current = store.save_binding(conn, source_ref, current["provider_id"], public[0]["resource_id"], current["logical_server_id"], current["protocol"], True, expected_revision=current["binding_revision"])
-                elif current["resource_id"] and not any(str(c["resource_id"]) == current["resource_id"] for c in public):
-                    current = store.save_binding(conn, source_ref, current["provider_id"], "", current["logical_server_id"], current["protocol"], True, expected_revision=current["binding_revision"])
-                conn.execute("UPDATE provider_bindings SET available_configs_json=? WHERE source_ref=?", (json.dumps(public), source_ref))
-                current = store.get_binding(conn, source_ref)
-                current_eligibility = (current["enabled"], current["provider_id"], current["resource_id"],
-                                       current["protocol"], current["logical_server_id"])
-                selection_revision = expected_selection_revision
-                if current_eligibility != previous_eligibility:
-                    selection_revision = advance_selection_revision(conn, expected_revision=expected_selection_revision)
-                    if selection_revision is None:
-                        raise ProviderError("VPN_AUTO_SELECTION_STALE_STATE", retryable=True)
-                result = {"configs": public, "selected_resource_id": int(current["resource_id"]) if current["resource_id"] else None}
-        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
-        clear_live_probe_cache()
-        return result
+                    selected = str(public[0]["resource_id"])
+                elif not any(str(c["resource_id"]) == selected for c in public):
+                    selected = ""
+                changed = selected != current["resource_id"]
+                if changed:
+                    store.save_binding(conn, source_ref, current["provider_id"], selected, current["logical_server_id"],
+                                       current["protocol"], True, expected_revision=current["binding_revision"])
+                    conn.execute("""UPDATE provider_bindings SET current_member_id=NULL, current_location_id=NULL,
+                                    observed_protocol=NULL, observed_at=NULL WHERE source_ref=?""", (source_ref,))
+                    # Retain member history and fence the entire resource change with one selection CAS.
+                    conn.execute("UPDATE provider_members SET advertised=0 WHERE source_ref=?", (source_ref,))
+                configs_json = json.dumps(public)
+                if configs_json != current["available_configs_json"]:
+                    conn.execute("UPDATE provider_bindings SET available_configs_json=? WHERE source_ref=?", (configs_json, source_ref))
+                if changed and advance_selection_revision(conn, expected_revision=expected_selection_revision) is None:
+                    raise ProviderError("VPN_AUTO_SELECTION_STALE_STATE", retryable=True)
+        if changed:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+            clear_live_probe_cache()
+        return {"configs": public, "selected_resource_id": int(selected) if selected else None}
     finally:
         if _adapter is None:
             adapter.close()

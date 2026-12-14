@@ -174,6 +174,8 @@ def test_manual_rules_render_exception_fails_job_and_bound_rules_state(
     active_path = paths["active_path"]
     active_path.parent.mkdir(parents=True, exist_ok=True)
     active_path.write_text("DIRECT prior.example\n", encoding="utf-8")
+    paths["draft_path"].write_text("DIRECT candidate.example\n", encoding="utf-8")
+    pin = get_manual_rules_texts()["draft_version"]
     last_good_path = paths["last_good_paths"]["last_good_manual_active_path"]
     last_good_path.parent.mkdir(parents=True, exist_ok=True)
     last_good_path.write_text("DIRECT prior.example\n", encoding="utf-8")
@@ -222,7 +224,7 @@ def test_manual_rules_render_exception_fails_job_and_bound_rules_state(
         orchestrator.JOB_TYPE_APPLY_MUTATION,
         lock_key=orchestrator.LOCK_RULES_APPLY,
         requested_by="pytest:rules-render-failure",
-        input_data={"intent": orchestrator.INTENT_APPLY_MANUAL_RULES, "payload": {}},
+        input_data={"intent": orchestrator.INTENT_APPLY_MANUAL_RULES, "payload": {"draft_version": pin}},
     )
     terminal = manager.run_job(str(job["job_id"]))
 

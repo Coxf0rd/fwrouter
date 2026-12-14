@@ -1340,6 +1340,68 @@ def test_known_runtime_log_events_are_localized_in_ru_and_en() -> None:
     assert ru_events[2]["category"] == "settings"
 
 
+def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode, is_active)
+            VALUES ('docker:web', 'docker', 'docker_runtime', 'docker', 'web', 'vpn', 1),
+                   ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'direct', 1),
+                   ('host:past', 'host', 'host_runtime', 'host', 'past', 'direct', 1),
+                   ('fwrouter:none', 'fwrouter', 'router_core', 'fwrouter', 'none', 'direct', 1)
+        """)
+        connection.execute("INSERT INTO subject_docker (subject_id) VALUES ('docker:web'), ('docker:idle')")
+        connection.execute("INSERT INTO subject_host (subject_id) VALUES ('host:past')")
+        connection.execute("""
+            INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes, direct_tx_bytes,
+                                         vpn_rx_bytes, vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes)
+            VALUES ('docker:web', '2026-03', 1, 2, 3, 4, 5, 6),
+                   ('docker:web', '2026-02', 10, 0, 0, 0, 0, 0),
+                   ('docker:idle', '2026-03', 0, 0, 0, 0, 0, 0),
+                   ('host:past', '2026-02', 0, 0, 8, 0, 0, 0)
+        """)
+
+    settings = {**get_ui_display_settings(), "system_visibility": {"docker": True, "host": True}}
+    rows = {item["subject_id"]: item for role in ("docker_runtime", "host_runtime", "router_core")
+            for item in list_ui_settings_inventory(role=role, display_settings=settings, live_observations=False)}
+    web, idle = rows["docker:web"], rows["docker:idle"]
+    assert idle["desired_mode"] == "DIRECT" and "mode_support_state" not in idle
+    assert web["supported_admin_modes"] == idle["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["host:past"]["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["fwrouter:none"]["supported_admin_modes"] == ["direct"]
+    assert (web["traffic_month_bytes"], web["traffic_total_bytes"]) == (21, 31)
+    assert [metric["bytes"] for metric in web["traffic_panel_metrics"]] == [3, 4]
+    assert idle["traffic_month_bytes"] == idle["traffic_total_bytes"] == 0
+    assert all(metric["available"] and metric["bytes"] == 0 for metric in idle["traffic_panel_metrics"])
+    past = rows["host:past"]
+    assert past["traffic_total_bytes"] == past["traffic_month"]["vpn_rx_total_bytes"] == 8
+    assert rows["fwrouter:none"]["traffic_total_bytes"] is None
+    for item in (past, rows["fwrouter:none"]):
+        assert item["traffic_month_bytes"] is None
+        assert all(item["traffic_month"][key] is None for key in ui_state_common.TRAFFIC_METRIC_KEYS)
+        assert all(not metric["available"] and metric["bytes"] is None for metric in item["traffic_panel_metrics"])
+    assert ui_state_common._traffic_maps()[2]["host:past"]["vpn_rx_bytes"] == 0
+
+
+def test_system_inventory_preserves_partial_external_directions_only_while_available(monkeypatch) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    monkeypatch.setattr(ui_state_common, "get_external_traffic_accounting_owner", lambda: {"connection_id": "fixture"})
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    row = {"subject_id": "docker:web", "period_month": "2026-03", "vpn_rx_bytes": 0, "vpn_tx_bytes": 7}
+    for state, expected in (("available", [0, 7]), ("stale", [None, None])):
+        snapshot = {"source_state": state, "traffic_monthly": [row]}
+        monkeypatch.setattr(ui_state_common, "get_external_traffic_monthly", lambda data=snapshot: data)
+        item = {"inventory_role": "docker_runtime", "subject_id": row["subject_id"]}
+        ui_state_common._populate_traffic(item, {}, *ui_state_common._load_traffic_maps())
+        assert item["traffic_month_bytes"] is None and item["traffic_total_bytes"] is None
+        assert [metric["bytes"] for metric in item["traffic_panel_metrics"]] == expected
+
+
 def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -1471,6 +1533,90 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
     assert items[0]["live_state"] in {"unknown", "offline"}
     assert items[0]["health"]["state"] == "unknown"
     assert items[0]["health"]["reason"] == "HEALTH_EVIDENCE_NOT_LOADED"
+
+
+def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.services import provider_recovery, subject_policy, ui_state_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_ui_clients()
+    _seed_expired_fixed_routing_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='selective',
+               fixed_server_until=datetime('now', '-1 hour') WHERE id=1"""
+        )
+        connection.execute("UPDATE subjects SET applied_mode='direct' WHERE subject_id='lan:aa-bb'")
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until)
+               VALUES ('lan:aa-bb', 'vpn', datetime('now', '+1 hour'))"""
+        )
+        connection.execute(
+            """UPDATE subjects SET desired_mode='selective', applied_mode='vpn', apply_state='pending'
+               WHERE subject_id='tailscale:node-1'"""
+        )
+        for desired in ("global", "direct", "disabled"):
+            subject_id = f"lan:{desired}"
+            connection.execute(
+                """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                          stable_key, desired_mode, applied_mode, is_active)
+                   VALUES (?, 'lan', 'lan_client', 'lan', ?, ?, ?, 1)""",
+                (subject_id, subject_id, desired, desired),
+            )
+            connection.execute("INSERT INTO subject_lan (subject_id) VALUES (?)", (subject_id,))
+
+    emergency = Mock(return_value=None)
+    forbidden = Mock(side_effect=AssertionError("unexpected per-subject read or runtime work"))
+    monkeypatch.setattr(provider_recovery, "emergency_override", emergency)
+    monkeypatch.setattr(subject_policy, "_load_active_user_override", forbidden)
+    monkeypatch.setattr(subject_policy, "_effective_binding", forbidden)
+    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", forbidden)
+    client = TestClient(create_app(enable_startup_tasks=False))
+
+    def inventory():
+        emergency.reset_mock()
+        before = database_table_snapshot()
+        response = client.get("/api/v2/ui/settings/inventory?live_observations=false")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        assert database_table_snapshot() == before
+        emergency.assert_called_once_with()
+        forbidden.assert_not_called()
+        rows = {item["subject_id"]: item for item in payload["data"]["items"]}
+        lan, external = rows["lan:aa-bb"], rows["tailscale:node-1"]
+        assert lan["committed_desired_mode"] == lan["desired_mode"] == "GLOBAL"
+        assert lan["applied_mode"] == "DIRECT"
+        assert external["committed_desired_mode"] == external["desired_mode"] == "SELECTIVE"
+        assert external["applied_mode"] == "VPN" and external["apply_state"] == "pending"
+        assert external["health"]["state"] == "unknown"
+        return {
+            key: (row["effective_mode"], row["mode_source"])
+            for key, row in rows.items()
+            if row["inventory_role"] in {"lan_client", "external_network_source"}
+        }
+
+    normal = {
+        "lan:aa-bb": ("VPN", "USER_OVERRIDE"),
+        "tailscale:node-1": ("SELECTIVE", "ADMIN_LOCKED"),
+        "lan:global": ("SELECTIVE", "GLOBAL"),
+        "lan:direct": ("DIRECT", "ADMIN_LOCKED"),
+        "lan:disabled": ("DISABLED", "ADMIN_LOCKED"),
+    }
+    assert inventory() == normal
+    emergency.return_value = {"provider_managed": True, "emergency_direct": True}
+    assert inventory() == {
+        **normal,
+        "lan:aa-bb": ("DIRECT", "EMERGENCY_DIRECT"),
+        "tailscale:node-1": ("DIRECT", "EMERGENCY_DIRECT"),
+        "lan:global": ("DIRECT", "EMERGENCY_DIRECT"),
+    }
+    emergency.return_value = None
+    assert inventory() == normal
 
 
 def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent(monkeypatch, tmp_path: Path) -> None:

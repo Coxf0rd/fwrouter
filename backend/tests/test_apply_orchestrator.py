@@ -206,18 +206,33 @@ def test_commit_manual_rules_apply_passes_manual_active_text(monkeypatch):
     }
 
 
-def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
+@pytest.fixture
+def pinned_manual_draft(monkeypatch, tmp_path, request):
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import initialize_database
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    files = rules.get_manual_rules_texts()
+    files["draft_path"].parent.mkdir(parents=True, exist_ok=True)
+    draft = getattr(request, "param", "VPN new.example\n")
+    if draft is not None:
+        files["draft_path"].write_text(draft, encoding="utf-8")
+    files["active_path"].write_text("DIRECT old.example\n", encoding="utf-8")
+    return {"draft_version": rules.get_manual_rules_texts()["draft_version"]}, draft or ""
+
+
+@pytest.mark.parametrize("pinned_manual_draft", ["VPN new.example\n", "", None], indirect=True)
+def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch, pinned_manual_draft):
+    payload, expected = pinned_manual_draft
     previous_active_text = "DIRECT old.example\n"
-    manual_validation = validate_manual_rules("VPN new.example\n")
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(orchestrator, "mark_rules_job_running", lambda **_kwargs: None)
-    monkeypatch.setattr(orchestrator, "get_manual_rules_texts",
-                        lambda: {"active_text": previous_active_text})
-    monkeypatch.setattr(orchestrator, "prepare_manual_rules_candidate", lambda **_kwargs: {
-        "manual_validation": manual_validation,
-        "effective_artifact": {"rules": []},
-    })
+    monkeypatch.setattr("fwrouter_api.services.rules_compile.build_runtime_enforcement_state", lambda: {})
+    monkeypatch.setattr(rules, "write_rules_candidate", lambda **_kwargs: {})
+    # The worker reads once via the orchestrator; the compiler must consume that same snapshot.
+    monkeypatch.setattr(rules, "get_manual_rules_texts", lambda: pytest.fail("second candidate read"))
     monkeypatch.setattr(orchestrator, "get_routing_snapshot", lambda: {})
     monkeypatch.setattr(orchestrator, "_load_subjects_with_overrides", lambda **_kwargs: [])
     monkeypatch.setattr(orchestrator, "_load_user_override_map", lambda: {})
@@ -245,10 +260,11 @@ def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
 
     result = _execute_apply_manual_rules(
         {"job_id": "job-1", "requested_by": "pytest:manual-apply"},
-        {},
+        payload,
     )
 
     assert result["ok"] is True
+    assert captured["draft_text"] == expected
     assert orchestrator.validate_manual_rules(previous_active_text)["valid"] is True
     audit = captured["audit_change"]
     assert audit["requested_by"] == "pytest:manual-apply"
@@ -256,17 +272,17 @@ def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
         "sha256": hashlib.sha256(previous_active_text.encode("utf-8")).hexdigest(),
         "rule_count": 1,
     }
-    assert audit["new_value"]["rule_count"] == 1
+    assert audit["new_value"]["rule_count"] == (1 if expected else 0)
 
 
-def test_manual_rules_persistence_failure_does_not_mask_original_exception(monkeypatch):
+def test_manual_rules_persistence_failure_does_not_mask_original_exception(monkeypatch, pinned_manual_draft):
     monkeypatch.setattr(orchestrator, "mark_rules_job_running", lambda **_kwargs: None)
     monkeypatch.setattr(rules_handlers, "_execute_apply_manual_rules_running",
                         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("renderer root cause")))
     monkeypatch.setattr(orchestrator, "_persist_rules_error",
                         lambda **_kwargs: (_ for _ in ()).throw(OSError("projection unavailable")))
     with pytest.raises(RuntimeError, match="renderer root cause"):
-        _execute_apply_manual_rules({"job_id": "job-failed", "requested_by": "pytest"}, {})
+        _execute_apply_manual_rules({"job_id": "job-failed", "requested_by": "pytest"}, pinned_manual_draft[0])
 
 
 def test_mark_rules_job_success_forwards_audit_change_without_mutating_it(monkeypatch):
