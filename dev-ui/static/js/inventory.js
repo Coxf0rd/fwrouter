@@ -4,6 +4,7 @@ import {
   openedClientId,
   syncClientRow,
   clearClientDetails,
+  clientGroupLabel,
 } from "./settings/client-details.js";
 import {
   watchForm,
@@ -36,7 +37,7 @@ import {
   recordRead,
 } from "./core/backend.js";
 import { na, formatBytes } from "./core/format.js";
-import { cats, shortCats, clients, demoWeeklyTraffic } from "./demo/data.js";
+import { cats, clients, demoWeeklyTraffic } from "./demo/data.js";
 
 const demo = clients.map(
   ([name, address, category, route, symbol, inactive]) => ({
@@ -329,7 +330,7 @@ export function renderDevices(settings = false) {
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : l(...shortCats[k])}<span class="seg__count">${readDenied("inventory") ? "—" : rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${readDenied("inventory") ? "—" : rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
