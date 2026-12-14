@@ -438,16 +438,18 @@ def _seed_clean_direct_server_mode_intent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("rule", "default", "requires_vpn", "missing_dns"),
+    ("rule", "default", "requires_vpn", "path_kind", "dns_ready"),
     [
-        pytest.param("DIRECT 192.0.2.0/24", "direct", False, False, id="direct-only"),
-        pytest.param("VPN 198.51.100.0/24", "direct", True, False, id="vpn-cidr"),
-        pytest.param("DIRECT 192.0.2.0/24", "vpn", True, False, id="vpn-default"),
-        pytest.param("DIRECT scoped.example", "direct", False, True, id="domain-without-dns"),
+        pytest.param("DIRECT 192.0.2.0/24", "direct", False, "ip_only", False, id="direct-only"),
+        pytest.param("VPN 198.51.100.0/24", "direct", True, "ip_only", False, id="vpn-cidr"),
+        pytest.param("DIRECT 192.0.2.0/24", "vpn", True, "ip_only", False, id="vpn-default"),
+        pytest.param("DIRECT scoped.example", "direct", False, "domain_aware", False, id="domain-without-dns"),
+        pytest.param("DIRECT scoped.example", "direct", False, "domain_aware", True, id="direct-domain-with-dns"),
+        pytest.param("VPN scoped.example", "direct", True, "domain_aware", True, id="vpn-domain-with-dns"),
     ],
 )
 def test_core_only_selective_preflight_does_not_authorize_mode_commit(
-    monkeypatch, tmp_path, isolated_host_observations, rule, default, requires_vpn, missing_dns,
+    monkeypatch, tmp_path, isolated_host_observations, rule, default, requires_vpn, path_kind, dns_ready,
 ):
     from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
     from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
@@ -468,7 +470,7 @@ def test_core_only_selective_preflight_does_not_authorize_mode_commit(
     monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
     monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", lambda: artifact)
     monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
-    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": dns_ready})
     monkeypatch.setattr(mihomo_config_status, "_resolved_base_config_path", lambda: str(tmp_path / "config.yaml"))
     monkeypatch.setattr(mihomo_config_status, "_resolved_candidate_config_path", lambda: str(tmp_path / "next.yaml"))
     for name in ("_current_routing_drift", "_applied_manifest_routing_drift"):
@@ -513,19 +515,25 @@ def test_core_only_selective_preflight_does_not_authorize_mode_commit(
     (validation,) = validations
     preflight = validation["preflight"]
     assert preflight["selective_rules"]["rules_count"] == 1
+    assert preflight["selective_rules"]["path_kind"] == path_kind
+    assert preflight["selective_rules"]["domain_rules_count"] == (1 if path_kind == "domain_aware" else 0)
     assert preflight["selective_rules"]["selective_default"] == default
     assert preflight["selective_rules"]["requires_vpn_runtime"] is requires_vpn
+    assert preflight["dnsmasq_selective_status"]["ok"] is dns_ready
+    assert preflight["mihomo"]["runtime_state"] == MihomoRuntimeState.NOT_CONFIGURED.value
     assert preflight["selective_degraded"] is requires_vpn
     assert preflight["selective_vpn_ready"] is (not requires_vpn)
     assert preflight["selective_vpn_policy_ready"] is False
     assert preflight["vpn_egress_ready"] is False
-    if missing_dns:
+    if path_kind == "domain_aware" and not dns_ready:
         assert validation["ok"] is False
         assert validation["missing"] == [dataplane_global.MISSING_DNSMASQ_DOMAIN_SELECTIVE]
+        assert preflight["missing_by_mode"]["selective"] == validation["missing"]
         assert reconciles == []
         assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
     else:
         assert validation["ok"] is True
+        assert preflight["missing_by_mode"]["selective"] == []
         assert reconciles == ["MODULE_NOT_FOUND"]
         assert (result["stage"], result["code"]) == ("lifecycle", "MIHOMO_RECONCILE_FAILED")
 
