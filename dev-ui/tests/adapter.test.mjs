@@ -410,6 +410,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
       const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
       const items = [client, { ...client, id: "b" }, module,
+        { ...client, id: "n", category: "network", name: "Twin" },
+        { ...client, id: "e", category: "external", name: "Twin" },
         { ...client, category: "connections", id: "link", name: "Link" }];
       const full = json({ ok: true, data: { items, complete: true } });
       const modules = json({ ok: true, data: {
@@ -423,6 +425,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await first, true);
       assert.equal(loadInitialInventory(), undefined);
       assert.match(admin.innerHTML, /badge green/);
+      for (const tabs of [elements.deviceTabs, elements.settingsClientTabs]) {
+        assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
+        assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
+      }
       assert.equal(await loadInventory(), false);
       assert.doesNotMatch(settings.innerHTML, /badge green/);
       filter("deviceActive");
@@ -701,12 +707,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
         activate(settings, "m");
         activate(settings, "link");
       });
-      const profile = { id: "c", name: "private-card", address: "private-address" };
+      const profile = { id: "c", name: "private-card", address: "private-address", category: "network" };
       const refresh = el("clientProfileRefresh").onclick;
       const hidden = () => {
         renderClientDetails();
         assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
         assert.doesNotMatch(el("clientDetailName").textContent, /LAN-client/);
+        assert.doesNotMatch(el("clientOverview").innerHTML, /Сети и прочие|Networks and other entries/);
+        assert.match(elements.deviceTabs.innerHTML, /Сети и прочие/);
         assert.match(el("clientProfileStatus").textContent, /недоступны/);
         assert.match(settings.innerHTML, /LAN-client/);
       };
@@ -714,15 +722,24 @@ test("read-only views interpret the actual facade projections", async (t) => {
       activate(settings, "c");
       await settle();
       assert.equal(el("clientDetailName").textContent, profile.name);
+      assert.match(el("clientOverview").innerHTML, /Сети и прочие/);
+      state.locale = "en";
+      renderDevices();
+      renderClientDetails();
+      assert.match(elements.deviceTabs.innerHTML, /Networks and other entries/);
+      assert.match(el("clientOverview").innerHTML, /Networks and other entries/);
+      state.locale = "ru";
+      renderDevices();
       await refresh();
       syncClientRow({ ...client, address: "private-fallback" });
       hidden();
       drawer.close();
       assert.equal(focused, "settings");
-      replies.push(ok({ id: "b", name: "other" }));
+      replies.push(ok({ id: "b", name: "other", category: "external" }));
       activate(admin, "b");
       await settle();
       assert.equal(el("clientDetailName").textContent, "other");
+      assert.match(el("clientOverview").innerHTML, /Внешние/);
       renderDevices();
       drawer.close();
       assert.equal(focused, "b");

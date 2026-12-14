@@ -33,6 +33,11 @@ const profileKey = (row) => "client/" + row.id;
 const visibleRow = (row) => readDenied(profileKey(row)) ? { id: row.id } : row;
 const profileVal = (profile, row, key) =>
   profile && (readOnly || Object.hasOwn(profile, key)) ? profile[key] : row[key];
+export function clientGroupLabel(group) {
+  // The facade also assigns network to roles it cannot classify.
+  if (readOnly && group === "network") return l("Сети и прочие", "Networks and other entries");
+  return Object.hasOwn(shortCats, group) ? l(...shortCats[group]) : na();
+}
 export function clientProfile(profile, id) {
   if (!isObj(profile) || ((readOnly || profile.id !== undefined) && profile.id !== id))
     throw invalid();
@@ -174,10 +179,7 @@ export function renderClientDetails() {
     SELECTIVE: "Selective",
     VPN: "VPN",
   };
-  const group = get("category");
-  const category = Object.hasOwn(shortCats, group)
-    ? l(...shortCats[group])
-    : na();
+  const category = clientGroupLabel(get("category"));
   const normalizedMode = Object.hasOwn(routing, mode) ? routing[mode] : null;
   $("clientOverview").innerHTML = facts([
     [readOnly ? l("Группа в API", "API group") : l("Тип клиента", "Client type"),
