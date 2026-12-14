@@ -1,9 +1,13 @@
 """pytest metadata plugin used by tests/gates/gate.py (test code only)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import importlib.util
 import os
+import re
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -85,13 +89,91 @@ def _merged_node_metadata(base_row: dict[str, Any], override: dict[str, Any] | N
     return metadata
 
 
+class _InstallerProgress:
+    """Best-effort wall time between hooks, never evidence of a test outcome."""
+
+    def __init__(self, path: Path, deadline_ms: int):
+        self.path = path
+        self.deadline_ms = deadline_ms
+        self.phase = "collection"
+        self.remaining = 0
+        self.completed = 0
+        self.totals = {"setup": 0, "call": 0, "teardown": 0}
+        self.longest = (0, "-", 0)
+
+    def mark(self, phase: str, nodeid: str = "") -> None:
+        remaining = self.deadline_ms - int(time.monotonic() * 1000)
+        if remaining < 0:  # Never include the process-group termination grace period.
+            return
+        name = digest = "-"
+        if nodeid:
+            exact = _exact_repo_nodeid(nodeid)
+            source, _, name = exact.partition("[")[0].partition("::")
+            if (source != "installer/tests/test_local_deployment.py"
+                    or not re.fullmatch(r"test_[a-zA-Z0-9_]{1,180}", name)):
+                raise ValueError("unexpected installer item")
+            digest = hashlib.sha256(exact.encode()).hexdigest()[:12]
+        ordinal = self.completed + int(bool(nodeid))
+        if self.phase in self.totals:
+            elapsed = self.remaining - remaining
+            self.totals[self.phase] += elapsed
+            if elapsed > self.longest[0]:
+                self.longest = (elapsed, self.phase, ordinal)
+        if phase == "between":
+            self.completed += 1  # Teardown reported, not necessarily passed.
+        self.phase, self.remaining = phase, remaining
+        fields = (phase, name, digest, ordinal, len(_COLLECTED_NODEIDS), self.completed,
+                  remaining, *self.totals.values(), *self.longest)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as temporary:
+            temporary.write(" ".join(map(str, fields)).encode("ascii"))
+        os.replace(temporary.name, self.path)
+
+
+_INSTALLER_PROGRESS: _InstallerProgress | None = None
+
+
+def _progress(phase: str, nodeid: str = "") -> None:
+    global _INSTALLER_PROGRESS
+    if _INSTALLER_PROGRESS is not None:
+        try:
+            _INSTALLER_PROGRESS.mark(phase, nodeid)
+        except (OSError, ValueError):
+            try:
+                _INSTALLER_PROGRESS.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _INSTALLER_PROGRESS = None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    _progress("setup", item.nodeid)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    _progress("call", item.nodeid)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    _progress("teardown", item.nodeid)
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
+    global _INSTALLER_PROGRESS
     _NODE_STATUSES.clear()
     _COLLECTED_NODEIDS.clear()
     _NODE_EXECUTIONS.clear()
     _EXACT_NODEIDS.clear()
     _AUTHORIZED_SKIP_REASONS.clear()
     _INJECTED_SKIP_REASONS.clear()
+    _INSTALLER_PROGRESS = None
+    deadline = os.environ.pop("FWROUTER_GATE_INSTALLER_DEADLINE_MS", "")
+    report = os.environ.get("FWROUTER_GATE_NODE_REPORT")
+    if report and re.fullmatch(r"[0-9]{1,18}", deadline):
+        _INSTALLER_PROGRESS = _InstallerProgress(Path(report).with_name("installer.progress"), int(deadline))
+        _progress("collection")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -122,6 +204,8 @@ def pytest_runtest_logstart(nodeid: str, location: tuple[str, int | None, str]) 
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.when == "teardown":
+        _progress("between", report.nodeid)
     nodeid = _exact_repo_nodeid(report.nodeid)
     execution = _NODE_EXECUTIONS.setdefault(nodeid, {"start_count": 0, "call_report_count": 0,
                                                        "terminal_report_count": 0, "status": None})
