@@ -129,6 +129,37 @@ def test_wait_for_mihomo_controller_retries_with_deadline_bounded_sleep(monkeypa
     assert result["readiness"] == {"ok": False, "error_type": "OSError"}
 
 
+@pytest.mark.parametrize("mode", ["external", "none"])
+def test_unmanaged_mihomo_restart_preserves_selection(monkeypatch, tmp_path: Path, mode: str) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.services import modules
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    def unexpected_restart(**_kwargs):
+        pytest.fail("Unmanaged Mihomo must not enter runtime restart")
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(mihomo_runtime, "_restart_mihomo_container", unexpected_restart)
+    initialize_database()
+    modules.set_module_lifecycle_mode("vpn", mode)
+    with db_session() as connection:
+        revision = read_selection_revision(connection)
+
+    result = _REAL_RESTART()
+
+    assert result["ok"] is False
+    assert (result["status"], result["stage"]) == ("blocked", "lifecycle")
+    assert result["operation"] == "mihomo_container_restart"
+    assert result["error_code"] == "MIHOMO_MANAGED_RUNTIME_REQUIRED"
+    assert result["module"]["module_name"] == "vpn"
+    assert result["module"]["lifecycle_mode"] == mode
+    assert result["module"]["installed"] is (mode == "external")
+    with db_session() as connection:
+        assert read_selection_revision(connection) == revision
+
+
 def test_mihomo_restart_still_fails_when_selector_restore_fails(monkeypatch) -> None:
     monkeypatch.setattr(
         mihomo_runtime,
