@@ -510,6 +510,8 @@ def test_enable_imports_current_without_implicit_switch_and_retains_partial_appl
 
 
 def test_enable_exact_effective_readback_cannot_accept_old_active_server(db,monkeypatch):
+    from test_provider_managed_integration import _install_provider_readback_runtime
+
     dto=service.save_provider_configuration('a',enabled=True,api_key='test',resource_id=1234)
     store.record_config(
         db, 'a', dto['binding_revision'],
@@ -519,10 +521,11 @@ def test_enable_exact_effective_readback_cannot_accept_old_active_server(db,monk
 
     binding=store.get_binding(db,'a')
     selection_revision=read_selection_revision(db)
-    monkeypatch.setattr('fwrouter_api.services.logical_topology.get_logical_runtime_name',lambda _: 'provider-logical-runtime')
-    monkeypatch.setattr('fwrouter_api.services.runtime_adapters.active_runtime_adapter',lambda _: {})
-    runtime=SimpleNamespace(get_logical_group_state=lambda _:{'effective_member_runtime_identity':'new-member'},get_active_server_id=lambda:'old-runtime-server')
-    monkeypatch.setattr('fwrouter_api.services.runtime_adapters.runtime_adapter_operations',lambda _:runtime)
+    runtime = SimpleNamespace(
+        get_logical_group_state=lambda _: {"effective_member_runtime_identity": "new-member"},
+        get_active_server_id=lambda: "old-runtime-server",
+    )
+    _install_provider_readback_runtime(monkeypatch, db, binding["logical_server_id"], runtime)
     with service.material_handoff(
         binding,
         {'server_id':901,'location_id':6,'protocol':'hysteria2'},

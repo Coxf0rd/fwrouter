@@ -994,25 +994,58 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
     ):
         return {"ok": False, "error_code": "PROVIDER_MATERIAL_HANDOFF_STALE"}
     from fwrouter_api.services.logical_topology import get_logical_runtime_name
-    from fwrouter_api.services.runtime_adapters import active_runtime_adapter, runtime_adapter_operations, RUNTIME_ROLE_VPN_DATAPLANE
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE,
+        RUNTIME_ROLE_VPN_DATAPLANE,
+        active_runtime_adapter_selection,
+        runtime_adapter_operations,
+    )
     from fwrouter_api.services.server_ping import check_server_delay
-    operations = runtime_adapter_operations(active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE))
-    runtime_name = get_logical_runtime_name(binding["logical_server_id"])
-    expected = provider_runtime_member_id(binding, handoff["config"]["server_id"], handoff["config"]["protocol"])
+
+    unavailable = {"ok": False, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+    unconfirmed = {"ok": False, "error_code": "PROVIDER_MEMBER_READBACK_UNCONFIRMED"}
     try:
-        state = operations.get_logical_group_state(runtime_name)
-        if handoff.get("select_logical") and operations.get_active_server_id() != runtime_name:
-            return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+        if registration is None or RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE not in registration.capabilities:
+            return unavailable
+        operations = runtime_adapter_operations(adapter, registration=registration)
+        read_group = getattr(operations, "get_logical_group_state", None)
+        if not callable(read_group):
+            return unavailable
+
+        runtime_name = get_logical_runtime_name(binding["logical_server_id"])
+        expected = provider_runtime_member_id(binding, handoff["config"]["server_id"], handoff["config"]["protocol"])
+        state = read_group(runtime_name)
+        if not isinstance(state, dict):
+            return unavailable
+        if handoff.get("select_logical"):
+            read_active = getattr(operations, "get_active_server_id", None)
+            if not callable(read_active):
+                return unavailable
+            if read_active() != runtime_name:
+                return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
+
+        confirmed = state.get("ok", True)
+        target = state.get("logical_runtime_target", runtime_name)
+        actual = state.get("effective_member_runtime_identity")
+        errors = (state.get("error_code"), state.get("error_message"))
+        if (
+            type(confirmed) is not bool or not isinstance(target, str)
+            or (actual is not None and not isinstance(actual, str))
+            or any(error is not None and not isinstance(error, str) for error in errors)
+        ):
+            return unavailable
+        if not confirmed or target != runtime_name or not actual or any(error and error.strip() for error in errors):
+            return unconfirmed
         with db_session() as conn:
             row = conn.execute("SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=? AND is_active=1",
                                (binding["logical_server_id"], expected)).fetchone()
-        actual = state.get("effective_member_runtime_identity")
         if row is None or actual != row["member_runtime_name"]:
-            return {"ok": False, "error_code": "PROVIDER_MEMBER_READBACK_UNCONFIRMED"}
+            return unconfirmed
         probe = check_server_delay(binding["logical_server_id"], source="provider_validation", checked_by="provider_generation")
         return {"ok": bool(probe.get("ok")), "error_code": None if probe.get("ok") else "PROVIDER_CONNECTIVITY_UNCONFIRMED"}
     except Exception:
-        return {"ok": False, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+        return unavailable
 
 
 def _record_discovery_revisioned(
