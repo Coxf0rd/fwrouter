@@ -18,6 +18,9 @@ from urllib.request import (
 _HEALTH_URL = "http://127.0.0.1:5000/api/v2/health"
 _MODULES_URL = "http://127.0.0.1:5000/api/v2/modules"
 _ROUTING_URL = "http://127.0.0.1:5000/api/v2/state/routing"
+_EVENTS_SAMPLE_LIMIT = 10
+_EVENTS_URL = f"http://127.0.0.1:5000/api/v2/events/recent?type=operational&limit={_EVENTS_SAMPLE_LIMIT}&view=summary"
+_RULES_URL = "http://127.0.0.1:5000/api/v2/state/rules"
 _RESPONSE_LIMIT = 64 * 1024
 _SOCKET_TIMEOUT = 5.0
 _MODULE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -106,7 +109,7 @@ def _project_modules(document: dict[str, object]) -> dict[str, object] | None:
     return {"ok": True, "modules": rows}
 
 
-def _routing_token(value: object, allowed: set[str]) -> bool:
+def _state_token(value: object, allowed: set[str]) -> bool:
     return isinstance(value, str) and value in allowed
 
 
@@ -137,18 +140,18 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
 
     modes = {"direct", "selective", "vpn"}
     if (
-        not _routing_token(desired, modes)
-        or (applied is not None and not _routing_token(applied, modes))
-        or (live is not None and not _routing_token(live, modes | {"core_bypass", "unknown"}))
-        or (legacy_apply_state is not None and not _routing_token(
+        not _state_token(desired, modes)
+        or (applied is not None and not _state_token(applied, modes))
+        or (live is not None and not _state_token(live, modes | {"core_bypass", "unknown"}))
+        or (legacy_apply_state is not None and not _state_token(
             legacy_apply_state, {"clean", "pending", "applying", "failed"},
         ))
-        or not _routing_token(execution_state, {"pending", "running", "failed", "idle", "unknown"})
-        or not _routing_token(observation_state, {"running", "degraded", "missing"})
-        or not _routing_token(
+        or not _state_token(execution_state, {"pending", "running", "failed", "idle", "unknown"})
+        or not _state_token(observation_state, {"running", "degraded", "missing"})
+        or not _state_token(
             reconcile_state, {"in_sync", "runtime_drift", "intent_newer_than_runtime", "unknown"},
         )
-        or (override is not None and not _routing_token(override, {"emergency_direct"}))
+        or (override is not None and not _state_token(override, {"emergency_direct"}))
         or (error_code is not None and not isinstance(error_code, str))
         or (error_message is not None and not isinstance(error_message, str))
     ):
@@ -166,6 +169,52 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
     }}
 
 
+def _project_events(document: dict[str, object]) -> dict[str, object] | None:
+    if document.keys() != {"audit", "operational", "diagnostic"} or document["audit"] != [] or document["diagnostic"] != []:
+        return None
+    rows = document["operational"]
+    if not isinstance(rows, list) or len(rows) > _EVENTS_SAMPLE_LIMIT:
+        return None
+    counts = dict.fromkeys(("debug", "info", "warning", "error"), 0)
+    for row in rows:
+        severity = row.get("severity") if isinstance(row, dict) else None
+        if not isinstance(severity, str) or severity not in counts:
+            return None
+        counts[severity] += 1
+    return {"ok": True, "sampled_count": len(rows), "severity_counts": counts}
+
+
+def _project_rules(document: dict[str, object]) -> dict[str, object] | None:
+    if document.get("ok") is not True or "error" not in document or document["error"] is not None:
+        return None
+    data = document.get("data")
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, dict):
+        return None
+    intent, execution, observation, reconcile = (rules.get(key) for key in ("intent", "execution", "observation", "reconcile"))
+    if not all(isinstance(part, dict) for part in (intent, execution, observation, reconcile)):
+        return None
+    intent_state, mode = intent.get("state"), intent.get("mode")
+    execution_state = execution.get("state")
+    observation_state = observation.get("state")
+    reconcile_state = reconcile.get("state")
+    if (
+        not _state_token(intent_state, {"configured", "not_configured"})
+        or not _state_token(mode, {"direct", "vpn"})
+        or not _state_token(execution_state, {"pending", "running", "failed", "idle", "unknown"})
+        or not _state_token(observation_state, {"running", "missing", "unknown"})
+        or not _state_token(reconcile_state, {"runtime_drift", "observation_stale", "in_sync", "intent_newer_than_runtime"})
+    ):
+        return None
+    return {"ok": True, "rules": {
+        "intent_state": intent_state,
+        "selective_default": mode if intent_state == "configured" else None,
+        "execution_state": execution_state,
+        "observation_state": observation_state,
+        "reconcile_state": reconcile_state,
+    }}
+
+
 def _failure(code: str) -> int:
     print(json.dumps({"ok": False, "error_code": code}, sort_keys=True))
     return 1
@@ -179,6 +228,12 @@ def main(command: str, argv: list[str]) -> int:
     elif command == "routing":
         parser.add_argument("action", choices=("show",))
         url, project = _ROUTING_URL, _project_routing
+    elif command == "events":
+        parser.add_argument("action", choices=("summary",))
+        url, project = _EVENTS_URL, _project_events
+    elif command == "rules":
+        parser.add_argument("action", choices=("show",))
+        url, project = _RULES_URL, _project_rules
     elif command == "status":
         url, project = _HEALTH_URL, _project_status
     else:

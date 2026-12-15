@@ -84,6 +84,8 @@ def test_global_help_exposes_configuration_client_without_running_operation(caps
     assert "status" in help_text
     assert "modules" in help_text
     assert "routing" in help_text
+    assert "events" in help_text
+    assert "rules" in help_text
 
 
 class _ResponseBody(BytesIO):
@@ -362,3 +364,145 @@ def test_routing_show_rejects_missing_or_invalid_fields(monkeypatch, capsys, blo
     assert main(["routing", "show"]) == 1
     assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
     _assert_read_request(requests, "state/routing")
+
+
+_EVENTS_SAMPLE_PATH = "events/recent?type=operational&limit=10&view=summary"
+
+
+@pytest.mark.parametrize("levels", [("debug", "info", "info", "warning", "error"), ()], ids=["mixed", "empty"])
+def test_events_summary_counts_serialized_operational_sample(monkeypatch, capsys, levels):
+    from fwrouter_api.cli import main
+    from fwrouter_api.routes import events
+
+    def fake_list(**kwargs):
+        assert kwargs == {"limit": 10, "event_category": "operational", "severity": None, "entity_id": None, "since": None}
+        return {"audit": [], "diagnostic": [], "operational": [
+            {
+                "event_id": f"synthetic-private-id-{index}", "severity": severity, "message": "synthetic-private-event",
+                "timestamp": "2099-01-01T00:00:00Z", "details": {"error_code": "synthetic-private-error"},
+            }
+            for index, severity in enumerate(levels)
+        ]}
+
+    monkeypatch.setattr(events, "list_recent_events", fake_list)
+    payload = events.list_recent_events_endpoint(type="operational", limit=10, view="summary")
+    if levels:
+        assert payload["operational"][0]["message"] == "synthetic-private-event"
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["events", "summary"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "sampled_count": len(levels), "severity_counts": {
+        "debug": int(bool(levels)), "info": 2 if levels else 0,
+        "warning": int(bool(levels)), "error": int(bool(levels)),
+    }}
+    _assert_read_request(requests, _EVENTS_SAMPLE_PATH)
+    assert body.read_sizes == [64 * 1024 + 1] and body.closed
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("audit", [{"severity": "info"}]),
+    ("diagnostic", None),
+    ("operational", [{"severity": "info"}] * 11),
+    ("operational", [{"severity": "info"}, {"severity": []}]),
+    ("operational", [{"severity": "info"}, {"severity": "synthetic-private-unknown"}]),
+], ids=["foreign-category", "invalid-array", "over-limit", "severity-type", "severity-enum"])
+def test_events_summary_rejects_malformed_sample_without_partial_counts(monkeypatch, capsys, field, value):
+    from fwrouter_api.cli import main
+
+    payload = {"audit": [], "operational": [{"severity": "info"}], "diagnostic": []}
+    payload[field] = value
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["events", "summary"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
+    _assert_read_request(requests, _EVENTS_SAMPLE_PATH)
+
+
+@pytest.mark.parametrize(("status", "exists", "mode", "execution", "observation", "reconcile"), [
+    ("clean", True, "vpn", "idle", "running", "in_sync"),
+    ("clean", False, "vpn", "idle", "missing", "observation_stale"),
+    ("not_configured", False, None, "unknown", "missing", "observation_stale"),
+    ("failed", True, "vpn", "failed", "unknown", "runtime_drift"),
+], ids=["configured-clean", "missing-artifact", "not-configured", "failed"])
+def test_rules_show_reads_serialized_rules_without_private_fields(
+    monkeypatch, capsys, tmp_path, status, exists, mode, execution, observation, reconcile,
+):
+    from fwrouter_api.cli import main
+    from fwrouter_api.routes.state import get_state_rules_endpoint
+    from fwrouter_api.services import state_projection
+
+    path = tmp_path / "synthetic-private-artifact"
+    if exists:
+        path.touch()
+    monkeypatch.setattr(state_projection, "get_rules_state", lambda: {
+        "status": status, "selective_default": "direct" if mode is None else mode,
+        "manual_active_path": str(path),
+        "error_code": "synthetic-private-code" if status == "failed" else None,
+        "error_message": "synthetic-private-text" if status == "failed" else None,
+    })
+    monkeypatch.setattr(state_projection, "list_rules_metadata", lambda: [{"version_name": "synthetic-private-version"}])
+    payload = get_state_rules_endpoint().model_dump(mode="json")
+    assert payload["data"]["rules"]["legacy"]["raw"]["state"]["manual_active_path"] == str(path)
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["rules", "show"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "rules": {
+        "intent_state": "not_configured" if mode is None else "configured",
+        "selective_default": mode, "execution_state": execution,
+        "observation_state": observation, "reconcile_state": reconcile,
+    }}
+    _assert_read_request(requests, "state/rules")
+    assert body.read_sizes == [64 * 1024 + 1] and body.closed
+
+
+@pytest.mark.parametrize(("block", "patch"), [
+    ("intent", {"mode": False}),
+    ("reconcile", {"state": "synthetic-private-unknown"}),
+    ("observation", None),
+], ids=["mode-type", "unknown-enum", "missing-block"])
+def test_rules_show_rejects_malformed_state(monkeypatch, capsys, block, patch):
+    from fwrouter_api.cli import main
+
+    rules = {
+        "intent": {"state": "configured", "mode": "vpn"}, "execution": {"state": "idle"},
+        "observation": {"state": "running"}, "reconcile": {"state": "in_sync"},
+    }
+    if patch is None:
+        del rules[block]
+    else:
+        rules[block].update(patch)
+    payload = {"ok": True, "error": None, "data": {"rules": rules}}
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["rules", "show"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
+    _assert_read_request(requests, "state/rules")
+
+
+@pytest.mark.parametrize(("argv", "path"), [
+    (["events", "summary"], _EVENTS_SAMPLE_PATH),
+    (["rules", "show"], "state/rules"),
+], ids=["events", "rules"])
+@pytest.mark.parametrize(("status", "payload", "code", "reads"), [
+    (302, b"synthetic-private-redirect", "LOCAL_API_REQUEST_FAILED", []),
+    (403, b"synthetic-private-denial", "LOCAL_API_REQUEST_FAILED", []),
+    (200, b"x" * (64 * 1024 + 1), "LOCAL_API_RESPONSE_INVALID", [64 * 1024 + 1]),
+], ids=["redirect", "forbidden", "oversized"])
+def test_summary_cli_preserves_bounded_trusted_transport(monkeypatch, capsys, argv, path, status, payload, code, reads):
+    from fwrouter_api.cli import main
+
+    requests, body = _fake_read_api(monkeypatch, payload, status=status)
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": code}
+    _assert_read_request(requests, path)
+    assert body.read_sizes == reads and body.closed
+
+
+@pytest.mark.parametrize("argv", [
+    ["events", "summary", "--limit", "11"],
+    ["rules", "show", "--url", "http://invalid.example"],
+], ids=["events", "rules"])
+def test_summary_cli_rejects_extra_arguments_before_transport(monkeypatch, argv):
+    from fwrouter_api.cli import main
+
+    requests, _ = _fake_read_api(monkeypatch, b"{}")
+    with pytest.raises(SystemExit) as stopped:
+        main(argv)
+    assert stopped.value.code == 2
+    assert requests == []

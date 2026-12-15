@@ -44,9 +44,22 @@ reconcile state, and any emergency DIRECT override. Missing persisted intent or
 unavailable live readback is shown as `null`, not DIRECT. Only a flag indicates
 a recorded apply error; IDs, error text and underlying details are not printed.
 
+`fwrouter events summary` reads one recent operational sample (up to 10) from
+`GET /api/v2/events/recent?type=operational&limit=10&view=summary`. It prints the
+number of returned records and counts for debug, info, warning and error. The
+counts are not journal totals or a health verdict. It does not print individual records.
+
+`fwrouter rules show` reads `GET /api/v2/state/rules` and prints only intent state,
+selective default, execution, observation and reconcile state. The selective
+default is `null` when rules are not configured. An `in_sync` projection does
+not verify live enforcement. The local API may carry extra details in either
+response; these commands do not echo or save them.
+
 These read commands print JSON (exit 0 on a valid read, exit 1 with a safe error
 code on failure). They use the existing trusted local API on loopback with no
-credentials, proxy, redirects, or direct database access. A valid routing
+credentials, proxy, redirects, or direct database access. The client caps the
+response at 64 KiB with a 5-second socket timeout. Loopback does not
+authenticate an individual caller. A valid routing
 readback, even if `in_sync`, is not native proof or verification of VPN egress.
 A module state is a report from the API, not an instruction to install or change a module.
 
