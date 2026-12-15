@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
+import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from threading import Lock
 from time import monotonic
 from typing import Any
 
-from fwrouter_api.db.connection import db_session
+from fwrouter_api.db.connection import db_session, readonly_db_session_scope
 from fwrouter_api.services.logical_topology import (
     _NATIVE_AUTO_BULK,
     _accept_native_bulk_observations,
@@ -22,6 +23,8 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter,
+    active_runtime_adapter_selection,
+    is_managed_mihomo_health_registration,
     runtime_adapter_operations,
 )
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache_many
@@ -38,6 +41,13 @@ _AUTOMATIC_PROBE_FAILURES: dict[str, tuple[int, float]] = {}
 _AUTOMATIC_PROBE_FAILURES_LOCK = Lock()
 _NATIVE_AUTO_DIRECT = "native_auto_direct"
 _BOUND_NATIVE_KINDS = (_NATIVE_AUTO_BULK, _NATIVE_AUTO_DIRECT)
+_SERVER_RUNTIME_TARGET_SQL = """CASE WHEN c.server_id IS NOT NULL THEN s.server_name
+    ELSE COALESCE(
+        json_extract(s.raw_json, '$._fwrouter_runtime_name'),
+        json_extract(s.raw_json, '$.name'),
+        s.server_name
+    )
+END"""
 
 
 def _utc_timestamp() -> str:
@@ -253,19 +263,12 @@ def resolve_server_runtime_target(server_id: str, *, _connection: Any | None = N
 
     with (nullcontext(_connection) if _connection is not None else db_session()) as connection:
         row = connection.execute(
-            """
+            f"""
             SELECT
                 s.server_id,
                 s.server_name,
                 s.provider_name,
-                CASE
-                    WHEN c.server_id IS NOT NULL THEN s.server_name
-                    ELSE COALESCE(
-                        json_extract(s.raw_json, '$._fwrouter_runtime_name'),
-                        json_extract(s.raw_json, '$.name'),
-                        s.server_name
-                    )
-                END AS runtime_target
+                {_SERVER_RUNTIME_TARGET_SQL} AS runtime_target
             FROM servers AS s
             LEFT JOIN server_custom_https_proxy AS c ON c.server_id = s.server_id
             WHERE s.server_id = ?
@@ -1197,6 +1200,26 @@ def check_server_delays(
     return results
 
 
+def _confirmed_active_ping_server_id(observed_target: str, *, allow_canonical_id: bool) -> str | None:
+    with readonly_db_session_scope(), db_session() as connection:
+        rows = connection.execute(
+            f"""
+            SELECT DISTINCT s.server_id
+            FROM servers AS s
+            LEFT JOIN server_custom_https_proxy AS c ON c.server_id = s.server_id
+            WHERE s.inventory_state = 'active'
+              AND (({_SERVER_RUNTIME_TARGET_SQL}) = ? OR (? AND s.server_id = ?))
+            LIMIT 2
+            """,
+            (observed_target, allow_canonical_id, observed_target),
+        ).fetchall()
+    if len(rows) != 1:
+        return None
+    server_id = rows[0]["server_id"]
+    # The downstream ping resolves a trimmed PK; never redirect to a different row.
+    return server_id if isinstance(server_id, str) and server_id and server_id == server_id.strip() else None
+
+
 def check_active_server_delay(
     *,
     update_state: bool = False,
@@ -1205,14 +1228,7 @@ def check_active_server_delay(
     test_url: str = DEFAULT_TEST_URL,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
 ) -> dict[str, Any]:
-    runtime_adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
-    runtime_operations = runtime_adapter_operations(runtime_adapter)
-    read_health = (
-        getattr(runtime_operations, "health", None)
-        if RUNTIME_CAPABILITY_HEALTH in (runtime_adapter.get("capabilities") or ())
-        else None
-    )
-    if not callable(read_health):
+    def failed(code: str, message: str) -> dict[str, Any]:
         return {
             "ok": False,
             "server_id": None,
@@ -1222,29 +1238,40 @@ def check_active_server_delay(
             "checked_by": checked_by,
             "test_url": test_url,
             "timeout_ms": timeout_ms,
-            "error_code": "RUNTIME_HEALTH_UNAVAILABLE",
-            "error_message": "Active runtime adapter does not expose runtime health.",
+            "error_code": code,
+            "error_message": message,
             "updated_state": False,
         }
-    health = read_health()
 
-    if not health.active_server_id:
-        return {
-            "ok": False,
-            "server_id": None,
-            "status": "failed",
-            "last_ping_ms": None,
-            "latency_label": "n/a",
-            "checked_by": checked_by,
-            "test_url": test_url,
-            "timeout_ms": timeout_ms,
-            "error_code": "MIHOMO_ACTIVE_SERVER_MISSING",
-            "error_message": "Mihomo active server is not set.",
-            "updated_state": False,
-        }
+    try:
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+        read_health = None
+        if RUNTIME_CAPABILITY_HEALTH in (adapter.get("capabilities") or ()):
+            operations = runtime_adapter_operations(adapter, registration=registration)
+            read_health = getattr(operations, "health", None)
+        if not callable(read_health):
+            return failed("RUNTIME_HEALTH_UNAVAILABLE", "Active runtime adapter does not expose runtime health.")
+        observed_target = read_health().active_server_id
+    except Exception:
+        return failed("RUNTIME_HEALTH_UNAVAILABLE", "Active runtime health could not be verified.")
+
+    if observed_target is not None and not isinstance(observed_target, str):
+        return failed("RUNTIME_HEALTH_UNAVAILABLE", "Active runtime health could not be verified.")
+    if observed_target is None or not observed_target.strip():
+        return failed("MIHOMO_ACTIVE_SERVER_MISSING", "Mihomo active server is not set.")
+
+    try:
+        server_id = _confirmed_active_ping_server_id(
+            observed_target,
+            allow_canonical_id=not is_managed_mihomo_health_registration(registration),
+        )
+    except sqlite3.Error:
+        return failed("RUNTIME_HEALTH_UNAVAILABLE", "Active server inventory could not be verified.")
+    if server_id is None:
+        return failed("MIHOMO_ACTIVE_SERVER_MISSING", "Active server could not be confirmed in the local inventory.")
 
     return check_server_delay(
-        _server_id_for_runtime_target(health.active_server_id),
+        server_id,
         update_state=update_state,
         checked_by=checked_by,
         source=source,
