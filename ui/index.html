@@ -352,11 +352,13 @@
                         <div id="rulesPolicyView"></div>
                         <details class="admin-advanced settings-rules-editor">
                           <summary class="admin-advanced__summary settings-rules-editor__summary" data-i18n="routing.raw_rules">Raw rules</summary>
-                          <textarea id="rulesText" class="input input--mono admin-rules-input" placeholder="VPN example.com&#10;DIRECT 1.2.3.4/32&#10;or: VPN / DIRECT" data-i18n-placeholder="html.settings.rules_placeholder"></textarea>
+                          <div id="rulesDraftInfo" role="status"></div>
+                          <textarea id="rulesText" aria-describedby="rulesDraftInfo" class="input input--mono admin-rules-input" placeholder="VPN example.com&#10;DIRECT 1.2.3.4/32&#10;or: VPN / DIRECT" data-i18n-placeholder="html.settings.rules_placeholder"></textarea>
                           <div id="settingsRulesActions" class="settings-subscription-actions">
-                            <button id="rulesRefresh" class="btn" type="button" data-i18n="html.settings.apply">Apply</button>
+                            <button id="rulesRefresh" class="btn" type="button" disabled data-i18n="html.settings.apply">Apply</button>
                             <button id="rulesRefreshAll" class="btn" type="button" data-i18n="html.settings.refresh_refilter">Refresh Re-filter</button>
-                            <button id="rulesSave" class="btn btn--primary" type="button" data-i18n="html.settings.save">Save</button>
+                            <button id="rulesSave" class="btn btn--primary" type="button" disabled data-i18n="html.settings.save">Save</button>
+                            <button id="rulesReload" class="btn" type="button" data-i18n="settings.rules.editor.reload">Reload saved</button>
                             <span id="rulesState" class="pill mono"></span>
                           </div>
                         </details>
@@ -634,7 +636,7 @@
   <script src="/static/js/admin.js?v=20261002b"></script>
   <script src="/static/js/fwrouter-settings-lazy-read.js?v=20260929a"></script>
   <script src="/static/js/fwrouter-client-list-setting.js?v=20261027a"></script>
-  <script src="/static/js/settings.js?v=20261027a"></script>
+  <script src="/static/js/settings.js?v=20261213d"></script>
   <script src="/static/js/ui.js?v=20260823a"></script>
   <script src="/static/js/liquid-glass.js?v=20260613e"></script>
 </body>
