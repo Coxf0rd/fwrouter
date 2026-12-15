@@ -222,11 +222,12 @@ operation follows automatically.
 
 ## Rules and Routing Administration Events (2026-09-27)
 
-- Persistent manual-rule draft changes, successful changed manual active-set applies, and changed global routing settings use the existing typed audit writer. Audit values contain rule hashes/counts or safe routing scalars; they never contain full rule text, source URLs, or runtime payloads. Identical draft saves and no-op active-set applies do not emit audit events.
+- Persistent manual-rule draft changes, successful changed manual active-set applies, and changed global routing settings use the existing typed audit writer. Audit values contain rule hashes/counts or safe routing scalars; they never contain full rule text, source URLs, or runtime payloads. Identical draft saves emit no new draft audit. An unchanged active set emits no new activation audit, but its apply job still reports completion or failure separately.
+- External Connections registry mutations audit changes by a hashed connection ID, independently of sibling connections with the same system ID. Display visibility and preview are not registry changes. Request IDs correlate audit entries with requests; they do not verify actor identity.
 - Global mode, global server mode, selective default, and fixed global server selection are audited at the SQLite intent mutation transaction. Fixed server references are hashed. Runtime apply outcome remains a separate operational event; automatic full-update/scheduler refresh is not an administrative audit action.
 - Manual-apply operational journal entries use a safe allowlist while the existing job/API result remains compatible. Raw rule text is not written to the operational journal.
 - The rules UI distinguishes active last-good metadata from the latest draft/apply attempt. It labels rules applied only when the existing typed `/state/rules` projection confirms `in_sync`; a later failed/pending attempt does not erase a confirmed last-good set, while drift or absent typed confirmation remains unconfirmed.
-- Draft file replacement and SQLite state/audit writes are not one atomic transaction. Existing dnsmasq reconcile warning/rollback semantics are unchanged and remain a separate reliability risk.
+- Draft save stages SQLite state and audit before replacing the draft file. A SQL refusal leaves the draft unpublished; a file error before replacement rolls back the SQL changes. Replacement still precedes SQLite commit, so this is not crash or commit-failure atomicity across the file and database. Existing dnsmasq reconcile warning/rollback semantics are unchanged.
 
 ## Health / Journal contract clarification — 2026-09-29
 

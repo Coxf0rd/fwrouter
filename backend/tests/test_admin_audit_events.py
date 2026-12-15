@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.main import create_app
 from fwrouter_api.routes.events import list_recent_events_endpoint
 from fwrouter_api.services.apply_orchestrator_commits import (
     _commit_global_mode,
@@ -382,6 +386,108 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
         assert private not in encoded
 
 
+def _http_event_rows(client: TestClient, category: str, event_code: str) -> list[dict]:
+    response = client.get("/api/v2/events/recent", params={"type": category, "limit": 100, "view": "summary"})
+    assert response.status_code == 200
+    return [event for event in response.json()[category] if event["event_code"] == event_code]
+
+
+def test_external_registry_http_keeps_sibling_connections_and_typed_audit_separate() -> None:
+    client = TestClient(create_app(enable_startup_tasks=False))
+    path = "/api/v2/ui/external-connections"
+    code = "external_connection.registry_changed"
+    config = {
+        "system_id": "shared-audit-fixture",
+        "connection_type": "external_management",
+        "integration_mode": "api_push",
+        "location": "manual",
+        "runtime_type": "synthetic",
+        "address": "registry-fixture.invalid",
+        "label": "Shared audit fixture",
+        "description": "Original sibling description",
+    }
+    preview_id = "isolated-audit-preview"
+
+    def mutate(method, url, request_id, *, body=None, error=None):
+        response = client.request(method, url, json=body, headers={"X-Request-ID": request_id})
+        assert response.status_code == 200
+        assert response.headers["X-Request-ID"] == request_id
+        payload = response.json()
+        assert payload["ok"] is (error is None)
+        if error is not None:
+            assert payload["error"]["code"] == error
+        return payload["data"]
+
+    def contract(connection_id):
+        response = client.get(f"{path}/{connection_id}/contract")
+        assert response.status_code == 200
+        return response.json()
+
+    preview = mutate("POST", f"{path}/preview", "registry-preview", body={**config, "connection_id": preview_id})
+    assert preview["external_connection"]["connection_id"] == preview_id
+    assert contract(preview_id)["error"]["code"] == "EXTERNAL_CONNECTION_NOT_FOUND"
+    assert _http_event_rows(client, "audit", code) == []
+
+    a = mutate("POST", path, "registry-create-a", body=config)["external_connection"]["connection_id"]
+    b = mutate("POST", path, "registry-create-b", body=config)["external_connection"]["connection_id"]
+    assert a != b and config["system_id"] not in {a, b}
+    for connection_id in (a, b):
+        row = contract(connection_id)["data"]["external_connection"]
+        assert row["connection_id"] == connection_id and row["enabled"] is True
+        assert all(row[field] == value for field, value in config.items())
+
+    label, description = "Changed A label", "Changed B description"
+    mutate("PATCH", f"{path}/{a}", "registry-edit-a", body={"label": label})
+    mutate("PUT", f"{path}/{b}", "registry-edit-b", body={**config, "description": description})
+    mutate("PATCH", f"{path}/{a}", "registry-repeat-a", body={"label": label})
+    mutate("PATCH", f"{path}/{config['system_id']}", "registry-refused", body={"label": "Not stored"},
+           error="EXTERNAL_CONNECTION_NOT_FOUND")
+    display_path = "/api/v2/ui/settings/display"
+    mutate("PUT", display_path, "registry-hide-a", body={"system_visibility": [{"system_id": a, "visible": False}]})
+    response = client.get(display_path)
+    assert response.status_code == 200 and response.json()["ok"] is True
+    display = response.json()["data"]["display_settings"]
+    assert display["system_visibility"][a] is False and display["system_visibility"][b] is True
+    siblings = {row["connection_id"]: row for row in display["custom_external_systems"]}
+    assert siblings[a]["enabled"] is siblings[b]["enabled"] is True
+    assert contract(a)["data"]["external_connection"]["label"] == label
+    assert contract(a)["data"]["external_connection"]["description"] == config["description"]
+    assert contract(b)["data"]["external_connection"]["label"] == config["label"]
+    assert contract(b)["data"]["external_connection"]["description"] == description
+
+    mutate("DELETE", f"{path}/{a}", "registry-delete-a")
+    mutate("DELETE", f"{path}/{a}", "registry-delete-repeat", error="EXTERNAL_CONNECTION_NOT_FOUND")
+    assert contract(a)["error"]["code"] == "EXTERNAL_CONNECTION_NOT_FOUND"
+    remaining = contract(b)["data"]["external_connection"]
+    assert (remaining["connection_id"], remaining["enabled"], remaining["description"]) == (b, True, description)
+
+    events = _http_event_rows(client, "audit", code)
+    expected = {
+        "registry-create-a": ("created", a, None),
+        "registry-create-b": ("created", b, None),
+        "registry-edit-a": ("updated", a, ["label"]),
+        "registry-edit-b": ("updated", b, ["description"]),
+        "registry-delete-a": ("deleted", a, None),
+    }
+    assert len(events) == len(expected)
+    assert {event["request_id"] for event in events} == expected.keys()
+    for event in events:
+        action, connection_id, changed = expected[event["request_id"]]
+        assert event["entity_type"] == "external_connection"
+        assert event["entity_id"] == "external-connection:" + hashlib.sha256(connection_id.encode()).hexdigest()
+        assert event["action"] == f"external_connection_{action}"
+        assert event["source"] == "external_connections_registry" and event["result"] == "success"
+        assert event["entity_label_source"] == "missing"
+        assert event.get("connection_id") is event["job_id"] is event["apply_id"] is None
+        assert event["details"]["outcome"] == "intent_committed"
+        assert event["details"].get("changed_fields") == changed
+        assert not {"event_context", "previous_value", "new_value"} & (event.keys() | event["details"].keys())
+    published = json.dumps(events)
+    for value in (a, b, preview_id, config["system_id"], config["address"], config["label"],
+                  config["description"], label, description):
+        assert value not in published
+
+
 def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(monkeypatch) -> None:
     from contextlib import contextmanager
 
@@ -540,6 +646,211 @@ def test_rules_manual_draft_audit_is_safe_and_identical_save_is_a_true_noop() ->
         "valid": True,
     }
     assert "example.invalid" not in json.dumps(summary)
+
+
+@pytest.mark.parametrize("failure", ["audit-sql", "before-replace"])
+def test_rules_manual_draft_refusal_keeps_previous_pin_and_state(monkeypatch, tmp_path: Path, failure: str) -> None:
+    from fwrouter_api.services import rules_state_readmodel
+    from fwrouter_api.services.rules_state_files import get_manual_rules_texts
+
+    code = "rules.manual_draft_changed"
+    active = "DIRECT active-rollback-fixture.invalid\n"
+    old = "VPN prior-draft-fixture.invalid\n"
+    replacement = "VPN replacement-draft-fixture.invalid\n"
+    before = save_manual_draft(old)["manual"]
+    files = get_manual_rules_texts()
+    draft_path = files["draft_path"]
+    active_path = files["active_path"]
+    assert draft_path.resolve().is_relative_to(tmp_path) and active_path.resolve().is_relative_to(tmp_path)
+    active_path.write_bytes(active.encode())
+    with db_session() as connection:
+        connection.execute("UPDATE rules_state SET status = 'success' WHERE id = 1")
+    previous_state = get_rules_state()
+    previous_audit = _audit_rows(code)
+    assert previous_state["status"] == "success" and len(previous_audit) == 1
+    original_audit = rules_state_readmodel._audit_draft_change
+    original_replace = Path.replace
+    calls = []
+
+    def audit_change(connection, current, text, actor):
+        assert connection.in_transaction
+        assert get_rules_state(connection)["status"] == "pending"
+        calls.append("state-staged")
+        if failure == "audit-sql":
+            connection.execute(
+                """
+                CREATE TEMP TRIGGER refuse_draft_audit BEFORE INSERT ON main.operational_logs
+                WHEN NEW.event_type = 'rules.manual_draft_changed'
+                BEGIN SELECT RAISE(ABORT, 'fixture audit SQL refusal'); END
+                """
+            )
+        original_audit(connection, current, text, actor)
+        assert connection.execute(
+            "SELECT count(*) FROM operational_logs WHERE event_type = ?", (code,)
+        ).fetchone()[0] == 2
+        calls.append("audit-staged")
+
+    def replace_before_publication(path, target):
+        if target != draft_path:
+            return original_replace(path, target)
+        calls.append("replace-attempt")
+        assert path.read_bytes() == replacement.encode()
+        assert draft_path.read_bytes() == old.encode()
+        if failure == "before-replace":
+            raise OSError("fixture draft replacement refused")
+        return original_replace(path, target)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rules_state_readmodel, "_audit_draft_change", audit_change)
+        scoped.setattr(Path, "replace", replace_before_publication)
+        if failure == "audit-sql":
+            with pytest.raises(sqlite3.IntegrityError, match="fixture audit SQL refusal"):
+                save_manual_draft(replacement, expected_draft_version=before["draft_version"])
+            assert calls == ["state-staged"]
+        else:
+            with pytest.raises(OSError, match="fixture draft replacement refused"):
+                save_manual_draft(replacement, expected_draft_version=before["draft_version"])
+            assert calls == ["state-staged", "audit-staged", "replace-attempt"]
+
+    assert draft_path.read_bytes() == old.encode()
+    assert active_path.read_bytes() == active.encode()
+    assert get_manual_rules_texts()["draft_version"] == before["draft_version"]
+    assert get_rules_state() == previous_state
+    assert _audit_rows(code) == previous_audit
+
+    retry = save_manual_draft(replacement, expected_draft_version=before["draft_version"])["manual"]
+    assert retry["draft_version"] != before["draft_version"]
+    assert draft_path.read_bytes() == replacement.encode() and active_path.read_bytes() == active.encode()
+    after_audit = _audit_rows(code)
+    assert len(after_audit) == len(previous_audit) + 1 and previous_audit[0] in after_audit
+    [new_event] = [row for row in after_audit if row not in previous_audit]
+    [summary] = _audit_summary_by_id([new_event]).values()
+    assert summary["details"]["new_value"]["sha256"] == hashlib.sha256(replacement.encode()).hexdigest()
+
+
+def test_manual_rules_http_links_draft_and_terminal_apply_to_typed_audit(monkeypatch) -> None:
+    from fwrouter_api.jobs.manager import JobManager
+    from fwrouter_api.services import (
+        apply_orchestrator as orchestrator,
+        apply_orchestrator_public,
+        apply_orchestrator_results,
+        apply_orchestrator_rules_handlers,
+        apply_orchestrator_state,
+        dnsmasq,
+        rules_compile,
+    )
+    from fwrouter_api.services.rules_state_files import get_manual_rules_texts
+
+    manager = JobManager()
+    manager.register_handler(orchestrator.JOB_TYPE_APPLY_MUTATION, orchestrator.execute_apply_mutation)
+    monkeypatch.setattr(apply_orchestrator_public, "get_default_job_manager", lambda: manager)
+    monkeypatch.setattr(manager, "start_job", manager.get_job)
+    enforcement = {"enforcement_level": "unknown", "traffic_enforcement_guaranteed": False}
+    for owner in (apply_orchestrator_results, apply_orchestrator_state, rules_compile):
+        monkeypatch.setattr(owner, "build_runtime_enforcement_state", lambda: enforcement)
+    monkeypatch.setattr(apply_orchestrator_results, "get_dataplane_capability", lambda: "unknown")
+    reconciles = []
+
+    def reconcile():
+        reconciles.append(True)
+        return {"ok": True}
+
+    calls = []
+    active, rejected = "VPN active-audit-fixture.invalid\n", "DIRECT refused-audit-fixture.invalid\n"
+
+    def pipeline(*, job_id, reason, extra, **_):
+        assert reason == "apply_manual_rules"
+        [rule] = extra["rules_effective"]["manual_rules"]
+        candidate = f"{rule['action']} {rule['value']}\n"
+        assert candidate == (active if len(calls) < 2 else rejected)
+        calls.append(job_id)
+        apply_id = f"synthetic-rules-apply-{len(calls)}"
+        if candidate == rejected:
+            return {
+                "ok": False, "apply_id": apply_id, "stage": "runtime_apply",
+                "dataplane": {"error_code": "RULES_APPLY_FAILED", "error_message": "Synthetic runtime refusal"},
+            }
+        assert len(calls) <= 2
+        return {"ok": True, "apply_id": apply_id, "dataplane_capability": "unknown", **enforcement}
+
+    monkeypatch.setattr(apply_orchestrator_rules_handlers, "_run_pipeline_for_state", pipeline)
+    monkeypatch.setattr(dnsmasq, "reconcile_dnsmasq_rules", reconcile)
+    client = TestClient(create_app(enable_startup_tasks=False))
+    path = "/api/v2/rules/manual"
+
+    def post(url, request_id, body):
+        response = client.post(url, json=body, headers={"X-Request-ID": request_id})
+        assert response.status_code == 200 and response.headers["X-Request-ID"] == request_id
+        payload = response.json()
+        assert payload["ok"] is True
+        return payload["data"]
+
+    def save(text, request_id):
+        return post(path, request_id, {"text": text})["rules"]["manual"]["draft_version"]
+
+    def apply(pin, request_id):
+        queued = post(f"{path}/apply", request_id, {"run_now": False, "expected_draft_version": pin})["job"]
+        assert queued["status"] == "queued" and queued["input"]["payload"] == {"draft_version": pin}
+        return manager.run_job(queued["job_id"])
+
+    pin = save(active, "rules-save-a")
+    assert save(active, "rules-save-repeat") == pin
+    drafts = _http_event_rows(client, "audit", "rules.manual_draft_changed")
+    assert [event["request_id"] for event in drafts] == ["rules-save-a"]
+    first = apply(pin, "rules-activate-a")
+    assert first["status"] == "success"
+    active_path = get_manual_rules_texts()["active_path"]
+    assert active_path.read_bytes() == active.encode()
+
+    equal = apply(pin, "rules-apply-equal")
+    assert equal["status"] == "success"
+    failed = apply(save(rejected, "rules-save-b"), "rules-apply-refused")
+    assert failed["status"] == "failed" and failed["error_code"] == "RULES_APPLY_FAILED"
+    assert active_path.read_bytes() == active.encode()
+    assert calls == [first["job_id"], equal["job_id"], failed["job_id"]]
+    assert len(reconciles) == 2  # Failed pipeline never reached publication/finalize.
+
+    drafts = _http_event_rows(client, "audit", "rules.manual_draft_changed")
+    assert len(drafts) == 2
+    assert {row["request_id"]: row["details"]["new_value"]["sha256"] for row in drafts} == {
+        "rules-save-a": hashlib.sha256(active.encode()).hexdigest(),
+        "rules-save-b": hashlib.sha256(rejected.encode()).hexdigest(),
+    }
+    assert all(row["entity_type"] == "rules" and row["entity_id"] == "manual-draft" for row in drafts)
+
+    [activation] = _http_event_rows(client, "audit", "rules.manual_set_activated")
+    assert (activation["entity_type"], activation["entity_id"], activation["action"], activation["result"]) == (
+        "rules", "manual-active", "manual_rules_set_activated", "success",
+    )
+    assert (activation["request_id"], activation["job_id"], activation["apply_id"]) == (
+        "rules-activate-a", first["job_id"], "synthetic-rules-apply-1",
+    )
+    assert activation["details"]["outcome"] == "intent_committed"
+    assert activation["details"]["new_value"] == {
+        "sha256": hashlib.sha256(active.encode()).hexdigest(), "rule_count": 1,
+    }
+
+    terminal = _http_event_rows(client, "audit", "job.terminal_outcome")
+    assert len(terminal) == 3
+    assert {(row["request_id"], row["job_id"], row["details"]["outcome"]) for row in terminal} == {
+        ("rules-activate-a", first["job_id"], "success"),
+        ("rules-apply-equal", equal["job_id"], "success"),
+        ("rules-apply-refused", failed["job_id"], "failed"),
+    }
+    completed = _http_event_rows(client, "operational", "manual_rules_apply_completed")
+    assert len(completed) == 2
+    assert {(row["request_id"], row["job_id"], row["apply_id"]) for row in completed} == {
+        ("rules-activate-a", first["job_id"], "synthetic-rules-apply-1"),
+        ("rules-apply-equal", equal["job_id"], "synthetic-rules-apply-2"),
+    }
+    [refusal] = _http_event_rows(client, "operational", "manual_rules_apply_failed")
+    assert (refusal["request_id"], refusal["job_id"], refusal["apply_id"]) == (
+        "rules-apply-refused", failed["job_id"], "synthetic-rules-apply-3",
+    )
+    assert refusal["details"]["stage"] == "runtime_apply"
+    assert refusal["details"]["error_code"] == "RULES_APPLY_FAILED"
+    published = json.dumps([*drafts, activation, *terminal, *completed, refusal])
+    assert "active-audit-fixture.invalid" not in published and "refused-audit-fixture.invalid" not in published
 
 
 def test_manual_active_set_audit_records_changed_set_once_without_rule_text() -> None:

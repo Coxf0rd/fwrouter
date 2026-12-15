@@ -111,9 +111,9 @@ def save_manual_draft(
         if expected_draft_version is not None and current["draft_version"] != expected_draft_version:
             raise ManualDraftConflict
         if not current["draft_present"] or current["draft_text"] != text:
-            rules_service.atomic_write_text(Path(state["manual_draft_path"]), text)
             _rules_state_with_updates(connection=connection, status="pending", error_code=None, error_message=None)
             _audit_draft_change(connection, current, text, requested_by)
+            rules_service.atomic_write_text(Path(state["manual_draft_path"]), text)
     return get_rules_overview()
 
 
