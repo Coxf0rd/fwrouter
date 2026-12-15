@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fwrouter_api.main import create_app
@@ -129,6 +130,8 @@ def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monk
     })
     monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)
     monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: None)
+    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (_ for _ in ()).throw(
+        AssertionError("DIRECT must not read VPN health")))
 
     response = _client().get("/api/v2/ui-next/api/servers")
     assert response.status_code == 200
@@ -294,10 +297,9 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     _health_clock(monkeypatch)
     monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
         "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
-    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
-        "runtime_state": "running", "active_server_id": "example"})
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (
-        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING), 2.0, ui_next.datetime.now(ui_next.UTC),
+        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING, active_server_id="example"),
+        2.0, ui_next.datetime.now(ui_next.UTC),
     ))
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
     monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
@@ -391,6 +393,11 @@ def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypa
 
     server_data = _client().get("/api/v2/ui-next/api/servers").json()["data"]
     assert server_data["activeServerId"] == ui_next._opaque_id("server", raw_server_id)
+    assert server_data["routing"]["vpnState"] == "up"
+    with monkeypatch.context() as patch:
+        patch.setattr(ui_next, "list_servers", lambda **_kwargs: [])
+        unmatched = _client().get("/api/v2/ui-next/api/servers").json()["data"]
+        assert unmatched["activeServerId"] is None and unmatched["routing"]["vpnState"] == "up"
     health_data = _client().get("/api/v2/ui-next/api/health").json()["data"]["components"]
     assert health_data["vpn"] == {
         "state": "ok", "summary": "Mihomo runtime", "issues": [],
@@ -404,30 +411,63 @@ def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypa
     def read_mihomo():
         return client.get("/api/v2/ui-next/api/health").json()["data"]["components"]["vpn"]
 
+    def assert_unconfirmed_server():
+        data = client.get("/api/v2/ui-next/api/servers").json()["data"]
+        assert data["activeServerId"] is None
+        assert "vpnState" not in data["routing"]
+        assert data["selection"]["targetServerId"] == server_data["activeServerId"]
+
     now[0] = 2.0
     assert live_probe_cache.get_readonly_mihomo_health(adapter) is cached
     assert read_mihomo() == health_data["vpn"]
-    now[0] = 2.5
+    # A hit at peek time can expire while the adapter selection is checked.
+    applicable = ui_next.default_health_cache_applicable
+    reads = []
+
+    def peek(selected):
+        entry = live_probe_cache.peek_readonly_mihomo_observation(selected)
+        reads.append(entry)
+        return entry
+
+    def expire_during_guard(role):
+        assert role == ui_next.RUNTIME_ROLE_VPN_DATAPLANE and applicable(role)
+        now[0] = 2.5
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ui_next, "peek_readonly_mihomo_observation", peek)
+        patch.setattr(ui_next, "default_health_cache_applicable", expire_during_guard)
+        assert_unconfirmed_server()
+    assert len(reads) == 1 and reads[0][0] is cached and now[0] == 2.5
     assert live_probe_cache.peek_readonly_mihomo_health(adapter) is None
     unknown = {"state": "unknown", "summary": "Mihomo runtime", "issues": []}
     assert read_mihomo() == unknown
-    expired_servers = _client().get("/api/v2/ui-next/api/servers").json()["data"]
-    assert expired_servers["activeServerId"] is None
+    assert_unconfirmed_server()
 
     # A direct reader hitting an existing custom load cannot give it a new timestamp.
     live_probe_cache.get_readonly_mihomo_health(adapter, loader=lambda: cached)
+    assert_unconfirmed_server()
     assert live_probe_cache.get_readonly_mihomo_health(adapter) is cached
     assert read_mihomo() == unknown
+    assert_unconfirmed_server()
 
     for state, details in (
+        (MihomoRuntimeState.RUNNING, {"error": "probe failed"}),
         (MihomoRuntimeState.DEGRADED, {"error": "probe failed"}),
         (MihomoRuntimeState.FAILED, {"error_code": "MIHOMO_HEALTH_PROBE_FAILED"}),
     ):
         live_probe_cache.clear_live_probe_cache()
         with monkeypatch.context() as patch:
-            patch.setattr(adapter, "health", lambda: MihomoHealth(state, details=details))
+            patch.setattr(adapter, "health", lambda: MihomoHealth(state, active_server_id=raw_server_id, details=details))
             live_probe_cache.get_readonly_mihomo_health(adapter)
         assert read_mihomo() == unknown
+        assert_unconfirmed_server()
+    live_probe_cache.clear_live_probe_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "health", lambda: MihomoHealth(MihomoRuntimeState.DEGRADED, active_server_id=raw_server_id))
+        live_probe_cache.get_readonly_mihomo_health(adapter)
+    assert read_mihomo()["state"] == "degraded"
+    assert_unconfirmed_server()
     live_probe_cache.clear_live_probe_cache()
 
 
@@ -481,6 +521,76 @@ def test_monthly_projection_uses_one_snapshot_and_only_safe_subject_names(monkey
     response = client.get(path)
     assert response.status_code == 503
     assert response.json() == {"detail": "Read-only data is temporarily unavailable"}
+
+
+@pytest.mark.parametrize(
+    ("state", "effective_rows", "routing_default", "expected", "routing_reads"),
+    [
+        (None, (), None, "unknown", 0),
+        (("pending", "direct", False), (("effective", "active", "direct"),), None, "unknown", 0),
+        (("failed", "direct", False), (), None, "unknown", 0),
+        (("success", "vpn", True), (), None, "unknown", 0),
+        (("success", "direct", True), (("effective", "inactive", "direct"),), None, "unknown", 0),
+        (("success", "direct", True), (("effective", "active", "vpn"),), None, "unknown", 0),
+        (("success", "direct", True), (("imported", "active", "direct"),), None, "unknown", 0),
+        (("success", "direct", True), (("copy", "active", "direct"), ("effective", "active", "direct")),
+         None, "unknown", 0),
+        (("success", "direct", True), (("effective", "active", "direct"),), "vpn", "unknown", 1),
+        (("success", "direct", True), (("effective", "active", "direct"),), None, "saved", 1),
+        (("success", "vpn", True), (("effective", "success", "vpn"),), "vpn", "saved", 1),
+        (("failed", "direct", True), (("effective", "active", "direct"),), "direct", "saved", 1),
+        (("pending", "vpn", True), (("effective", "active", "vpn"),), "vpn", "saved", 1),
+        (("running", "direct", True), (("effective", "active", "direct"),), "direct", "saved", 1),
+    ],
+)
+def test_rules_default_requires_consistent_saved_evidence(
+    monkeypatch, state, effective_rows, routing_default, expected, routing_reads,
+) -> None:
+    import json
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.db.connection import db_session
+
+    client = _client()
+    status, decision, prior_success = state or ("not_configured", "direct", False)
+    with db_session() as connection:
+        if state:
+            connection.execute(
+                "INSERT INTO rules_state (id, status, selective_default, last_success_at) VALUES (1, ?, ?, ?)",
+                (status, decision, "2024-01-01T00:00:00Z" if prior_success else None),
+            )
+        for row_id, row_status, value in effective_rows:
+            connection.execute(
+                "INSERT INTO rules_metadata (ruleset_id, ruleset_type, status, last_job_id, metadata_json) "
+                "VALUES (?, 'effective', ?, ?, ?)",
+                (row_id, row_status, "later-job" if status == "failed" else None,
+                 json.dumps({"selective_default": value})),
+            )
+        if routing_default:
+            connection.execute(
+                "INSERT INTO routing_global_state (id, selective_default) VALUES (1, ?)",
+                (routing_default,),
+            )
+
+    reads = []
+    read_global = ui_next.get_routing_global_state
+
+    def track_read(*, expire_ttl):
+        reads.append(expire_ttl)
+        return read_global(expire_ttl=expire_ttl)
+
+    monkeypatch.setattr(ui_next, "get_routing_global_state", track_read)
+    before = database_table_snapshot()
+    response = client.get("/api/v2/ui-next/api/rules")
+    assert response.status_code == 200
+    assert database_table_snapshot() == before
+    assert reads == [False] * routing_reads
+    data = response.json()["data"]
+    assert data["groups"]["default"] == {
+        "source": "Routing default", "count": None, "decision": decision.upper(),
+        "configuration": expected, "runtime": "unknown",
+    }
+    assert data["refilter"] == {"configuration": "unknown", "runtime": "unknown"}
 
 
 def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:

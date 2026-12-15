@@ -35,7 +35,6 @@ from fwrouter_api.services.live_probe_cache import (
     READONLY_MIHOMO_HEALTH_TTL_SECONDS,
     peek_readonly_mihomo_observation,
     peek_live_probe_cache_with_expiry,
-    peek_readonly_mihomo_health,
 )
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
 from fwrouter_api.db.schema_state import summarize_schema_state
@@ -150,10 +149,9 @@ def _inventory_items() -> list[dict[str, Any]]:
     return _inventory_payload()["items"]
 
 
-def _peek_default_health(role: str, *, timed: bool = False) -> Any:
+def _peek_default_health(role: str) -> Any:
     if role == RUNTIME_ROLE_VPN_DATAPLANE:
-        peek = peek_readonly_mihomo_observation if timed else peek_readonly_mihomo_health
-        value = peek(DEFAULT_MIHOMO_ADAPTER)
+        value = peek_readonly_mihomo_observation(DEFAULT_MIHOMO_ADAPTER)
     elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
         value = peek_live_probe_cache_with_expiry("state_snapshot.xray_health")
     else:
@@ -216,17 +214,15 @@ def _server_inventory() -> dict[str, Any]:
     active_server_id = None
     vpn_state = None
     if mode != "DIRECT":
-        runtime_health = _peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE)
-        health_state, cached_id = _mihomo_health_fields(runtime_health)
-        health_state = str(getattr(health_state, "value", health_state) or "").lower()
-        if health_state == "running":
+        entry = _peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE)
+        observation = _cached_mihomo_health_projection(entry).get("observation", {})
+        if observation.get("state") == "running":
             vpn_state = "up"
+            cached_id = entry[0].active_server_id
             if isinstance(cached_id, str):
                 candidate_id = _opaque_id("server", cached_id)
                 if any(item["id"] == candidate_id for item in items):
                     active_server_id = candidate_id
-        elif health_state == "failed":
-            vpn_state = "down"
     result = {
         "items": items,
         "activeServerId": active_server_id,
@@ -353,7 +349,7 @@ def _health() -> dict[str, Any]:
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
     xray = _cached_xray_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
-    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE, timed=True))
+    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),
@@ -398,14 +394,6 @@ def _timed_health_projection(state: str, checked: datetime, expires_at: float, t
         "observed_at": checked.isoformat().replace("+00:00", "Z"),
         "fresh_until": until.isoformat().replace("+00:00", "Z"),
     }}
-
-
-def _mihomo_health_fields(value: Any) -> tuple[Any, Any]:
-    if isinstance(value, MihomoHealth):
-        return value.runtime_state, value.active_server_id
-    if isinstance(value, dict):
-        return value.get("runtime_state"), value.get("active_server_id")
-    return None, None
 
 
 def _cached_mihomo_health_projection(entry: tuple[Any, float, datetime] | None) -> dict[str, Any]:
@@ -478,14 +466,31 @@ def _rules() -> dict[str, Any]:
             "runtime": "unknown",
         }
     groups["protected"] = {"source": "Protected defaults", "count": None, "decision": "DIRECT", "configuration": "unknown", "runtime": "unknown"}
+    # The state reader also supplies DIRECT on an empty database. A later
+    # failed update can leave the last successfully saved default intact.
+    default = state.get("selective_default")
+    default_saved = False
+    if (
+        state.get("updated_at")
+        and state.get("last_success_at")
+        and default in {"direct", "vpn"}
+        and effective.get("ruleset_id") == "effective"
+        and sum(item.get("ruleset_type") == "effective" for item in metadata) == 1
+        and effective.get("status") in {"active", "success"}
+        and effective_meta.get("selective_default") == default
+    ):
+        # Global intent may have committed before rules synchronization.
+        routing = get_routing_global_state(expire_ttl=False)
+        default_saved = routing is None or routing.get("selective_default") == default
     groups["default"] = {
         "source": "Routing default",
         "count": None,
         "decision": _safe_name(state.get("selective_default"), "unknown").upper(),
-        "configuration": "saved" if state.get("selective_default") else "unknown",
+        "configuration": "saved" if default_saved else "unknown",
         "runtime": "unknown",
     }
-    return {"groups": groups, "refilter": {"configuration": str(state.get("status") or "unknown"), "runtime": "unknown"}}
+    # Rules job status is not evidence of Refilter configuration.
+    return {"groups": groups, "refilter": {"configuration": "unknown", "runtime": "unknown"}}
 
 
 def _monthly_updated_at(value: Any) -> str | None:
