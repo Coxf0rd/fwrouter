@@ -2,7 +2,7 @@ from __future__ import annotations
 from _test_support import configure_test_state_dir as _configure_env
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -92,7 +92,9 @@ class _NativeRuntime:
         raise AssertionError("local probe must not run")
 
 
-def _register_native_runtime(monkeypatch, runtime: _NativeRuntime, *, bulk: bool = False) -> None:
+def _register_native_runtime(
+    monkeypatch, runtime: _NativeRuntime, *, bulk: bool = False, source: dict | None = None,
+) -> None:
     from fwrouter_api.services import runtime_adapters
 
     monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
@@ -118,7 +120,7 @@ def _register_native_runtime(monkeypatch, runtime: _NativeRuntime, *, bulk: bool
                 "adapter_id": "native-runtime",
                 "lifecycle_mode": "external",
                 "ready": True,
-                "source": {"kind": "test"},
+                "source": source if source is not None else {"kind": "test"},
             },
             operations_factory=lambda adapter: runtime,
         )
@@ -1094,6 +1096,234 @@ def test_native_background_probe_coalesces_selected_logical_groups(monkeypatch, 
     assert runtime.group_probes == []
     assert runtime.member_probes == []
     assert runtime.local_probes == []
+
+
+@pytest.fixture
+def native_auto_bulk(monkeypatch, tmp_path):
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(server_ping, "_AUTOMATIC_PROBE_FAILURES", {})
+    ids = ("native-bulk-a", "native-bulk-b")
+    servers = [
+        _server(ids[0], "Native A", [("a-first", 1010), ("a-effective", 1011), ("a-other", 1012)]),
+        _server(ids[1], "Native B", []),
+    ]
+    _seed_servers(*servers)
+    with db_session() as connection:
+        logical_topology.sync_logical_topology(connection, servers)
+        connection.execute("UPDATE logical_server_topology SET active_member_id = 'a-first' WHERE logical_server_id = ?", (ids[0],))
+        revision = read_selection_revision(connection)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    member_at = (now - timedelta(seconds=5)).isoformat()
+    group_at = (now - timedelta(seconds=2)).isoformat()
+    snapshots = {
+        "Native A": _snapshot("Native A", "Native A :: a-effective", [
+            ("Native A :: a-first", "failed", None, member_at),
+            ("Native A :: a-effective", "healthy", 81, member_at),
+        ]),
+        "Native B": _snapshot("Native B", "Native B", [("Native B", "healthy", 34, member_at)]),
+    }
+    for snapshot in snapshots.values():
+        snapshot.update(observed_at=group_at, private_payload="not-a-ping-metadata-field")
+    runtime = _NativeRuntime(snapshots)
+    runtime.runtime_incarnation = lambda: "native-bulk-incarnation"
+    runtime_source = {"kind": "test", "connection_id": "native-bulk-owner"}
+    _register_native_runtime(monkeypatch, runtime, bulk=True, source=runtime_source)
+    return SimpleNamespace(
+        ids=ids, snapshots=snapshots, runtime=runtime, runtime_source=runtime_source,
+        revision=revision, member_at=member_at[:19].replace("T", " "), group_at=group_at[:19].replace("T", " "),
+    )
+
+
+def _native_bulk_rows() -> dict:
+    rows = _ping_observation_rows()
+    with db_session() as connection:
+        rows["groups"] = [dict(row) for row in connection.execute(
+            "SELECT * FROM logical_server_group_probe_outcome ORDER BY logical_server_id",
+        )]
+        rows["events"] = [dict(row) for row in connection.execute(
+            """SELECT event_type, details_json FROM operational_logs
+               WHERE event_type IN ('logical_group_probe_transition', 'logical_member_health_transition',
+                                    'logical_effective_member_changed') ORDER BY rowid""",
+        )]
+    return rows
+
+
+def _native_auto_ping(fixture, ids, *, update_state):
+    kwargs = {
+        "update_state": update_state, "source": "selector", "checked_by": "selector:native-bulk",
+        "expected_selection_revision": fixture.revision,
+    }
+    if isinstance(ids, str):
+        return server_ping.check_server_delay(ids, **kwargs)
+    return server_ping.check_server_delays(list(ids), **kwargs)
+
+
+def _assert_no_native_probe_payload(result, rows):
+    for value in (json.dumps(result), json.dumps(rows["ping"])):
+        assert "pending_observation" not in value and "probe_details" not in value
+        assert "private_payload" not in value and "native_auto_bulk" not in value
+
+
+def test_native_auto_bulk_publishes_only_bound_observations(monkeypatch, native_auto_bulk) -> None:
+    f = native_auto_bulk
+    f.snapshots["Native B"].update(
+        ok=False, effective_member_runtime_identity=None, members=[],
+        error_code="RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT", error_message="Synthetic timeout",
+    )
+    probe_groups = f.runtime.probe_logical_groups
+    monkeypatch.setattr(f.runtime, "probe_logical_groups", lambda targets, **kwargs: list(reversed(probe_groups(targets, **kwargs))))
+    before = _native_bulk_rows()
+
+    read = _native_auto_ping(f, f.ids, update_state=False)
+    assert [(item["server_id"], item["status"], item["updated_state"]) for item in read] == [
+        (f.ids[0], "success", False), (f.ids[1], "failed", False),
+    ]
+    assert _native_bulk_rows() == before and not server_ping._AUTOMATIC_PROBE_FAILURES
+    written = _native_auto_ping(f, f.ids, update_state=True)
+    assert all(item["updated_state"] and item["probe_cache_reused"] for item in written)
+    assert [item["checked_at"] for item in written] == [f.member_at, f.group_at]
+    assert (written[0]["active_member_id"], written[0]["last_ping_ms"]) == ("a-effective", 81)
+    assert written[1]["error_code"] == "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT"
+    assert written[1]["error_message"] == "Synthetic timeout" and not written[1].get("stale_observation")
+
+    after = _native_bulk_rows()
+    assert [row["active_member_id"] for row in after["topology"]] == ["a-effective", None]
+    assert [(row["logical_server_id"], row["member_id"], row["checked_at"]) for row in after["health"]] == [
+        (f.ids[0], "a-effective", f.member_at), (f.ids[0], "a-first", f.member_at),
+    ]
+    assert [(row["outcome"], row["checked_at"]) for row in after["groups"]] == [
+        ("success", f.group_at), ("timeout", f.group_at),
+    ]
+    assert [(row["status"], row["checked_at"], row["last_ping_ms"]) for row in after["ping"]] == [
+        ("success", f.member_at, 81), ("failed", f.group_at, None),
+    ]
+    assert [row["event_type"] for row in after["events"]].count("logical_group_probe_transition") == 1
+    assert [row["event_type"] for row in after["events"]].count("logical_effective_member_changed") == 1
+    _assert_no_native_probe_payload(written, after)
+
+    repeat = _native_auto_ping(f, f.ids[:1], update_state=True)[0]
+    assert repeat["ok"] is True and repeat["probe_cache_reused"] is True and repeat["updated_state"] is False
+    assert _native_bulk_rows() == after
+    assert f.runtime.bulk_probes == [["Native A", "Native B"]] and f.runtime.local_probes == []
+
+    from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+
+    f.snapshots["Native A"]["observed_at"] = (
+        datetime.fromisoformat(f.group_at).replace(tzinfo=timezone.utc) + timedelta(seconds=1)
+    ).isoformat()
+    clear_live_probe_cache()
+    refreshed = _native_auto_ping(f, f.ids[:1], update_state=True)[0]
+    assert refreshed["ok"] is True and not refreshed.get("stale_observation")
+    later = _native_bulk_rows()
+    assert later["health"] == after["health"] and later["events"] == after["events"]
+    failed_member = next(row for row in later["health"] if row["member_id"] == "a-first")
+    assert failed_member["consecutive_failures"] == 1
+    assert later["groups"][0]["checked_at"] > after["groups"][0]["checked_at"]
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "wrong-target", "duplicate-target", "unowned-member", "invalid-time",
+    "alias-outside-batch", "member-drift", "effective-drift", "runtime-owner-drift", "older", "batch-exception",
+])
+def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_auto_bulk, case) -> None:
+    f = native_auto_bulk
+    a, b = f.ids
+    before = _native_bulk_rows()
+    probe_groups = f.runtime.probe_logical_groups
+    if case == "alias-outside-batch":
+        other = _server("alias-owner-not-in-batch", "Native A", [])
+        _seed_servers(other)
+        with db_session() as connection:
+            logical_topology.sync_logical_topology(connection, [other])
+
+    def probe(targets, **kwargs):
+        snapshots = probe_groups(targets, **kwargs)
+        if case == "batch-exception":
+            raise RuntimeError("batch diagnostics are not individual observations")
+        if case in {"member-drift", "effective-drift", "older"}:
+            with db_session() as connection:
+                if case == "member-drift":
+                    connection.execute(
+                        "UPDATE logical_server_members SET transport_fingerprint = 'different' "
+                        "WHERE logical_server_id = ? AND member_id = 'a-effective'", (a,),
+                    )
+                elif case == "effective-drift":
+                    connection.execute(
+                        "UPDATE logical_server_topology SET active_member_id = 'a-other' WHERE logical_server_id = ?", (a,),
+                    )
+                else:
+                    connection.execute(
+                        """INSERT INTO logical_server_group_probe_outcome
+                           (logical_server_id, provider_role, outcome, checked_at)
+                           VALUES (?, ?, 'success', datetime(?, '+1 second'))""",
+                        (a, logical_topology.PROVIDER_ROLE_VPN_DATAPLANE, f.group_at),
+                    )
+        if case == "runtime-owner-drift":
+            f.runtime_source["connection_id"] = "another-owner"
+        if case == "missing":
+            return snapshots[1:]
+        if case == "duplicate-target":
+            return [snapshots[0], *snapshots]
+        if case == "wrong-target":
+            snapshots[0]["logical_runtime_target"] = "Not a requested target"
+        if case == "unowned-member":
+            snapshots[0]["members"][0]["runtime_identity"] = "Not an owned member"
+        if case == "invalid-time":
+            snapshots[0]["observed_at"] = "not-a-timestamp"
+        return snapshots
+
+    monkeypatch.setattr(f.runtime, "probe_logical_groups", probe)
+    readonly = case == "effective-drift"
+    results = _native_auto_ping(f, f.ids, update_state=not readonly)
+    assert [result["server_id"] for result in results] == [a, b]
+    assert results[0]["status"] == "unknown" and results[0]["checked_at"] is None
+    assert results[0]["updated_state"] is False and results[0]["latency_ms"] is None
+    assert not server_ping._AUTOMATIC_PROBE_FAILURES
+    after = _native_bulk_rows()
+    assert all(row["logical_server_id"] != a for row in after["health"])
+    assert all(row["server_id"] != a for row in after["ping"])
+    assert all(json.loads(row["details_json"]).get("logical_server_id") != a for row in after["events"])
+    if case in {"runtime-owner-drift", "batch-exception"}:
+        assert results[1]["status"] == "unknown" and after == before
+    else:
+        assert results[1]["status"] == "success" and results[1]["updated_state"] is (not readonly)
+        assert [row["server_id"] for row in after["ping"]] == ([] if readonly else [b])
+        if case == "older":
+            stored = next(row for row in after["groups"] if row["logical_server_id"] == a)
+            assert stored["checked_at"] > f.group_at
+        else:
+            assert all(row["logical_server_id"] != a for row in after["groups"])
+    if case == "alias-outside-batch":
+        assert f.runtime.bulk_probes == [["Native B"]]
+    _assert_no_native_probe_payload(results, after)
+
+
+@pytest.mark.parametrize("direction", ["bulk-to-single", "single-to-bulk"])
+def test_native_probe_cache_preserves_publication_origin(native_auto_bulk, direction) -> None:
+    f = native_auto_bulk
+    a, b = f.ids
+    before = _native_bulk_rows()
+    if direction == "bulk-to-single":
+        first = _native_auto_ping(f, [a], update_state=False)[0]
+        assert _native_bulk_rows() == before
+        written = _native_auto_ping(f, a, update_state=True)
+        assert written["checked_at"] == first["checked_at"] == f.member_at
+        assert f.runtime.bulk_probes == [["Native A"]] and f.runtime.group_probes == []
+    else:
+        first = _native_auto_ping(f, a, update_state=False)
+        assert _native_bulk_rows() == before
+        written, neighbor = _native_auto_ping(f, [a, b], update_state=True)
+        assert written["checked_at"] == first["checked_at"] != f.member_at
+        assert neighbor["ok"] is True and neighbor["updated_state"] is True and neighbor["checked_at"] == f.member_at
+        assert f.runtime.group_probes == ["Native A"] and f.runtime.bulk_probes == [["Native B"]]
+    assert written["ok"] is True and written["updated_state"] is True and written["probe_cache_reused"] is True
+    after = _native_bulk_rows()
+    assert any(row["logical_server_id"] == a and row["member_id"] == "a-effective" for row in after["health"])
+    assert any(row["server_id"] == a and row["checked_at"] == written["checked_at"] for row in after["ping"])
+    _assert_no_native_probe_payload(written, after)
 
 
 def test_runtime_without_native_capability_uses_local_probe(monkeypatch, tmp_path: Path) -> None:

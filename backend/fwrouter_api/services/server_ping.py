@@ -9,6 +9,8 @@ from typing import Any
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.logical_topology import (
+    _NATIVE_AUTO_BULK,
+    _native_bulk_runtime_owner,
     check_logical_server_delay,
     check_logical_server_delays,
     persist_logical_server_probe_result,
@@ -562,6 +564,53 @@ def _deferred_probe_result(server_id: str, target: str, checked_by: str) -> dict
     }
 
 
+def _consume_native_bulk_probe(
+    result: dict[str, Any], pending: dict[str, Any], *,
+    key: str, runtime_owner: tuple[str, str, str] | None, revision: int | None,
+    checked_by: str, source: str, update_state: bool,
+) -> None:
+    result.pop("pending_observation", None)
+    result.pop("probe_details", None)
+
+    def stale() -> None:
+        result.update(
+            status="unknown", ok=False, checked_at=None, updated_state=False, stale_observation=True,
+            last_ping_ms=None, latency_ms=None, latency_label="n/a",
+            active_member_id=None, active_member_runtime_name=None,
+        )
+
+    if runtime_owner is None or result.get("stale_observation"):
+        stale()
+        return
+    if not result.get("checked_at"):
+        return
+    accepted = persist_logical_server_probe_result(
+        result["server_id"], pending, adapter_id=runtime_owner[0], probe_reason=checked_by, probe_lane=source,
+        expected_selection_revision=revision, native_runtime_owner=runtime_owner,
+        expected_runtime_target=result["runtime_target"], validate_only=not update_state,
+    )
+    if accepted.get("accepted") is not True:
+        stale()
+        return
+    if not update_state or accepted.get("reused"):
+        return
+    persisted = record_ping_result(
+        server_id=result["server_id"], status=result["status"], latency_ms=result["latency_ms"],
+        runtime_target=result["runtime_target"], source=source, checked_at=result["checked_at"],
+        checked_by=checked_by, error_code=result.get("error_code"), error_message=result.get("error_message"),
+        metadata={
+            "adapter": runtime_owner[0], "test_url": result.get("test_url"), "timeout_ms": result.get("timeout_ms"),
+            "details": {"probe_backend": "runtime_native", "error_code": result.get("error_code")},
+        },
+        expected_selection_revision=revision,
+    )
+    result["updated_state"] = persisted.get("updated_state", False)
+    if persisted.get("stale_observation"):
+        stale()
+    elif result["updated_state"]:
+        _record_probe_outcome(key, result["status"])
+
+
 def check_server_delay(
     server_id: str,
     *,
@@ -631,16 +680,40 @@ def check_server_delay(
                 "error_message": "A matching automatic health check is still running."}
 
     pending = result.pop("pending_observation", None)
+    result.pop("probe_details", None)
+    bound = isinstance(pending, dict) and pending.get("kind") == _NATIVE_AUTO_BULK
+    current_owner = None
     if expected_selection_revision is not None:
         with db_session() as connection:
             fence = read_selection_fence(connection)
-        current_key, _, _, _ = _automatic_probe_context(
-            server_id, test_url=test_url, timeout_ms=timeout_ms,
-            selection_revision=expected_selection_revision,
-        )
+        if bound:
+            try:
+                current_adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
+                operations = runtime_adapter_operations(current_adapter)
+                read_incarnation = getattr(operations, "runtime_incarnation", None)
+                incarnation = str(read_incarnation() or "") if callable(read_incarnation) else ""
+                current_owner = _native_bulk_runtime_owner(current_adapter, incarnation)
+            except Exception:
+                current_owner = None
+        current_key = None
+        if not bound or current_owner is not None:
+            current_key, _, _, _ = _automatic_probe_context(
+                server_id, test_url=test_url, timeout_ms=timeout_ms,
+                selection_revision=expected_selection_revision,
+                adapter_context=(current_owner[0], current_owner[2]) if current_owner else None,
+            )
         if fence.get("revision") != expected_selection_revision or current_key != key:
-            return {**result, "status": "unknown", "ok": False, "stale_observation": True,
-                    "last_ping_ms": None, "latency_ms": None, "updated_state": False}
+            if not bound:
+                return {**result, "status": "unknown", "ok": False, "stale_observation": True,
+                        "last_ping_ms": None, "latency_ms": None, "updated_state": False}
+            result["stale_observation"] = True
+
+    if bound:
+        _consume_native_bulk_probe(
+            result, pending, key=key, runtime_owner=current_owner, revision=expected_selection_revision,
+            checked_by=checked_by, source=ping_source, update_state=update_state,
+        )
+        return result
 
     if update_state and result.get("checked_at"):
         if pending:
@@ -888,7 +961,9 @@ def check_server_delays(
         checked_at = _utc_timestamp()
         for server_id, delay in zip(probe_ids, batch):
             runtime_target = contexts[server_id][1]
-            status = "success" if delay.get("ok") else "failed"
+            pending = delay.get("pending_observation")
+            bound = isinstance(pending, dict) and pending.get("kind") == _NATIVE_AUTO_BULK
+            status = delay["status"] if bound else ("success" if delay.get("ok") else "failed")
             result = {
                 "ok": bool(delay.get("ok")),
                 "server_id": server_id,
@@ -898,7 +973,7 @@ def check_server_delays(
                 "status": status,
                 "latency_ms": delay.get("latency_ms"),
                 "last_ping_ms": delay.get("latency_ms"),
-                "checked_at": checked_at,
+                "checked_at": delay.get("checked_at") if bound else checked_at,
                 "latency_label": _latency_label(delay.get("latency_ms")),
                 "checked_by": checked_by,
                 "test_url": test_url,
@@ -910,9 +985,9 @@ def check_server_delays(
                 "active_member_runtime_name": delay.get("member_runtime_name"),
                 "probe_backend": delay.get("probe_backend"),
                 "runtime_adapter_id": delay.get("runtime_adapter_id"),
-                "probe_details": delay,
+                **({"pending_observation": pending} if bound else {"probe_details": delay}),
             }
-            if ping_source != "manual":
+            if ping_source != "manual" and not bound:
                 _record_probe_outcome(key_by_id[server_id], status)
             results_by_key[key_by_id[server_id]] = result
         return results_by_key
@@ -934,7 +1009,6 @@ def check_server_delays(
             )
             # Cache values are shared between callers. Never mutate the cached
             # dictionaries while decorating this caller's result.
-            results = [dict(cached_results[key_by_id[item]]) for item in ordered_ids if key_by_id[item] in cached_results]
             missing_keys = {key_by_id[item] for item in ordered_ids} - set(cached_results)
             for key in missing_keys:
                 item = id_by_key[key]
@@ -975,11 +1049,13 @@ def check_server_delays(
             observation_stale = current_fence.get("revision") != expected_selection_revision
         except (ValueError, KeyError, TypeError):
             observation_stale = True
+    current_native_owner = None
     try:
         current_adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
         current_operations = runtime_adapter_operations(current_adapter)
         current_incarnation_reader = getattr(current_operations, "runtime_incarnation", None)
         current_incarnation = str(current_incarnation_reader() or "") if callable(current_incarnation_reader) else ""
+        current_native_owner = _native_bulk_runtime_owner(current_adapter, current_incarnation)
         observation_stale = observation_stale or (
             str(current_adapter.get("adapter_id") or "unknown") != adapter_context[0]
             or current_incarnation != batch_incarnation
@@ -992,8 +1068,14 @@ def check_server_delays(
             result["stale_observation"] = True
             result["updated_state"] = False
 
-    if update_state and not observation_stale:
-        for result in results:
+    for result in results:
+        pending = result.get("pending_observation")
+        if isinstance(pending, dict) and pending.get("kind") == _NATIVE_AUTO_BULK:
+            _consume_native_bulk_probe(
+                result, pending, key=key_by_id[result["server_id"]], runtime_owner=current_native_owner,
+                revision=expected_selection_revision, checked_by=checked_by, source=ping_source, update_state=update_state,
+            )
+        elif update_state and not observation_stale:
             if not result.get("checked_at") or result.get("stale_observation"):
                 result["updated_state"] = False
                 continue
@@ -1008,6 +1090,8 @@ def check_server_delays(
                     result.update(status="unknown", ok=False, stale_observation=True, updated_state=False)
                     continue
             details = result.get("probe_details")
+            if isinstance(details, dict):
+                details = {key: value for key, value in details.items() if key != "pending_observation"}
             metadata = {
                 "adapter": result.get("runtime_adapter_id"),
                 "test_url": test_url,
