@@ -170,11 +170,11 @@ external owner.
 Allowed `collector_config` base keys:
 
 ```text
-interval_seconds, timeout_seconds, apply_traffic, accounting_source
+interval_seconds, timeout_seconds, apply_traffic, accounting_source, trigger
 ```
 
 `accounting_source` is a boolean and only one connection can own traffic accounting.
-`trigger` is a compatibility field derived from integration and refresh mode, not a caller-controlled action.
+`trigger` is accepted on input for compatibility. Its supplied value is ignored; the effective trigger is derived from integration and refresh mode.
 
 Mode-specific `collector_config` keys:
 
