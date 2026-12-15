@@ -308,27 +308,58 @@ def _logical_runtime_name(connection: Any, logical_server_id: str) -> str:
     return str(row["runtime_name"] or logical_server_id)
 
 
+_ACTIVE_LOGICAL_RUNTIME_TARGETS = f"""
+    SELECT t.logical_server_id, t.active_member_id, {_LOGICAL_RUNTIME_NAME} AS target
+    FROM logical_server_topology t JOIN servers s ON s.server_id = t.logical_server_id
+    WHERE s.inventory_state = 'active'
+"""
+
+
+def _unique_active_targets(connection: Any, targets: list[str], *, logical_only: bool = True) -> set[str]:
+    if not targets:
+        return set()
+    slots = ", ".join("?" for _ in targets)
+    owners = (
+        _ACTIVE_LOGICAL_RUNTIME_TARGETS if logical_only
+        else f"SELECT {_LOGICAL_RUNTIME_NAME} AS target FROM servers s WHERE s.inventory_state = 'active'"
+    )
+    return {row["target"] for row in connection.execute(
+        f"SELECT target FROM ({owners}) WHERE target IN ({slots}) GROUP BY target HAVING COUNT(*) = 1",
+        targets,
+    )}
+
+
+def _recovery_auto_targets(connection: Any, logical_server_id: str | None = None) -> list:
+    return connection.execute(
+        f"""SELECT DISTINCT m.logical_server_id, {_LOGICAL_RUNTIME_NAME} AS target
+            FROM logical_server_members m
+            JOIN servers s ON s.server_id = m.logical_server_id
+            JOIN server_preferences sp ON sp.server_id = s.server_id
+            WHERE m.is_active = 1 AND s.inventory_state = 'active' AND sp.vpn_auto = 1
+              {"AND m.logical_server_id = ?" if logical_server_id is not None else ""}
+            ORDER BY m.logical_server_id""",
+        () if logical_server_id is None else (logical_server_id,),
+    ).fetchall()
+
+
+def list_recovery_vpn_auto_targets() -> list[tuple[str, str | None]]:
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        rows = _recovery_auto_targets(connection)
+        targets = list(dict.fromkeys(row["target"] for row in rows if isinstance(row["target"], str) and row["target"]))
+        unique = _unique_active_targets(connection, targets, logical_only=False)
+    return [(row["logical_server_id"], row["target"] if row["target"] in unique else None) for row in rows]
+
+
 def _native_bulk_owners(connection: Any, ids: list[str]) -> dict[str, tuple]:
     """Read only the active alias, roster and canonical effective member."""
     slots = ", ".join("?" for _ in ids)
-    owners = f"""
-        SELECT t.logical_server_id, t.active_member_id, {_LOGICAL_RUNTIME_NAME} AS target
-        FROM logical_server_topology t JOIN servers s ON s.server_id = t.logical_server_id
-        WHERE s.inventory_state = 'active'
-    """
     requested = connection.execute(
-        f"{owners} AND t.logical_server_id IN ({slots})", ids,
+        f"{_ACTIVE_LOGICAL_RUNTIME_TARGETS} AND t.logical_server_id IN ({slots})", ids,
     ).fetchall()
-    if not requested:
+    unique = _unique_active_targets(connection, sorted({row["target"] for row in requested if row["target"]}))
+    if not unique:
         return {}
-    targets = sorted({row["target"] for row in requested if row["target"]})
-    if not targets:
-        return {}
-    target_slots = ", ".join("?" for _ in targets)
-    unique = {row["target"] for row in connection.execute(
-        f"SELECT target FROM ({owners}) WHERE target IN ({target_slots}) GROUP BY target HAVING COUNT(*) = 1",
-        targets,
-    )}
     roster: dict[str, list[tuple[str, str, str]]] = {item: [] for item in ids}
     usable: dict[str, str] = {}
     for row in connection.execute(
@@ -407,6 +438,7 @@ def import_runtime_health_snapshot(
     adapter: dict[str, Any],
     probe_reason: str = "runtime_health_refresh",
     probe_lane: str = "recovery",
+    expected_runtime_target: str | None = None,
 ) -> dict[str, Any]:
     """Persist an adapter health snapshot through the canonical health store."""
     return _import_runtime_snapshot(
@@ -416,6 +448,7 @@ def import_runtime_health_snapshot(
         probe_reason=probe_reason,
         probe_lane=probe_lane,
         record_probe_outcome=True,
+        recovery_target=expected_runtime_target,
     )
 
 
@@ -598,6 +631,49 @@ def _revalidate_native_bulk(
     return {"active_member_id": current, "reused": equal}, by_runtime, fresh
 
 
+def _recovery_snapshot_topology(
+    connection: Any, logical_server_id: str, expected_target: str, snapshot: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]] | None:
+    if (
+        snapshot.get("logical_runtime_target") != expected_target
+        or type(snapshot.get("ok")) is not bool
+        or snapshot.get("error_code") == "RUNTIME_INVALID_HEALTH_REFRESH"
+        or not _native_probe_error_fields_valid(snapshot)
+    ):
+        return None
+    allowed_outcomes = ("success",) if snapshot["ok"] else ("timeout", "transport_error", "runtime_missing")
+    if (
+        ("probe_outcome" in snapshot and snapshot["probe_outcome"] not in allowed_outcomes)
+        or (snapshot["ok"] and (snapshot.get("error_code") or "").strip())
+    ):
+        return None
+    rows = _recovery_auto_targets(connection, logical_server_id)
+    if not rows or rows[0]["target"] != expected_target:
+        return None
+    topology = _read_logical_topology(connection, logical_server_id)
+    if topology is None:
+        return None
+    active = [member for member in topology["members"] if member["is_active"]]
+    by_runtime = {member["runtime_name"]: member for member in active if member["runtime_name"]}
+    members = snapshot.get("members")
+    effective = snapshot.get("effective_member_runtime_identity")
+    if (
+        not by_runtime or len(by_runtime) != len(active) or not isinstance(members, list)
+        or (snapshot["ok"] and not members)
+        or (effective is not None and (not isinstance(effective, str) or effective not in by_runtime))
+    ):
+        return None
+    seen: set[str] = set()
+    for member in members:
+        identity = member.get("runtime_identity") if isinstance(member, dict) else None
+        if not isinstance(identity, str) or identity not in by_runtime or identity in seen:
+            return None
+        if not _native_probe_error_fields_valid(member):
+            return None
+        seen.add(identity)
+    return topology, by_runtime
+
+
 def _import_runtime_snapshot(
     logical_server_id: str,
     snapshot: dict[str, Any],
@@ -613,8 +689,10 @@ def _import_runtime_snapshot(
     bulk_connection: Any | None = None,
     bulk_owner: tuple | None = None,
     validate_only: bool = False,
+    recovery_target: str | None = None,
 ) -> dict[str, Any]:
-    topology = get_logical_topology(logical_server_id) if native_bulk is None else {}
+    strict_recovery = recovery_target is not None
+    topology = get_logical_topology(logical_server_id) if native_bulk is None and not strict_recovery else {}
     if topology is None:
         return {"ok": False, "error_code": "LOGICAL_SERVER_NOT_FOUND"}
     by_runtime = {
@@ -625,10 +703,19 @@ def _import_runtime_snapshot(
     effective_runtime = str(snapshot.get("effective_member_runtime_identity") or "").strip()
     effective_member = by_runtime.get(effective_runtime)
     imported = 0
-    observations = [item for item in snapshot.get("members") or [] if isinstance(item, dict)]
+    observations = [] if strict_recovery else [item for item in snapshot.get("members") or [] if isinstance(item, dict)]
     if effective_only:
         observations = [item for item in observations if str(item.get("runtime_identity") or "") == effective_runtime]
     with (nullcontext(bulk_connection) if bulk_connection is not None else db_session()) as connection:
+        if recovery_target is not None:
+            connection.execute("BEGIN IMMEDIATE")
+            bound = _recovery_snapshot_topology(connection, logical_server_id, recovery_target, snapshot)
+            if bound is None:
+                return {"ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"}
+            topology, by_runtime = bound
+            observations = snapshot["members"]
+            effective_runtime = (snapshot.get("effective_member_runtime_identity") or "") if snapshot["ok"] else ""
+            effective_member = by_runtime.get(effective_runtime)
         if native_bulk is None and expected_selection_revision is not None:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
@@ -669,7 +756,7 @@ def _import_runtime_snapshot(
         if record_probe_outcome:
             _persist_group_probe_outcome(connection, logical_server_id, snapshot, adapter)
         for observation in observations:
-            runtime_identity = str(observation.get("runtime_identity") or "").strip()
+            runtime_identity = observation["runtime_identity"] if strict_recovery else str(observation.get("runtime_identity") or "").strip()
             member = by_runtime.get(runtime_identity)
             if member is None:
                 continue

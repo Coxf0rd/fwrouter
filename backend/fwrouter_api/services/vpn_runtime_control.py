@@ -16,8 +16,13 @@ from fwrouter_api.services.logical_topology import (
     get_logical_runtime_name,
     get_logical_topology,
     import_runtime_health_snapshot,
+    list_recovery_vpn_auto_targets,
 )
-from fwrouter_api.services.runtime_adapters import runtime_adapter_operations
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
+    RUNTIME_CAPABILITY_MEMBER_RESELECT,
+    runtime_adapter_operations,
+)
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.server_ping import check_server_delay
 
@@ -114,6 +119,23 @@ class VpnRuntimeController:
             "probe": None,
         }
 
+    def _recovery_operation(self, capability: str, method: str) -> Any:
+        if "capabilities" in self.vpn_adapter:
+            declared = self.vpn_adapter["capabilities"]
+            if (
+                not isinstance(declared, (list, tuple, set, frozenset))
+                or any(not isinstance(item, str) for item in declared)
+                or capability not in declared
+            ):
+                return None
+        elif (
+            str(self.vpn_adapter.get("lifecycle_mode") or "").strip().lower() == "managed"
+            or str(self.vpn_adapter.get("adapter_id") or "").strip().lower() == "mihomo"
+        ):
+            return None
+        operation = getattr(runtime_adapter_operations(self.vpn_adapter), method, None)
+        return operation if callable(operation) else None
+
     def request_member_reselection(
         self,
         *,
@@ -121,57 +143,50 @@ class VpnRuntimeController:
         exclude_member_runtime_identity: str | None = None,
         reason: str = "watchdog_recovery",
     ) -> dict[str, Any]:
+        unsupported = {"ok": False, "supported": False, "error_code": "RUNTIME_MEMBER_RESELECT_UNSUPPORTED", "reason": reason}
+        operation = self._recovery_operation(RUNTIME_CAPABILITY_MEMBER_RESELECT, "request_member_reselection")
+        if operation is None:
+            return unsupported
         target = str(logical_server_id or self.get_state().get("active_target_id") or "").strip()
-        operations = runtime_adapter_operations(self.vpn_adapter)
-        if not target or not callable(getattr(operations, "request_member_reselection", None)):
-            return {"ok": False, "supported": False, "error_code": "RUNTIME_MEMBER_RESELECT_UNSUPPORTED", "reason": reason}
+        if not target:
+            return unsupported
         runtime_target = get_logical_runtime_name(target)
+        owned = {"supported": True, "logical_server_id": target, "logical_runtime_target": runtime_target}
+        failed = {"ok": False, "error_code": "RUNTIME_MEMBER_RESELECT_FAILED", **owned}
         try:
-            result = operations.request_member_reselection(
-                runtime_target,
-                exclude_member_runtime_identity=exclude_member_runtime_identity,
-            )
+            result = operation(runtime_target, exclude_member_runtime_identity=exclude_member_runtime_identity)
         except Exception as exc:
-            return {"ok": False, "supported": True, "error_code": "RUNTIME_MEMBER_RESELECT_FAILED", "error_message": str(exc), "logical_server_id": target}
-        return {"supported": True, "logical_server_id": target, **(result if isinstance(result, dict) else {"ok": bool(result)})}
+            return {**failed, "error_message": str(exc)}
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            return failed
+        if result["ok"]:
+            active = result.get("active_member_runtime_identity")
+            previous = result.get("previous_member_runtime_identity")
+            if (
+                result.get("logical_runtime_target") != runtime_target
+                or not isinstance(active, str) or not active.strip() or active == exclude_member_runtime_identity
+                or (previous is not None and (not isinstance(previous, str) or not previous.strip() or previous == active))
+            ):
+                return failed
+        return {**result, **owned}
 
     def full_health_refresh(self, *, timeout_ms: int, reason: str = "watchdog_recovery") -> dict[str, Any]:
-        operations = runtime_adapter_operations(self.vpn_adapter)
-        if not callable(getattr(operations, "request_group_health_refresh", None)):
+        operation = self._recovery_operation(RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH, "request_group_health_refresh")
+        if operation is None:
             return {"ok": False, "supported": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED", "reason": reason}
-        with db_session() as connection:
-            rows = connection.execute(
-                """
-                SELECT DISTINCT m.logical_server_id
-                FROM logical_server_members m
-                JOIN servers s ON s.server_id = m.logical_server_id
-                JOIN server_preferences sp ON sp.server_id = s.server_id
-                WHERE m.is_active = 1
-                  AND s.inventory_state = 'active'
-                  AND sp.vpn_auto = 1
-                ORDER BY m.logical_server_id
-                """
-            ).fetchall()
         results: list[dict[str, Any]] = []
-        for row in rows:
-            logical_server_id = str(row["logical_server_id"])
-            runtime_target = get_logical_runtime_name(logical_server_id)
+        for logical_server_id, runtime_target in list_recovery_vpn_auto_targets():
+            invalid = {"ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"}
+            if runtime_target is None:
+                results.append({**invalid, "logical_server_id": logical_server_id})
+                continue
             try:
-                snapshot = operations.request_group_health_refresh(
-                    runtime_target,
-                    timeout_ms=timeout_ms,
-                )
-                if isinstance(snapshot, dict):
-                    imported = import_runtime_health_snapshot(
-                        logical_server_id,
-                        snapshot,
-                        adapter=self.vpn_adapter,
-                        probe_reason=reason,
-                        probe_lane="recovery_full_refresh",
-                    )
-                    results.append({"logical_server_id": logical_server_id, **imported})
-                else:
-                    results.append({"logical_server_id": logical_server_id, "ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"})
+                snapshot = operation(runtime_target, timeout_ms=timeout_ms)
+                imported = import_runtime_health_snapshot(
+                    logical_server_id, snapshot, adapter=self.vpn_adapter,
+                    probe_reason=reason, probe_lane="recovery_full_refresh", expected_runtime_target=runtime_target,
+                ) if isinstance(snapshot, dict) else invalid
+                results.append({**imported, "logical_server_id": logical_server_id})
             except Exception as exc:
                 results.append({"logical_server_id": logical_server_id, "ok": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_FAILED", "error_message": str(exc)})
         return {
