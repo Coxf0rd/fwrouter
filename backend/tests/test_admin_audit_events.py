@@ -260,6 +260,197 @@ def test_server_preference_mutation_rolls_back_when_audit_write_fails(monkeypatc
     assert preference is None
 
 
+def test_external_registry_audit_tracks_only_configuration_and_redacts_values() -> None:
+    from fwrouter_api.services import external_connections_registry as registry
+
+    vpn = {
+        "connection_id": "private-vpn-instance",
+        "system_id": "shared-private-system",
+        "connection_type": "external_vpn_module",
+        "replacement_target": "mihomo",
+        "label": "Private instance label",
+        "address": "private-host.invalid",
+        "endpoints": {"tcp_redir_port": "11001", "udp_tproxy_port": "11002"},
+    }
+    explicit = {
+        **vpn,
+        "connection_id": "private-explicit-instance",
+        "replacement_target": "xray",
+        "endpoints": {"controller_url": "https://private-controller.invalid/control?token=synthetic-secret"},
+    }
+    event_code = "external_connection.registry_changed"
+    context = set_event_context(request_id="registry-request", connection_id=vpn["connection_id"])
+    try:
+        registry.upsert_external_connection_record(vpn)
+        registry.upsert_external_connection_record(explicit)
+        registry.mark_external_connection_seen(vpn["connection_id"], details={"synthetic_observation": True})
+        registry.upsert_external_connection_record(vpn)
+        assert len(_audit_rows(event_code)) == 2
+
+        changed = {
+            **vpn, "label": "Private replacement label",
+            "endpoints": {**vpn["endpoints"], "healthcheck_url": "https://private-health.invalid/?token=next-secret"},
+        }
+        registry.upsert_external_connection_record(changed)
+        assert registry.get_external_connection(vpn["connection_id"])["label"] == changed["label"]
+        assert registry.delete_external_connection_record(explicit["connection_id"]) is True
+        assert registry.delete_external_connection_record(explicit["connection_id"]) is False
+    finally:
+        reset_event_context(context)
+
+    assert registry.get_external_connection(vpn["connection_id"]) is not None
+    assert registry.get_external_connection(explicit["connection_id"]) is None
+    assert registry.get_external_connection_generated_state(vpn["connection_id"]) is not None
+    with db_session() as connection:
+        generated_ids = {row["connection_id"] for row in connection.execute(
+            "SELECT connection_id FROM external_connection_generated_state"
+        )}
+    assert vpn["connection_id"] in generated_ids
+    assert explicit["connection_id"] not in generated_ids
+
+    details = [row["details"] for row in _audit_rows(event_code)]
+    assert len(details) == 4
+    expected = {
+        ("external_connection_created", vpn["connection_id"]),
+        ("external_connection_created", explicit["connection_id"]),
+        ("external_connection_updated", vpn["connection_id"]),
+        ("external_connection_deleted", explicit["connection_id"]),
+    }
+    assert {(event["action"], event["entity_id"]) for event in details} == {
+        (action, "external-connection:" + hashlib.sha256(key.encode("utf-8")).hexdigest())
+        for action, key in expected
+    }
+    for event in details:
+        assert event["event_category"] == "audit"
+        assert event["entity_type"] == "external_connection"
+        assert event["source"] == "external_connections_registry"
+        assert event["request_id"] == "registry-request"
+        assert event.get("actor_attribution") is None
+        assert event.get("changed_fields") == (
+            ["label", "endpoints"] if event["action"] == "external_connection_updated" else None
+        )
+        assert "connection_id" not in event and "connection_id" not in event["event_context"]
+        assert "previous_value" not in event and "new_value" not in event
+    encoded = json.dumps(details)
+    for private in (
+        vpn["connection_id"], explicit["connection_id"], vpn["system_id"], vpn["label"],
+        changed["label"], vpn["address"], "private-controller.invalid", "synthetic-secret",
+        "private-health.invalid", "next-secret", "synthetic_observation",
+    ):
+        assert private not in encoded
+
+
+def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from fwrouter_api.services import external_connections_registry as registry
+    from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+    # Legacy blank target still reserves Mihomo when one transparent port is present.
+    legacy = {
+        "connection_id": "legacy-owner",
+        "connection_type": "external_vpn_module",
+        "endpoints": {"tcp_redir_port": "12001"},
+    }
+    registry.upsert_external_connection_record(legacy)
+    denied = {
+        **legacy, "connection_id": "contender", "replacement_target": "mihomo",
+        "collector_config": {"accounting_source": True},
+    }
+    with pytest.raises(ExternalConnectionValidationError) as conflict:
+        registry.upsert_external_connection_record(denied)
+    assert conflict.value.code == "EXTERNAL_VPN_MODULE_TARGET_CONFLICT"
+    with pytest.raises(ExternalConnectionValidationError) as invalid_accounting:
+        registry.upsert_external_connection_record({**denied, "replacement_target": "xray"})
+    assert invalid_accounting.value.code == "INVALID_TRAFFIC_ACCOUNTING_OWNER"
+
+    registry.upsert_external_connection_record({
+        **legacy, "connection_id": "disabled-owner", "enabled": False,
+    })
+    traces = []
+
+    @contextmanager
+    def trace_session():
+        with db_session() as connection:
+            steps = []
+            traces.append(steps)
+
+            def observe(sql):
+                statement = " ".join(sql.split()).upper()
+                if statement == "BEGIN IMMEDIATE":
+                    steps.append("begin")
+                elif statement.startswith("SELECT * FROM EXTERNAL_CONNECTIONS WHERE ENABLED = 1"):
+                    steps.append("target_scan")
+                elif statement.startswith("INSERT INTO EXTERNAL_CONNECTIONS ("):
+                    steps.append("registry")
+                elif statement.startswith("INSERT INTO EXTERNAL_CONNECTION_GENERATED_STATE ("):
+                    steps.append("generated")
+                elif statement.startswith("INSERT INTO OPERATIONAL_LOGS ("):
+                    steps.append("audit")
+
+            connection.set_trace_callback(observe)
+            try:
+                yield connection
+            finally:
+                connection.set_trace_callback(None)
+
+    monkeypatch.setattr(registry, "db_session", trace_session)
+    stored = registry.upsert_external_connection_record({**legacy, "label": "Updated"})
+    assert stored["label"] == "Updated"
+    assert traces == [
+        ["target_scan"],
+        ["begin", "target_scan", "registry", "generated", "audit"],
+        [],
+    ]
+    assert len(_audit_rows("external_connection.registry_changed")) == 3
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete"])
+def test_external_registry_rolls_back_registry_generated_state_and_audit(monkeypatch, operation) -> None:
+    from _test_support import database_table_snapshot
+    from fwrouter_api.services import events, external_collectors
+    from fwrouter_api.services import external_connections_registry as registry
+
+    item = {
+        "connection_id": "rollback-ext", "label": "Original",
+        "connection_type": "display_only",
+    }
+    if operation != "create":
+        registry.upsert_external_connection_record(item)
+    before = database_table_snapshot()
+    calls = []
+    original_writer = events.write_audit_event
+
+    def fail_after_insert(**kwargs):
+        connection = kwargs["connection"]
+        assert connection.in_transaction
+        event = original_writer(**kwargs)
+        assert connection.execute(
+            "SELECT 1 FROM operational_logs WHERE event_id = ?", (event.event_id,),
+        ).fetchone() is not None
+        calls.append(kwargs["action"])
+        raise RuntimeError("synthetic audit failure")
+
+    monkeypatch.setattr(events, "write_audit_event", fail_after_insert)
+    cleanup = []
+    monkeypatch.setattr(registry, "clear_live_probe_cache_for_connection", cleanup.append)
+    monkeypatch.setattr(external_collectors, "clear_external_connection_collector_state", cleanup.append)
+    with pytest.raises(RuntimeError, match="synthetic audit failure"):
+        if operation == "delete":
+            registry.delete_external_connection_record(item["connection_id"])
+        else:
+            registry.upsert_external_connection_record({**item, "label": "New"})
+    action = {
+        "create": "external_connection_created", "update": "external_connection_updated",
+        "delete": "external_connection_deleted",
+    }[operation]
+    assert calls == [action]
+    assert cleanup == []
+    after = database_table_snapshot()
+    for table in ("external_connections", "external_connection_generated_state", "operational_logs"):
+        assert after[table] == before[table]
+
+
 def test_rules_manual_draft_audit_is_safe_and_identical_save_is_a_true_noop() -> None:
     draft = "VPN example.invalid\n"
     save_manual_draft(draft, requested_by="pytest:ui")
