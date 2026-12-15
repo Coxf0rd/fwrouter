@@ -3,6 +3,7 @@ from _test_support import configure_test_state_dir_and_clear_live_probe_cache as
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fwrouter_api.db.connection import connect, initialize_database
@@ -144,9 +145,20 @@ def test_external_xray_rejects_managed_runtime_mutation(monkeypatch, tmp_path: P
 
 
 def test_external_xray_service_blocks_before_adapter(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import modules, xray_clients, xray_subscription_service
+
     _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
     initialize_database()
     set_module_lifecycle_mode("xray", "external")
+
+    def unexpected_downstream(*_args, **_kwargs):
+        pytest.fail("External Xray must not enter managed checkpoint or client preflight")
+
+    monkeypatch.setattr(
+        xray_subscription_service, "subscription_inventory_checkpoint_write_gate", unexpected_downstream,
+    )
+    monkeypatch.setattr(xray_clients, "_xray_client_create_preflight", unexpected_downstream)
 
     class _UnexpectedAdapter:
         def create_client(self, **kwargs):  # noqa: ANN003, ANN202
@@ -158,6 +170,12 @@ def test_external_xray_service_blocks_before_adapter(monkeypatch, tmp_path: Path
 
     assert result["ok"] is False
     assert result["error_code"] == "XRAY_MANAGED_RUNTIME_REQUIRED"
+    assert result["error"] == {"code": result["error_code"], "message": result["error_message"]}
+    assert result["result"] == {
+        "error_code": result["error_code"],
+        "message": result["error_message"],
+        "details": {"module_name": "xray", "operation": "xray_client_create", "lifecycle_mode": "external"},
+    }
 
 
 def test_external_mihomo_rejects_managed_runtime_mutation(monkeypatch, tmp_path: Path) -> None:
@@ -184,7 +202,11 @@ def test_external_mihomo_rejects_managed_runtime_mutation(monkeypatch, tmp_path:
 
 
 def test_external_mihomo_service_blocks_before_validation(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import mihomo_reconcile, modules
+
     _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(mihomo_reconcile, "get_mihomo_config_status", lambda: {})
     initialize_database()
     set_module_lifecycle_mode("vpn", "external")
 
@@ -201,6 +223,101 @@ def test_external_mihomo_service_blocks_before_validation(monkeypatch, tmp_path:
 
     assert result["ok"] is False
     assert result["error_code"] == "MIHOMO_MANAGED_RUNTIME_REQUIRED"
+    assert result["error"] == {"code": result["error_code"], "message": result["error_message"]}
+    assert result["result"] == {
+        "error_code": result["error_code"],
+        "message": result["error_message"],
+        "details": {
+            "module_name": "vpn", "operation": "mihomo_config_validate_and_promote", "lifecycle_mode": "external",
+        },
+    }
+
+
+@pytest.mark.parametrize("case", ["missing", "none", "reread-missing"])
+def test_mihomo_service_blocked_receipt_distinguishes_missing_and_lifecycle(monkeypatch, tmp_path: Path, case):
+    from fwrouter_api.db.connection import get_db_path, readonly_db_session_scope
+    from fwrouter_api.services import mihomo_reconcile, modules
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    initialize_database()
+    assert get_db_path().is_relative_to(tmp_path)
+    if case == "missing":
+        with db_session() as connection:
+            connection.execute("DELETE FROM modules WHERE module_name = 'vpn'")
+    else:
+        set_module_lifecycle_mode("vpn", "none" if case == "none" else "external")
+
+    read_module = modules.get_module_state
+    before = read_module("vpn")
+    calls = []
+
+    def observe_module(module_name):
+        calls.append(("read", module_name))
+        assert module_name == "vpn"
+        if case == "reread-missing" and len(calls) == 3:
+            return None
+        return read_module(module_name)
+
+    def config_status():
+        calls.append(("status", None))
+        return {"source": "synthetic-config-status"}
+
+    def unexpected_mutation(*_args, **_kwargs):
+        pytest.fail("Blocked Mihomo operation must not validate or promote a candidate")
+
+    monkeypatch.setattr(modules, "get_module_state", observe_module)
+    monkeypatch.setattr(mihomo_reconcile, "get_mihomo_config_status", config_status)
+    monkeypatch.setattr(mihomo_reconcile, "validate_mihomo_candidate_config", unexpected_mutation)
+    monkeypatch.setattr(mihomo_reconcile, "promote_mihomo_candidate_config", unexpected_mutation)
+
+    with readonly_db_session_scope():
+        blocked = mihomo_reconcile.validate_and_promote_mihomo_candidate_config()
+
+    operation = "mihomo_config_validate_and_promote"
+    details = {"module_name": "vpn", "operation": operation}
+    if case == "missing":
+        assert before is None
+        code, message = "MODULE_NOT_FOUND", "Module not found: vpn"
+    else:
+        assert before["lifecycle_mode"] == ("none" if case == "none" else "external")
+        code = "MIHOMO_MANAGED_RUNTIME_REQUIRED"
+        message = (
+            "Managed runtime operation requires lifecycle_mode=managed. "
+            "External integrations are user-managed and FWRouter must not "
+            "create runtime files, restart services, or reload containers for them."
+        )
+        details["lifecycle_mode"] = "none" if case == "none" else None
+    assert blocked == {
+        "ok": False, "status": "blocked", "stage": "lifecycle", "operation": operation,
+        "module": before if case == "none" else None,
+        "error_code": code, "error_message": message,
+        "error": {"code": code, "message": message},
+        "result": {"error_code": code, "message": message, "details": details},
+        "config": {"source": "synthetic-config-status"},
+        "config_validation": None, "container_restarted": False,
+    }
+    assert calls == [("read", "vpn")] * (2 if case == "missing" else 3) + [("status", None)]
+    assert read_module("vpn") == before
+
+
+def test_missing_optional_xray_registers_on_explicit_lifecycle_gate(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import modules
+    from fwrouter_api.services.xray_common import _xray_managed_runtime_blocked
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    initialize_database()
+    assert get_module_state("xray") is None
+
+    assert _xray_managed_runtime_blocked("xray_reload") is None
+
+    module = get_module_state("xray")
+    assert module is not None
+    assert (module["lifecycle_mode"], module["desired_state"], module["runtime_state"], module["apply_state"]) == (
+        "managed", "enabled", "not_configured", "clean",
+    )
+    assert module["installed"] is False
 
 
 def test_ready_external_vpn_contour_does_not_authorize_core_selector_switch(

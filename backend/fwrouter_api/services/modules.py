@@ -85,54 +85,31 @@ def managed_runtime_operation_blocked(
     """Return a common blocked-operation payload unless module is managed."""
 
     _ensure_optional_module_for_explicit_operation(module_name)
+    details: dict[str, Any] = {"module_name": module_name, "operation": operation}
     try:
         require_managed_module(module_name)
     except ModuleNotFoundError as exc:
+        module = None
+        error_code = "MODULE_NOT_FOUND"
         message = str(exc)
-        return {
-            "ok": False,
-            "status": "blocked",
-            "stage": "lifecycle",
-            "operation": operation,
-            "module": None,
-            "error_code": "MODULE_NOT_FOUND",
-            "error_message": message,
-            "error": {
-                "code": "MODULE_NOT_FOUND",
-                "message": message,
-            },
-            "result": {
-                "error_code": "MODULE_NOT_FOUND",
-                "message": message,
-                "details": {"module_name": module_name, "operation": operation},
-            },
-        }
     except ModuleStateError as exc:
         module = get_module_state(module_name)
         message = str(exc)
-        return {
-            "ok": False,
-            "status": "blocked",
-            "stage": "lifecycle",
-            "operation": operation,
-            "module": module,
-            "error_code": error_code,
-            "error_message": message,
-            "error": {
-                "code": error_code,
-                "message": message,
-            },
-            "result": {
-                "error_code": error_code,
-                "message": message,
-                "details": {
-                    "module_name": module_name,
-                    "operation": operation,
-                    "lifecycle_mode": (module or {}).get("lifecycle_mode"),
-                },
-            },
-        }
-    return None
+        details["lifecycle_mode"] = (module or {}).get("lifecycle_mode")
+    else:
+        return None
+
+    return {
+        "ok": False,
+        "status": "blocked",
+        "stage": "lifecycle",
+        "operation": operation,
+        "module": module,
+        "error_code": error_code,
+        "error_message": message,
+        "error": {"code": error_code, "message": message},
+        "result": {"error_code": error_code, "message": message, "details": details},
+    }
 
 
 def _apply_config_runtime_overrides(module: dict[str, Any]) -> dict[str, Any]:
