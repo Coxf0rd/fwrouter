@@ -345,7 +345,7 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     assert_unknown()
 
 
-def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement(monkeypatch) -> None:
+def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement_variant_2(monkeypatch) -> None:
     from dataclasses import replace
     from fwrouter_api.services import runtime_adapters as adapters
 
@@ -652,56 +652,6 @@ def test_rules_default_requires_consistent_saved_evidence(
     assert data["refilter"] == {"configuration": "unknown", "runtime": "unknown"}
 
 
-def test_monthly_projection_uses_one_snapshot_and_only_safe_subject_names(monkeypatch) -> None:
-    from contextlib import contextmanager
-    from fwrouter_api.db.connection import db_session
-
-    with db_session() as connection:
-        connection.execute("""
-            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
-                                  stable_key, desired_mode, display_name, alias)
-            VALUES ('one', 'explicit_external_client', 'vless_client', 'xray', 'one', 'enabled', 'Profile Canary', NULL),
-                   ('two', 'explicit_external_client', 'unknown', 'explicit_external_client', 'two', 'enabled', 'Label Canary', NULL),
-                   ('three', 'lan', 'lan_client', 'lan', 'three', 'global', 'Tablet', NULL),
-                   ('four', 'lan', 'lan_client', 'lan', 'four', 'global', 'four', NULL),
-                   ('five', 'explicit_external_client', 'vless_client', 'xray', 'five', 'enabled', 'Ignored', 'Laptop')
-        """)
-    ids = ("one", "two", "three", "four", "five", "unmatched")
-    rows = [{"subject_id": key, "period_month": "2026-02", "subjectName": "Untrusted"} for key in ids]
-    rows[0].update(direct_rx_bytes=0, vpn_tx_bytes=None, updated_at="2026-02-30T12:00:00Z")
-    rows[1]["updated_at"] = "2026-02-10 12:00:00"
-    rows[2]["updated_at"] = "fixture-only"
-    changed = False
-
-    @contextmanager
-    def snapshot():
-        yield {
-            "rows": rows, "complete": False, "source": "custom_metrics", "period_timezone": "UTC",
-            "sampled_at": "2026-02-12T12:00:00+00:00", "coverage_started_at": "2026-02-01T00:00:00+00:00",
-            "epoch_key": "owner:epoch-canary", "freshness": "stale", "snapshot_id": "internal-only",
-        }
-        if changed:
-            raise ValueError("fixture owner changed")
-
-    monkeypatch.setattr(ui_next, "readonly_monthly_snapshot", snapshot)
-    client = _client()
-    path = "/api/v2/ui-next/api/traffic-monthly"
-    expected = [{"subject_id": ui_next._opaque_id("client", key), "period_month": "2026-02"} for key in ids]
-    expected[0].update(direct_rx_bytes=0, vpn_tx_bytes=None, updated_at=None)
-    expected[1]["updated_at"] = "2026-02-10 12:00:00"
-    expected[2].update(subjectName="Tablet", updated_at=None)
-    expected[4]["subjectName"] = "Laptop"
-    assert client.get(path).json()["data"] == {
-        "items": expected, "complete": False, "aggregation": "subject-calendar-month",
-        "source": "custom_metrics", "periodTimezone": "UTC", "freshness": "stale",
-        "sampledAt": "2026-02-12T12:00:00+00:00", "coverageStartedAt": "2026-02-01T00:00:00+00:00",
-        "accountingEpoch": ui_next._opaque_id("epoch", "owner:epoch-canary"),
-        "retentionMonths": None, "lastCollectedAt": None, "signalAuthority": None,
-    }
-    changed = True
-    response = client.get(path)
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Read-only data is temporarily unavailable"}
 
 
 def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:

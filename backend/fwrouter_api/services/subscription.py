@@ -41,14 +41,6 @@ class _FixedPublication:
     observed: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
-@dataclass(frozen=True)
-class _FixedPublication:
-    """One ordinary fixed owner. Observations return to this caller, never to the public DTO."""
-
-    routing: tuple[tuple[str, Any], ...]
-    selection_revision: int
-    fences: tuple[Any, ...]
-    observed: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

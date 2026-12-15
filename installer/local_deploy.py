@@ -4929,47 +4929,6 @@ def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
         return False
 
 
-def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
-    """Recognize only the exact unpublished D2 WAL-header defect, read-only."""
-    directory = _backup_directory(paths, reservation)
-    try:
-        _check_trusted_tree(directory, paths.owner_uid)
-        directory_info = directory.lstat()
-        if (not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != paths.owner_uid
-                or stat.S_IMODE(directory_info.st_mode) != 0o700):
-            return False
-        entries = list(directory.iterdir())
-        backups = [entry for entry in entries
-                   if re.fullmatch(r"rollback-[0-9a-f]{32}\.bak", entry.name)]
-        if len(backups) != 1:
-            return False
-        backup = backups[0]
-        if set(entry.name for entry in entries) != {backup.name, backup.name + "-wal", backup.name + "-shm"}:
-            return False
-        backup_info = backup.lstat()
-        wal_info = backup.with_name(backup.name + "-wal").lstat()
-        shm_info = backup.with_name(backup.name + "-shm").lstat()
-        for info in (backup_info, wal_info, shm_info):
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != paths.owner_uid
-                    or info.st_dev != directory_info.st_dev or info.st_nlink != 1
-                    or stat.S_IMODE(info.st_mode) != 0o600):
-                return False
-        if wal_info.st_size != 0 or shm_info.st_size <= 0:
-            return False
-        # SQLite header fields 18 and 19 are both 2 for WAL. Read the file
-        # directly: opening the candidate through SQLite could attach to these
-        # sidecars or change them while a process still has them open.
-        fd = os.open(backup, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            header = os.read(fd, 100)
-            after = os.fstat(fd)
-        finally:
-            os.close(fd)
-        return (header[:16] == b"SQLite format 3\x00" and header[18:20] == b"\x02\x02"
-                and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-                == (backup_info.st_dev, backup_info.st_ino, backup_info.st_size, backup_info.st_mtime_ns))
-    except (OSError, DeploymentError):
-        return False
 
 
 def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: dict, *,

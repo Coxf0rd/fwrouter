@@ -276,17 +276,6 @@ function validMonthlyMetadata({ source, accountingEpoch, sampledAt, coverageStar
     (sampledAt == null || coverageStartedAt == null || start <= sample);
 }
 
-function validMonthlyMetadata({ source, accountingEpoch, sampledAt, coverageStartedAt, periodTimezone, freshness }) {
-  const sample = observationTime(sampledAt);
-  const start = observationTime(coverageStartedAt);
-  return (source == null || (typeof source === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(source))) &&
-    (accountingEpoch == null || (typeof accountingEpoch === "string" && accountingEpoch.trim() !== "")) &&
-    (periodTimezone == null || periodTimezone === "UTC") &&
-    (freshness === undefined || freshness === "unknown" || freshness === "stale") &&
-    (sampledAt == null || Number.isFinite(sample)) &&
-    (coverageStartedAt == null || Number.isFinite(start)) &&
-    (sampledAt == null || coverageStartedAt == null || start <= sample);
-}
 
 export function validateMonthlyTraffic(data) {
   if (
