@@ -2796,6 +2796,8 @@ def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollba
     code, result = invoke("--rollback")
     assert code == 3 and result["installed_content"] == "VERIFIED", result["stages"]
     assert not second.exists() and result["storage"]["stable_rollback"] == shas[1]
+    assert result["rollback_database_backup"] == "VERIFIED"
+    assert verified[-1] == candidate
     code, retry = invoke("--rollback")
     assert code == 3 and retry["content_noop"]
     assert deploy._read_identity(paths)["rollback_admission"] == pending["rollback_admission"]
@@ -2808,6 +2810,8 @@ def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollba
     assert final["stable_current"]["source_sha"] == shas[1]
     assert final["stable_previous"] == pending["stable_previous"]
     assert final["database_rollback"] == previous and final["database_rollback_candidate"] == candidate
+    assert accepted["storage"]["stable_rollback"] == shas[0]
+    assert accepted["rollback_database_backup"] == "VERIFIED" and verified[-1] == previous
     assert "database_rollback_retired" not in final and "dev_baseline_backup" not in final
     assert marker.read_bytes() == b"sqlite-marker\x00with-existing-bytes"
     assert env.read_text() == "FWROUTER_TEST_SETTING=preserve\n"
@@ -3806,6 +3810,98 @@ def test_managed_storage_distinguishes_zero_from_missing_or_partial_totals(deplo
         deploy._refresh_storage_summary(paths, result, identity={key: missing})
         assert result["storage"]["managed_bytes"] > 0
         assert "Managed storage: NOT_VERIFIED." in show(result["storage"])
+
+
+def test_rollback_report_follows_selected_generation_and_checks_only_its_pin(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    target = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": "b" * 64},
+              "qualification": _qualification("a" * 40)}
+    reservation = {"id": "c" * 32, "source_sha": target["source_sha"], "schema": 27,
+                   "backend_sha256": target["installed_content"]["backend_sha256"]}
+    candidate = {**reservation, "filename": "rollback-" + "c" * 32 + ".bak",
+                 "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    old = {**candidate, "source_sha": "f" * 40, "id": "1" * 32}
+    last = {"mode": "STABLE", "installed_content": {"backend_sha256": "9" * 64},
+            "acceptance": {"status": "NOT_VERIFIED"}}
+    record = {"stable_current": target, "last_verified_install": last, "database_rollback": old}
+    verified = []
+
+    def validate(_paths, _lifecycle, pin):
+        verified.append(pin)
+        if pin["sha256"] == "0" * 64:
+            raise deploy.DeploymentError("corrupt backup")
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", validate)
+    monkeypatch.setattr(deploy, "_read_identity", lambda *_: pytest.fail("report re-read the identity"))
+    monkeypatch.setattr(deploy, "_write_identity", lambda *_: pytest.fail("report mutated the identity"))
+    monkeypatch.setattr(deploy, "_verify_backend_recovery", lambda *_: pytest.fail("unexpected fallback"))
+
+    def report(identity, *, lifecycle=object(), policy=None):
+        before = json.loads(json.dumps(identity))
+        verified.clear()
+        result = {}
+        deploy._refresh_storage_summary(deploy.replace(paths, test_driver=False), result, lifecycle,
+                                        identity=identity, policy=policy)
+        assert identity == before
+        assert result["storage"]["stable_rollback"] == target["source_sha"]
+        return result["rollback_database_backup"]
+
+    assert report(record) == "INCOMPLETE" and not verified
+    for bad in (reservation, old, {**candidate, "backend_sha256": "9" * 64}, {**candidate, "schema": 26}):
+        assert report({**record, "database_rollback_candidate": bad}) == "INCOMPLETE" and not verified
+    selected = {**record, "database_rollback_candidate": candidate}
+    assert report(selected, lifecycle=None) == "NOT_VERIFIED" and not verified
+    assert report(selected) == "VERIFIED" and verified == [candidate]
+    baseline = {**candidate, "id": "2" * 32}
+    assert report({**selected, "dev_baseline_backup": baseline}) == "VERIFIED" and verified == [baseline]
+    corrupt = {**candidate, "sha256": "0" * 64}
+    policy = {"recovery": {"installed_backend_sha256": candidate["backend_sha256"]}}
+    assert report({**selected, "database_rollback_candidate": corrupt}, policy=policy) == "INCOMPLETE"
+    assert verified == [corrupt]
+    assert report({**selected, "dev_baseline_backup": corrupt}, policy=policy) == "INCOMPLETE"
+    assert verified == [corrupt]
+    pending = {**record, "stable_admission": target["qualification"], "rollback_admission": target["qualification"],
+               "last_verified_install": {**last, "installed_content": target["installed_content"]}}
+    assert report(pending) == "INCOMPLETE" and not verified
+    assert report({**pending, "database_rollback_candidate": candidate}) == "VERIFIED" and verified == [candidate]
+    assert report({**record, "last_verified_install": {**last, "installed_content": {}}}) == "NOT_VERIFIED"
+    # Even identical digests do not prove a UI-only switch if the installed owner is unknown.
+    unknown = {**last, "mode": "UNKNOWN", "installed_content": target["installed_content"]}
+    previous = {**record, "last_verified_install": unknown, "stable_previous": target}
+    assert report(previous) == "NOT_VERIFIED" and not verified
+    assert report({**selected, "database_rollback": baseline}) == "VERIFIED"
+    assert verified == [baseline]
+
+
+def test_external_return_backup_needs_owner_verification_for_target_backend(deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    backend = "b" * 64
+    target = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": backend}}
+    identity = {"stable_current": target, "last_verified_install": {
+        "mode": "DEV", "installed_content": {"backend_sha256": "c" * 64}}}
+    policy = {"recovery": {"installed_backend_sha256": backend}}
+    calls = []
+
+    def verify(_paths, _lifecycle, supplied, digest):
+        assert supplied == policy and digest == backend
+        calls.append(digest)
+        if len(calls) == 1:
+            raise deploy.DeploymentError("unavailable")
+        return {"status": "SKIP" if len(calls) == 2 else "REUSED"}
+
+    monkeypatch.setattr(deploy, "_verify_backend_recovery", verify)
+    disposable = deploy.replace(paths, test_driver=False)
+    status = deploy._rollback_backup_status
+    assert status(paths, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, None, identity, target, policy, {}) == "NOT_VERIFIED"
+    wrong = {"recovery": {"installed_backend_sha256": "c" * 64}}
+    assert status(disposable, object(), identity, target, wrong, {}) == "INCOMPLETE"
+    assert not calls
+    assert status(disposable, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, object(), identity, target, policy, {}) == "VERIFIED"
+    assert calls == [backend] * 3
 
 
 def test_rollback_report_follows_selected_generation_and_checks_only_its_pin(
