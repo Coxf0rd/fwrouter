@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from fwrouter_api.adapters.dataplane import NftOwnedTableAdapter
+from fwrouter_api.adapters.dataplane import DataplaneOperation, DataplanePlan, NftOwnedTableAdapter
 from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import ScriptResult
 from fwrouter_api.core.config import get_settings
@@ -19,12 +20,15 @@ from fwrouter_api.services import apply_orchestrator as orchestrator
 from fwrouter_api.services import dataplane_global as dataplane_global_service
 from fwrouter_api.services import dataplane_status as dataplane_status_service
 from fwrouter_api.services import dnsmasq as dnsmasq_service
+from fwrouter_api.services import modules as modules_service
+from fwrouter_api.services import native_proof as native_proof_service
 from fwrouter_api.services.apply import ApplyMode, run_apply_pipeline
 from fwrouter_api.services.dataplane_nft import promote_last_good, render_owned_table_candidate
 from fwrouter_api.services.jobs import create_job
 from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
 from fwrouter_api.services.routing_manifest import build_dataplane_manifest_from_state
 from fwrouter_api.services.runtime_convergence import _reset_runtime_convergence_state_for_tests
+from fwrouter_api.services.server_layout import SERVER_LAYOUT_CONTRACT_VERSION
 
 
 FORBIDDEN_SCRIPT_PATTERNS = (
@@ -268,6 +272,9 @@ def test_apply_pipeline_accepts_prebuilt_manifest(
     tmp_path: Path,
     isolated_host_observations,
 ) -> None:
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(dnsmasq_service, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(modules_service, "MANAGED_INSTALL_MARKERS", {})
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     job = _create_apply_job()
@@ -314,7 +321,8 @@ def test_apply_pipeline_accepts_prebuilt_manifest(
         details = {"stage": "check"}
 
     class _FakeAdapter:
-        def check(self, plan):  # noqa: ANN001
+        def check(self, plan: DataplanePlan):
+            captured["plan_contract_version"] = plan.contract_version
             return _FakeCheckResult()
 
     monkeypatch.setattr("fwrouter_api.services.apply.DEFAULT_DATAPLANE_ADAPTER", _FakeAdapter())
@@ -331,6 +339,8 @@ def test_apply_pipeline_accepts_prebuilt_manifest(
     assert manifest["reason"] == "pytest-prebuilt"
     assert manifest["input"] == {}
     assert manifest["generated_at"] != "stale"
+    assert manifest["contract_version"] == result["manifest"]["contract_version"] == "v1"
+    assert captured["plan_contract_version"] == SERVER_LAYOUT_CONTRACT_VERSION
 
 
 class _ReadyMihomoAdapter:
@@ -2445,6 +2455,10 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
     tmp_path: Path,
     isolated_host_observations,
 ) -> None:
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(dnsmasq_service, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(modules_service, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(native_proof_service, "write_core_native_apply_receipt", lambda **_: False)
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _enable_vpn_module()
@@ -2455,10 +2469,21 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
             "dataplane_apply": [_success_apply_result("missing")],
         }
     )
+    plans: list[DataplanePlan] = []
+
+    class _RecordingDataplaneAdapter(NftOwnedTableAdapter):
+        def check(self, plan: DataplanePlan):
+            plans.append(plan)
+            return super().check(plan)
+
+        def apply(self, plan: DataplanePlan):
+            plans.append(plan)
+            return super().apply(plan)
+
     monkeypatch.setattr(
         apply_service,
         "DEFAULT_DATAPLANE_ADAPTER",
-        NftOwnedTableAdapter(runner=fake_runner),
+        _RecordingDataplaneAdapter(runner=fake_runner),
     )
     monkeypatch.setattr(apply_service, "probe_live_global_mode", lambda: _live_mode_probe("direct"))
 
@@ -2484,6 +2509,18 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
     assert result["rollback"] is None
     assert result["stage"] == "verify"
 
+    checked_plan, applied_plan = plans
+    assert checked_plan is not applied_plan
+    assert checked_plan.operation is DataplaneOperation.CHECK
+    assert applied_plan.operation is DataplaneOperation.APPLY
+    for dataclass_field in fields(DataplanePlan):
+        if dataclass_field.name != "operation":
+            assert getattr(checked_plan, dataclass_field.name) == getattr(applied_plan, dataclass_field.name)
+    assert checked_plan.artifact_paths is applied_plan.artifact_paths
+    assert checked_plan.metadata is applied_plan.metadata
+    assert checked_plan.contract_version == applied_plan.contract_version == SERVER_LAYOUT_CONTRACT_VERSION
+    assert DataplanePlan("default", DataplaneOperation.CHECK).contract_version == SERVER_LAYOUT_CONTRACT_VERSION
+
     manifest_paths = result["manifest"]["paths"]
     assert Path(manifest_paths["last_good_nft_path"]).exists()
     assert Path(manifest_paths["last_good_manifest_path"]).exists()
@@ -2491,6 +2528,8 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
     candidate = json.loads(Path(manifest_paths["candidate_manifest_path"]).read_text())
     assert applied["routing_global_state"]["applied_mode"] == "direct"
     assert candidate["routing_global_state"]["applied_mode"] == "selective"
+    assert result["manifest"]["contract_version"] == SERVER_LAYOUT_CONTRACT_VERSION
+    assert candidate["contract_version"] == applied["contract_version"] == SERVER_LAYOUT_CONTRACT_VERSION
     assert Path(manifest_paths["current_manifest_path"]).exists()
     assert Path(manifest_paths["snapshot_candidate_nft_path"]).exists()
     assert Path(manifest_paths["snapshot_manifest_path"]).exists()
