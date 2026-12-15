@@ -1021,7 +1021,13 @@ def restore_mihomo_selector_state(
         str(item.get("runtime_target") or item.get("server_id") or "")
         for item in eligible_candidates
     }
-    inventory_ids = {server.server_id for server in runtime_operations.list_servers()}
+    list_servers = getattr(runtime_operations, "list_servers", None)
+    if not callable(list_servers):
+        result["skipped"] = True
+        result["skip_reason"] = "vpn_runtime_selector_unsupported"
+        result["mihomo_runtime_state"] = runtime_state
+        return result
+    inventory_ids = {server.server_id for server in list_servers()}
     vpn_auto_restore_required = bool(
         server_mode == "auto"
         and active_auto_server_id

@@ -1573,6 +1573,138 @@ def test_selector_restore_requires_declared_callable_apply_selector(
         assert read_selection_fence(connection) == before
 
 
+@pytest.mark.parametrize("case", ["missing", "noncallable", "undeclared", "fixed-missing-context"])
+def test_startup_selector_restore_requires_callable_inventory(monkeypatch, tmp_path: Path, case: str) -> None:
+    from fwrouter_api.services import bootstrap, core_intent, mihomo_runtime, runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-2")
+    if case == "fixed-missing-context":
+        with db_session() as connection:
+            connection.execute("UPDATE routing_global_state SET server_mode = 'fixed' WHERE id = 1")
+    monkeypatch.setattr(core_intent, "read_core_runtime_context", lambda: None)
+    monkeypatch.setattr(mihomo_runtime, "get_mihomo_runtime_incarnation", lambda **_kwargs: "synthetic-incarnation")
+
+    calls: list[str] = []
+
+    class Runtime:
+        def health(self):
+            calls.append("health")
+            return SimpleNamespace(
+                runtime_state="running",
+                details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+            )
+
+        def __getattr__(self, name):
+            if name != "list_servers":
+                raise AttributeError(name)
+            calls.append("inventory-lookup")
+            if case == "noncallable":
+                return "not-callable"
+            if case == "undeclared":
+                return self.unexpected_inventory
+            raise AttributeError(name)
+
+        def unexpected_inventory(self):
+            pytest.fail("startup restore called an undeclared inventory operation")
+
+        def apply_server_to_selector(self, _selector, _target):
+            pytest.fail("startup restore tried to mutate an ineligible runtime")
+
+    capabilities = {RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_APPLY_SELECTOR}
+    if case != "undeclared":
+        capabilities.add(RUNTIME_CAPABILITY_LIST_SERVERS)
+    runtime = Runtime()
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **_kwargs: calls.append("log"))
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="synthetic-inventory-restore",
+            capabilities=frozenset(capabilities),
+            priority=100,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+            operations_factory=lambda _adapter: runtime,
+        )
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == "srv-2"
+
+    result = bootstrap.recover_startup_mihomo_selector()
+
+    assert result["runtime_adapter_id"] == "synthetic-inventory-restore"
+    assert result["restored"] is False and result["changed"] is False
+    if case == "undeclared":
+        assert result["ok"] is True and result["status"] == "skipped" and result["skipped"] is True
+        assert result["skip_reason"] == "vpn_selector_adapter_unavailable"
+        assert calls == []
+    elif case == "fixed-missing-context":
+        assert result["ok"] is False and result["blocked"] is True
+        assert result["skip_reason"] == "fixed_runtime_context_unavailable"
+        assert result["vpn_global_restore"]["error_code"] == "FIXED_RUNTIME_CONTEXT_UNAVAILABLE"
+        assert calls == ["health"]
+    else:
+        assert result["ok"] is False and result["skipped"] is True
+        assert result["skip_reason"] == "vpn_runtime_selector_unsupported"
+        assert result["mihomo_runtime_state"] == "running"
+        assert result["vpn_auto_restore"] is None and result["vpn_global_restore"] is None
+        assert calls == ["health", "inventory-lookup"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+
+def test_core_auto_restore_keeps_exact_runtime_alias_without_inventory(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import mihomo_config_paths
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server_id, alias = "sub:selector-fixture", "Runtime profile [synthetic]"
+    _seed_server(server_id, server_name="Display name", raw_json={"_fwrouter_runtime_name": alias})
+    _seed_global_auto_state(server_id)
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_base_config_path", lambda: str(tmp_path / "absent-mihomo.yaml"))
+
+    calls: list[str] = []
+
+    class Runtime:
+        def health(self):
+            calls.append("health")
+            return SimpleNamespace(details={"selectors": {"vpn_auto_now": alias, "vpn_auto_targets": [alias, "REJECT"]}})
+
+        def runtime_incarnation(self):
+            calls.append("incarnation")
+            return "synthetic-incarnation"
+
+        @property
+        def list_servers(self):
+            pytest.fail("readback of the already selected alias does not require the leaf inventory")
+
+        def apply_server_to_selector(self, _selector, _target):
+            pytest.fail("readback of the already selected alias must not issue a PUT")
+
+    runtime = Runtime()
+    monkeypatch.setattr(selector_service, "_active_selector_runtime", lambda: (
+        {"adapter_id": "synthetic-alias-restore", "capabilities": [RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_APPLY_SELECTOR]},
+        runtime,
+    ))
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == server_id
+
+    result = selector_service.restore_core_vpn_auto_runtime_target(server_id)
+
+    assert result == {"ok": True, "changed": False, "server_id": server_id, "runtime_target": alias}
+    assert calls == ["health", "incarnation"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+
 def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restore(
     monkeypatch,
     tmp_path: Path,
