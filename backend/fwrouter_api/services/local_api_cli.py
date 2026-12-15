@@ -17,6 +17,7 @@ from urllib.request import (
 
 _HEALTH_URL = "http://127.0.0.1:5000/api/v2/health"
 _MODULES_URL = "http://127.0.0.1:5000/api/v2/modules"
+_ROUTING_URL = "http://127.0.0.1:5000/api/v2/state/routing"
 _RESPONSE_LIMIT = 64 * 1024
 _SOCKET_TIMEOUT = 5.0
 _MODULE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -105,6 +106,66 @@ def _project_modules(document: dict[str, object]) -> dict[str, object] | None:
     return {"ok": True, "modules": rows}
 
 
+def _routing_token(value: object, allowed: set[str]) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
+def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
+    if document.get("ok") is not True or "error" not in document or document["error"] is not None:
+        return None
+    data = document.get("data")
+    routing = data.get("routing") if isinstance(data, dict) else None
+    if not isinstance(routing, dict):
+        return None
+    intent, execution, observation, reconcile, effective = (
+        routing.get(key) for key in ("intent", "execution", "observation", "reconcile", "effective")
+    )
+    if not all(isinstance(part, dict) for part in (intent, execution, observation, reconcile, effective)):
+        return None
+    try:
+        desired = intent["mode"]
+        applied = execution["applied_mode"]
+        execution_state = execution["state"]
+        legacy_apply_state = execution["legacy_apply_state"]
+        error_code, error_message = execution["error_code"], execution["error_message"]
+        observation_state = observation["state"]
+        reconcile_state = reconcile["state"]
+        live = effective["global_mode"]
+        override = effective["effective_override"]
+    except KeyError:
+        return None
+
+    modes = {"direct", "selective", "vpn"}
+    if (
+        not _routing_token(desired, modes)
+        or (applied is not None and not _routing_token(applied, modes))
+        or (live is not None and not _routing_token(live, modes | {"core_bypass", "unknown"}))
+        or (legacy_apply_state is not None and not _routing_token(
+            legacy_apply_state, {"clean", "pending", "applying", "failed"},
+        ))
+        or not _routing_token(execution_state, {"pending", "running", "failed", "idle", "unknown"})
+        or not _routing_token(observation_state, {"running", "degraded", "missing"})
+        or not _routing_token(
+            reconcile_state, {"in_sync", "runtime_drift", "intent_newer_than_runtime", "unknown"},
+        )
+        or (override is not None and not _routing_token(override, {"emergency_direct"}))
+        or (error_code is not None and not isinstance(error_code, str))
+        or (error_message is not None and not isinstance(error_message, str))
+    ):
+        return None
+    return {"ok": True, "routing": {
+        # The API projects a DIRECT default even when the intent row is absent.
+        "desired_mode": desired if legacy_apply_state is not None else None,
+        "applied_mode": applied,
+        "live_mode": live,
+        "execution_state": execution_state,
+        "observation_state": observation_state,
+        "reconcile_state": reconcile_state,
+        "effective_override": override,
+        "has_error": bool(error_code or error_message),
+    }}
+
+
 def _failure(code: str) -> int:
     print(json.dumps({"ok": False, "error_code": code}, sort_keys=True))
     return 1
@@ -115,6 +176,9 @@ def main(command: str, argv: list[str]) -> int:
     if command == "modules":
         parser.add_argument("action", choices=("list",))
         url, project = _MODULES_URL, _project_modules
+    elif command == "routing":
+        parser.add_argument("action", choices=("show",))
+        url, project = _ROUTING_URL, _project_routing
     elif command == "status":
         url, project = _HEALTH_URL, _project_status
     else:

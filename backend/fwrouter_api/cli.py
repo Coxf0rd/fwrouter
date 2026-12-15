@@ -410,7 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # importing lifecycle, diagnostic, or domain mutation services.
         from fwrouter_api.services.config_cli import main as config_main
         return config_main(arguments[1:])
-    if arguments and arguments[0] in {"status", "modules"}:
+    if arguments and arguments[0] in {"status", "modules", "routing"}:
         from fwrouter_api.services.local_api_cli import main as read_main
 
         return read_main(arguments[0], arguments[1:])
@@ -426,6 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     subparsers.add_parser("config", help="Read or conditionally update presentation configuration through the API.")
     subparsers.add_parser("status", help="Read API and SQLite health through the local API.")
     subparsers.add_parser("modules", help="List module states through the local API.")
+    subparsers.add_parser("routing", help="Read global routing state through the local API.")
     subparsers.add_parser("api-clients", help="Manage protected host-owned API client credentials.")
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_subparsers = reconcile_parser.add_subparsers(dest="reconcile_command")

@@ -83,6 +83,7 @@ def test_global_help_exposes_configuration_client_without_running_operation(caps
     assert "config" in help_text
     assert "status" in help_text
     assert "modules" in help_text
+    assert "routing" in help_text
 
 
 class _ResponseBody(BytesIO):
@@ -237,7 +238,8 @@ def test_status_requires_explicit_null_schema_for_unavailable_database(monkeypat
 @pytest.mark.parametrize(("argv", "path"), [
     (["status"], "health"),
     (["modules", "list"], "modules"),
-], ids=["status", "modules"])
+    (["routing", "show"], "state/routing"),
+], ids=["status", "modules", "routing"])
 @pytest.mark.parametrize(("payload", "http_status", "code"), [
     (b"private", 302, "LOCAL_API_REQUEST_FAILED"),
     (b"private", 403, "LOCAL_API_REQUEST_FAILED"),
@@ -262,3 +264,101 @@ def test_read_cli_rejects_bad_transport_or_payload(
     if http_status in {302, 403}:
         assert body.read_sizes == []
         assert body.closed
+
+
+@pytest.mark.parametrize(
+    ("apply_state", "live", "emergency", "expected_execution", "expected_observation", "expected_reconcile"),
+    [
+        ("clean", None, False, "idle", "missing", "runtime_drift"),
+        (None, None, False, "unknown", "missing", "unknown"),
+        ("clean", "direct", True, "idle", "running", "in_sync"),
+        (None, "direct", True, "unknown", "running", "in_sync"),
+        ("failed", "unknown", False, "failed", "degraded", "runtime_drift"),
+        ("clean", "core_bypass", False, "idle", "degraded", "runtime_drift"),
+    ],
+    ids=[
+        "clean-without-live", "missing-intent", "emergency-direct",
+        "emergency-without-intent", "failed-with-unknown-live", "core-bypass-readback",
+    ],
+)
+def test_routing_show_reads_serialized_state(
+    monkeypatch, capsys, apply_state, live, emergency,
+    expected_execution, expected_observation, expected_reconcile,
+):
+    from fwrouter_api.cli import main
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.routes.state import get_state_routing_endpoint
+    from fwrouter_api.services import state_projection
+
+    with db_session() as connection:
+        connection.execute("DELETE FROM routing_global_state WHERE id = 1")
+        if apply_state is not None:
+            connection.execute(
+                "INSERT INTO routing_global_state (id, desired_mode, applied_mode, apply_state, error_message) "
+                "VALUES (1, 'vpn', 'selective', ?, ?)",
+                (apply_state, "synthetic-private-apply-error" if apply_state == "failed" else None),
+            )
+
+    monkeypatch.setattr(state_projection, "read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(state_projection, "read_applied_manifest", lambda: None)
+    monkeypatch.setattr(
+        state_projection, "emergency_override",
+        lambda: {"provider_managed": True, "emergency_direct": True} if emergency else None,
+    )
+    monkeypatch.setattr(state_projection, "build_runtime_enforcement_state", lambda: {
+        "live_global_mode": live,
+        "enforcement_level": "owned_table_missing" if live is None else "global_direct_only",
+        "traffic_enforcement_guaranteed": emergency and live == "direct",
+    })
+
+    payload = get_state_routing_endpoint().model_dump(mode="json")
+    assert payload["error"] is None
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["routing", "show"]) == 0
+    rendered = json.loads(capsys.readouterr().out)
+    assert rendered["routing"]["has_error"] is (apply_state == "failed")
+    assert rendered == {"ok": True, "routing": {
+        "desired_mode": "vpn" if apply_state is not None else None,
+        "applied_mode": "selective" if apply_state is not None else None,
+        "live_mode": live,
+        "execution_state": expected_execution,
+        "observation_state": expected_observation,
+        "reconcile_state": expected_reconcile,
+        "effective_override": "emergency_direct" if emergency else None,
+        "has_error": apply_state == "failed",
+    }}
+    _assert_read_request(requests, "state/routing")
+    assert body.read_sizes == [64 * 1024 + 1]
+    assert body.closed
+
+
+@pytest.mark.parametrize(("block", "field", "value"), [
+    ("execution", "legacy_apply_state", None),
+    ("effective", "effective_override", None),
+    ("effective", "global_mode", []),
+    ("execution", "error_code", True),
+    ("observation", "state", "unrecognized-private-observation"),
+], ids=["missing-intent-marker", "missing-override", "mode-type", "error-type", "unknown-enum"])
+def test_routing_show_rejects_missing_or_invalid_fields(monkeypatch, capsys, block, field, value):
+    from fwrouter_api.cli import main
+
+    routing = {
+        "intent": {"mode": "direct"},
+        "execution": {
+            "applied_mode": None, "state": "unknown", "legacy_apply_state": None,
+            "error_code": None, "error_message": None,
+        },
+        "observation": {"state": "missing"},
+        "reconcile": {"state": "unknown"},
+        "effective": {"global_mode": None, "effective_override": None},
+    }
+    if value is None:
+        del routing[block][field]
+    else:
+        routing[block][field] = value
+    payload = {"ok": True, "error": None, "data": {"routing": routing}}
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["routing", "show"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
+    _assert_read_request(requests, "state/routing")
