@@ -195,24 +195,32 @@ Ask the backend to validate and normalize a draft before saving it:
 POST /api/v2/ui/external-connections/preview
 ```
 
-Example body:
+Preview requires a draft `connection_id` and does not save the connection. In this Headscale example it does not contact the placeholder URLs:
 
 ```json
 {
+  "connection_id": "headscale-preview",
   "label": "Headscale",
   "connection_type": "external_network_source",
   "location": "host",
   "runtime_type": "headscale",
   "integration_mode": "http_poll",
   "refresh_mode": "interval",
+  "endpoints": {
+    "client_inventory_url": "https://headscale.invalid/clients"
+  },
   "collector_config": {
-    "url": "http://127.0.0.1:8080/status",
+    "url": "https://headscale.invalid/status",
     "interval_seconds": 300,
     "timeout_seconds": 5,
     "apply_traffic": false
   }
 }
 ```
+
+HTTP 200 with top-level `ok: true` means the draft was normalized. Check `data.validation.ok` and `data.validation.readiness` for completeness. A ready draft does not prove a working connection.
+
+To create with `POST /api/v2/ui/external-connections`, omit both `connection_id` and `id`; the backend allocates the ID. `PUT /api/v2/ui/external-connections/<connection-id>` creates or fully replaces the record at that path. `PATCH` on the same path updates an existing record only. `system_id` is a mutable display identifier, not the connection's identity.
 
 External management client example:
 

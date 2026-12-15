@@ -954,6 +954,107 @@ def test_external_connection_interval_collector_only_runs_when_due(monkeypatch, 
     assert [item["connection_id"] for item in third] == ["connection-a"]
 
 
+def test_two_interval_external_collectors_isolate_failure_and_retry(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import external_collectors, external_connections_registry
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    collector_root = (tmp_path / "external-collectors").resolve()
+    collector_root.mkdir()
+    monkeypatch.setattr(external_collectors, "ALLOWED_FILE_ROOT", collector_root)
+    monkeypatch.setattr(external_collectors, "_LAST_RUN_AT", {})
+
+    def unexpected_io(*_args, **_kwargs):
+        raise AssertionError("This test permits only local file collection without accounting.")
+
+    for name in ("_read_http_json", "_read_local_accounting_json", "_run_command_json", "record_traffic_samples"):
+        monkeypatch.setattr(external_collectors, name, unexpected_io)
+
+    a, b = "collector-a", "collector-b"
+    shared_system_id = "shared-source"
+    path_a, path_b = collector_root / "a.json", collector_root / "b.json"
+
+    def write_status(path: Path, phase: str) -> None:
+        path.write_text(
+            json.dumps({"status": "ok", "details": {"phase": phase}, "traffic_samples": []}),
+            encoding="utf-8",
+        )
+
+    path_a.write_text("{", encoding="utf-8")
+    write_status(path_b, "b-first")
+
+    for connection_id, path, interval in ((a, path_a, 60), (b, path_b, 90)):
+        upsert_external_connection_record({
+            "connection_id": connection_id,
+            "system_id": shared_system_id,
+            "label": "Shared source",
+            "connection_type": "external_network_source",
+            "runtime_type": "provider-a",
+            "enabled": True,
+            "integration_mode": "file_read",
+            "refresh_mode": "interval",
+            "collector_config": {"path": str(path), "interval_seconds": interval, "apply_traffic": False},
+        })
+
+    # Hold creation time equal so the registry's connection_id tie-breaker puts A before B.
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE external_connections SET created_at = '2026-01-01 00:00:00' WHERE connection_id IN (?, ?)",
+            (a, b),
+        )
+    enabled = list_external_connections(enabled_only=True)
+    assert [(item["connection_id"], item["system_id"], item["runtime_type"]) for item in enabled] == [
+        (a, shared_system_id, "provider-a"), (b, shared_system_id, "provider-a"),
+    ]
+    assert [item["last_seen_at"] for item in enabled] == [None, None]
+
+    heartbeat_calls = []
+    mark_seen = external_connections_registry.mark_external_connection_seen
+
+    def track_heartbeat(connection_id):
+        mark_seen(connection_id)
+        heartbeat_calls.append(connection_id)
+
+    monkeypatch.setattr(external_connections_registry, "mark_external_connection_seen", track_heartbeat)
+
+    def collect(now, expected_ids, expected_attempts):
+        results = run_due_external_collectors_once(now=now)
+        assert [item["connection_id"] for item in results] == expected_ids
+        assert all(item["system_id"] == shared_system_id for item in results)
+        assert [external_connection_collector_last_run(key) for key in (a, b)] == expected_attempts
+        return results
+
+    def assert_success(result, phase):
+        assert result["ok"] is True and result["dry_run"] is False
+        assert result["payload_summary"]["status"] == "ok"
+        assert result["payload_summary"]["details"] == {"phase": phase}
+        assert result["payload_summary"]["traffic_samples_count"] == 0
+        assert result["traffic_result"] is None
+
+    failed_a, first_b = collect(1000.0, [a, b], [1000.0, 1000.0])
+    assert failed_a["ok"] is False
+    assert failed_a["error_code"] == "EXTERNAL_COLLECTOR_FAILED"
+    assert_success(first_b, "b-first")
+    assert heartbeat_calls == [b]
+    assert get_external_connection(a)["last_seen_at"] is None
+    assert get_external_connection(b)["last_seen_at"] is not None
+
+    write_status(path_a, "a-retry")
+    collect(1059.0, [], [1000.0, 1000.0])
+    assert heartbeat_calls == [b]
+    assert get_external_connection(a)["last_seen_at"] is None
+
+    (retried_a,) = collect(1060.0, [a], [1060.0, 1000.0])
+    assert_success(retried_a, "a-retry")
+    assert heartbeat_calls == [b, a]
+    assert get_external_connection(a)["last_seen_at"] is not None
+
+    write_status(path_b, "b-next")
+    (next_b,) = collect(1090.0, [b], [1060.0, 1090.0])
+    assert_success(next_b, "b-next")
+    assert heartbeat_calls == [b, a, b]
+
+
 def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.services import external_vpn, modules
 
