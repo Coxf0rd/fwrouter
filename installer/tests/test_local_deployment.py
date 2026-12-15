@@ -373,6 +373,57 @@ def test_stable_check_reports_pending_updater_without_changing_acceptance(
         assert deploy._identity_path(paths).read_bytes() == before
 
 
+def test_stable_check_reports_pending_updater_without_changing_acceptance(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
+    source = pristine_checkout(old_source.parent / "selected")
+    sha = deploy._source_commit(source, paths.owner_uid)
+    evidence = _qualification(sha)
+
+    @contextmanager
+    def fixture_source(_paths, recovery):
+        assert recovery is None
+        yield deploy.StableSource(source, evidence)
+
+    monkeypatch.setattr(deploy, "_temporary_main", fixture_source)
+    monkeypatch.setattr(deploy, "_current_main", lambda: sha)
+    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
+        "status": "PASS", "reason": None, "scope": "ui", "proof_sha256": "e" * 64})
+    assert deploy.main(["--stable", "--json"], paths_override=paths, owner_driver=owner_driver,
+                       system_driver=system_driver) == 0
+    accepted = json.loads(capsys.readouterr().out)["deployment_identity"]
+    deploy._write_config(paths.config, source, sha, paths.owner_uid)
+    assert deploy.main(["--check", "--json"], paths_override=paths) == 0
+    assert json.loads(capsys.readouterr().out)["acceptance"]["status"] == "VERIFIED"
+
+    record = dict(accepted, operation={
+        "kind": "self_upgrade", "status": "PENDING", "source_sha": sha, "source_path": str(source),
+        "operation_id": str(uuid.uuid4()), "candidate_module_sha256": "a" * 64,
+        "old_module_sha256": "b" * 64, "wrapper_sha256": "c" * 64, "verifier_sources": [],
+        "acceptance": {"status": "NOT_VERIFIED"},
+    })
+    for admitted, healthy, expected, status in (
+        (False, True, 3, "INCOMPLETE"), (False, False, 1, "FAILED"), (True, True, 3, "STABLE_RECOVERY_PENDING"),
+    ):
+        if admitted:
+            record.update(stable_admission=evidence)
+            record["operation"]["source_path"] = deploy.MAIN_ORIGIN
+        deploy._write_identity(paths, record)
+        before = deploy._identity_path(paths).read_bytes()
+        args = ["--stable"] if admitted else []
+        assert deploy.main([*args, "--check", "--json"],
+                           paths_override=deploy.replace(paths, runtime_healthy=healthy)) == expected
+        result = json.loads(capsys.readouterr().out)
+        updater = result["stages"]["Updater"]
+        assert updater["status"] == "INCOMPLETE"
+        assert ("--self-upgrade" in updater["detail"]) is (not admitted)
+        if admitted:
+            assert "--stable" in result["stages"]["Recovery"]["detail"]
+        assert result["status"] == status
+        assert result["acceptance"]["status"] == "VERIFIED"
+        assert deploy._identity_path(paths).read_bytes() == before
+
+
 def test_stable_staging_recovers_exact_source_and_cleans_up_after_interrupt(
         deployment_fixture, monkeypatch) -> None:
     deploy, paths, _, origin, *_ = deployment_fixture
