@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -395,31 +394,38 @@ def mark_external_connection_seen(
     if not normalized:
         return
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            """
-            SELECT value_json
-            FROM external_connections
-            WHERE connection_id = ?
-            """,
+            "SELECT value_json FROM external_connections WHERE connection_id = ?",
             (normalized,),
         ).fetchone()
         if row is None:
             return
-        payload = _json_loads(row["value_json"]) or {}
+        payload = _json_loads(row["value_json"])
+        if payload is None:
+            return
         if details:
             payload["last_event"] = dict(details)
-        connection.execute(
-            """
-            UPDATE external_connections
-            SET value_json = ?, last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE connection_id = ?
-            """,
-            (
-                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                normalized,
-            ),
-        )
-    clear_live_probe_cache_for_connection(normalized)
+            updated = connection.execute(
+                """
+                UPDATE external_connections
+                SET value_json = ?, last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE connection_id = ?
+                """,
+                (_json_dumps(payload), normalized),
+            )
+        else:
+            updated = connection.execute(
+                """
+                UPDATE external_connections
+                SET last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE connection_id = ?
+                """,
+                (normalized,),
+            )
+        changed = updated.rowcount > 0
+    if changed:
+        clear_live_probe_cache_for_connection(normalized)
 
 
 def get_external_connection_generated_state(connection_id: str) -> dict[str, Any] | None:

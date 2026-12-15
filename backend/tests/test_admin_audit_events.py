@@ -386,6 +386,139 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
         assert private not in encoded
 
 
+def test_external_collector_heartbeat_preserves_registry_payload_and_audit(monkeypatch) -> None:
+    from fwrouter_api.services import external_collectors, external_connections_registry as registry
+
+    owner_id, sibling_id = "heartbeat-owner", "heartbeat-sibling"
+    url = "https://heartbeat.invalid/status"
+    event_code = "external_connection.registry_changed"
+    config = {"system_id": "heartbeat-system", "connection_type": "external_management", "location": "host"}
+    registry.upsert_external_connection_record({
+        **config, "connection_id": owner_id, "integration_mode": "http_poll", "refresh_mode": "interval",
+        "collector_config": {"url": url, "timeout_seconds": 5, "apply_traffic": False},
+    })
+    registry.upsert_external_connection_record({**config, "connection_id": sibling_id})
+
+    def record(connection_id):
+        # Also called from the cache observer; this opens an independent SQLite connection.
+        with db_session() as connection:
+            return dict(connection.execute(
+                "SELECT * FROM external_connections WHERE connection_id = ?", (connection_id,),
+            ).fetchone())
+
+    def generated():
+        with db_session() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT * FROM external_connection_generated_state ORDER BY connection_id",
+            )]
+
+    old_seen, old_updated = "2001-02-03 04:05:06", "2002-03-04 05:06:07"
+    payload = json.loads(record(owner_id)["value_json"])
+    payload["last_event"] = {"previous_observation": True}
+    payload["legacy_extra"] = {"verbatim": "café"}
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    def seed_old_timestamps(value_json):
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE external_connections SET value_json=?, last_seen_at=?, updated_at=? WHERE connection_id=?",
+                (value_json, old_seen, old_updated, owner_id),
+            )
+        return record(owner_id)
+
+    sibling = record(sibling_id)
+    generated_before = generated()
+    audit_before = sorted(_audit_rows(event_code), key=lambda row: row["event_id"])
+    assert len(generated_before) == len(audit_before) == 2
+
+    reads, cache = [], []
+
+    def read_http(target, timeout):
+        reads.append((target, timeout))
+        return {"status": "ok", "provider_payload": "do-not-persist-fixture"}
+
+    def cache_observer(connection_id):
+        cache.append((connection_id, record(connection_id)))
+
+    def no_traffic(*_args, **_kwargs):
+        pytest.fail("A non-accounting heartbeat must not ingest traffic")
+
+    monkeypatch.setattr(external_collectors, "_read_http_json", read_http)
+    monkeypatch.setattr(external_collectors, "record_traffic_samples", no_traffic)
+    monkeypatch.setattr(registry, "clear_live_probe_cache_for_connection", cache_observer)
+
+    def verify_update(before, expected_raw):
+        current = record(owner_id)
+        changed = {"value_json", "last_seen_at", "updated_at"}
+        assert {key: current[key] for key in current.keys() - changed} == {key: before[key] for key in before.keys() - changed}
+        assert current["value_json"].encode("utf-8") == expected_raw.encode("utf-8")
+        assert current["last_seen_at"] == current["updated_at"]
+        assert current["last_seen_at"] not in (None, old_seen, old_updated)
+        assert cache[-1] == (owner_id, current)
+        assert record(sibling_id) == sibling and generated() == generated_before
+        assert sorted(_audit_rows(event_code), key=lambda row: row["event_id"]) == audit_before
+
+    before = seed_old_timestamps(raw)
+    result = external_collectors.run_external_connection_collector("Heartbeat Owner", dry_run=False)
+    assert result["ok"] is True and result["connection_id"] == owner_id and result["traffic_result"] is None
+    assert reads == [(url, 5)] and len(cache) == 1
+    verify_update(before, raw)
+
+    before = seed_old_timestamps(raw)
+    assert registry.mark_external_connection_seen("Heartbeat Owner", details={}) is None
+    assert len(cache) == 2
+    verify_update(before, raw)
+
+    before = seed_old_timestamps(raw)
+    details = {"legacy_observation": True}
+    assert registry.mark_external_connection_seen("Heartbeat Owner", details=details) is None
+    assert len(cache) == 3
+    expected = json.dumps({**payload, "last_event": details}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    verify_update(before, expected)
+
+
+@pytest.mark.parametrize(
+    "raw", ["{}", "", "[]", "{", None], ids=["empty-object", "empty-raw", "non-object", "malformed", "missing"],
+)
+def test_external_registry_heartbeat_validates_stored_object(monkeypatch, raw) -> None:
+    from fwrouter_api.services import external_connections_registry as registry
+
+    connection_id = "heartbeat-object"
+    original = "2001-02-03 04:05:06"
+    if raw is not None:
+        registry.upsert_external_connection_record({"connection_id": connection_id})
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE external_connections SET value_json=?, last_seen_at=?, updated_at=? WHERE connection_id=?",
+                (raw, original, original, connection_id),
+            )
+
+    def readback():
+        with db_session() as connection:
+            row = connection.execute(
+                "SELECT value_json, last_seen_at, updated_at FROM external_connections WHERE connection_id=?",
+                (connection_id,),
+            ).fetchone()
+            return tuple(row) if row is not None else None
+
+    invalidated = []
+    monkeypatch.setattr(registry, "clear_live_probe_cache_for_connection", invalidated.append)
+    if raw == "{}":
+        registry.mark_external_connection_seen(connection_id)
+        value, seen, updated = readback()
+        assert value == raw and seen == updated and seen not in (None, original)
+        assert invalidated == [connection_id]
+    else:
+        for details in (None, {"legacy_observation": True}):
+            if raw == "{":
+                with pytest.raises(json.JSONDecodeError):
+                    registry.mark_external_connection_seen(connection_id, details=details)
+            else:
+                assert registry.mark_external_connection_seen(connection_id, details=details) is None
+            assert readback() == ((raw, original, original) if raw is not None else None)
+            assert invalidated == []
+
+
 def _http_event_rows(client: TestClient, category: str, event_code: str) -> list[dict]:
     response = client.get("/api/v2/events/recent", params={"type": category, "limit": 100, "view": "summary"})
     assert response.status_code == 200
