@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import httpx
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -364,21 +365,33 @@ def _native_bulk_runtime_owner(adapter: dict[str, Any], incarnation: str) -> tup
     return (str(adapter.get("adapter_id") or "unknown"), str(owner or ""), incarnation)
 
 
-def _native_bulk_timestamp(value: Any) -> str | None:
-    if not isinstance(value, str) or "T" not in value and " " not in value:
+def _native_bulk_timestamp(value: Any, *, now: datetime) -> str | None:
+    if not isinstance(value, str) or ("T" not in value and " " not in value):
         return None
     try:
         timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return (timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp).astimezone(
-            timezone.utc,
-        ).strftime("%Y-%m-%d %H:%M:%S")
+        utc = (timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp).astimezone(timezone.utc)
+        return utc.strftime("%Y-%m-%d %H:%M:%S") if utc <= now else None
     except (ValueError, OverflowError):
         return None
 
 
-def _native_bulk_fresh(checked_at: str) -> bool:
-    cutoff = datetime.now(timezone.utc) - timedelta(seconds=DEFAULT_STALE_TTL_SECONDS)
-    return checked_at > cutoff.strftime("%Y-%m-%d %H:%M:%S")
+def _native_bulk_fresh(checked_at: str, now: datetime) -> bool:
+    cutoff = now - timedelta(seconds=DEFAULT_STALE_TTL_SECONDS)
+    return cutoff.strftime("%Y-%m-%d %H:%M:%S") < checked_at <= now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _native_probe_error_fields_valid(value: dict[str, Any]) -> bool:
+    return all(value.get(key) is None or isinstance(value[key], str) for key in ("error_code", "error_message"))
+
+
+def _active_direct_target_ids(connection: Any, logical_ids: list[str]) -> set[str]:
+    slots = ", ".join("?" for _ in logical_ids)
+    return {row["server_id"] for row in connection.execute(
+        f"""SELECT s.server_id FROM servers s WHERE s.inventory_state = 'active' AND s.server_id IN ({slots})
+            AND NOT EXISTS (SELECT 1 FROM logical_server_topology t WHERE t.logical_server_id = s.server_id)""",
+        logical_ids,
+    )}
 
 
 def get_logical_runtime_name(logical_server_id: str) -> str:
@@ -526,12 +539,12 @@ def _runtime_snapshot(
 
 def _revalidate_native_bulk(
     connection: Any, logical_id: str, pending: dict[str, Any], snapshot: dict[str, Any],
-    observations: list[dict[str, Any]],
+    observations: list[dict[str, Any]], owner: tuple,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]] | None:
-    owner = _native_bulk_owners(connection, [logical_id]).get(logical_id)
+    now = datetime.now(timezone.utc)
     if (
-        owner is None or owner[:2] != pending["owner"][:2]
-        or not _native_bulk_fresh(pending["checked_at"]) or not _native_bulk_fresh(snapshot["checked_at"])
+        owner[:2] != pending["owner"][:2]
+        or not _native_bulk_fresh(pending["checked_at"], now) or not _native_bulk_fresh(snapshot["checked_at"], now)
     ):
         return None
     target, roster, current = owner
@@ -563,7 +576,9 @@ def _revalidate_native_bulk(
     fresh = []
     for item in observations:
         checked_at = item.get("checked_at")
-        if not checked_at or not _native_bulk_fresh(checked_at):
+        if _native_bulk_timestamp(checked_at, now=now) is None and checked_at is not None:
+            return None
+        if not checked_at or not _native_bulk_fresh(checked_at, now):
             continue
         member_id = by_runtime[item["runtime_identity"]]["member_id"]
         old = seen.get(member_id)
@@ -595,6 +610,8 @@ def _import_runtime_snapshot(
     effective_only: bool = False,
     expected_selection_revision: int | None = None,
     native_bulk: dict[str, Any] | None = None,
+    bulk_connection: Any | None = None,
+    bulk_owner: tuple | None = None,
     validate_only: bool = False,
 ) -> dict[str, Any]:
     topology = get_logical_topology(logical_server_id) if native_bulk is None else {}
@@ -611,21 +628,17 @@ def _import_runtime_snapshot(
     observations = [item for item in snapshot.get("members") or [] if isinstance(item, dict)]
     if effective_only:
         observations = [item for item in observations if str(item.get("runtime_identity") or "") == effective_runtime]
-    with db_session() as connection:
-        if expected_selection_revision is not None:
+    with (nullcontext(bulk_connection) if bulk_connection is not None else db_session()) as connection:
+        if native_bulk is None and expected_selection_revision is not None:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
-            connection.execute("BEGIN" if validate_only else "BEGIN IMMEDIATE")
-            try:
-                revision_matches = read_selection_revision(connection) == expected_selection_revision
-            except ValueError:
-                if native_bulk is None:
-                    raise
-                revision_matches = False
-            if not revision_matches:
+            connection.execute("BEGIN IMMEDIATE")
+            if read_selection_revision(connection) != expected_selection_revision:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
         if native_bulk is not None:
-            checked = _revalidate_native_bulk(connection, logical_server_id, native_bulk, snapshot, observations)
+            if bulk_connection is None or bulk_owner is None:
+                return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+            checked = _revalidate_native_bulk(connection, logical_server_id, native_bulk, snapshot, observations, bulk_owner)
             if checked is None:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
             topology, by_runtime, observations = checked
@@ -731,6 +744,43 @@ def _import_runtime_snapshot(
     }
 
 
+def _accept_native_bulk_observations(
+    samples: dict[str, tuple[str, dict[str, Any]]], *, runtime_owner: tuple[str, str, str] | None,
+    revision: int | None, validate_only: bool,
+) -> dict[str, dict[str, Any]]:
+    """One alias lookup and one SQLite snapshot for the whole publication."""
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    if type(revision) is not int or runtime_owner is None or not runtime_owner[2]:
+        return {}
+    bound = {
+        server_id: pending for server_id, (target, pending) in samples.items()
+        if pending.get("kind") == _NATIVE_AUTO_BULK and pending.get("runtime") == runtime_owner
+        and pending.get("revision") == revision and isinstance(pending.get("snapshot"), dict)
+        and pending["snapshot"]["logical_runtime_target"] == target
+    }
+    if not bound:
+        return {}
+    with db_session() as connection:
+        connection.execute("BEGIN" if validate_only else "BEGIN IMMEDIATE")
+        try:
+            if read_selection_revision(connection) != revision:
+                return {}
+        except ValueError:
+            return {}
+        owners = _native_bulk_owners(connection, list(bound))
+        receipts = {
+            server_id: _import_runtime_snapshot(
+                server_id, pending["snapshot"], adapter={"adapter_id": runtime_owner[0]},
+                probe_reason=pending["reason"], probe_lane=pending["lane"], record_probe_outcome=True,
+                native_bulk=pending, bulk_connection=connection, bulk_owner=owners[server_id],
+                validate_only=validate_only,
+            )
+            for server_id, pending in bound.items() if server_id in owners
+        }
+    return receipts
+
+
 def persist_logical_server_probe_result(
     logical_server_id: str,
     pending: dict[str, Any],
@@ -739,24 +789,8 @@ def persist_logical_server_probe_result(
     probe_reason: str,
     probe_lane: str,
     expected_selection_revision: int | None,
-    native_runtime_owner: tuple[str, str, str] | None = None,
-    expected_runtime_target: str | None = None,
-    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Persist an automatic probe only after its caller revalidates ownership."""
-    if pending.get("kind") == _NATIVE_AUTO_BULK:
-        snapshot = pending.get("snapshot")
-        if (
-            type(expected_selection_revision) is not int or expected_selection_revision != pending.get("revision")
-            or native_runtime_owner is None or native_runtime_owner != pending.get("runtime")
-            or not isinstance(snapshot, dict) or snapshot.get("logical_runtime_target") != expected_runtime_target
-        ):
-            return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
-        return _import_runtime_snapshot(
-            logical_server_id, snapshot, adapter={"adapter_id": adapter_id},
-            probe_reason=probe_reason, probe_lane=probe_lane, record_probe_outcome=True,
-            expected_selection_revision=expected_selection_revision, native_bulk=pending, validate_only=validate_only,
-        )
     if str(pending.get("kind") or "") == "runtime_snapshot":
         return _import_runtime_snapshot(
             logical_server_id,
@@ -1599,10 +1633,13 @@ def check_logical_server_delay(
     probe_lane: str = "manual",
     persist_observation: bool = True,
     expected_selection_revision: int | None = None,
+    _direct_fallback_only: bool = False,
 ) -> dict[str, Any]:
     topology = get_logical_topology(logical_server_id)
     if topology is None:
         return {"ok": False, "logical_server_id": logical_server_id, "error_code": "LOGICAL_SERVER_NOT_FOUND"}
+    if _direct_fallback_only:
+        return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
     active_members = [member for member in topology["members"] if member["is_active"]]
     adapter, operations, capabilities = _runtime_context()
     with db_session() as connection:
@@ -1795,35 +1832,35 @@ def check_logical_server_delay(
 
 
 def _bound_native_bulk_delays(
-    logical_ids: list[str], *, adapter: dict[str, Any], operations: Any, revision: int,
-    test_url: str, timeout_ms: int,
+    logical_ids: list[str], *, operations: Any, runtime_owner: tuple[str, str, str], revision: int,
+    test_url: str, timeout_ms: int, probe_reason: str, probe_lane: str,
 ) -> list[dict[str, Any]]:
     def unavailable(logical_id: str) -> dict[str, Any]:
         return {
             "logical_server_id": logical_id, "ok": False, "status": "unknown", "checked_at": None,
             "error_code": "RUNTIME_LOGICAL_PROBE_FAILED", "probe_backend": "runtime_native",
-            "runtime_adapter_id": adapter.get("adapter_id"), "pending_observation": {"kind": _NATIVE_AUTO_BULK},
+            "runtime_adapter_id": runtime_owner[0], "pending_observation": {"kind": _NATIVE_AUTO_BULK},
         }
 
     results = {logical_id: unavailable(logical_id) for logical_id in logical_ids}
-    if not results:
-        return []
+    if not results or not runtime_owner[2]:
+        return list(results.values())
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
     try:
         with db_session() as connection:
             connection.execute("BEGIN")
-            owners = _native_bulk_owners(connection, logical_ids) if read_selection_revision(connection) == revision else {}
+            if read_selection_revision(connection) != revision:
+                return list(results.values())
+            owners = _native_bulk_owners(connection, logical_ids)
+            direct_ids = _active_direct_target_ids(connection, logical_ids)
     except ValueError:
         return list(results.values())
+    for item in direct_ids:
+        results[item]["direct_fallback"] = True
     if not owners:
         return list(results.values())
     try:
-        read_incarnation = getattr(operations, "runtime_incarnation", None)
-        incarnation = str(read_incarnation() or "") if callable(read_incarnation) else ""
-        if not incarnation:
-            return list(results.values())
-        runtime_owner = _native_bulk_runtime_owner(adapter, incarnation)
         snapshots = operations.probe_logical_groups(
             [owners[item][0] for item in logical_ids if item in owners], test_url=test_url, timeout_ms=timeout_ms,
         )
@@ -1836,17 +1873,20 @@ def _bound_native_bulk_delays(
         target = snapshot.get("logical_runtime_target") if isinstance(snapshot, dict) else None
         if isinstance(target, str):
             by_target.setdefault(target, []).append(snapshot)
+    now = datetime.now(timezone.utc)
     for logical_id, owner in owners.items():
         target, roster, _ = owner
         matches = by_target.get(target, [])
         if len(matches) != 1:
             continue
         snapshot = matches[0]
-        group_time = _native_bulk_timestamp(snapshot.get("checked_at") or snapshot.get("observed_at"))
+        group_stamp = snapshot.get("checked_at")
+        group_time = _native_bulk_timestamp(snapshot.get("observed_at") if group_stamp is None else group_stamp, now=now)
         members = snapshot.get("members")
         if (
-            not group_time or not _native_bulk_fresh(group_time) or not isinstance(members, list)
-            or type(snapshot.get("ok")) is not bool
+            not group_time or not _native_bulk_fresh(group_time, now) or not isinstance(members, list)
+            or type(snapshot.get("ok")) is not bool or not _native_probe_error_fields_valid(snapshot)
+            or snapshot.get("probe_outcome") not in (None, "success", "timeout")
         ):
             continue
 
@@ -1857,12 +1897,18 @@ def _bound_native_bulk_delays(
             name = member.get("runtime_identity") if isinstance(member, dict) else None
             if not isinstance(name, str) or name not in by_name or name in observed:
                 break
-            sample_time = _native_bulk_timestamp(member.get("checked_at"))
-            if not sample_time and (member.get("checked_at") is not None or member.get("status") in ("healthy", "failed")):
+            sample_time = _native_bulk_timestamp(member.get("checked_at"), now=now)
+            status = member.get("status")
+            latency = member.get("latency_ms")
+            if (
+                status not in ("healthy", "failed", "unknown", "stale", "unsupported")
+                or not _native_probe_error_fields_valid(member)
+                or ((status == "healthy" or latency is not None) and (type(latency) is not int or not 0 <= latency <= 65535))
+                or (not sample_time and (member.get("checked_at") is not None or status in ("healthy", "failed")))
+            ):
                 break
             observed[name] = {
-                "runtime_identity": name, "checked_at": sample_time, "status": member.get("status"),
-                "latency_ms": member.get("latency_ms") if type(member.get("latency_ms")) is int else None,
+                "runtime_identity": name, "checked_at": sample_time, "status": status, "latency_ms": latency,
                 "error_code": member.get("error_code"), "error_message": member.get("error_message"),
             }
         if len(observed) != len(members):
@@ -1870,20 +1916,22 @@ def _bound_native_bulk_delays(
         effective = observed.get(effective_name) if isinstance(effective_name, str) else None
         timeout = (
             snapshot["ok"] is False and not members and effective_name in (None, "")
-            and _group_probe_outcome(snapshot) == "timeout"
+            and snapshot.get("error_code") == "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT"
+            and snapshot.get("probe_outcome") in (None, "timeout")
         )
         if timeout:
             checked_at = group_time
-        elif snapshot["ok"] is True and effective and effective.get("status") in ("healthy", "failed"):
+        elif (
+            snapshot["ok"] is True and snapshot.get("probe_outcome") in (None, "success")
+            and effective and effective.get("status") in ("healthy", "failed")
+        ):
             checked_at = effective["checked_at"]
         else:
             continue
-        if not checked_at or not _native_bulk_fresh(checked_at):
+        if not checked_at or not _native_bulk_fresh(checked_at, now):
             continue
         ok = not timeout and effective["status"] == "healthy"
         latency = effective.get("latency_ms") if ok else None
-        if ok and (type(latency) is not int or not 0 <= latency <= 65535):
-            continue
         results[logical_id] = {
             **results[logical_id], "ok": ok, "status": "success" if ok else "failed",
             "latency_ms": latency, "checked_at": checked_at,
@@ -1902,6 +1950,7 @@ def _bound_native_bulk_delays(
                     "error_code": snapshot.get("error_code"), "error_message": snapshot.get("error_message"),
                 },
                 "owner": owner, "revision": revision, "checked_at": checked_at, "runtime": runtime_owner,
+                "reason": probe_reason, "lane": probe_lane,
             },
         }
     return list(results.values())
@@ -1916,19 +1965,24 @@ def check_logical_server_delays(
     probe_lane: str = "manual",
     persist_observation: bool = True,
     expected_selection_revision: int | None = None,
+    _bound_runtime: tuple[dict[str, Any], Any, tuple[str, str, str]] | None = None,
 ) -> list[dict[str, Any]] | None:
     ordered_ids = list(dict.fromkeys(str(item) for item in logical_server_ids if str(item).strip()))
-    adapter, operations, capabilities = _runtime_context()
+    if _bound_runtime is None:
+        adapter, operations, capabilities = _runtime_context()
+    else:
+        adapter, operations, runtime_owner = _bound_runtime
+        capabilities = set(adapter.get("capabilities") or ())
     if not (
         _native_health_available(operations, capabilities)
         and RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY in capabilities
         and callable(getattr(operations, "probe_logical_groups", None))
     ):
         return None
-    if not persist_observation and probe_lane != "manual" and type(expected_selection_revision) is int:
+    if _bound_runtime is not None and not persist_observation and probe_lane != "manual" and type(expected_selection_revision) is int:
         return _bound_native_bulk_delays(
-            ordered_ids, adapter=adapter, operations=operations, revision=expected_selection_revision,
-            test_url=test_url, timeout_ms=timeout_ms,
+            ordered_ids, operations=operations, runtime_owner=runtime_owner, revision=expected_selection_revision,
+            test_url=test_url, timeout_ms=timeout_ms, probe_reason=probe_reason, probe_lane=probe_lane,
         )
     with db_session() as connection:
         if not ordered_ids:

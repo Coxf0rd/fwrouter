@@ -1794,7 +1794,11 @@ class MihomoHttpAdapter(MihomoAdapter):
                     "observed_at": datetime.now(timezone.utc).isoformat(),
                     "evidence_source": "runtime_native",
                     "members": [],
-                    "error_code": "RUNTIME_LOGICAL_GROUP_PROBE_FAILED",
+                    "error_code": (
+                        "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT"
+                        if isinstance(exc, (httpx.TimeoutException, TimeoutError)) and not isinstance(exc, httpx.PoolTimeout)
+                        else "RUNTIME_LOGICAL_GROUP_PROBE_FAILED"
+                    ),
                     "error_message": str(exc),
                 }, None
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mihomo-group-probe") as executor:
