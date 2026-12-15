@@ -2386,7 +2386,25 @@ def select_vpn_auto_server(
                         "auto_transition": {**result["auto_transition"], "outcome": "deferred"},
                     })
                     return result
-                apply_result = runtime_operations.apply_server(selected_runtime_target)
+                apply_server = getattr(runtime_operations, "apply_server", None)
+                if not callable(apply_server):
+                    result.update({
+                        "ok": False,
+                        "applied": False,
+                        "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED",
+                        "error_message": (
+                            "Active VPN runtime adapter does not expose a callable apply_server operation."
+                        ),
+                        "fail_open_direct_recommended": False,
+                        "selection_outcome": "failed",
+                        "auto_transition": {
+                            **result["auto_transition"],
+                            "outcome": "failed",
+                            "selector_readback": "unconfirmed",
+                        },
+                    })
+                    return result
+                apply_result = apply_server(selected_runtime_target)
                 result["applied"] = apply_result.ok
                 result["apply_result"] = apply_result.to_dict()
                 apply_details = getattr(apply_result, "details", None)

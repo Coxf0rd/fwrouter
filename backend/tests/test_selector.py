@@ -853,6 +853,145 @@ def test_select_vpn_auto_server_persists_active_auto_server_id_after_apply(
     assert details["source"] == "selector"
 
 
+@pytest.mark.parametrize("case", ["missing", "noncallable", "same-active"])
+def test_selector_switch_requires_callable_only_for_native_apply(
+    monkeypatch, tmp_path: Path, case: str,
+) -> None:
+    from fwrouter_api.routes.selector import SwitchVpnAutoRequest, switch_vpn_auto_selector_endpoint
+    from fwrouter_api.services import runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import commit_active_selection, read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-1")
+    with db_session() as connection:
+        initial = read_selection_fence(connection)
+        assert commit_active_selection(
+            connection,
+            expected_revision=initial["revision"],
+            expected_active_server_id="srv-1",
+            expected_provenance_decision_id=initial["decision_id"],
+            server_id="srv-1",
+            provenance={"decision_id": "original-decision", "selected_server_id": "srv-1"},
+        ) == initial["revision"] + 1
+        before = read_selection_fence(connection)
+
+    health_guards: list[bool] = []
+    inventory_guards: list[bool] = []
+    probe_ids: list[list[str]] = []
+
+    def health():
+        health_guards.append(selector_service.xray_writer_guard_is_held())
+        return SimpleNamespace(
+            runtime_state="running",
+            active_server_id="srv-1",
+            details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+        )
+
+    def list_servers():
+        inventory_guards.append(selector_service.xray_writer_guard_is_held())
+        return [SimpleNamespace(server_id="srv-1"), SimpleNamespace(server_id="srv-2")]
+
+    def preprobe(ids, **kwargs):
+        assert not selector_service.xray_writer_guard_is_held()
+        assert kwargs["update_state"] is False
+        assert kwargs["expected_selection_revision"] == before["revision"]
+        probe_ids.append(list(ids))
+        return [
+            {
+                "status": "success",
+                "last_ping_ms": 10 if server_id == "srv-1" else 30,
+                "latency_label": "ok",
+                "error_code": None,
+                "updated_state": False,
+            }
+            for server_id in ids
+        ]
+
+    def forbid_postprobe(*args, **kwargs):
+        pytest.fail("unexpected post-switch probe")
+
+    runtime = SimpleNamespace(
+        health=health, list_servers=list_servers, runtime_incarnation=lambda: "synthetic-incarnation",
+    )
+    if case == "noncallable":
+        runtime.apply_server = "not-callable"
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE,
+        adapter_id="synthetic-native-switch",
+        capabilities=frozenset({
+            RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS, RUNTIME_CAPABILITY_APPLY_SERVER,
+        }),
+        priority=100,
+        replacement_targets=frozenset({"mihomo"}),
+        resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+        operations_factory=lambda _adapter: runtime,
+    ))
+    monkeypatch.setattr(selector_service, "check_server_delays", preprobe)
+    monkeypatch.setattr(selector_service, "check_server_delay", forbid_postprobe)
+
+    same_active = case == "same-active"
+    response = switch_vpn_auto_selector_endpoint(SwitchVpnAutoRequest(
+        confirm_switch=True,
+        requested_by="external_client",
+        management_context={"client_name": "pytest", "action": "switch_best_vpn_auto_server"},
+        exclude_active=not same_active,
+        update_ping_state=False,
+    ))
+    assert response.error is None
+    assert response.ok is same_active
+    result = response.data["selector"]
+    assert result["runtime_adapter_id"] == "synthetic-native-switch"
+    assert result["management_attribution"]["attribution_complete"] is True
+    assert result["apply"] is True and result["applied"] is False
+    assert result["apply_result"] is None
+    assert result["active_before"] == result["active_after"] == "srv-1"
+    assert result["selected_server_id"] == ("srv-1" if same_active else "srv-2")
+    assert result["operation_id"]
+    assert result["selection_revision"] == before["revision"]
+    assert result["post_check"]["status"] == "not_run"
+    assert result["post_switch_check"] is None
+    assert health_guards == [False, True]
+    assert inventory_guards == [False]
+    assert len(probe_ids) == 1
+    assert sorted(probe_ids[0]) == (["srv-1", "srv-2"] if same_active else ["srv-2"])
+
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+        events = connection.execute(
+            "SELECT event_type, details_json FROM operational_logs"
+            " WHERE event_type IN ('server_selection_noop', 'vpn_auto_server_switched')"
+        ).fetchall()
+
+    transition = result["auto_transition"]
+    assert transition["active_before_id"] == transition["active_after_id"] == "srv-1"
+    if same_active:
+        assert result["ok"] is True and result["noop"] is True
+        assert result["selection_outcome"] == transition["outcome"] == "noop"
+        assert transition["selector_readback"] == "matched_before"
+        assert transition["changed"] is False
+        assert [row["event_type"] for row in events] == ["server_selection_noop"]
+        assert json.loads(events[0]["details_json"])["result"] == "no_op"
+    else:
+        assert result["ok"] is False
+        assert result["error_code"] == "VPN_RUNTIME_SELECTOR_UNSUPPORTED"
+        assert result["selection_outcome"] == transition["outcome"] == "failed"
+        assert transition["selected_server_id"] == "srv-2"
+        assert transition["changed"] is None
+        assert transition["selector_readback"] == "unconfirmed"
+        assert transition["correlation_id"] is None
+        assert result["effective_route"]["changed"] is None
+        assert result["effective_route"]["traffic_impact_confirmed"] is False
+        assert result["fail_open_direct_recommended"] is False
+        assert "selection_provenance" not in result
+        assert "active_after_identity_status" not in result
+        assert "selector_readback_matches" not in result
+        assert events == []
+
+
 def test_selector_probe_barrier_rejects_newer_selection_revision_without_apply(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.services import runtime_adapters
     from fwrouter_api.services import vpn_auto_exclusive
