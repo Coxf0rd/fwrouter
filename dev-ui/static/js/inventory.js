@@ -188,6 +188,9 @@ const statusKey = (r) =>
     : r.active === false
       ? "inactive"
       : "deviceUnknown";
+const snapshotEgress = (r) =>
+  busy || feedback || !hasClientCard(r) ? null : r.egress;
+const snapshotEgressLabel = () => l("Выход по снимку", "Egress in snapshot");
 const deviceColumns = (settings) => [
   { key: "device", label: () => t("device"), sort: (r) => r.name },
   { key: "address", label: () => t("address"), sort: address },
@@ -207,6 +210,9 @@ const deviceColumns = (settings) => [
       numeric: true,
     },
   ]),
+  ...(readOnly && settings
+    ? [{ key: "snapshot-egress", label: snapshotEgressLabel, sort: snapshotEgress }]
+    : []),
   ...(settings || readOnly
     ? [
         {
@@ -261,7 +267,8 @@ function deviceRow(row, settings) {
   const badge = hasModuleStatus(row)
     ? rowModuleStatus(row).html
     : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`;
-  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td>${traffic}${settings || readOnly ? `<td>${badge}</td>` : ""}${settings ? `<td>${edit}</td>` : ""}</tr>`;
+  const egress = readOnly && settings ? `<td>${snapshotEgress(row) ?? "—"}</td>` : "";
+  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td>${traffic}${egress}${settings || readOnly ? `<td>${badge}</td>` : ""}${settings ? `<td>${edit}</td>` : ""}</tr>`;
 }
 const filters = [
   {
@@ -288,6 +295,12 @@ const filters = [
         ? v === "module:" + (r.moduleStatus ?? "unknown")
         : statusKey(r) === v,
   },
+  ...(readOnly ? [{
+    key: "snapshot-egress",
+    label: snapshotEgressLabel,
+    options: () => [["DIRECT", "DIRECT"], ["VPN", "VPN"]],
+    test: (r, value) => snapshotEgress(r) === value,
+  }] : []),
 ];
 const deviceTables = Object.fromEntries(
   [false, true].map((settings) => [
@@ -492,7 +505,7 @@ export function loadInventory(internal = false) {
             : "—",
         ingress: direction(row.ingress),
         egress: direction(
-          Object.hasOwn(row, "egress") ? row.egress : row.route,
+          readOnly || Object.hasOwn(row, "egress") ? row.egress : row.route,
         ),
       }));
       loaded = true;

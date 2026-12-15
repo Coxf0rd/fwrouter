@@ -459,7 +459,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
         classList: { toggle() {} }, setAttribute() {}, removeAttribute() {}, toggleAttribute() {},
       });
       const table = () => ({
-        before(bar) { this.bar = bar; }, after() {}, addEventListener() {},
+        before(bar) { this.bar = bar; }, after() {},
+        addEventListener(type, handler) { this[type] = handler; },
         contains: () => false, setAttribute() {},
       });
       const admin = table(), settings = table();
@@ -477,14 +478,16 @@ test("read-only views interpret the actual facade projections", async (t) => {
         dataset: {}, contains: () => false, querySelector: () => ({}),
         addEventListener(type, handler) { this[type] = handler; },
       });
-      const filter = (value) => settings.bar.change({ target: { dataset: { tableFilter: "status" }, value } });
+      const filter = (value, tableFilter = "status") =>
+        settings.bar.change({ target: { dataset: { tableFilter }, value } });
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
       const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
-      const items = [client, { ...client, id: "b" }, module,
+      const items = [{ ...client, egress: "VPN" }, { ...client, id: "b", egress: "DIRECT" },
+        { ...module, egress: "VPN" },
         { ...module, id: "p", name: "Module-P", status: "partial" },
-        { ...client, id: "n", category: "network", name: "Twin" },
-        { ...client, id: "e", category: "external", name: "Twin" },
-        { ...client, category: "connections", id: "link", name: "Link" }];
+        { ...client, id: "n", category: "network", name: "Twin", route: "VPN" },
+        { ...client, id: "e", category: "external", name: "Twin", egress: "direct" },
+        { ...client, category: "connections", id: "link", name: "Link", egress: "DIRECT" }];
       const full = json({ ok: true, data: { items, complete: true } });
       const modules = json({ ok: true, data: {
         items: [
@@ -505,7 +508,26 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
         assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
       }
-      assert.equal(await loadInventory(), false);
+      const egressCells = /<td>(DIRECT|VPN)<\/td>/g;
+      assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
+      assert.doesNotMatch(admin.innerHTML, /snapshot-egress|<td>(DIRECT|VPN)<\/td>/);
+      const beforeFilter = reads.length;
+      const sortEgress = () => settings.click({ target: { closest: () => ({ dataset: { tableSort: "snapshot-egress" } }) } });
+      sortEgress();
+      assert.match(settings.innerHTML, /data-row-id="b".*data-row-id="c".*data-row-id="n"/s);
+      sortEgress();
+      sortEgress();
+      for (const [value, id] of [["DIRECT", "b"], ["VPN", "c"]]) {
+        filter(value, "snapshot-egress");
+        assert.deepEqual([...settings.innerHTML.matchAll(/data-row-id="([^"]+)"/g)].map((m) => m[1]), [id]);
+      }
+      filter("", "snapshot-egress");
+      assert.equal(reads.length, beforeFilter, "Sorting and filtering must not read the API");
+
+      const partial = loadInventory();
+      assert.equal(settings.innerHTML.match(egressCells), null, "Pending inventory is unclassified");
+      assert.equal(await partial, false);
+      assert.equal(settings.innerHTML.match(egressCells), null);
       assert.doesNotMatch(settings.innerHTML, /badge green/);
       filter("deviceActive");
       assert.doesNotMatch(settings.innerHTML, /LAN-client/);
@@ -517,6 +539,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(elements.inventoryStatus.textContent, /устаревшие/);
       assert.equal(await retry, true);
       assert.match(admin.innerHTML, /badge green/);
+      filter("");
+      assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
       filter("module:active");
       assert.equal(await loadModules(), true);
       renderDevices(true);
@@ -989,6 +1013,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         renderDevices();
         renderDevices(true);
         assert.equal(moduleInventoryState().selectedId, null);
+        if (readDenied("inventory")) assert.equal(settings.innerHTML.match(egressCells), null);
         assert.equal(moduleInventoryState().items.length, 1);
       }, { items, complete: true }, () => /LAN-client|Module-M/.test(admin.innerHTML + settings.innerHTML),
       loadInitialInventory, admin, settings);
