@@ -530,7 +530,7 @@ def _success_vpn_apply_result(previous_state: str = "missing") -> ScriptResult:
     )
 
 
-def _unverified_vpn_apply_result(previous_state: str = "missing") -> ScriptResult:
+def _unverified_vpn_apply_result(previous_state: str = "missing", *, tproxy_port: int = 5202) -> ScriptResult:
     return _script_result(
         "dataplane_apply",
         stdout_payload={
@@ -559,7 +559,7 @@ def _unverified_vpn_apply_result(previous_state: str = "missing") -> ScriptResul
             },
             "vpn_contract_ready": True,
             "vpn_external_path_verified": False,
-            "vpn_tproxy_port": 5202,
+            "vpn_tproxy_port": tproxy_port,
             "message": "vpn apply unverified",
         },
     )
@@ -3916,6 +3916,162 @@ def test_apply_pipeline_unverified_vpn_egress_remains_fail_closed(
     assert sum(script_id == "dataplane_apply" for script_id, _args in fake_runner.calls) == 1
     assert sum(script_id == "dataplane_rollback" for script_id, _args in fake_runner.calls) == 0
     assert sum(script_id == "dataplane_check" for script_id, _args in fake_runner.calls) == 1
+
+
+def test_global_vpn_apply_keeps_external_explicit_owner_independent(
+    monkeypatch,
+    tmp_path: Path,
+    isolated_host_observations,
+) -> None:
+    from fwrouter_api.services import external_connections_registry as registry
+    from fwrouter_api.services import external_vpn, runtime_adapters, vpn_runtime_control
+
+    ports = {"redir_port": 16080, "tproxy_port": 16081, "full_vpn_redir_port": 16082, "full_vpn_tproxy_port": 16083}
+    vpn_id, explicit_id, system_id = "edge-vpn-link", "edge-explicit-link", "shared-edge"
+    tcp_probes: list[int] = []
+
+    def synthetic_tcp_probe(port: int) -> bool:
+        tcp_probes.append(port)
+        assert port == ports["redir_port"]
+        return True
+
+    def unexpected_io(*_args, **_kwargs):
+        pytest.fail("The synthetic role-isolation scenario must not call a live runtime")
+
+    monkeypatch.setattr(modules_service, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(dataplane_status_service, "probe_live_global_mode", unexpected_io)
+    monkeypatch.setattr(dataplane_global_service, "_mihomo_health", lambda: MihomoHealth(
+        runtime_state=MihomoRuntimeState.STOPPED,
+    ))
+    monkeypatch.setattr(dnsmasq_service, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(apply_service, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(apply_service, "reconcile_dnsmasq_rules", unexpected_io)
+    monkeypatch.setattr(apply_service, "prime_runtime_read_models_async", lambda **_: False)
+    monkeypatch.setattr(native_proof_service, "write_core_native_apply_receipt", lambda **_: False)
+    monkeypatch.setattr(external_vpn, "_tcp_port_ready", synthetic_tcp_probe)
+    monkeypatch.setattr(external_vpn, "urlopen", unexpected_io)
+    monkeypatch.setattr(vpn_runtime_control, "urlopen", unexpected_io)
+    monkeypatch.setattr(apply_service, "probe_live_global_mode", lambda: _live_mode_probe("vpn"))
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _enable_vpn_module()
+    vpn = registry.upsert_external_connection_record({
+        "connection_id": vpn_id, "system_id": system_id, "label": "Synthetic transparent runtime",
+        "connection_type": "external_vpn_module", "replacement_target": "mihomo", "enabled": True,
+        "endpoints": {
+            "tcp_redir_port": ports["redir_port"],
+            "udp_tproxy_port": ports["tproxy_port"],
+            "full_tcp_redir_port": ports["full_vpn_redir_port"],
+            "full_udp_tproxy_port": ports["full_vpn_tproxy_port"],
+        },
+    })
+    registry.upsert_external_connection_record({
+        "connection_id": explicit_id, "system_id": system_id, "label": "Synthetic explicit runtime",
+        "connection_type": "external_vpn_module", "replacement_target": "xray", "enabled": True,
+        "endpoints": {"controller_url": "https://explicit.invalid/controller"},
+    })
+    explicit_row = registry.get_external_connection(explicit_id)
+    explicit = runtime_adapters.active_explicit_client_runtime_adapter()
+    assert explicit_row is not None and explicit_row["enabled"] is True
+    assert vpn["system_id"] == explicit_row["system_id"] == system_id
+    assert explicit["role"] == runtime_adapters.RUNTIME_ROLE_EXPLICIT_CLIENT
+    assert explicit["adapter_id"] == "external_explicit_client_runtime"
+    assert explicit["source"]["connection_id"] == explicit_id and explicit["source"]["system_id"] == system_id
+    assert explicit["ready"] is True and explicit["lifecycle_mode"] == "external" and explicit["contour"] is None
+
+    no_tproxy = _script_result("dataplane_check", returncode=1, stdout_payload={
+        "ok": False, "operation": "check", "stage": "check", "adapter": "nft-owned-table",
+        "error_code": "NFT_VPN_TPROXY_PORT_MISSING", "message": "VPN contour requires manifest tproxy_port.",
+    })
+    fake_runner = _FakeRunner({
+        "dataplane_check": [_success_check_result(table_exists=False), no_tproxy],
+        "dataplane_apply": [_unverified_vpn_apply_result(tproxy_port=ports["tproxy_port"])],
+    })
+    monkeypatch.setattr(apply_service, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=fake_runner))
+    manifest_state = {
+        "routing_global_state": {
+            "desired_mode": "vpn", "applied_mode": "vpn", "selective_default": "direct", "server_mode": "auto",
+        },
+        "subjects": [],
+        "extra": {"rules_effective": {"rules": []}},
+    }
+    first_job = _create_apply_job()
+    result = run_apply_pipeline(
+        job_id=str(first_job["job_id"]), reason="synthetic-role-apply", mode=ApplyMode.APPLY,
+        input_data={"source": "pytest"}, manifest_state=manifest_state,
+    )
+    assert result["ok"] is True and result["stage"] == "verify" and result["rollback"] is None
+    assert result["dataplane"]["details"]["vpn_tproxy_port"] == ports["tproxy_port"]
+    assert result["enforcement_level"] == "global_vpn_fail_closed"
+    paths = result["manifest"]["paths"]
+    promoted = [
+        Path(paths[key]) for key in (
+            "current_manifest_path", "current_nft_path", "applied_manifest_path", "applied_nft_path",
+            "last_good_manifest_path", "last_good_nft_path",
+        )
+    ]
+    assert all(path.is_relative_to(tmp_path) for path in promoted)
+    before_dry_run = {path: path.read_bytes() for path in promoted}
+    applied = json.loads(before_dry_run[Path(paths["applied_manifest_path"])])
+    preflight = applied["global_preflight"]
+    vpn_source = preflight["vpn_adapter"]["source"]
+    assert preflight["vpn_adapter"]["adapter"] == "external_vpn_module"
+    assert vpn_source["connection_id"] == vpn_id and vpn_source["system_id"] == system_id
+    for contour in (applied["vpn_contour"], preflight["vpn_contour"]):
+        assert contour["source"] == vpn_source
+        assert {key: contour[key] for key in ports} == ports
+    assert applied["vpn_contour"]["required"] is True
+    assert preflight["vpn_policy_installed"] is True and preflight["vpn_egress_target_present"] is True
+    assert preflight["vpn_external_path_verified"] is False and preflight["vpn_egress_ready"] is False
+    assert applied["runtime_enforcement"]["enforcement_level"] == "global_vpn_fail_closed"
+    assert registry.get_external_connection(explicit_id) == explicit_row
+    assert runtime_adapters.active_explicit_client_runtime_adapter() == explicit
+    assert tcp_probes and set(tcp_probes) == {ports["redir_port"]}
+    probes_before_disable = list(tcp_probes)
+
+    disabled = registry.upsert_external_connection_record({**vpn, "enabled": False})
+    assert disabled["enabled"] is False
+    assert [row["connection_id"] for row in registry.list_external_connections(enabled_only=True)] == [explicit_id]
+    second_job = create_job("apply_pipeline_test", lock_key="apply-pipeline-role-dry-run", requested_by="pytest")
+    dry = run_apply_pipeline(
+        job_id=str(second_job["job_id"]), reason="synthetic-role-dry-run", mode=ApplyMode.DRY_RUN,
+        input_data={"source": "pytest"}, manifest_state=manifest_state,
+    )
+    assert dry["apply_id"] != result["apply_id"]
+    assert dry["ok"] is False and dry["stage"] == "check" and dry["rollback"] is None
+    assert dry["dataplane"]["operation"] == "check"
+    assert dry["dataplane"]["error_code"] == "NFT_VPN_TPROXY_PORT_MISSING"
+    dry_paths = dry["manifest"]["paths"]
+    candidate_path = Path(dry_paths["candidate_manifest_path"])
+    assert candidate_path.is_relative_to(tmp_path)
+    candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
+    dry_preflight = candidate["global_preflight"]
+    assert candidate["summary"]["global_mode"] == "vpn"
+    assert candidate["vpn_contour"] == {"required": True}
+    assert dry_preflight["vpn_contour"] == {}
+    assert dry_preflight["vpn_adapter"] == {"adapter": "mihomo", "source": {"kind": "managed", "module": "mihomo"}}
+    assert candidate["dataplane_profile"]["vpn_routing_contract"] is None
+    assert dry_preflight["vpn_egress_target_present"] is False and dry_preflight["vpn_egress_ready"] is False
+    assert dry_preflight["vpn_external_path_verified"] is False
+    candidate_nft_path = Path(dry_paths["candidate_nft_path"])
+    assert candidate_nft_path.is_relative_to(tmp_path)
+    candidate_nft = candidate_nft_path.read_text(encoding="utf-8")
+    assert all(f" to :{port} " not in candidate_nft for port in ports.values())
+    assert tcp_probes == probes_before_disable
+    assert registry.get_external_connection(explicit_id) == explicit_row
+    assert runtime_adapters.active_explicit_client_runtime_adapter() == explicit
+    assert {path: path.read_bytes() for path in promoted} == before_dry_run
+    assert [script_id for script_id, _ in fake_runner.calls] == [
+        "dataplane_check", "dataplane_apply", "dataplane_check",
+    ]
+    with db_session() as connection:
+        statuses = dict(connection.execute(
+            "SELECT apply_id, status FROM apply_versions WHERE apply_id IN (?, ?)",
+            (result["apply_id"], dry["apply_id"]),
+        ).fetchall())
+    assert statuses == {result["apply_id"]: "applied", dry["apply_id"]: "generated"}
 
 
 def test_apply_pipeline_detects_live_mode_mismatch_and_rolls_back(
