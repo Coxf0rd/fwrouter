@@ -141,7 +141,27 @@ supports_client_api, supports_subscription_api, supports_traffic_stats,
 supports_reload
 ```
 
-For `external_vpn_module`, watchdog uses an external selector API only when `capabilities.supports_selector_api=true`, `endpoints.selector_state_url`, and `endpoints.selector_failover_url` are all configured. `selector_state_url` must return a JSON object with `selection_mode`/`mode` (`auto` or `manual`) and `active_target_id`/`active_server_id`. `selector_failover_url` accepts POST JSON with `apply`, `reason`, `requested_by`, `exclude_target_id`, `candidate_limit`, `timeout_ms` and returns `ok`, `applied`, `active_after` or `selected_target_id`.
+For `external_vpn_module`, Watchdog uses the external selector only when
+`capabilities.supports_selector_api=true` and both selector URLs are configured.
+The GET response must be an object. If supplied, `ok` must be the boolean
+`true`. `selection_mode` (legacy `mode`) is `auto` or `manual` with a
+non-empty string `active_target_id` (legacy `active_server_id` or `active`).
+`none` is a disabled selector with no target; `manual` is read-only. Conflicting
+aliases are invalid. The connection's system ID identifies the dataplane in
+diagnostics, not its selected target.
+
+The failover POST retains `apply`, `reason`, `requested_by`,
+`exclude_target_id`, `candidate_limit`, and `timeout_ms`. A successful reply
+requires boolean `ok: true`, boolean `applied`, and a target
+(`selected_target_id`, `active_after`, or legacy `target_id`).
+An apply is confirmed only when the existing GET after the POST reports the
+new target in a ready automatic selector. A no-op reports `applied: false`
+and confirms the same target before and after; `noop`, if supplied, must be
+boolean. A preview must not report or show a change of active target.
+Invalid, refused or unconfirmed replies remain failures. FWRouter does not
+retry the POST or echo its raw response. This readback does not establish
+traffic delivery or authorize Core or Mihomo to switch on behalf of the
+external owner.
 
 Allowed `collector_config` base keys:
 
