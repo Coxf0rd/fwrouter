@@ -986,6 +986,144 @@ def test_manual_rules_http_links_draft_and_terminal_apply_to_typed_audit(monkeyp
     assert "active-audit-fixture.invalid" not in published and "refused-audit-fixture.invalid" not in published
 
 
+def test_rules_full_update_http_separates_file_publication_from_terminal_outcome(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    from fwrouter_api.core.config import get_settings
+    from fwrouter_api.jobs.manager import JobManager
+    from fwrouter_api.services import dnsmasq, rules, rules_compile
+
+    manager = JobManager()
+    monkeypatch.setattr(rules, "get_default_job_manager", lambda: manager)
+    monkeypatch.setattr(rules_compile, "build_runtime_enforcement_state", lambda: {})
+    assert get_settings().paths.db_path.is_relative_to(tmp_path)
+
+    generation, pipeline_ok, mihomo_ok = "original", True, True
+    calls = []
+
+    def source_payload(kind):
+        return {"values": [f"{generation}-{kind}.rules-fixture.invalid"], "version_name": f"{generation}-{kind}"}
+
+    class Sources:
+        def fetch_big_direct_sources(self):
+            return source_payload("direct")
+
+        def fetch_big_vpn_sources(self):
+            return source_payload("vpn")
+
+    def pipeline(**_kwargs):
+        calls.append("apply")
+        if not pipeline_ok:
+            return {
+                "ok": False, "stage": "apply",
+                "dataplane": {"error_code": "RULES_APPLY_FAILED", "error_message": "Synthetic apply refusal."},
+            }
+        return {
+            "ok": True, "dataplane_capability": "unavailable",
+            "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+        }
+
+    write_active = rules.write_active_rules_state
+
+    def promote(**kwargs):
+        result = write_active(**kwargs)
+        calls.append("publish")
+        return result
+
+    def reconcile_dns():
+        calls.append("dnsmasq")
+        return {"ok": True}
+
+    def reconcile_mihomo():
+        calls.append("mihomo")
+        return {"ok": mihomo_ok, "stage": "reconcile"}
+
+    monkeypatch.setattr(rules, "DEFAULT_RULES_SOURCE_ADAPTER", Sources())
+    monkeypatch.setattr(rules, "run_apply_pipeline", pipeline)
+    monkeypatch.setattr(rules, "write_active_rules_state", promote)
+    monkeypatch.setattr(rules, "reconcile_mihomo_runtime", reconcile_mihomo)
+    monkeypatch.setattr(dnsmasq, "reconcile_dnsmasq_rules", reconcile_dns)
+
+    texts = rules.get_manual_rules_texts()
+    active_keys = ("active_path", "big_direct_path", "big_vpn_path", "effective_json_path", "effective_text_path")
+    assert all(texts[key].is_relative_to(tmp_path) for key in (*active_keys, "metadata_path"))
+    manual_active = b"DIRECT manual.rules-fixture.invalid\n"
+    texts["active_path"].parent.mkdir(parents=True, exist_ok=True)
+    texts["active_path"].write_bytes(manual_active)
+
+    def active_files():
+        return {key: texts[key].read_bytes() for key in active_keys}
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+
+    def update(request_id, status, *, error_code=None):
+        response = client.post(
+            "/api/v2/rules/full-update", json={"run_now": False}, headers={"X-Request-ID": request_id},
+        )
+        assert response.status_code == 200 and response.headers["X-Request-ID"] == request_id
+        queued = response.json()
+        assert queued["ok"] is True and queued["data"]["status"] == "queued"
+        job_id = queued["data"]["job_id"]
+        manager.run_job(job_id)
+        response = client.get(f"/api/v2/rules/jobs/{job_id}")
+        assert response.status_code == 200
+        readback = response.json()
+        assert readback["ok"] is True
+        job = readback["data"]["job"]
+        assert (job["job_id"], job["status"], job["error_code"]) == (job_id, status, error_code)
+
+        [terminal] = [
+            event for event in _http_event_rows(client, "audit", "job.terminal_outcome")
+            if event["job_id"] == job_id
+        ]
+        assert (terminal["request_id"], terminal["result"], terminal["details"]["outcome"]) == (
+            request_id, status, status,
+        )
+        # The ordinary summary omits assurance and execution classification.
+        [stored] = [row for row in _audit_rows("job.terminal_outcome") if row["event_id"] == terminal["event_id"]]
+        assert stored["details"]["snapshot_assurance"] == "terminal_commit"
+        assert stored["details"]["execution_classification"] == (
+            "handler_failed" if status == "failed" else "handler_completed"
+        )
+        return job
+
+    seeded = update("full-update-seed", "success")
+    assert seeded["result"]["changed"] is True
+    assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
+    original = active_files()
+
+    calls.clear()
+    unchanged = update("full-update-noop", "success")
+    assert unchanged["result"]["stage"] == "noop" and unchanged["result"]["changed"] is False
+    assert calls == [] and active_files() == original
+
+    generation, pipeline_ok = "changed", False
+    early = update("full-update-prepublication", "failed", error_code="RULES_APPLY_FAILED")
+    assert calls == ["apply"] and active_files() == original
+
+    calls.clear()
+    pipeline_ok, mihomo_ok = True, False
+    late = update("full-update-postpublication", "failed", error_code="MIHOMO_RECONCILE_FAILED")
+    assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
+    published = active_files()
+    assert published["active_path"] == original["active_path"] == manual_active
+    for kind in ("direct", "vpn"):
+        value = f".changed-{kind}.rules-fixture.invalid"
+        assert published[f"big_{kind}_path"] == f"{value}\n".encode()
+        assert f"{kind.upper()} {value}\n".encode() in published["effective_text_path"]
+        assert any(
+            row["source"] == f"big_{kind}" and row["value"] == value and row["action"] == kind.upper()
+            for row in json.loads(published["effective_json_path"])["rules"]
+        )
+
+    job_ids_without_success_event = {unchanged["job_id"], early["job_id"], late["job_id"]}
+    assert [row["details"]["job_id"] for row in _event_rows("rules_full_update_succeeded")] == [seeded["job_id"]]
+    assert not any(
+        row["details"].get("job_id") in job_ids_without_success_event
+        for row in _audit_rows("rules.manual_set_activated")
+    )
+
+
 def test_manual_active_set_audit_records_changed_set_once_without_rule_text() -> None:
     old_text = "DIRECT old.example\n"
     new_text = "VPN new.example\n"
