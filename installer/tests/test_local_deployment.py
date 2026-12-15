@@ -3948,6 +3948,72 @@ def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_att
     assert not deploy._is_known_wal_sidecar_reservation(paths, reservation)
 
 
+def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_attempt(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    paths = deploy.replace(paths, test_driver=False)
+    stable_sha, backend_sha = "a" * 40, "b" * 64
+    reservation = {"id": "c" * 32, "source_sha": stable_sha,
+                   "backend_sha256": backend_sha, "schema": 27}
+    identity = {"stable_current": {"source_sha": stable_sha,
+                                   "installed_content": {"backend_sha256": backend_sha}},
+                "dev_admission": {"mode": "DEV"},
+                "dev_baseline_backup": reservation.copy()}
+    directory = deploy._backup_directory(paths, reservation)
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700)
+    backup = directory / ("rollback-" + "d" * 32 + ".bak")
+    header = bytearray(100)
+    header[:16] = b"SQLite format 3\x00"
+    header[18:20] = b"\x02\x02"
+    backup.write_bytes(header)
+    backup.chmod(0o600)
+    wal = backup.with_name(backup.name + "-wal")
+    wal.touch(mode=0o600)
+    shm = backup.with_name(backup.name + "-shm")
+    shm.write_bytes(bytes(32768))
+    for sidecar in (wal, shm):
+        sidecar.chmod(0o600)
+
+    assert deploy._is_known_wal_sidecar_reservation(paths, reservation)
+    current_manifest = [backend_sha]
+    lifecycle = SimpleNamespace(_manifest_digest=lambda _items: current_manifest[0],
+                                _backend_manifest=lambda _path: [])
+    created = []
+
+    @contextmanager
+    def lock(_paths):
+        yield
+
+    def prepare(_paths, _lifecycle, replacement):
+        created.append(replacement.copy())
+        assert replacement["id"] != reservation["id"]
+        assert backup.exists() and wal.exists() and shm.exists()
+        return {**replacement, "filename": "rollback-" + "e" * 32 + ".bak",
+                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
+
+    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
+    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
+    monkeypatch.setattr(deploy, "_write_identity", lambda _paths, _record: None)
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
+    monkeypatch.setattr(deploy, "_retained_backup_owner", lambda _paths: None)
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda *_args: None)
+
+    result = {}
+    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
+    first = identity["dev_baseline_backup"]
+    assert result["backup"]["status"] == "CREATED"
+    assert len(created) == 1 and first["id"] == created[0]["id"]
+    assert backup.exists() and wal.exists() and shm.exists()
+
+    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
+    assert result["backup"]["status"] == "REUSED"
+    assert len(created) == 1
+
+    (directory / "operator-file").write_text("preserve")
+    assert not deploy._is_known_wal_sidecar_reservation(paths, reservation)
+
+
 @pytest.mark.parametrize("stable_command", ["--stable", "--rollback"])
 def test_byte_identical_dev_returns_to_stable_without_publication(
         deployment_fixture, monkeypatch, capsys, stable_command) -> None:
