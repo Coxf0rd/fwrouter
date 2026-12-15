@@ -14,8 +14,12 @@ from urllib.request import (
     build_opener,
 )
 
+from fwrouter_api.services.health_contract import USER_HEALTH_STATES
+
 
 _HEALTH_URL = "http://127.0.0.1:5000/api/v2/health"
+_DIAGNOSTICS_URL = "http://127.0.0.1:5000/api/v2/diagnose?view=summary"
+_DIAGNOSTIC_SECTIONS = frozenset({"database", "subjects", "routing", "vpn", "connections", "watchdog"})
 _MODULES_URL = "http://127.0.0.1:5000/api/v2/modules"
 _ROUTING_URL = "http://127.0.0.1:5000/api/v2/state/routing"
 _EVENTS_SAMPLE_LIMIT = 10
@@ -111,6 +115,33 @@ def _project_modules(document: dict[str, object]) -> dict[str, object] | None:
 
 def _state_token(value: object, allowed: set[str]) -> bool:
     return isinstance(value, str) and value in allowed
+
+
+def _project_diagnostics(document: dict[str, object]) -> dict[str, object] | None:
+    overall_status = document.get("status")
+    sections = document.get("sections")
+    if (
+        not _state_token(overall_status, USER_HEALTH_STATES)
+        or not isinstance(sections, dict)
+        or sections.keys() != _DIAGNOSTIC_SECTIONS
+    ):
+        return None
+
+    statuses: dict[str, str] = {}
+    ok = overall_status == "healthy"
+    for name in _DIAGNOSTIC_SECTIONS:
+        section = sections[name]
+        if not isinstance(section, dict):
+            return None
+        status = section.get("status")
+        if not _state_token(status, USER_HEALTH_STATES):
+            return None
+        statuses[name] = status
+        if status in {"failed", "degraded", "unknown"} or (
+            status == "warning" and section.get("overall_impact") is not False
+        ):
+            ok = False
+    return {"ok": ok, "status": overall_status, "sections": statuses}
 
 
 def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
@@ -235,10 +266,13 @@ def main(command: str, argv: list[str]) -> int:
         parser.add_argument("action", choices=("show",))
         url, project = _RULES_URL, _project_rules
     elif command == "status":
+        parser.add_argument("--diagnostics", action="store_true", help="Read the diagnostic status summary.")
         url, project = _HEALTH_URL, _project_status
     else:
         raise ValueError("Unsupported local API command.")
-    parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if command == "status" and args.diagnostics:
+        url, project = _DIAGNOSTICS_URL, _project_diagnostics
     request = Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
         with _build_local_opener().open(request, timeout=_SOCKET_TIMEOUT) as response:

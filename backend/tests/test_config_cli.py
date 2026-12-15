@@ -475,10 +475,114 @@ def test_rules_show_rejects_malformed_state(monkeypatch, capsys, block, patch):
     _assert_read_request(requests, "state/rules")
 
 
+_DIAGNOSTICS_SUMMARY_PATH = "diagnose?view=summary"
+_DIAGNOSTIC_SECTION_NAMES = ("database", "subjects", "routing", "vpn", "connections", "watchdog")
+
+
+@pytest.mark.parametrize(("overall", "updates", "ok"), [
+    ("healthy", {"vpn": {"status": "inactive"}, "watchdog": {"status": "disabled"}}, True),
+    ("healthy", {"connections": {"status": "warning", "overall_impact": False}}, True),
+    ("healthy", {"connections": {"status": "warning", "overall_impact": True}}, False),
+    ("healthy", {"connections": {"status": "warning"}}, False),
+    ("healthy", {"connections": {"status": "warning", "overall_impact": 0}}, False),
+    ("failed", {}, False),
+    ("unknown", {}, False),
+    ("healthy", {"vpn": {"status": "unknown"}}, False),
+    ("healthy", {"vpn": {"status": "failed"}}, False),
+    ("healthy", {"vpn": {"status": "degraded"}}, False),
+], ids=[
+    "healthy-with-inactive-disabled", "optional-warning", "impactful-warning", "unclassified-warning",
+    "nonboolean-impact", "hidden-failure", "unknown-overall", "unknown-section", "failed-section", "degraded-section",
+])
+def test_status_diagnostics_projects_serialized_health_sections(monkeypatch, capsys, overall, updates, ok):
+    from fwrouter_api.cli import main
+    from fwrouter_api.routes import diagnose
+    from fwrouter_api.services import diagnostics
+
+    sections = {name: {"status": "healthy", **updates.get(name, {})} for name in _DIAGNOSTIC_SECTION_NAMES}
+    sections["subjects"].update(
+        reason="synthetic-private-diagnostics-reason",
+        reason_code="SYNTHETIC_PRIVATE_DIAGNOSTICS_CODE",
+        affected_entities=[{"display_name": "Synthetic Private Diagnostics Label"}],
+        affected_entity_count=3,
+        last_observation="2099-12-01T00:00:00Z",
+    )
+
+    def build_report(*, include_history):
+        assert include_history is False
+        return diagnostics.DiagnosticReport(
+            status=overall, summary={"hidden_sections": {"modules": {"status": overall}}},
+            sections=sections, generated_at="2099-12-02T00:00:00Z",
+        )
+
+    monkeypatch.setattr(diagnostics, "build_diagnostic_report", build_report)
+    payload = diagnose.get_diagnose_endpoint(view="summary")
+    assert payload["sections"]["subjects"]["affected_entities"] == [
+        {"display_name": "Synthetic Private Diagnostics Label"},
+    ]
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["status", "--diagnostics"]) == (0 if ok else 1)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "ok": ok, "status": overall,
+        "sections": {name: section["status"] for name, section in sections.items()},
+    }
+    _assert_read_request(requests, _DIAGNOSTICS_SUMMARY_PATH)
+    assert body.read_sizes == [64 * 1024 + 1] and body.closed
+
+
+def test_status_diagnostics_preserves_database_failure_and_unknown_sections(monkeypatch, capsys):
+    from fwrouter_api.cli import main
+    from fwrouter_api.routes import diagnose
+    from fwrouter_api.services import diagnostics
+
+    monkeypatch.setattr(diagnostics, "_check_database", lambda: (
+        {"status": "failed", "reason_code": "DATABASE_UNAVAILABLE"}, [],
+    ))
+    monkeypatch.setattr(diagnostics, "build_reconcile_response", lambda: pytest.fail("database admission failed"))
+    payload = diagnose.get_diagnose_endpoint(view="summary")
+    assert payload["sections"]["routing"]["reason_code"] == "NOT_RUN_DATABASE_ADMISSION_FAILED"
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["status", "--diagnostics"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "status": "failed",
+        "sections": {name: "failed" if name == "database" else "unknown" for name in _DIAGNOSTIC_SECTION_NAMES},
+    }
+    _assert_read_request(requests, _DIAGNOSTICS_SUMMARY_PATH)
+
+
+@pytest.mark.parametrize("case", [
+    "missing-section", "extra-section", "overall-type", "section-not-object", "status-enum",
+])
+def test_status_diagnostics_rejects_incomplete_or_invalid_status(monkeypatch, capsys, case):
+    from fwrouter_api.cli import main
+
+    sections = {name: {"status": "healthy"} for name in _DIAGNOSTIC_SECTION_NAMES}
+    payload = {"status": "healthy", "sections": sections}
+    if case == "missing-section":
+        del sections["watchdog"]
+    elif case == "extra-section":
+        sections["synthetic-extra-section"] = {"status": "healthy"}
+    elif case == "overall-type":
+        payload["status"] = ["healthy"]
+    elif case == "section-not-object":
+        sections["vpn"] = "healthy"
+    else:
+        sections["watchdog"]["status"] = "synthetic-private-status"
+
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["status", "--diagnostics"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
+    _assert_read_request(requests, _DIAGNOSTICS_SUMMARY_PATH)
+
+
 @pytest.mark.parametrize(("argv", "path"), [
     (["events", "summary"], _EVENTS_SAMPLE_PATH),
     (["rules", "show"], "state/rules"),
-], ids=["events", "rules"])
+    (["status", "--diagnostics"], _DIAGNOSTICS_SUMMARY_PATH),
+], ids=["events", "rules", "status-diagnostics"])
 @pytest.mark.parametrize(("status", "payload", "code", "reads"), [
     (302, b"synthetic-private-redirect", "LOCAL_API_REQUEST_FAILED", []),
     (403, b"synthetic-private-denial", "LOCAL_API_REQUEST_FAILED", []),
@@ -497,7 +601,9 @@ def test_summary_cli_preserves_bounded_trusted_transport(monkeypatch, capsys, ar
 @pytest.mark.parametrize("argv", [
     ["events", "summary", "--limit", "11"],
     ["rules", "show", "--url", "http://invalid.example"],
-], ids=["events", "rules"])
+    ["status", "--diag"],
+    ["status", "--diagnostics", "--url", "http://invalid.example"],
+], ids=["events", "rules", "status-diagnostics-abbreviated", "status-diagnostics-extra"])
 def test_summary_cli_rejects_extra_arguments_before_transport(monkeypatch, argv):
     from fwrouter_api.cli import main
 

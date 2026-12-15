@@ -55,11 +55,26 @@ default is `null` when rules are not configured. An `in_sync` projection does
 not verify live enforcement. The local API may carry extra details in either
 response; these commands do not echo or save them.
 
-These read commands print JSON (exit 0 on a valid read, exit 1 with a safe error
-code on failure). They use the existing trusted local API on loopback with no
+`fwrouter status --diagnostics` makes one `GET /api/v2/diagnose?view=summary`.
+It prints only `ok`, the reported overall `status`, and the six section statuses:
+database, subjects, routing, VPN, connections, and watchdog. It exits 0 only
+when the overall status is healthy and no section reports failed, degraded, or
+unknown. A warning permits exit 0 only if the API explicitly marks it as having
+no overall impact. Inactive and disabled sections are not failures by themselves.
+The CLI does not recalculate the overall status from the six sections.
+
+Use this summary for a one-off check, not polling. The API still performs SQLite
+integrity and foreign-key checks and reads its usual observations, but omits event
+history. The trusted local response can contain labels and other diagnostic
+details in memory; the CLI neither prints nor saves them. Plain `fwrouter status`
+remains the lighter API/SQLite check. The host command `fwrouter diagnose [--json]`
+keeps its existing behavior.
+
+These read commands print JSON. Transport or response errors exit 1 with a safe
+error code. They use the existing trusted local API on loopback with no
 credentials, proxy, redirects, or direct database access. The client caps the
-response at 64 KiB with a 5-second socket timeout. Loopback does not
-authenticate an individual caller. A valid routing
+response at 64 KiB with a 5-second socket timeout, not a wall-clock deadline.
+Loopback does not authenticate an individual caller. A valid routing
 readback, even if `in_sync`, is not native proof or verification of VPN egress.
 A module state is a report from the API, not an instruction to install or change a module.
 
