@@ -26,6 +26,7 @@ from fwrouter_api.services.selector import (
     _selector_reason_code,
 )
 from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_APPLY_SELECTOR,
     RUNTIME_CAPABILITY_APPLY_SERVER,
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LIST_SERVERS,
@@ -1349,6 +1350,88 @@ def test_core_runtime_restore_fences_and_confirms_actual_auto_target_change(monk
     assert calls == ["srv-2"]
     assert state["target"] == "srv-2"
     assert revision == 1
+
+
+@pytest.mark.parametrize("case", ["missing", "noncallable", "undeclared"])
+def test_selector_restore_requires_declared_callable_apply_selector(
+    monkeypatch, tmp_path: Path, case: str,
+) -> None:
+    from fwrouter_api.services import bootstrap, runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-2")
+    calls: list[str] = []
+
+    def health():
+        calls.append("health")
+        return SimpleNamespace(
+            runtime_state="running",
+            details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+        )
+
+    def list_servers():
+        calls.append("list")
+        return [SimpleNamespace(server_id="srv-1"), SimpleNamespace(server_id="srv-2")]
+
+    def apply_selector(_name, _target):
+        calls.append("apply")
+        pytest.fail("undeclared selector operation was called")
+
+    runtime = SimpleNamespace(health=health, list_servers=list_servers)
+    capabilities = {RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS}
+    if case == "undeclared":
+        runtime.apply_server_to_selector = apply_selector
+    else:
+        capabilities.add(RUNTIME_CAPABILITY_APPLY_SELECTOR)
+        if case == "noncallable":
+            runtime.apply_server_to_selector = "not-callable"
+
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: calls.append("log"))
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="synthetic-selector",
+            capabilities=frozenset(capabilities),
+            priority=100,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+            operations_factory=lambda _adapter: runtime,
+        )
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == "srv-2"
+
+    startup = bootstrap.recover_startup_mihomo_selector()
+    assert startup["runtime_adapter_id"] == "synthetic-selector"
+    assert startup["skipped"] is True
+    assert startup["restored"] is False
+    assert startup["changed"] is False
+    if case == "undeclared":
+        assert startup["ok"] is True
+        assert startup["status"] == "skipped"
+        assert startup["skip_reason"] == "vpn_selector_adapter_unavailable"
+        assert calls == []
+    else:
+        assert startup["ok"] is False
+        assert startup["skip_reason"] == "vpn_runtime_selector_unsupported"
+        assert startup["vpn_auto_restore"] is None
+        assert startup["vpn_global_restore"] is None
+        assert calls == ["health"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+    calls.clear()
+    result = selector_service.restore_core_vpn_auto_runtime_target("srv-2")
+    assert result == {"ok": False, "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED"}
+    assert calls == []
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
 
 
 def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restore(

@@ -603,6 +603,14 @@ def _runtime_capabilities(adapter: dict[str, Any]) -> set[str]:
     return {str(item) for item in adapter.get("capabilities") or []}
 
 
+def _runtime_apply_selector_available(adapter: dict[str, Any], operations: Any | None) -> bool:
+    return (
+        operations is not None
+        and RUNTIME_CAPABILITY_APPLY_SELECTOR in _runtime_capabilities(adapter)
+        and callable(getattr(operations, "apply_server_to_selector", None))
+    )
+
+
 def _active_selector_runtime() -> tuple[dict[str, Any], Any | None]:
     adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
     return adapter, runtime_adapter_operations(adapter)
@@ -898,7 +906,7 @@ def restore_mihomo_selector_state(
     if (
         runtime_operations is None
         or RUNTIME_CAPABILITY_LIST_SERVERS not in _runtime_capabilities(runtime_adapter)
-        or RUNTIME_CAPABILITY_APPLY_SELECTOR not in _runtime_capabilities(runtime_adapter)
+        or not _runtime_apply_selector_available(runtime_adapter, runtime_operations)
     ):
         result["skipped"] = True
         result["skip_reason"] = "vpn_runtime_selector_unsupported"
@@ -1189,7 +1197,7 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             if candidate is None:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TARGET_INELIGIBLE"}
             adapter, operations = _active_selector_runtime()
-            if operations is None or RUNTIME_CAPABILITY_APPLY_SELECTOR not in _runtime_capabilities(adapter):
+            if not _runtime_apply_selector_available(adapter, operations):
                 return {"ok": False, "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED"}
             before_health, error = _runtime_health_or_error(adapter, operations)
             if before_health is None:
