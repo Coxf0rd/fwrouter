@@ -5,6 +5,7 @@ from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.request import HTTPHandler
 from urllib.response import addinfourl
 
@@ -146,18 +147,30 @@ def _module(name: str, *, runtime: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.no_database_autoinit
 def test_modules_list_projects_only_safe_fields(monkeypatch, capsys):
     from fwrouter_api.cli import main
+    from fwrouter_api.routes import modules as modules_routes
 
     modules = [_module("core", runtime="paused"), _module("vpn", runtime="not_configured")]
-    payload = {"ok": True, "error": None, "data": {"modules": [
-        {**module, "status_text": "private", "error_message": "private", "updated_at": "private"}
-        for module in modules
-    ]}}
+    private_fields = {
+        "status_text": "synthetic-private-module-status",
+        "error_message": "synthetic-private-module-error",
+        "updated_at": "2099-01-01T00:00:00Z",
+    }
+    monkeypatch.setattr(
+        modules_routes, "fetch_modules", lambda: [{**module, **private_fields} for module in modules],
+    )
+    payload = modules_routes.list_modules().model_dump(mode="json")
+    assert len(payload["data"]["modules"]) == 2
+    for row in payload["data"]["modules"]:
+        assert {key: row[key] for key in private_fields} == private_fields
     requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
 
     assert main(["modules", "list"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"ok": True, "modules": modules}
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {"ok": True, "modules": modules}
     _assert_read_request(requests, "modules")
     assert body.read_sizes == [64 * 1024 + 1]
     assert body.closed
@@ -220,6 +233,69 @@ def test_status_validates_health_contract(monkeypatch, capsys, ok, status, schem
     else:
         assert output == {"ok": False, "error_code": expected}
     _assert_read_request(requests, "health")
+
+
+@pytest.mark.no_database_autoinit
+@pytest.mark.parametrize("compatible", [True, False], ids=["accepted-legacy", "schema-mismatch"])
+def test_status_reads_serialized_schema_compatibility(monkeypatch, capsys, compatible):
+    from fwrouter_api.cli import main
+    from fwrouter_api.routes import system
+
+    profile = "legacy_migrated_schema27_manual_ping_additive"
+    notes = ["synthetic-private-compatibility-note"]
+    raw_schema = {
+        "ok": compatible,
+        "status": "ok" if compatible else "drift",
+        "expected_schema_version": "27",
+        "actual_schema_version": "27",
+        "rebuild_required": not compatible,
+        "problems": [],
+        "tables": {},
+    }
+    if compatible:
+        raw_schema.update(compatibility_profile=profile, compatibility_notes=notes)
+    else:
+        raw_schema["problems"] = [{
+            "code": "SCHEMA_OBJECT_SET_MISMATCH",
+            "object_type": "table",
+            "missing": ["subjects"],
+            "unexpected": [],
+        }]
+        raw_schema["tables"] = {"subjects": {"ok": False}}
+    settings = SimpleNamespace(app_version="synthetic-private-version", environment="synthetic-private-environment")
+    monkeypatch.setattr(system, "get_settings", lambda: settings)
+    monkeypatch.setattr(system, "get_cached_schema_state", lambda: raw_schema)
+
+    payload = system.health().model_dump(mode="json")
+    data = payload["data"]
+    database = data["database"]
+    schema = database["schema"]
+    assert payload["ok"] is compatible
+    assert data["status"] == database["status"] == ("healthy" if compatible else "failed")
+    assert data["version"] == settings.app_version and data["environment"] == settings.environment
+    assert schema["expected_schema_version"] == schema["actual_schema_version"] == "27"
+    assert schema["ok"] is compatible
+    assert schema["rebuild_required"] is not compatible
+    if compatible:
+        assert payload["error"] is None
+        assert schema["status"] == "ok" and schema["problem_count"] == 0
+        assert schema["compatibility_profile"] == profile and schema["compatibility_notes"] == notes
+        expected = {"ok": True, "status": "healthy", "database": {"status": "healthy"}}
+    else:
+        assert payload["error"]["code"] == "DATABASE_SCHEMA_MISMATCH"
+        assert schema["status"] == "drift" and schema["problem_count"] == 1
+        assert schema["drifted_tables"] == ["subjects"]
+        assert "compatibility_profile" not in schema and "compatibility_notes" not in schema
+        expected = {"ok": False, "error_code": "DATABASE_SCHEMA_MISMATCH"}
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["status"]) == (0 if compatible else 1)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == expected
+    _assert_read_request(requests, "health")
+    assert body.read_sizes == [64 * 1024 + 1]
+    assert body.closed
 
 
 def test_status_requires_explicit_null_schema_for_unavailable_database(monkeypatch, capsys):
