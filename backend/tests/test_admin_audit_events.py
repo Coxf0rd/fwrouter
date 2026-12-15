@@ -999,6 +999,7 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
     assert get_settings().paths.db_path.is_relative_to(tmp_path)
 
     generation, pipeline_ok, mihomo_ok = "original", True, True
+    dns_raises = False
     calls = []
 
     def source_payload(kind):
@@ -1032,6 +1033,8 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
 
     def reconcile_dns():
         calls.append("dnsmasq")
+        if dns_raises:
+            raise RuntimeError("Synthetic DNS reconcile exception after publication.")
         return {"ok": True}
 
     def reconcile_mihomo():
@@ -1088,7 +1091,16 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
         return job
 
     seeded = update("full-update-seed", "success")
-    assert seeded["result"]["changed"] is True
+    assert seeded["result"]["stage"] == "commit" and seeded["result"]["changed"] is True
+    assert seeded["result"]["promoted_paths"] == {
+        "manual_active_path": str(texts["active_path"]),
+        "big_direct_path": str(texts["big_direct_path"]),
+        "big_vpn_path": str(texts["big_vpn_path"]),
+        "effective_json_path": str(texts["effective_json_path"]),
+        "effective_text_path": str(texts["effective_text_path"]),
+        "effective_path": str(texts["effective_json_path"]),
+        "metadata_path": str(texts["metadata_path"]),
+    }
     assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
     original = active_files()
 
@@ -1096,6 +1108,8 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
     unchanged = update("full-update-noop", "success")
     assert unchanged["result"]["stage"] == "noop" and unchanged["result"]["changed"] is False
     assert calls == [] and active_files() == original
+    noop_stamp = json.loads(texts["metadata_path"].read_bytes())
+    assert (noop_stamp["status"], noop_stamp["last_job_id"]) == ("success", unchanged["job_id"])
 
     generation, pipeline_ok = "changed", False
     early = update("full-update-prepublication", "failed", error_code="RULES_APPLY_FAILED")
@@ -1104,19 +1118,32 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
     calls.clear()
     pipeline_ok, mihomo_ok = True, False
     late = update("full-update-postpublication", "failed", error_code="MIHOMO_RECONCILE_FAILED")
+    assert late["result"]["stage"] == "reconcile"
+    assert late["result"]["mihomo"] == {"ok": False, "stage": "reconcile"}
     assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
-    published = active_files()
-    assert published["active_path"] == original["active_path"] == manual_active
-    for kind in ("direct", "vpn"):
-        value = f".changed-{kind}.rules-fixture.invalid"
-        assert published[f"big_{kind}_path"] == f"{value}\n".encode()
-        assert f"{kind.upper()} {value}\n".encode() in published["effective_text_path"]
-        assert any(
-            row["source"] == f"big_{kind}" and row["value"] == value and row["action"] == kind.upper()
-            for row in json.loads(published["effective_json_path"])["rules"]
-        )
+    late_files = active_files()
 
-    job_ids_without_success_event = {unchanged["job_id"], early["job_id"], late["job_id"]}
+    calls.clear()
+    generation, mihomo_ok, dns_raises = "exception", True, True
+    raised = update("full-update-postpublication-exception", "failed", error_code="JOB_HANDLER_FAILED")
+    assert raised["result"] is None
+    assert calls == ["apply", "publish", "dnsmasq"]
+    raised_files = active_files()
+    raised_stamp = json.loads(texts["metadata_path"].read_bytes())
+    assert (raised_stamp["status"], raised_stamp["last_job_id"]) == ("success", raised["job_id"])
+
+    for label, published in (("changed", late_files), ("exception", raised_files)):
+        assert published["active_path"] == original["active_path"] == manual_active
+        for kind in ("direct", "vpn"):
+            value = f".{label}-{kind}.rules-fixture.invalid"
+            assert published[f"big_{kind}_path"] == f"{value}\n".encode()
+            assert f"{kind.upper()} {value}\n".encode() in published["effective_text_path"]
+            assert any(
+                row["source"] == f"big_{kind}" and row["value"] == value and row["action"] == kind.upper()
+                for row in json.loads(published["effective_json_path"])["rules"]
+            )
+
+    job_ids_without_success_event = {unchanged["job_id"], early["job_id"], late["job_id"], raised["job_id"]}
     assert [row["details"]["job_id"] for row in _event_rows("rules_full_update_succeeded")] == [seeded["job_id"]]
     assert not any(
         row["details"].get("job_id") in job_ids_without_success_event
