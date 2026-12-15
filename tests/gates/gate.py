@@ -233,6 +233,7 @@ EXECUTION_PROFILES = {"qualified-child-process", "hosted-isolated-compose",
                       KERNEL_DATAPLANE_EXECUTION_PROFILE, PACKET_EXECUTION_PROFILE}
 TEST_FILE_GLOBS = (
     "backend/tests/test_*.py",
+    "dev-ui/lab/test_*.py",
     "ui/tests/*.test.js",
     "installer/tests/test_*.py",
     "installer/test-install.sh",
