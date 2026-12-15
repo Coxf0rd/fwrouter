@@ -724,6 +724,8 @@ def test_runtime_registry_resolves_active_adapter_by_role(monkeypatch) -> None:
 
 
 def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None:
+    from dataclasses import replace
+
     from fwrouter_api.services import runtime_adapters
 
     monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
@@ -763,6 +765,56 @@ def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None
     )
 
     assert active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)["adapter_id"] == "runtime-b"
+
+    registry = runtime_adapters._RUNTIME_ADAPTER_REGISTRY
+    prior_a, prior_b = registry
+    calls = []
+    operations = object()
+
+    def resolve_a():
+        calls.append("resolver")
+        return {"lifecycle_mode": "external", "ready": True, "source": {"kind": "replacement"}}
+
+    def operations_for_a(adapter):
+        assert adapter["source"] == {"kind": "replacement"}
+        calls.append("factory")
+        return operations
+
+    replacement = replace(
+        prior_a,
+        role=f" {RUNTIME_ROLE_VPN_DATAPLANE.upper()} ",
+        adapter_id=" Runtime-A ",
+        priority=75,
+        capabilities=frozenset({f" {RUNTIME_CAPABILITY_HEALTH.upper()} "}),
+        replacement_targets=frozenset({" Replacement-VPN "}),
+        resolver=resolve_a,
+        operations_factory=operations_for_a,
+    )
+    register_runtime_adapter(replacement)
+
+    assert runtime_adapters._RUNTIME_ADAPTER_REGISTRY is registry
+    assert len(registry) == 2 and registry[0] is prior_b and registry[1] is not prior_a
+    assert calls == []
+    adapter, selected = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert selected is registry[1]
+    assert adapter["role"] == RUNTIME_ROLE_VPN_DATAPLANE
+    assert adapter["adapter_id"] == "runtime-a" and adapter["registry_priority"] == 75
+    assert adapter["capabilities"] == [RUNTIME_CAPABILITY_HEALTH]
+    assert runtime_role_for_replacement_target("replacement-vpn") == RUNTIME_ROLE_VPN_DATAPLANE
+    assert calls == ["resolver"]
+    assert runtime_adapter_operations(adapter, registration=selected) is operations
+    assert calls == ["resolver", "factory"]
+
+    with pytest.raises(ValueError):
+        register_runtime_adapter(replace(replacement, priority="not-an-integer"))
+
+    assert runtime_adapters._RUNTIME_ADAPTER_REGISTRY is registry
+    assert len(registry) == 2 and registry[0] is prior_b and registry[1] is selected
+    assert calls == ["resolver", "factory"]
+    active_after, selected_after = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert active_after == adapter and selected_after is selected
+    assert runtime_adapter_operations(active_after, registration=selected_after) is operations
+    assert calls == ["resolver", "factory", "resolver", "factory"]
 
 
 def test_runtime_adapter_exposes_external_explicit_client_replacement(monkeypatch, tmp_path: Path) -> None:

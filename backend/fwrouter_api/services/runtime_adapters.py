@@ -67,24 +67,24 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
     adapter_id = _normalize_token(registration.adapter_id)
     if not role or not adapter_id:
         raise ValueError("Runtime adapter registration requires role and adapter_id.")
-    _RUNTIME_ADAPTER_REGISTRY[:] = [
+    normalized = RuntimeAdapterRegistration(
+        role=role,
+        adapter_id=adapter_id,
+        capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
+        priority=int(registration.priority),
+        replacement_targets=frozenset(
+            _normalize_token(item) for item in registration.replacement_targets if item
+        ),
+        resolver=registration.resolver,
+        operations_factory=registration.operations_factory,
+    )
+    updated = [
         item
         for item in _RUNTIME_ADAPTER_REGISTRY
         if not (item.role == role and item.adapter_id == adapter_id)
     ]
-    _RUNTIME_ADAPTER_REGISTRY.append(
-        RuntimeAdapterRegistration(
-            role=role,
-            adapter_id=adapter_id,
-            capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
-            priority=int(registration.priority),
-            replacement_targets=frozenset(
-                _normalize_token(item) for item in registration.replacement_targets if item
-            ),
-            resolver=registration.resolver,
-            operations_factory=registration.operations_factory,
-        )
-    )
+    updated.append(normalized)
+    _RUNTIME_ADAPTER_REGISTRY[:] = updated
 
 
 def registered_runtime_adapters(role: str | None = None) -> list[RuntimeAdapterRegistration]:
