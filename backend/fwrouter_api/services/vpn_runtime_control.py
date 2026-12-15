@@ -563,19 +563,25 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
             applied, explicit_noop = response.get("applied"), response.get("noop", False)
             if response.get("ok") is not True or type(applied) is not bool or type(explicit_noop) is not bool:
                 return unconfirmed(state)
-            selected = _selector_alias(response, "selected_target_id")
+            candidate = _selector_alias(response, "selected_target_id", "target_id")
             acknowledged_after = _selector_alias(response, "active_after")
-            legacy_target = _selector_alias(response, "target_id")
-            if selected is not None and legacy_target is not None and selected != legacy_target:
+            selected = candidate or acknowledged_after
+            if selected is None:
                 return unconfirmed(state)
-            selected = selected or acknowledged_after or legacy_target
-            if selected is None or (applied and not apply):
-                return unconfirmed(state)
-            if apply and any(target is not None and target != selected for target in (acknowledged_after, legacy_target)):
-                return unconfirmed(state)
-            noop = explicit_noop or ("noop" not in response and not applied and selected == before)
-            if (noop and (applied or selected != before)) or (apply and not noop and (not applied or selected == before)):
-                return unconfirmed(state)
+            if apply:
+                if acknowledged_after is not None and acknowledged_after != selected:
+                    return unconfirmed(state)
+                noop = explicit_noop or ("noop" not in response and not applied and selected == before)
+                if (noop and (applied or selected != before)) or (not noop and (not applied or selected == before)):
+                    return unconfirmed(state)
+            else:
+                # A preview reports a candidate, not an applied change or no-op.
+                if (
+                    applied or (explicit_noop and selected != before)
+                    or (candidate is not None and acknowledged_after is not None and acknowledged_after != before)
+                ):
+                    return unconfirmed(state)
+                noop = False
         except (OSError, ValueError, HTTPException, RecursionError):
             return unconfirmed(state)
 

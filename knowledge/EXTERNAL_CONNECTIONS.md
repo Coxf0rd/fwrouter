@@ -157,7 +157,12 @@ requires boolean `ok: true`, boolean `applied`, and a target
 An apply is confirmed only when the existing GET after the POST reports the
 new target in a ready automatic selector. A no-op reports `applied: false`
 and confirms the same target before and after; `noop`, if supplied, must be
-boolean. A preview must not report or show a change of active target.
+boolean. In a preview, `selected_target_id` and legacy `target_id` describe
+the candidate and must agree when both are given. If the reply also includes
+`active_after`, it must match the pre-preview active target. A reply with only
+`active_after` can still supply a legacy candidate. The existing GET must
+report the original active target. A preview is always a dry run, even when
+the candidate is already active and the reply says `noop: true`.
 Invalid, refused or unconfirmed replies remain failures. FWRouter does not
 retry the POST or echo its raw response. This readback does not establish
 traffic delivery or authorize Core or Mihomo to switch on behalf of the

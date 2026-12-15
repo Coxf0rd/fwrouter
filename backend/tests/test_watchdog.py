@@ -1670,6 +1670,45 @@ def test_external_selector_failover_requires_confirmed_outcome(
         }
 
 
+@pytest.mark.parametrize(("fields", "expected_candidate"), [
+    ({"target_id": "edge-B", "active_after": "edge-A"}, "edge-B"),
+    ({"selected_target_id": "edge-B", "active_after": "edge-C"}, None),
+    ({"target_id": "edge-A", "active_after": "edge-A", "noop": True}, "edge-A"),
+    ({"active_after": "edge-B"}, "edge-B"),
+    ({"selected_target_id": "edge-B", "target_id": "edge-C"}, None),
+    ({"target_id": "edge-B", "active_after": "edge-A", "noop": True}, None),
+], ids=[
+    "legacy-candidate-with-readback", "conflicting-after", "same-target-with-noop",
+    "legacy-active-after-only", "conflicting-candidate-aliases", "noop-for-different-candidate",
+])
+def test_external_selector_preview_keeps_candidate_separate_from_readback(
+    external_selector_exchange, fields, expected_candidate,
+):
+    before = {"mode": "auto", "active": "edge-A"}
+    steps = [("GET", before), ("POST", {"ok": True, "applied": False, **fields})]
+    if expected_candidate is not None:
+        steps.append(("GET", before))
+    controller, remaining = external_selector_exchange(steps, apply=False)
+
+    result = controller.failover(
+        apply=False, reason="receipt-fixture", update_ping_state=False, candidate_limit=3, timeout_ms=4000,
+    )
+
+    assert remaining == []
+    assert result["applied"] is False
+    assert result["runtime_state"]["active_target_id"] == "edge-A"
+    if expected_candidate is None:
+        assert result["ok"] is False and result["action"] == "none"
+        assert result["error_code"] == "WATCHDOG_EXTERNAL_FAILOVER_FAILED" and "selector" not in result
+    else:
+        assert result["ok"] is True and result["action"] == "dry_run_only"
+        assert result["noop"] is False and result["noop_reason"] is None
+        assert result["previous_target_id"] == "edge-A" and result["selected_target_id"] == expected_candidate
+        assert result["selector"] == {
+            "ok": True, "applied": False, "noop": False, "selected_target_id": expected_candidate,
+        }
+
+
 def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
