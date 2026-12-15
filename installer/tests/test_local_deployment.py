@@ -419,6 +419,8 @@ def test_stable_check_reports_pending_updater_without_changing_acceptance(
         assert ("--self-upgrade" in updater["detail"]) is (not admitted)
         if admitted:
             assert "--stable" in result["stages"]["Recovery"]["detail"]
+            assert "return protection" not in result["stages"]["Recovery"]["detail"]
+            assert result["rollback_database_backup"] == "NOT_REQUIRED"
         assert result["status"] == status
         assert result["acceptance"]["status"] == "VERIFIED"
         assert deploy._identity_path(paths).read_bytes() == before
