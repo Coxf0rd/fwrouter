@@ -43,19 +43,33 @@ def _runtime_group_state_available(
     )
 
 
+def _runtime_group_probe_available(
+    operations: Any | None,
+    capabilities: set[str],
+) -> bool:
+    return (
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
+        and callable(getattr(operations, "probe_logical_group", None))
+    )
+
+
+def _runtime_member_probe_available(
+    operations: Any | None,
+    capabilities: set[str],
+) -> bool:
+    return (
+        RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
+        and callable(getattr(operations, "probe_logical_member", None))
+    )
+
+
 def _native_health_available(
     operations: Any | None,
     capabilities: set[str],
 ) -> bool:
     return _runtime_group_state_available(operations, capabilities) and (
-        (
-            RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-            and callable(getattr(operations, "probe_logical_group", None))
-        )
-        or (
-            RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-            and callable(getattr(operations, "probe_logical_member", None))
-        )
+        _runtime_group_probe_available(operations, capabilities)
+        or _runtime_member_probe_available(operations, capabilities)
     )
 
 
@@ -1381,20 +1395,13 @@ def check_logical_server_delay(
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
     if _native_health_available(operations, capabilities):
         try:
-            if (
-                len(active_members) > 1
-                and RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_group", None))
-            ):
+            if len(active_members) > 1 and _runtime_group_probe_available(operations, capabilities):
                 snapshot = operations.probe_logical_group(
                     logical_runtime_name,
                     test_url=test_url,
                     timeout_ms=timeout_ms,
                 )
-            elif (
-                RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_member", None))
-            ):
+            elif _runtime_member_probe_available(operations, capabilities):
                 observation = observe_active_member(logical_server_id, update_state=False)
                 if not observation.get("ok"):
                     return {
@@ -1694,19 +1701,13 @@ def check_member_delay(
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
     if _native_health_available(operations, capabilities):
         try:
-            if (
-                RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_member", None))
-            ):
+            if _runtime_member_probe_available(operations, capabilities):
                 snapshot = operations.probe_logical_member(
                     logical_runtime_name,
                     member["runtime_name"],
                     timeout_ms=timeout_ms,
                 )
-            elif (
-                RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_group", None))
-            ):
+            elif _runtime_group_probe_available(operations, capabilities):
                 snapshot = operations.probe_logical_group(
                     logical_runtime_name,
                     timeout_ms=timeout_ms,

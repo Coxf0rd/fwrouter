@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from fwrouter_api.db.connection import db_session, initialize_database
 from fwrouter_api.services import logical_topology
 from fwrouter_api.services import server_ping
@@ -932,6 +934,7 @@ def test_native_effective_member_controls_persisted_active_and_logical_latency(m
     assert topology["active_member_id"] == "member-b"
     assert topology["effective_latency_ms"] == 143
     assert runtime.group_probes == ["Profile"]
+    assert runtime.member_probes == []
     assert runtime.local_probes == []
 
 
@@ -1128,6 +1131,89 @@ def test_native_manual_member_ping_uses_member_operation(monkeypatch, tmp_path: 
     assert result["latency_ms"] == 82
     assert runtime.member_probes == [("Profile", member_b)]
     assert runtime.group_probes == []
+
+
+@pytest.mark.parametrize("case", ["absent", "undeclared-member", "missing-method"])
+def test_member_ping_runtime_capability_contract(monkeypatch, tmp_path: Path, case: str) -> None:
+    from fwrouter_api.routes.servers import MemberPingRequest, ping_server_member_endpoint
+    from fwrouter_api.services import runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server = _server("logical-a", "Profile", [("member-a", 1001), ("member-b", 1002)])
+    _seed_servers(server)
+    with db_session() as connection:
+        logical_topology.sync_logical_topology(connection, [server])
+        connection.execute(
+            "UPDATE logical_server_topology SET active_member_id = 'member-a' WHERE logical_server_id = 'logical-a'"
+        )
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    if case != "absent":
+        snapshot = _snapshot(
+            "Profile",
+            "Profile :: member-a",
+            [
+                ("Profile :: member-a", "healthy", 23, "2999-01-01T00:00:00+00:00"),
+                ("Profile :: member-b", "healthy", 82, "2999-01-01T00:00:00+00:00"),
+            ],
+        )
+
+        def group_state(target):
+            calls.append(("state", target))
+            return snapshot
+
+        def group_probe(target, *, timeout_ms):
+            calls.append(("group", target, timeout_ms))
+            return snapshot
+
+        def member_probe(target, member, *, timeout_ms):
+            calls.append(("member", target, member, timeout_ms))
+            return snapshot
+
+        capabilities = {RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE}
+        operations = SimpleNamespace(get_logical_group_state=group_state)
+        if case == "undeclared-member":
+            capabilities.add(RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE)
+            operations.probe_logical_group = group_probe
+            operations.probe_logical_member = member_probe
+        else:
+            capabilities.add(RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE)
+
+        register_runtime_adapter(
+            RuntimeAdapterRegistration(
+                role=RUNTIME_ROLE_VPN_DATAPLANE,
+                adapter_id="member-ping-runtime",
+                capabilities=frozenset(capabilities),
+                priority=100,
+                replacement_targets=frozenset({"mihomo"}),
+                resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+                operations_factory=lambda adapter: operations,
+            )
+        )
+
+    before = logical_topology.get_logical_topology("logical-a")
+    assert before is not None
+    response = ping_server_member_endpoint("logical-a", "member-b", MemberPingRequest(timeout_ms=1200))
+    assert response.error is None
+    if case == "undeclared-member":
+        assert response.ok is True
+        result = response.data["member_ping"]
+        assert result["ok"] is True
+        assert result["logical_server_id"] == "logical-a"
+        assert result["member_id"] == "member-b"
+        assert result["status"] == "healthy"
+        assert result["latency_ms"] == 82
+        assert result["probe_backend"] == "runtime_native"
+        assert result["runtime_adapter_id"] == "member-ping-runtime"
+        assert result["error_code"] is None
+        assert calls == [("group", "Profile", 1200)]
+    else:
+        assert response.ok is False
+        assert response.data == {"member_ping": {"ok": False, "error_code": "RUNTIME_LOCAL_PROBE_UNAVAILABLE"}}
+        assert calls == []
+        assert logical_topology.get_logical_topology("logical-a") == before
 
 
 def test_group_timeout_does_not_synthesize_member_failures(monkeypatch, tmp_path: Path) -> None:
