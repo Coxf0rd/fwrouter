@@ -619,6 +619,13 @@ def persist_logical_server_probe_result(
         current = topology["active_member_id"]
         sampled = str(pending["member_id"])
         stale = {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        observation = pending["effective_observation"]
+        observation_adapter_id = observation.get("runtime_adapter_id")
+        if pending["evidence"].get("adapter_id") != adapter_id or (
+            observation_adapter_id != adapter_id
+            and (observation_adapter_id is not None or observation["source"] != "single_member")
+        ):
+            return stale
         if current not in (pending["baseline_member_id"], sampled):
             return stale
 
@@ -647,7 +654,6 @@ def persist_logical_server_probe_result(
                 (sampled, logical_server_id),
             )
         if changed:
-            observation = pending["effective_observation"]
             write_operational_log_in_connection(
                 connection,
                 event_type="logical_effective_member_changed",

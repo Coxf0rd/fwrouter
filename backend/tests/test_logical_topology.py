@@ -786,7 +786,9 @@ def test_failed_local_logical_ping_preserves_effective_observation(local_observa
         assert [event["event_type"] for event in events] == ["logical_member_health_transition"]
 
 
-@pytest.mark.parametrize("case", ["other-effective", "already-observed", "same-second-conflict", "newer-health"])
+@pytest.mark.parametrize(
+    "case", ["other-effective", "already-observed", "same-second-conflict", "newer-health", "returned-to-baseline"]
+)
 def test_cached_local_logical_ping_revalidates_current_observation(local_observation, case) -> None:
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
@@ -795,9 +797,13 @@ def test_cached_local_logical_ping_revalidates_current_observation(local_observa
 
     if case == "other-effective":
         fixture.runtime.now = "Profile :: member-c"
-    assert logical_topology.observe_active_member(fixture.server_id)["member_id"] == (
-        "member-c" if case == "other-effective" else "member-b"
-    )
+    elif case == "returned-to-baseline":
+        admitted = _automatic_local_ping(fixture, "single", update_state=True)
+        assert admitted["ok"] is True and admitted["updated_state"] is True and admitted["probe_cache_reused"] is True
+        assert _ping_observation_rows()["topology"][0]["active_member_id"] == "member-b"
+        fixture.runtime.now = "Profile :: member-a"
+    expected_member = {"other-effective": "member-c", "returned-to-baseline": "member-a"}.get(case, "member-b")
+    assert logical_topology.observe_active_member(fixture.server_id)["member_id"] == expected_member
     if case in {"same-second-conflict", "newer-health"}:
         if case == "same-second-conflict":
             fixture.runtime.delays["Profile :: member-b"].delay_ms = 115
@@ -819,6 +825,46 @@ def test_cached_local_logical_ping_revalidates_current_observation(local_observa
     else:
         assert result["ok"] is False and result["stale_observation"] is True and result["updated_state"] is False
         assert after == before
+
+
+def test_deferred_local_observation_requires_consistent_runtime_owner(local_observation) -> None:
+    fixture = local_observation
+    before = _ping_observation_rows()
+    result = logical_topology.check_logical_server_delay(
+        fixture.server_id, persist_observation=False, expected_selection_revision=fixture.revision,
+        probe_reason="source-probe", probe_lane="selector",
+    )
+    pending = result["pending_observation"]
+    assert result["ok"] is True and pending["kind"] == "member_health"
+    assert pending["evidence"]["adapter_id"] == pending["effective_observation"]["runtime_adapter_id"] == "local-observation"
+    assert _ping_observation_rows() == before
+
+    def persist(observation, *, adapter_id):
+        return logical_topology.persist_logical_server_probe_result(
+            fixture.server_id, observation, adapter_id=adapter_id, probe_reason="writer-probe",
+            probe_lane="background", expected_selection_revision=fixture.revision,
+        )
+
+    other_owner = "other-synthetic-runtime"
+    stale = {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+    assert persist(pending, adapter_id=other_owner) == stale
+    assert _ping_observation_rows() == before
+    for field, key in (("evidence", "adapter_id"), ("effective_observation", "runtime_adapter_id")):
+        mismatched = {**pending, field: {**pending[field], key: other_owner}}
+        assert persist(mismatched, adapter_id="local-observation") == stale
+        assert _ping_observation_rows() == before
+
+    assert persist(pending, adapter_id="local-observation") == {"ok": True, "member_id": "member-b"}
+    after = _ping_observation_rows()
+    assert after["topology"][0]["active_member_id"] == "member-b"
+    [health] = after["health"]
+    evidence = json.loads(health["evidence_json"])
+    assert (evidence["adapter_id"], evidence["probe_reason"], evidence["probe_lane"]) == (
+        "local-observation", "source-probe", "selector",
+    )
+    assert [event["event_type"] for event in after["events"][len(before["events"]):]] == [
+        "logical_effective_member_changed", "logical_member_health_transition",
+    ]
 
 
 @pytest.mark.parametrize("explicit_revision", [False, True], ids=["immediate", "explicit-revision"])
