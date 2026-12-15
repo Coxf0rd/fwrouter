@@ -357,6 +357,9 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
         "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
         "runtime_state": "running", "active_server_id": "example"})
+    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (
+        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING), 2.0, ui_next.datetime.now(ui_next.UTC),
+    ))
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
     monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
     monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)

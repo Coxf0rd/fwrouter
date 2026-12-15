@@ -149,7 +149,7 @@ def _inventory_items() -> list[dict[str, Any]]:
     return _inventory_payload()["items"]
 
 
-def _peek_default_health(role: str) -> Any:
+def _peek_default_health(role: str, *, timed: bool = False) -> Any:
     if role == RUNTIME_ROLE_VPN_DATAPLANE:
         value = peek_readonly_mihomo_observation(DEFAULT_MIHOMO_ADAPTER)
     elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
@@ -349,7 +349,7 @@ def _health() -> dict[str, Any]:
     # misses. Consume completed evidence only; unavailable health stays unknown.
     schema = summarize_schema_state(get_cached_schema_state())
     xray = _cached_xray_health_projection(_peek_default_health(RUNTIME_ROLE_EXPLICIT_CLIENT))
-    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE))
+    vpn = _cached_mihomo_health_projection(_peek_default_health(RUNTIME_ROLE_VPN_DATAPLANE, timed=True))
     values = {
         "database": _database_component(schema),
         "routing": _health_component("routing", {}),
