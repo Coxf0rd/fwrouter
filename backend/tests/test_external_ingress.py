@@ -77,6 +77,38 @@ def test_external_ingress_mapper_uses_registry_contract() -> None:
     ]
 
 
+def test_external_ingress_include_all_reports_inventory_only_admission() -> None:
+    peers = [
+        {"ID": "routed-offline", "Online": False, "UsesExitNode": True},
+        {"ID": "observed-online", "Online": True, "TailscaleIPs": ["192.0.2.21"]},
+        {"ID": "offline-with-address", "Online": False, "TailscaleIPs": ["192.0.2.22"]},
+        {"ID": "offline-id-only", "Online": False},
+        {"ID": "online-id-only", "Online": True},
+    ]
+
+    def readback(*, include_all_peers=False):
+        rows = external_ingress_clients_from_payload(
+            "tailscale", {"Peers": peers}, connection_id="synthetic-ingress",
+            include_all_peers=include_all_peers,
+        )
+        return [
+            (row["stable_key"], row["ip_address"], row["online"], row["routing_hint"], row["import_reason"])
+            for row in rows
+        ]
+
+    default = [
+        ("routed-offline", "", False, True, "routing_hint"),
+        ("observed-online", "192.0.2.21", True, False, "online_provider_ip"),
+    ]
+    assert readback() == default
+    assert readback(include_all_peers=True) == [
+        *default,
+        ("offline-with-address", "192.0.2.22", False, False, "include_all_peers"),
+        ("offline-id-only", "", False, False, "include_all_peers"),
+        ("online-id-only", "", True, False, "include_all_peers"),
+    ]
+
+
 def test_external_ingress_mapper_requires_connection_id() -> None:
     clients = external_ingress_clients_from_payload(
         "tailscale",
