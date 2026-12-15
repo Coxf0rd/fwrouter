@@ -581,11 +581,14 @@ def check_server_delay(
         except Exception:
             expected_selection_revision = None
     if ping_source == "manual":
-        return _check_server_delay_uncached(
+        result = _check_server_delay_uncached(
             server_id, update_state=update_state, checked_by=checked_by,
             source=source, test_url=test_url, timeout_ms=timeout_ms,
             expected_selection_revision=expected_selection_revision,
         )
+        if (result.get("pending_observation") or {}).get("kind") == "member_health":
+            return {**result, "pending_observation": None}
+        return result
 
     key, target, _adapter_id, _incarnation = _automatic_probe_context(
         server_id, test_url=test_url, timeout_ms=timeout_ms,
@@ -718,6 +721,12 @@ def _check_server_delay_uncached(
                 "details": {},
             }
     status = "success" if delay["ok"] else "failed"
+    pending = delay.get("pending_observation")
+    details = (
+        {key: value for key, value in delay.items() if key != "pending_observation"}
+        if (pending or {}).get("kind") == "member_health"
+        else delay
+    )
     metadata = {
         "adapter": runtime_adapter.get("adapter_id"),
         "test_url": test_url,
@@ -727,7 +736,7 @@ def _check_server_delay_uncached(
         "mihomo_target": runtime_target,
         "active_member_id": delay.get("member_id"),
         "active_member_runtime_name": delay.get("member_runtime_name"),
-        "details": delay,
+        "details": details,
     }
 
     if update_state:

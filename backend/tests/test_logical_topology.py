@@ -608,6 +608,241 @@ def test_logical_ping_uses_effective_member_latency_not_group_or_minimum(monkeyp
     assert member_b["latency_ms"] == 140
 
 
+@pytest.fixture
+def local_observation(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import live_probe_cache, runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server = _server("local-observation", "Profile", [("member-a", 1001), ("member-b", 1002), ("member-c", 1003)])
+    server_id = server["server_id"]
+    _seed_servers(server)
+    with db_session() as connection:
+        logical_topology.sync_logical_topology(connection, [server])
+        revision = read_selection_revision(connection)
+
+    observed_at, checked_at = "2099-01-01 00:00:00", "2099-01-01 00:00:01"
+    now = [observed_at]
+    member_checked_at = [checked_at]
+    calls: list[str] = []
+    before_member_probe = []
+    fake = _FakeDelayAdapter()
+
+    def check_delay(target, **_kwargs):
+        calls.append(target)
+        if target != "Profile":
+            now[0] = member_checked_at[0]
+            for callback in before_member_probe:
+                callback()
+        return fake.delays[target]
+
+    monkeypatch.setattr(fake, "check_delay", check_delay)
+    monkeypatch.setattr(logical_topology, "_utc_timestamp", lambda: now[0])
+    monkeypatch.setattr(server_ping, "_utc_timestamp", lambda: "2099-01-01T00:00:02+00:00")
+    monkeypatch.setattr(server_ping, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(live_probe_cache, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(server_ping, "_AUTOMATIC_PROBE_FAILURES", {})
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="local-observation",
+            capabilities=frozenset(),
+            priority=100,
+            replacement_targets=frozenset({"local-observation"}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": True},
+            operations_factory=lambda _adapter: fake,
+        )
+    )
+    assert logical_topology.observe_active_member(server_id)["member_id"] == "member-a"
+    fake.now = "Profile :: member-b"
+    return SimpleNamespace(
+        server_id=server_id, revision=revision, runtime=fake, calls=calls, before_member_probe=before_member_probe,
+        observed_at=observed_at, checked_at=checked_at, member_checked_at=member_checked_at,
+    )
+
+
+def _ping_observation_rows() -> dict:
+    with db_session() as connection:
+        return {
+            "topology": [dict(row) for row in connection.execute("SELECT * FROM logical_server_topology ORDER BY logical_server_id")],
+            "health": [dict(row) for row in connection.execute("SELECT * FROM logical_server_member_health ORDER BY logical_server_id, member_id")],
+            "events": [dict(row) for row in connection.execute(
+                "SELECT event_type, details_json FROM operational_logs "
+                "WHERE event_type IN ('logical_effective_member_changed', 'logical_member_health_transition') ORDER BY rowid"
+            )],
+            "ping": [dict(row) for row in connection.execute("SELECT * FROM server_ping_state ORDER BY server_id")],
+        }
+
+
+def _automatic_local_ping(fixture, lane, *, update_state):
+    kwargs = {
+        "update_state": update_state, "source": "selector", "checked_by": "selector:local-observation",
+        "expected_selection_revision": fixture.revision,
+    }
+    if lane == "batch":
+        return server_ping.check_server_delays([fixture.server_id], **kwargs)[0]
+    return server_ping.check_server_delay(fixture.server_id, **kwargs)
+
+
+@pytest.mark.parametrize("lane", ["single", "batch"])
+def test_local_logical_ping_defers_observation_until_writable_cache_hit(local_observation, lane) -> None:
+    fixture = local_observation
+    before = _ping_observation_rows()
+    readonly = _automatic_local_ping(fixture, lane, update_state=False)
+    assert readonly["ok"] is True and readonly["updated_state"] is False
+    assert readonly["probe_backend"] == "local_fallback"
+    assert readonly["active_member_id"] == "member-b" and readonly["last_ping_ms"] == 140
+    assert "pending_observation" not in readonly
+    assert _ping_observation_rows() == before
+
+    written = _automatic_local_ping(fixture, lane, update_state=True)
+    assert written["ok"] is True and written["updated_state"] is True and written["probe_cache_reused"] is True
+    assert "pending_observation" not in written
+    after = _ping_observation_rows()
+    assert after["topology"][0]["active_member_id"] == "member-b"
+    [health] = after["health"]
+    assert (health["member_id"], health["status"], health["latency_ms"], health["checked_at"]) == (
+        "member-b", "healthy", 140, fixture.checked_at,
+    )
+    assert json.loads(health["evidence_json"]) == {
+        "provider_role": RUNTIME_ROLE_VPN_DATAPLANE,
+        "adapter_id": "local-observation",
+        "evidence_source": "local_fallback",
+        "probe_reason": "selector:local-observation",
+        "probe_lane": "selector",
+        "runtime_name": "Profile :: member-b",
+        "logical_runtime_name": "Profile",
+        "group_delay": {"ok": True, "delay_ms": 200},
+    }
+    effective, health_event = after["events"][len(before["events"]):]
+    assert effective["event_type"] == "logical_effective_member_changed"
+    assert health_event["event_type"] == "logical_member_health_transition"
+    details = json.loads(effective["details_json"])
+    assert (details["old_member_id"], details["new_member_id"], details["evidence_source"], details["checked_at"]) == (
+        "member-a", "member-b", "runtime_state", fixture.observed_at,
+    )
+
+    repeated = _automatic_local_ping(fixture, lane, update_state=True)
+    assert repeated["ok"] is True and repeated["probe_cache_reused"] is True
+    assert _ping_observation_rows() == after
+    assert fixture.calls == ["Profile", "Profile :: member-b"]
+
+
+@pytest.mark.parametrize("lane", ["single", "batch"])
+def test_local_logical_ping_rejects_stale_revision_before_observation(local_observation, lane) -> None:
+    from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
+
+    fixture = local_observation
+    before = _ping_observation_rows()
+
+    def advance():
+        with db_session() as connection:
+            assert advance_selection_revision(connection, expected_revision=fixture.revision) == fixture.revision + 1
+
+    fixture.before_member_probe.append(advance)
+    refused = _automatic_local_ping(fixture, lane, update_state=True)
+    assert refused["stale_observation"] is True and refused["updated_state"] is False
+    assert refused["ok"] is False and refused["status"] == "unknown"
+    assert "pending_observation" not in refused
+    assert fixture.calls == ["Profile", "Profile :: member-b"]
+    assert _ping_observation_rows() == before
+
+
+@pytest.mark.parametrize("case", ["changed", "projected-same"])
+def test_failed_local_logical_ping_preserves_effective_observation(local_observation, case) -> None:
+    fixture = local_observation
+    failed_target = "Profile :: member-b"
+    if case == "projected-same":
+        failed_target = fixture.runtime.now = "Profile :: member-a"
+        fixture.member_checked_at[0] = fixture.observed_at
+        assert logical_topology.check_member_delay(fixture.server_id, "member-a")["ok"] is True
+        fixture.member_checked_at[0] = fixture.checked_at
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE logical_server_topology SET active_member_id = NULL WHERE logical_server_id = ?",
+                (fixture.server_id,),
+            )
+        assert logical_topology.get_logical_topology(fixture.server_id)["active_member_id"] == "member-a"
+    fixture.runtime.delays[failed_target] = SimpleNamespace(
+        ok=False, delay_ms=None, error_code="TEST_DELAY_FAILED", error_message="Synthetic delay failure.",
+    )
+    before = _ping_observation_rows()
+    result = _automatic_local_ping(fixture, "single", update_state=True)
+    assert result["ok"] is False and result["status"] == "failed" and result["updated_state"] is True
+    assert result["error_code"] == "TEST_DELAY_FAILED"
+    after = _ping_observation_rows()
+    [member] = after["health"]
+    assert member["status"] == "failed" and member["error_code"] == "TEST_DELAY_FAILED"
+    events = after["events"][len(before["events"]):]
+    if case == "changed":
+        assert after["topology"][0]["active_member_id"] == "member-b"
+        assert [event["event_type"] for event in events] == [
+            "logical_effective_member_changed", "logical_member_health_transition",
+        ]
+    else:
+        assert after["topology"][0]["active_member_id"] is None
+        assert [event["event_type"] for event in events] == ["logical_member_health_transition"]
+
+
+@pytest.mark.parametrize("case", ["other-effective", "already-observed", "same-second-conflict", "newer-health"])
+def test_cached_local_logical_ping_revalidates_current_observation(local_observation, case) -> None:
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    fixture = local_observation
+    assert _automatic_local_ping(fixture, "single", update_state=False)["active_member_id"] == "member-b"
+
+    if case == "other-effective":
+        fixture.runtime.now = "Profile :: member-c"
+    assert logical_topology.observe_active_member(fixture.server_id)["member_id"] == (
+        "member-c" if case == "other-effective" else "member-b"
+    )
+    if case in {"same-second-conflict", "newer-health"}:
+        if case == "same-second-conflict":
+            fixture.runtime.delays["Profile :: member-b"].delay_ms = 115
+        else:
+            fixture.member_checked_at[0] = "2099-01-01 00:00:02"
+        assert logical_topology.check_member_delay(fixture.server_id, "member-b")["ok"] is True
+    expected_calls = fixture.calls.copy()
+    before = _ping_observation_rows()
+    with db_session() as connection:
+        assert read_selection_revision(connection) == fixture.revision
+
+    result = _automatic_local_ping(fixture, "single", update_state=True)
+    assert result["probe_cache_reused"] is True and fixture.calls == expected_calls
+    after = _ping_observation_rows()
+    if case == "already-observed":
+        assert result["ok"] is True and result["updated_state"] is True
+        assert after["health"][0]["status"] == "healthy"
+        assert [event["event_type"] for event in after["events"][len(before["events"]):]] == ["logical_member_health_transition"]
+    else:
+        assert result["ok"] is False and result["stale_observation"] is True and result["updated_state"] is False
+        assert after == before
+
+
+@pytest.mark.parametrize("explicit_revision", [False, True], ids=["immediate", "explicit-revision"])
+def test_manual_local_logical_ping_does_not_expose_pending_observation(local_observation, explicit_revision) -> None:
+    fixture = local_observation
+    before = _ping_observation_rows()
+    result = server_ping.check_server_delay(
+        fixture.server_id, update_state=True, checked_by="manual",
+        expected_selection_revision=fixture.revision if explicit_revision else None,
+    )
+    assert result["ok"] is True and result["updated_state"] is True
+    assert result["pending_observation"] is None
+    after = _ping_observation_rows()
+    [ping] = after["ping"]
+    assert "pending_observation" not in json.loads(ping["metadata_json"])["details"]
+    if explicit_revision:
+        assert {k: after[k] for k in ("topology", "health", "events")} == {
+            k: before[k] for k in ("topology", "health", "events")
+        }
+    else:
+        assert after["topology"][0]["active_member_id"] == "member-b"
+        assert after["health"][0]["status"] == "healthy"
+
+
 def test_server_ping_keeps_direct_runtime_for_custom_server_without_topology(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

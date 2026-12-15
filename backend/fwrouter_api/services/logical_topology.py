@@ -613,70 +613,108 @@ def persist_logical_server_probe_result(
         ).fetchone()
         if member is None or str(member["member_runtime_name"]) != str(pending.get("member_runtime_name")):
             return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
+        topology = _read_logical_topology(connection, logical_server_id)
+        if topology is None:
+            return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
+        current = topology["active_member_id"]
+        sampled = str(pending["member_id"])
+        stale = {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        if current not in (pending["baseline_member_id"], sampled):
+            return stale
+
         seen = connection.execute(
-            "SELECT checked_at FROM logical_server_member_health "
+            "SELECT checked_at, status, latency_ms, error_code, error_message FROM logical_server_member_health "
             "WHERE logical_server_id = ? AND member_id = ? AND provider_role = ?",
-            (logical_server_id, pending["member_id"], PROVIDER_ROLE_VPN_DATAPLANE),
+            (logical_server_id, sampled, PROVIDER_ROLE_VPN_DATAPLANE),
         ).fetchone()
-        sampled_at = _canonical_timestamp(pending.get("checked_at"))
-        if seen and sampled_at and str(seen["checked_at"] or "") >= sampled_at:
-            return {"ok": True, "reused": True}
+        sampled_at = _canonical_timestamp(pending["checked_at"])
+        if seen and sampled_at:
+            seen_at = str(seen["checked_at"] or "")
+            if seen_at > sampled_at:
+                return stale
+            if seen_at == sampled_at:
+                # The store has second precision. Equal time alone does not identify a retry.
+                if current != sampled or any(
+                    seen[field] != pending[field] for field in ("status", "latency_ms", "error_code", "error_message")
+                ):
+                    return stale
+                return {"ok": True, "reused": True}
+
+        changed = current != sampled
+        if changed or pending["status"] == "healthy":
+            connection.execute(
+                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
+                (sampled, logical_server_id),
+            )
+        if changed:
+            observation = pending["effective_observation"]
+            write_operational_log_in_connection(
+                connection,
+                event_type="logical_effective_member_changed",
+                message="Effective logical member changed.",
+                level="info",
+                component="health-runtime",
+                details={
+                    "event_code": "HEALTH_EFFECTIVE_MEMBER_CHANGED",
+                    "operation": "effective_member_observation",
+                    "outcome": "changed",
+                    "logical_server_id": logical_server_id,
+                    "old_member_id": current,
+                    "member_id": sampled,
+                    "new_member_id": sampled,
+                    **({} if observation["source"] == "single_member" else {"adapter_id": observation["runtime_adapter_id"]}),
+                    "evidence_source": observation["source"],
+                    "checked_at": observation["observed_at"],
+                },
+            )
         _persist_member_health(
             connection,
             logical_server_id=logical_server_id,
-            member_id=str(pending["member_id"]),
-            status=str(pending.get("status") or "unknown"),
-            latency_ms=pending.get("latency_ms"),
-            error_code=pending.get("error_code"),
-            error_message=pending.get("error_message"),
-            evidence={
-                "adapter_id": adapter_id,
-                "provider_role": PROVIDER_ROLE_VPN_DATAPLANE,
-                "evidence_source": pending.get("evidence_source") or "local_fallback",
-                "probe_reason": probe_reason,
-                "probe_lane": probe_lane,
-                "runtime_name": pending.get("member_runtime_name"),
-            },
-            checked_at=pending.get("checked_at"),
+            member_id=sampled,
+            status=pending["status"],
+            latency_ms=pending["latency_ms"],
+            error_code=pending["error_code"],
+            error_message=pending["error_message"],
+            evidence=pending["evidence"],
+            checked_at=sampled_at,
         )
-        if pending.get("status") == "healthy":
-            connection.execute(
-                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
-                (str(pending["member_id"]), logical_server_id),
-            )
-    return {"ok": True, "member_id": str(pending["member_id"])}
+    return {"ok": True, "member_id": sampled}
 
 
 def get_logical_topology(logical_server_id: str) -> dict[str, Any] | None:
     with db_session() as connection:
-        topology = connection.execute(
-            "SELECT logical_server_id, topology_kind, selection_policy, active_member_id FROM logical_server_topology WHERE logical_server_id = ?",
-            (logical_server_id,),
-        ).fetchone()
-        if topology is None:
-            return None
-        group_probe = connection.execute(
-            "SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
-            (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
-        ).fetchone()
-        members = connection.execute(
-            """
-            SELECT m.member_id, m.member_runtime_name, m.member_order, m.is_active,
-                   h.status, h.latency_ms, h.checked_at, h.error_code, h.error_message, h.evidence_json,
-                   CASE
-                     WHEN h.checked_at IS NOT NULL AND h.checked_at <= datetime('now', ?) THEN 1
-                     ELSE 0
-                   END AS is_stale
-            FROM logical_server_members m
-            LEFT JOIN logical_server_member_health h
-              ON h.logical_server_id = m.logical_server_id
-             AND h.member_id = m.member_id
-             AND h.provider_role = ?
-            WHERE m.logical_server_id = ?
-            ORDER BY m.member_order, m.member_id
-            """,
-            (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", PROVIDER_ROLE_VPN_DATAPLANE, logical_server_id),
-        ).fetchall()
+        return _read_logical_topology(connection, logical_server_id)
+
+
+def _read_logical_topology(connection: Any, logical_server_id: str) -> dict[str, Any] | None:
+    topology = connection.execute(
+        "SELECT logical_server_id, topology_kind, selection_policy, active_member_id FROM logical_server_topology WHERE logical_server_id = ?",
+        (logical_server_id,),
+    ).fetchone()
+    if topology is None:
+        return None
+    group_probe = connection.execute(
+        "SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
+        (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
+    ).fetchone()
+    members = connection.execute(
+        """
+        SELECT m.member_id, m.member_runtime_name, m.member_order, m.is_active,
+               h.status, h.latency_ms, h.checked_at, h.error_code, h.error_message, h.evidence_json,
+               CASE
+                 WHEN h.checked_at IS NOT NULL AND h.checked_at <= datetime('now', ?) THEN 1
+                 ELSE 0
+               END AS is_stale
+        FROM logical_server_members m
+        LEFT JOIN logical_server_member_health h
+          ON h.logical_server_id = m.logical_server_id
+         AND h.member_id = m.member_id
+         AND h.provider_role = ?
+        WHERE m.logical_server_id = ?
+        ORDER BY m.member_order, m.member_id
+        """,
+        (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", PROVIDER_ROLE_VPN_DATAPLANE, logical_server_id),
+    ).fetchall()
     active = [row for row in members if bool(row["is_active"])]
     usable = [row for row in active if _member_status(row) == "healthy"]
     active_member_id = topology["active_member_id"] or (usable[0]["member_id"] if usable else None)
@@ -1496,7 +1534,7 @@ def check_logical_server_delay(
     group_delay = None
     if len(active_members) > 1:
         group_delay = operations.check_delay(logical_runtime_name, test_url=test_url, timeout_ms=timeout_ms)
-    observation = observe_active_member(logical_server_id, update_state=True)
+    observation = observe_active_member(logical_server_id, update_state=persist_observation)
     if not observation.get("ok"):
         return {
             "ok": False,
@@ -1510,6 +1548,9 @@ def check_logical_server_delay(
             "observation": observation,
         }
     member_runtime_name = str(observation["member_runtime_name"])
+    observed_at = observation.get("observed_at")
+    if not persist_observation and observation["source"] == "single_member":
+        observed_at = _utc_timestamp()
     result = operations.check_delay(member_runtime_name, test_url=test_url, timeout_ms=timeout_ms)
     status = "healthy" if result.ok else "failed"
     evidence = {
@@ -1523,24 +1564,45 @@ def check_logical_server_delay(
     }
     if group_delay is not None:
         evidence["group_delay"] = group_delay.to_dict()
-    with db_session() as connection:
-        _persist_member_health(
-            connection,
-            logical_server_id=logical_server_id,
-            member_id=str(observation["member_id"]),
-            status=status,
-            latency_ms=result.delay_ms,
-            error_code=result.error_code,
-            error_message=result.error_message,
-            evidence=evidence,
-            checked_at=_utc_timestamp(),
-        )
-        if result.ok:
-            connection.execute(
-                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
-                (str(observation["member_id"]), logical_server_id),
+    extra = {}
+    if persist_observation:
+        with db_session() as connection:
+            _persist_member_health(
+                connection,
+                logical_server_id=logical_server_id,
+                member_id=str(observation["member_id"]),
+                status=status,
+                latency_ms=result.delay_ms,
+                error_code=result.error_code,
+                error_message=result.error_message,
+                evidence=evidence,
+                checked_at=_utc_timestamp(),
             )
+            if result.ok:
+                connection.execute(
+                    "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
+                    (str(observation["member_id"]), logical_server_id),
+                )
+    else:
+        extra["pending_observation"] = {
+            "kind": "member_health",
+            "baseline_member_id": topology["active_member_id"],
+            "member_id": observation["member_id"],
+            "member_runtime_name": member_runtime_name,
+            "status": status,
+            "latency_ms": result.delay_ms,
+            "error_code": result.error_code,
+            "error_message": result.error_message,
+            "evidence": evidence,
+            "checked_at": _utc_timestamp(),
+            "effective_observation": {
+                "source": observation["source"],
+                "observed_at": observed_at,
+                "runtime_adapter_id": observation.get("runtime_adapter_id"),
+            },
+        }
     return {
+        **extra,
         "ok": result.ok,
         "logical_server_id": logical_server_id,
         "status": "success" if result.ok else "failed",
