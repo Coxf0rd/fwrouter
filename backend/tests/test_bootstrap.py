@@ -1525,7 +1525,11 @@ def test_startup_recovery_requires_adapter_health_authority(monkeypatch, tmp_pat
             assert probe["runtime_state"] is None
         if deferred:
             assert readiness["reason"] == "vpn_dataplane_not_ready_before_timeout"
-            assert probe["message"] is None
+            if case == "stopped":
+                assert probe["runtime_state"] == "stopped"
+                assert probe["message"] == ""
+            else:
+                assert probe["message"] is None
             assert recovery[f"{prefix}_skipped"] is True and "recovery" not in recovery
             assert recovery[f"{prefix}_skip_reason"] == "startup_vpn_dataplane_not_ready"
             assert recovery[f"{prefix}_required"] is (entry == "live")
