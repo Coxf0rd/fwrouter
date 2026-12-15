@@ -534,10 +534,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       filter("deviceUnknown");
       assert.match(settings.innerHTML, /LAN-client/);
       assert.equal(await loadInventory(), false);
-      const retry = loadInventory();
+      const inventoryRetry = loadInventory();
       assert.doesNotMatch(admin.innerHTML, /badge green/);
       assert.match(elements.inventoryStatus.textContent, /устаревшие/);
-      assert.equal(await retry, true);
+      assert.equal(await inventoryRetry, true);
       assert.match(admin.innerHTML, /badge green/);
       filter("");
       assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
