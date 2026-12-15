@@ -96,6 +96,15 @@ the built-in external adapter exposes no Core health operation. There is no
 managed fallback, external failover or selection write. Readback is unconfirmed,
 route change is unknown and the post-check does not run.
 
+**External replacement identity (v1 readback).** Core resolves each runtime role
+separately. The normalized connection ID, not a shared system ID, keys visibility.
+The Mihomo replacement requires a ready transparent-port contour. The Xray
+replacement requires a configured controller or health-check URL; URL presence
+does not verify that runtime. An explicit `false` hides either owner. For legacy
+non-boolean values, the VPN resolver tests literal false while the explicit-client
+resolver uses truthiness. This describes saved-state readback, not a registration
+input, control grant, or proof of working egress.
+
 ## VPN-auto Selection Ownership (Source Checkpoint)
 
 Core owns the global `vpn-auto` selector target, `routing_global_state.active_auto_server_id`, and selection provenance. Watchdog and manual recovery provide a revision-bound decision snapshot; they do not write selection state directly. Core snapshots intent, eligibility, active/provenance, and runtime identity, then performs bounded network probes outside the shared writer guard. It reacquires the guard, revalidates the snapshot and candidate path, applies and reads back the exact target, and commits selection with a revision CAS.

@@ -744,3 +744,87 @@ def test_external_owner_resolution_keeps_replacement_targets_separate(monkeypatc
         ("external_vpn.active_module.mihomo", 2.0),
         ("external_vpn.active_module.mihomo", 2.0),
     ]
+
+
+def test_external_runtime_ownership_preserves_connection_and_role_boundaries(monkeypatch) -> None:
+    from fwrouter_api.services import external_connections_registry, external_vpn, runtime_adapters
+
+    vpn_key, explicit_key = "link-vpn01", "link-xray01"
+    vpn, explicit = [
+        {
+            "connection_type": "external_vpn_module",
+            "system_id": "Shared.Edge",
+            "connection_id": connection_id,
+            "replacement_target": target,
+            "endpoints": endpoints,
+        }
+        for connection_id, target, endpoints in (
+            (" Link...VPN+01 ", "mihomo", {"tcp_redir_port": 16080, "udp_tproxy_port": 16081}),
+            ("Link:Xray+01", "xray", {"controller_url": "https://example.invalid/controller"}),
+        )
+    ]
+
+    def registry(*, enabled_only):
+        assert enabled_only is True
+        return [vpn, explicit]
+
+    def ready(module):
+        assert module["connection_id"] == vpn_key
+        return True
+
+    visibility = {"shared-edge": False}
+    for owner in (external_vpn, runtime_adapters):
+        monkeypatch.setattr(owner, "_load_display_settings", lambda: {"system_visibility": visibility})
+        monkeypatch.setattr(owner, "get_live_probe_cache", lambda key, *, ttl_seconds, loader: loader())
+    monkeypatch.setattr(external_connections_registry, "list_external_connections", registry)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", ready)
+    monkeypatch.setattr(runtime_adapters, "get_module_state", lambda module_name: None)
+
+    def owners():
+        return active_vpn_dataplane_adapter(), active_explicit_client_runtime_adapter()
+
+    def expect_managed(adapter, module):
+        assert adapter["adapter_id"] == module
+        assert adapter["lifecycle_mode"] == "managed"
+        assert adapter["ready"] is False
+
+    dataplane, clients = owners()
+    assert dataplane["adapter_id"] == "external_vpn_module"
+    assert clients["adapter_id"] == "external_explicit_client_runtime"
+    assert dataplane["role"] == RUNTIME_ROLE_VPN_DATAPLANE
+    assert clients["role"] == runtime_adapters.RUNTIME_ROLE_EXPLICIT_CLIENT
+    assert dataplane["capabilities"] == [runtime_adapters.RUNTIME_CAPABILITY_TRANSPARENT_PROXY]
+    assert clients["capabilities"] == [runtime_adapters.RUNTIME_CAPABILITY_EXPLICIT_CLIENTS]
+    assert dataplane["source"]["connection_id"] == vpn_key
+    assert clients["source"]["connection_id"] == explicit_key
+    assert dataplane["contour"]["redir_port"] == 16080
+    assert dataplane["contour"]["tproxy_port"] == 16081
+    assert clients["contour"] is None
+    for adapter in (dataplane, clients):
+        assert adapter["source"]["system_id"] == "shared-edge"
+        assert adapter["lifecycle_mode"] == "external"
+        assert adapter["ready"] is True
+        assert runtime_adapter_operations(adapter) is None
+
+    visibility[vpn_key] = False
+    dataplane, clients = owners()
+    expect_managed(dataplane, "mihomo")
+    assert clients["source"]["connection_id"] == explicit_key
+
+    del visibility[vpn_key]
+    visibility[explicit_key] = False
+    dataplane, clients = owners()
+    assert dataplane["source"]["connection_id"] == vpn_key
+    expect_managed(clients, "xray")
+
+    del visibility[explicit_key]
+    explicit["endpoints"] = dict(vpn["endpoints"])
+    expect_managed(active_explicit_client_runtime_adapter(), "xray")
+    explicit["endpoints"] = {"healthcheck_url": "https://example.invalid/health"}
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == explicit_key
+
+    # Legacy stored values are read differently by the two resolvers.
+    visibility.update({vpn_key: 0, explicit_key: 0})
+    dataplane, clients = owners()
+    assert dataplane["source"]["connection_id"] == vpn_key
+    expect_managed(clients, "xray")

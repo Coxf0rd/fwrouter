@@ -13,6 +13,7 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_vpn import (
     active_external_vpn_module_for_replacement_target,
     build_external_vpn_contour,
+    normalize_external_runtime_id,
 )
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.modules import get_module_state
@@ -116,23 +117,6 @@ def _load_display_settings() -> dict[str, Any]:
     except sqlite3.OperationalError:
         return {}
     return _json_loads(row["value_json"]) if row else {}
-
-
-def _slugify_system_id(value: Any) -> str:
-    normalized = str(value or "").strip().lower()
-    result: list[str] = []
-    previous_dash = False
-    for char in normalized:
-        if char.isalnum():
-            result.append(char)
-            previous_dash = False
-        elif char == "_":
-            result.append("_")
-            previous_dash = False
-        elif char in {"-", ".", ":"} and not previous_dash:
-            result.append("-")
-            previous_dash = True
-    return "".join(result).strip("-")[:64]
 
 
 def _visible(settings: dict[str, Any], system_id: str) -> bool:
@@ -577,8 +561,8 @@ def _active_external_explicit_client_runtime_uncached() -> dict[str, Any] | None
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue
-        system_id = _slugify_system_id(item.get("system_id") or item.get("connection_id"))
-        connection_id = _slugify_system_id(item.get("connection_id"))
+        system_id = normalize_external_runtime_id(item.get("system_id") or item.get("connection_id"))
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
         if not connection_id or not _visible(settings, connection_id):
             continue
         endpoints = item.get("endpoints") if isinstance(item.get("endpoints"), dict) else {}
