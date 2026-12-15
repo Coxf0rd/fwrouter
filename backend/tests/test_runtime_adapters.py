@@ -1,6 +1,8 @@
 from pathlib import Path
 from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
 
+import pytest
+
 from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
@@ -529,3 +531,216 @@ def test_external_vpn_modules_allow_disabled_duplicate_and_different_targets(mon
     assert disabled_duplicate["connection_id"] == "connection-b"
     assert disabled_duplicate["enabled"] is False
     assert different_target["connection_id"] == "connection-c"
+
+
+@pytest.mark.parametrize("entry", ["failover", "initial_select"])
+@pytest.mark.parametrize(
+    "apply, active, reply, action, outcome, previous, selected",
+    [
+        pytest.param(
+            True, None,
+            {"ok": False, "selection_outcome": " Deferred ", "error_code": "VPN_AUTO_SELECTION_STALE"},
+            "deferred", "deferred", None, None, id="deferred-without-fence",
+        ),
+        pytest.param(
+            True, "before-state",
+            {"ok": True, "selection_outcome": " Selected ", "applied": True,
+             "active_before": "prior", "active_after": "actual", "selected_server_id": "candidate"},
+            "switch_vpn_auto", "selected", "prior", "actual", id="selected-priority",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "noop", "applied": False,
+             "selected_server_id": "prior", "noop_reason": "already-active"},
+            "noop", "noop", "prior", "prior", id="noop-fallback",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "selected", "applied": 1, "active_after": "next"},
+            "none", "selected", "prior", "next", id="one-is-not-true",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "noop", "applied": 0, "active_after": "prior"},
+            "none", "noop", "prior", "prior", id="zero-is-not-false",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selected_server_id": "prior", "applied": False},
+            "noop", "noop", "prior", "prior", id="dry-same",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selected_server_id": "next", "applied": False},
+            "dry_run_only", None, "prior", "next", id="dry-different",
+        ),
+    ],
+)
+def test_mihomo_watchdog_selection_contract(
+    monkeypatch, entry, apply, active, reply, action, outcome, previous, selected,
+):
+    from fwrouter_api.services import vpn_runtime_control as runtime
+
+    controller = runtime.MihomoVpnRuntimeController(vpn_adapter={"adapter_id": "mihomo"})
+    if action == "deferred":
+        fence = {"expected_selection_revision": -1, "expected_active_server_id": None}
+    else:
+        controller.selection_revision_snapshot = 17
+        controller.selection_active_snapshot = "db-at-capture"
+        controller.selection_runtime_target_snapshot = "target-at-capture"
+        controller.selection_runtime_target_snapshot_valid = False
+        fence = {
+            "expected_selection_revision": 17,
+            "expected_active_server_id": "db-at-capture",
+            "expected_runtime_target": "target-at-capture",
+            "expected_runtime_target_valid": False,
+        }
+
+    before = {"active_target_id": active}
+    after = {"active_target_id": "readback"}
+    states = iter((before, after))
+    events = []
+    raw = dict(reply)
+
+    def get_state():
+        events.append("get_state")
+        return next(states)
+
+    def select(**kwargs):
+        events.append("selector")
+        assert kwargs == {
+            "apply": apply,
+            "reason": f"watchdog_{entry}:signal",
+            "check_on_demand": True,
+            "update_ping_state": not apply,
+            "on_demand_limit": 7,
+            "timeout_ms": 830,
+            "exclude_active": entry == "failover" or active is not None,
+            "post_check": True,
+            "origin": "watchdog",
+            **fence,
+        }
+        for key in ("apply", "check_on_demand", "update_ping_state", "exclude_active", "post_check"):
+            assert type(kwargs[key]) is bool
+        if "expected_runtime_target_valid" in fence:
+            assert kwargs["expected_runtime_target_valid"] is False
+        return raw
+
+    monkeypatch.setattr(controller, "get_state", get_state)
+    monkeypatch.setattr(runtime, "select_vpn_auto_server", select)
+    result = getattr(controller, entry)(
+        apply=apply, reason="signal", update_ping_state=not apply, candidate_limit=7, timeout_ms=830,
+    )
+
+    assert before == {"active_target_id": active} and after == {"active_target_id": "readback"}
+    assert result["selector"] is raw
+    assert raw == reply
+    if "applied" in reply:
+        assert type(raw["applied"]) is type(reply["applied"])
+    if action == "deferred":
+        assert events == ["get_state", "selector"]
+        assert result == {
+            "ok": False, "deferred": True, "applied": False, "action": "deferred",
+            "selection_outcome": "deferred", "error_code": "VPN_AUTO_SELECTION_STALE",
+            "selector": reply, "runtime_state": before,
+        }
+        assert result["ok"] is False and result["deferred"] is True and result["applied"] is False
+        assert result["runtime_state"] is before
+        return
+
+    assert events == ["get_state", "selector", "get_state"]
+    assert result["runtime_state"] is after
+    assert result["ok"] is (action != "none")
+    assert result["applied"] is (action == "switch_vpn_auto")
+    assert result["noop"] is (action == "noop")
+    assert result == {
+        "ok": action != "none", "applied": action == "switch_vpn_auto",
+        "action": action, "selection_outcome": outcome, "noop": action == "noop",
+        "noop_reason": reply.get("noop_reason"), "reason": "signal",
+        "previous_target_id": previous, "selected_target_id": selected,
+        "selector": reply, "runtime_state": after,
+    }
+
+
+def test_external_owner_resolution_keeps_replacement_targets_separate(monkeypatch):
+    from fwrouter_api.services import external_connections_registry, external_vpn
+
+    def row(connection_id, system_id, target, tcp, udp=None, **extra):
+        endpoints = {"tcp_redir_port": tcp, **extra}
+        if udp is not None:
+            endpoints["udp_tproxy_port"] = udp
+        return {
+            "connection_type": "external_vpn_module",
+            "connection_id": connection_id,
+            "system_id": system_id,
+            "replacement_target": target,
+            "endpoints": endpoints,
+        }
+
+    other = row("Link.Other", "Node.Other", "synthetic", 14001, 14002)
+    records = [
+        row("Link.Hidden", "Node.Visible", "mihomo", 11001, 11002),
+        row("Link.Partial", "Node.Partial", "synthetic", 12001),
+        # A blank target on a record is a legacy Mihomo replacement only.
+        row(
+            "Link.Main", "Node.Main", "", 13001, 13002,
+            full_tcp_redir_port=13003, full_udp_tproxy_port=13004,
+        ),
+        other,
+        row("Link.Later", "Node.Later", "mihomo", 15001, 15002),
+    ]
+    cache = {}
+    lookups = []
+    probes = []
+
+    def registry(*, enabled_only):
+        assert enabled_only is True
+        return records
+
+    def ready(module):
+        assert "healthcheck_url" not in module["endpoints"]
+        probes.append(module["redir_port"])
+        return True
+
+    def cached(key, *, ttl_seconds, loader):
+        lookups.append((key, ttl_seconds))
+        if key not in cache:
+            cache[key] = loader()
+        return cache[key]
+
+    monkeypatch.setattr(external_connections_registry, "list_external_connections", registry)
+    settings = {"system_visibility": {"link-hidden": False}}
+    monkeypatch.setattr(external_vpn, "_load_display_settings", lambda: settings)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", ready)
+    monkeypatch.setattr(external_vpn, "get_live_probe_cache", cached)
+
+    def owner(module):
+        return (
+            module["connection_id"], module["system_id"], module["replacement_target"],
+            module["redir_port"], module["tproxy_port"],
+            module["full_vpn_redir_port"], module["full_vpn_tproxy_port"],
+        )
+
+    resolve = external_vpn.active_external_vpn_module_for_replacement_target
+    assert resolve("  ") is None
+    assert owner(resolve(" Synthetic ")) == (
+        "link-other", "node-other", "synthetic", 14001, 14002, 14001, 14002,
+    )
+    main = ("link-main", "node-main", "mihomo", 13001, 13002, 13003, 13004)
+    assert owner(resolve(" Mihomo ")) == main
+    skip = external_vpn.external_vpn_mihomo_reconcile_skip()
+    assert skip["skipped"] is True
+    assert skip["reconcile_action"] == "none"
+    assert skip["reconcile_reason"] == "external_vpn_module_owns_vpn_egress"
+    assert owner(skip["external_vpn_module"]) == main
+
+    records = [other]
+    cache.clear()
+    assert external_vpn.external_vpn_mihomo_reconcile_skip() is None
+    assert probes == [14001, 13001]
+    assert lookups == [
+        ("external_vpn.active_module.synthetic", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+    ]
