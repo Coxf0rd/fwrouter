@@ -33,6 +33,16 @@
 - shell scripts in `/opt/fwrouter-api/scripts/`
 - shell scripts in `/usr/local/libexec/fwrouter/`
 
+`fwrouter status` reads API and SQLite health through `GET /api/v2/health`.
+It does not check VPN traffic, internet connectivity, or the installed release.
+`fwrouter modules list` reads `GET /api/v2/modules` and prints only module
+name, desired state, lifecycle mode, runtime state, and installation flag.
+
+Both commands print JSON (exit 0 on success, exit 1 with a safe error code on
+failure). They use the existing trusted local API on loopback with no credentials,
+proxy, redirects, or direct database access. A module state is a report from the
+API, not an instruction to install or change a module.
+
 ## Important Operational Endpoints
 
 - `GET /api/v2/health`

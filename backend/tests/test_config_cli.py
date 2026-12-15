@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import json
+from email.message import Message
+from http.client import IncompleteRead
+from io import BytesIO
 from pathlib import Path
+from urllib.request import HTTPHandler
+from urllib.response import addinfourl
 
 import pytest
 
@@ -73,4 +79,186 @@ def test_global_help_exposes_configuration_client_without_running_operation(caps
     with pytest.raises(SystemExit) as stopped:
         main(["--help"])
     assert stopped.value.code == 0
-    assert "config" in capsys.readouterr().out
+    help_text = capsys.readouterr().out
+    assert "config" in help_text
+    assert "status" in help_text
+    assert "modules" in help_text
+
+
+class _ResponseBody(BytesIO):
+    def __init__(self, value: bytes):
+        super().__init__(value)
+        self.read_sizes: list[int] = []
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+def _fake_read_api(monkeypatch, payload: bytes | Exception, *, status: int = 200):
+    body = _ResponseBody(payload if isinstance(payload, bytes) else b"")
+    requests = []
+
+    def fake_open(_handler, request):
+        requests.append(request)
+        if isinstance(payload, Exception):
+            raise payload
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        if status == 302:
+            headers["Location"] = "http://127.0.0.1:5000/api/v2/system/summary"
+        response = addinfourl(body, headers, request.full_url, status)
+        response.msg = "synthetic-private-message"
+        return response
+
+    monkeypatch.setattr(HTTPHandler, "http_open", fake_open)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:65534")
+    monkeypatch.setenv("no_proxy", "")
+    return requests, body
+
+
+def _assert_read_request(requests, path: str) -> None:
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == f"http://127.0.0.1:5000/api/v2/{path}"
+    assert request.host == "127.0.0.1:5000"
+    assert not request.has_proxy()
+    assert request.data is None
+    assert request.timeout == 5.0
+    assert request.get_header("Accept") == "application/json"
+    assert request.get_header("Authorization") is None
+    assert request.get_header("Proxy-authorization") is None
+    assert request.get_header("Cookie") is None
+
+
+def _module(name: str, *, runtime: str) -> dict[str, object]:
+    return {
+        "module_name": name,
+        "desired_state": "enabled",
+        "lifecycle_mode": "managed",
+        "runtime_state": runtime,
+        "installed": True,
+    }
+
+
+def test_modules_list_projects_only_safe_fields(monkeypatch, capsys):
+    from fwrouter_api.cli import main
+
+    modules = [_module("core", runtime="paused"), _module("vpn", runtime="not_configured")]
+    payload = {"ok": True, "error": None, "data": {"modules": [
+        {**module, "status_text": "private", "error_message": "private", "updated_at": "private"}
+        for module in modules
+    ]}}
+    requests, body = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["modules", "list"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "modules": modules}
+    _assert_read_request(requests, "modules")
+    assert body.read_sizes == [64 * 1024 + 1]
+    assert body.closed
+
+
+@pytest.mark.parametrize("invalid", [
+    {"module_name": "core"},
+    {"module_name": "vpn\nprivate"},
+    {"desired_state": []},
+    {"lifecycle_mode": []},
+    {"runtime_state": []},
+    {"installed": 1},
+], ids=[
+    "duplicate-id", "unsafe-id", "desired-type", "lifecycle-type", "runtime-type", "installed-type",
+])
+def test_modules_list_rejects_bad_rows_without_partial_output(monkeypatch, capsys, invalid):
+    from fwrouter_api.cli import main
+
+    payload = {"ok": True, "error": None, "data": {"modules": [
+        _module("core", runtime="paused"),
+        {**_module("vpn", runtime="not_configured"), **invalid},
+    ]}}
+    _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["modules", "list"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID",
+    }
+
+
+@pytest.mark.parametrize(("ok", "status", "schema", "code", "expected"), [
+    (True, "healthy", {"ok": True}, None, None),
+    (False, "failed", None, "DATABASE_UNAVAILABLE", "DATABASE_UNAVAILABLE"),
+    (False, "failed", {"ok": False}, "DATABASE_SCHEMA_MISMATCH", "DATABASE_SCHEMA_MISMATCH"),
+    (False, "failed", {"ok": True}, "DATABASE_SCHEMA_MISMATCH", "LOCAL_API_RESPONSE_INVALID"),
+    (False, "failed", None, "PRIVATE_SERVER_CODE", "LOCAL_API_RESPONSE_INVALID"),
+    (1, "healthy", {"ok": True}, None, "LOCAL_API_RESPONSE_INVALID"),
+], ids=[
+    "healthy", "database-unavailable", "schema-mismatch", "inconsistent", "unknown-code", "not-bool",
+])
+def test_status_validates_health_contract(monkeypatch, capsys, ok, status, schema, code, expected):
+    from fwrouter_api.cli import main
+
+    payload = {
+        "ok": ok,
+        "data": {
+            "service": "fwrouter-api",
+            "status": status,
+            "database": {"status": status, "schema": schema},
+            "environment": "private", "version": "private",
+        },
+        "error": None if code is None else {"code": code, "message": "private"},
+    }
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["status"]) == (0 if expected is None else 1)
+    output = json.loads(capsys.readouterr().out)
+    if expected is None:
+        assert output == {"ok": True, "status": "healthy", "database": {"status": "healthy"}}
+    else:
+        assert output == {"ok": False, "error_code": expected}
+    _assert_read_request(requests, "health")
+
+
+def test_status_requires_explicit_null_schema_for_unavailable_database(monkeypatch, capsys):
+    from fwrouter_api.cli import main
+
+    payload = {
+        "ok": False,
+        "data": {"service": "fwrouter-api", "status": "failed", "database": {"status": "failed"}},
+        "error": {"code": "DATABASE_UNAVAILABLE"},
+    }
+    _fake_read_api(monkeypatch, json.dumps(payload).encode())
+
+    assert main(["status"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID",
+    }
+
+
+@pytest.mark.parametrize(("argv", "path"), [
+    (["status"], "health"),
+    (["modules", "list"], "modules"),
+], ids=["status", "modules"])
+@pytest.mark.parametrize(("payload", "http_status", "code"), [
+    (b"private", 302, "LOCAL_API_REQUEST_FAILED"),
+    (b"private", 403, "LOCAL_API_REQUEST_FAILED"),
+    (TimeoutError("private"), 200, "LOCAL_API_UNAVAILABLE"),
+    (IncompleteRead(b"private"), 200, "LOCAL_API_UNAVAILABLE"),
+    (b"x" * (64 * 1024 + 1), 200, "LOCAL_API_RESPONSE_INVALID"),
+    (b"not-json-private", 200, "LOCAL_API_RESPONSE_INVALID"),
+    (b"[" * 2000 + b"]" * 2000, 200, "LOCAL_API_RESPONSE_INVALID"),
+], ids=["redirect", "forbidden", "timeout", "truncated", "oversized", "invalid-json", "deep-json"])
+def test_read_cli_rejects_bad_transport_or_payload(
+    monkeypatch, capsys, argv, path, payload, http_status, code,
+):
+    from fwrouter_api.cli import main
+
+    requests, body = _fake_read_api(monkeypatch, payload, status=http_status)
+
+    assert main(argv) == 1
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert json.loads(output.out) == {"ok": False, "error_code": code}
+    _assert_read_request(requests, path)
+    if http_status in {302, 403}:
+        assert body.read_sizes == []
+        assert body.closed
