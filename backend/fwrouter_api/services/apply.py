@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess as subprocess
 import time
+from dataclasses import replace
 from typing import Any
 
 from fwrouter_api.adapters.dataplane import (
@@ -270,16 +271,7 @@ def run_apply_pipeline(
 
     if mode == ApplyMode.APPLY and check_result.ok:
         _require_job_running(job_id, phase="before_apply_nft")
-        apply_plan = DataplanePlan(
-            plan_id=dataplane_plan.plan_id,
-            operation=DataplaneOperation.APPLY,
-            generated_path=dataplane_plan.generated_path,
-            manifest_path=dataplane_plan.manifest_path,
-            rollback_path=dataplane_plan.rollback_path,
-            artifact_paths=dataplane_plan.artifact_paths,
-            contract_version=dataplane_plan.contract_version,
-            metadata=dataplane_plan.metadata,
-        )
+        apply_plan = replace(dataplane_plan, operation=DataplaneOperation.APPLY)
         apply_phase_name = (
             "apply_global_mode_hot_swap"
             if global_mode_hot_swap is not None
