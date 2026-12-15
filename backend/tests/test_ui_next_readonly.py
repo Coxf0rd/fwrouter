@@ -345,6 +345,61 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     assert_unknown()
 
 
+def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement(monkeypatch) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters as adapters
+
+    modules, connections, cached = _managed_health_modules(monkeypatch)
+    monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
+    monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
+    monkeypatch.setattr(ui_next, "peek_live_probe_cache", lambda _key: {
+        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"})
+    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
+        "runtime_state": "running", "active_server_id": "example"})
+    monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
+    monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
+    monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)
+    client = _client()
+
+    def assert_unknown():
+        components = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
+        for key in ("vpn", "clients"):
+            assert components[key]["state"] == "unknown"
+            assert "checkedAt" not in components[key]
+        servers = client.get("/api/v2/ui-next/api/servers").json()["data"]
+        assert servers["activeServerId"] is None
+        assert "vpnState" not in servers["routing"]
+
+    connections.append({"connection_type": "external_vpn_module", "replacement_target": ""})
+    health = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
+    assert health["vpn"]["state"] == "unknown" and health["clients"]["state"] == "ok"
+    connections.append({"connection_type": "external_vpn_module", "replacement_target": "xray"})
+    assert_unknown()
+    connections.clear()
+    cached["external_vpn.active_module.mihomo"] = {"connection_id": "old-vpn"}
+    cached["runtime_adapters.external_explicit_client_runtime"] = {"connection_id": "old-clients"}
+    assert_unknown()
+    cached.clear()
+    modules["vpn"]["desired_state"] = "disabled"
+    modules["xray"]["runtime_state"] = "stopped"
+    assert_unknown()
+    modules["vpn"]["desired_state"] = "enabled"
+    modules["xray"]["runtime_state"] = "running"
+
+    def forbidden(*_args):
+        raise AssertionError("Secondary UI must not resolve or probe custom registrations")
+
+    registrations = adapters.registered_runtime_adapters()
+    monkeypatch.setattr(adapters, "_RUNTIME_ADAPTER_REGISTRY", list(registrations))
+    for item in registrations:
+        if item.adapter_id in {"mihomo", "xray"}:
+            adapters.register_runtime_adapter(replace(
+                item, adapter_id="custom" if item.adapter_id == "mihomo" else "xray",
+                priority=200, resolver=forbidden, operations_factory=forbidden,
+            ))
+    assert_unknown()
+
+
 def test_cached_mihomo_health_uses_canonical_readonly_cache_and_expires(monkeypatch, request) -> None:
     from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
     from fwrouter_api.services import live_probe_cache
