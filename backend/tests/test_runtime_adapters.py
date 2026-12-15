@@ -226,12 +226,14 @@ def test_runtime_health_refresh_is_scoped_to_vpn_auto_servers(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("operation", ["member", "refresh"])
-@pytest.mark.parametrize("declaration", ["absent", "null", "malformed", "noncallable"])
+@pytest.mark.parametrize("declaration", ["absent", "null", "malformed", "mixed", "noncallable"])
 def test_runtime_recovery_operations_require_declared_capability(monkeypatch, operation, declaration) -> None:
     from fwrouter_api.services import vpn_runtime_control
 
     capability = RUNTIME_CAPABILITY_MEMBER_RESELECT if operation == "member" else RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH
-    capabilities = {"absent": [], "null": None, "malformed": capability, "noncallable": [capability]}
+    capabilities = {
+        "absent": [], "null": None, "malformed": capability, "mixed": [capability, None], "noncallable": [capability],
+    }
     controller = VpnRuntimeController({"adapter_id": "test", "capabilities": capabilities[declaration]})
     resolutions = []
 
@@ -256,8 +258,9 @@ def test_runtime_recovery_operations_require_declared_capability(monkeypatch, op
 
 
 @pytest.mark.parametrize("case", [
-    "confirmed", "before-missing-now", "before-coerced-now", "before-unowned-now", "singleton", "no-alternate",
-    "after-missing-now", "after-wrong-group", "after-different-member", "after-outside-roster",
+    "confirmed", "before-missing-now", "before-coerced-now", "before-unowned-now", "before-missing-record",
+    "singleton", "no-alternate", "after-missing-now", "after-wrong-group", "after-different-member",
+    "after-outside-roster", "after-missing-record",
 ])
 def test_runtime_member_reselection_requires_matching_native_readback(monkeypatch, tmp_path: Path, case) -> None:
     from fwrouter_api.adapters import mihomo
@@ -276,6 +279,8 @@ def test_runtime_member_reselection_requires_matching_native_readback(monkeypatc
         before["Group Owned"].update(now=123, all=["123", "peer-b"])
     elif case == "before-unowned-now":
         before["Group Owned"]["now"] = "alien"
+    elif case == "before-missing-record":
+        before.pop("peer-a")
     elif case == "no-alternate":
         before["Group Owned"]["all"] = ["peer-a"]
     elif case == "singleton":
@@ -288,6 +293,8 @@ def test_runtime_member_reselection_requires_matching_native_readback(monkeypatc
         after["Group Owned"]["now"] = "peer-a"
     elif case == "after-outside-roster":
         after["Group Owned"]["all"] = ["peer-a"]
+    elif case == "after-missing-record":
+        after.pop("peer-b")
 
     journal = []
     adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
@@ -316,7 +323,10 @@ def test_runtime_member_reselection_requires_matching_native_readback(monkeypatc
         )
 
 
-@pytest.mark.parametrize("case", ["truthy", "wrong-target", "missing-member", "typed-refusal"])
+@pytest.mark.parametrize("case", [
+    "confirmed", "null-previous", "truthy", "wrong-target", "missing-member", "malformed-previous",
+    "blank-previous", "same-member", "excluded-member", "typed-refusal",
+])
 def test_runtime_member_reselection_binds_generic_receipt(monkeypatch, tmp_path: Path, case) -> None:
     from fwrouter_api.services import vpn_runtime_control
 
@@ -324,28 +334,53 @@ def test_runtime_member_reselection_binds_generic_receipt(monkeypatch, tmp_path:
     initialize_database()
     with db_session() as connection:
         connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('logical-choice', 'Group Owned')")
-    receipt = {"ok": True, "logical_runtime_target": "Group Owned", "active_member_runtime_identity": "new-member"}
-    if case == "truthy":
+    receipt = {
+        "ok": True, "logical_runtime_target": "Group Owned", "active_member_runtime_identity": "new-member",
+        "previous_member_runtime_identity": "old-member",
+    }
+    if case == "null-previous":
+        receipt["previous_member_runtime_identity"] = None
+    elif case == "truthy":
         receipt["ok"] = 1
     elif case == "wrong-target":
         receipt["logical_runtime_target"] = "Group Elsewhere"
     elif case == "missing-member":
         receipt.pop("active_member_runtime_identity")
-    else:
+    elif case == "malformed-previous":
+        receipt["previous_member_runtime_identity"] = 1
+    elif case == "blank-previous":
+        receipt["previous_member_runtime_identity"] = " "
+    elif case == "same-member":
+        receipt["previous_member_runtime_identity"] = "new-member"
+    elif case == "excluded-member":
+        receipt["active_member_runtime_identity"] = "excluded"
+    elif case == "typed-refusal":
         receipt = {"ok": False, "supported": False, "logical_server_id": "other", "logical_runtime_target": "Group Elsewhere",
                    "error_code": "NO_ALTERNATE_MEMBER"}
 
+    calls = []
+
     class Operations:
-        def request_member_reselection(self, target, **_kwargs):
-            assert target == "Group Owned"
+        def request_member_reselection(self, target, *, exclude_member_runtime_identity):
+            calls.append((target, exclude_member_runtime_identity))
             return receipt
 
     monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
     controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_MEMBER_RESELECT]})
-    result = controller.request_member_reselection(logical_server_id="logical-choice")
-    assert result["ok"] is False and result["supported"] is True
+    result = controller.request_member_reselection(
+        logical_server_id="logical-choice", exclude_member_runtime_identity="excluded",
+    )
+    assert calls == [("Group Owned", "excluded")]
+    accepted = case in {"confirmed", "null-previous"}
+    assert result["ok"] is accepted and result["supported"] is True
     assert (result["logical_server_id"], result["logical_runtime_target"]) == ("logical-choice", "Group Owned")
-    assert result["error_code"] == ("NO_ALTERNATE_MEMBER" if case == "typed-refusal" else "RUNTIME_MEMBER_RESELECT_FAILED")
+    if accepted:
+        assert result["active_member_runtime_identity"] == "new-member"
+        assert result["previous_member_runtime_identity"] == receipt["previous_member_runtime_identity"]
+        assert "error_code" not in result
+    else:
+        assert "active_member_runtime_identity" not in result
+        assert result["error_code"] == ("NO_ALTERNATE_MEMBER" if case == "typed-refusal" else "RUNTIME_MEMBER_RESELECT_FAILED")
 
 
 def _seed_recovery_targets():
@@ -387,6 +422,7 @@ def _recovery_evidence():
 
 @pytest.mark.parametrize("case", [
     "wrong-target", "missing-target", "wrong-member", "truthy-status", "bound-failure", "bound-partial",
+    "failed-success-outcome", "success-refusal-outcome", "success-error-code", "invalid-outcome",
     "ambiguous-alias", "duplicate-active-name", "target-drift",
 ])
 def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_observation(monkeypatch, tmp_path: Path, case) -> None:
@@ -432,6 +468,14 @@ def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_obser
                 elif case == "bound-partial":
                     snapshot.update(ok=False, probe_outcome="transport_error", error_code="PARTIAL_HEALTH_OBSERVATION")
                     snapshot["members"][0].update(status="failed", latency_ms=None)
+                elif case == "failed-success-outcome":
+                    snapshot.update(ok=False, probe_outcome="success")
+                elif case == "success-refusal-outcome":
+                    snapshot["probe_outcome"] = "timeout"
+                elif case == "success-error-code":
+                    snapshot.update(probe_outcome="success", error_code="RUNTIME_LOGICAL_GROUP_PROBE_FAILED")
+                elif case == "invalid-outcome":
+                    snapshot.update(ok=False, probe_outcome="other")
                 elif case == "target-drift":
                     with db_session() as connection:
                         connection.execute("UPDATE servers SET server_name='Renamed' WHERE server_id='alpha'")

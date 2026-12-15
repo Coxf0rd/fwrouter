@@ -1619,13 +1619,14 @@ class MihomoHttpAdapter(MihomoAdapter):
         def failure(code: str = "MEMBER_RESELECTION_FAILED") -> dict[str, Any]:
             return {"ok": False, "logical_runtime_target": logical_runtime_target, "error_code": code}
 
-        def read_selector(group: Any) -> tuple[str, list[str]] | None:
+        def read_selector(group: Any, proxies: dict[str, Any]) -> tuple[str, list[str]] | None:
             if not isinstance(group, dict):
                 return None
             current, roster = group.get("now"), group.get("all")
             if (
                 not isinstance(current, str) or not current.strip() or not isinstance(roster, list)
                 or any(not isinstance(name, str) or not name.strip() for name in roster) or current not in roster
+                or not isinstance(proxies.get(current), dict)
             ):
                 return None
             return current, roster
@@ -1637,7 +1638,7 @@ class MihomoHttpAdapter(MihomoAdapter):
                 proxy_type = group.get("type")
                 if isinstance(proxy_type, str) and proxy_type and proxy_type not in GROUP_PROXY_TYPES:
                     return failure("NO_ALTERNATE_MEMBER")
-            before = read_selector(group)
+            before = read_selector(group, proxies)
             if before is None:
                 return failure()
             current, roster = before
@@ -1647,7 +1648,8 @@ class MihomoHttpAdapter(MihomoAdapter):
                 return failure("NO_ALTERNATE_MEMBER")
 
             self._put_json(f"/proxies/{quote(logical_runtime_target, safe='')}", {"name": candidate})
-            after = read_selector(self._proxies().get(logical_runtime_target))
+            proxies = self._proxies()
+            after = read_selector(proxies.get(logical_runtime_target), proxies)
             if after is None or after[0] != candidate:
                 return failure()
             return {

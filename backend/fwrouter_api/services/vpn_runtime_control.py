@@ -122,7 +122,11 @@ class VpnRuntimeController:
     def _recovery_operation(self, capability: str, method: str) -> Any:
         if "capabilities" in self.vpn_adapter:
             declared = self.vpn_adapter["capabilities"]
-            if not isinstance(declared, (list, tuple, set, frozenset)) or capability not in declared:
+            if (
+                not isinstance(declared, (list, tuple, set, frozenset))
+                or any(not isinstance(item, str) for item in declared)
+                or capability not in declared
+            ):
                 return None
         operation = getattr(runtime_adapter_operations(self.vpn_adapter), method, None)
         return operation if callable(operation) else None
@@ -152,11 +156,11 @@ class VpnRuntimeController:
             return failed
         if result["ok"]:
             active = result.get("active_member_runtime_identity")
+            previous = result.get("previous_member_runtime_identity")
             if (
-                result.get("logical_runtime_target") != runtime_target or not isinstance(active, str)
-                or not active.strip() or active in (
-                    exclude_member_runtime_identity, result.get("previous_member_runtime_identity"),
-                )
+                result.get("logical_runtime_target") != runtime_target
+                or not isinstance(active, str) or not active.strip() or active == exclude_member_runtime_identity
+                or (previous is not None and (not isinstance(previous, str) or not previous.strip() or previous == active))
             ):
                 return failed
         return {**result, **owned}

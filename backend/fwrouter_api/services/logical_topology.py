@@ -641,6 +641,12 @@ def _recovery_snapshot_topology(
         or not _native_probe_error_fields_valid(snapshot)
     ):
         return None
+    allowed_outcomes = ("success",) if snapshot["ok"] else ("timeout", "transport_error", "runtime_missing")
+    if (
+        ("probe_outcome" in snapshot and snapshot["probe_outcome"] not in allowed_outcomes)
+        or (snapshot["ok"] and (snapshot.get("error_code") or "").strip())
+    ):
+        return None
     rows = _recovery_auto_targets(connection, logical_server_id)
     if not rows or rows[0]["target"] != expected_target:
         return None
