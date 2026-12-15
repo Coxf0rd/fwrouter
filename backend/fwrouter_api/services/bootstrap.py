@@ -232,38 +232,69 @@ def _runtime_state_value(value: Any) -> str:
 
 def _startup_vpn_dataplane_ready_once() -> dict[str, Any]:
     from fwrouter_api.services.runtime_adapters import (
-        active_vpn_dataplane_adapter,
+        RUNTIME_CAPABILITY_HEALTH,
+        RUNTIME_CAPABILITY_TRANSPARENT_PROXY,
+        RUNTIME_ROLE_VPN_DATAPLANE,
+        active_runtime_adapter_selection,
         runtime_adapter_operations,
     )
 
-    adapter = active_vpn_dataplane_adapter()
     result: dict[str, Any] = {
         "ready": False,
-        "adapter": adapter,
+        "adapter": None,
         "runtime_state": None,
         "message": None,
     }
+    try:
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    except Exception:
+        result["reason"] = "adapter_lookup_failed"
+        return result
+
+    result["adapter"] = adapter
     if not bool(adapter.get("ready")):
         result["reason"] = "adapter_not_ready"
         return result
 
-    operations = runtime_adapter_operations(adapter)
-    if operations is None or not hasattr(operations, "health"):
-        result["ready"] = True
-        result["reason"] = "adapter_ready_without_health_probe"
+    result["reason"] = "adapter_health_probe_unavailable"
+    capabilities = adapter.get("capabilities")
+    if registration is None or not isinstance(capabilities, list) or any(
+        not isinstance(capability, str) for capability in capabilities
+    ):
+        return result
+    declares_health = RUNTIME_CAPABILITY_HEALTH in capabilities
+    external_transparent = (
+        adapter.get("lifecycle_mode") == "external" and RUNTIME_CAPABILITY_TRANSPARENT_PROXY in capabilities
+    )
+    if not declares_health and not external_transparent:
+        return result
+    try:
+        operations = runtime_adapter_operations(adapter, registration=registration)
+    except Exception:
+        result["reason"] = "adapter_operations_lookup_failed"
+        return result
+
+    if not declares_health:
+        if operations is None:
+            result["ready"] = True
+            result["reason"] = "adapter_ready_without_health_probe"
         return result
 
     try:
-        health = operations.health()
-    except Exception as exc:  # pragma: no cover - defensive startup path
+        health_probe = getattr(operations, "health", None)
+        if not callable(health_probe):
+            return result
+        health = health_probe()
+        runtime_state = _runtime_state_value(getattr(health, "runtime_state", None))
+        message = getattr(health, "message", None)
+        details = getattr(health, "details", None)
+    except Exception:
         result["reason"] = "adapter_health_probe_failed"
-        result["message"] = str(exc)
         return result
 
-    runtime_state = _runtime_state_value(getattr(health, "runtime_state", None))
     result["runtime_state"] = runtime_state
-    result["message"] = getattr(health, "message", None)
-    result["details"] = getattr(health, "details", None)
+    result["message"] = message
+    result["details"] = details
     result["ready"] = runtime_state == "running"
     result["reason"] = "adapter_runtime_running" if result["ready"] else "adapter_runtime_not_running"
     return result

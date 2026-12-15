@@ -767,6 +767,189 @@ def test_real_equivalent_refresh_republishes_fresh_optional_proof(monkeypatch) -
     assert stored_marker["native_proof"] == fresh_proof
 
 
+@pytest.mark.parametrize("case", [
+    "select_logical", "stale_handoff", "scope", "empty", "wrong_revision", "skipped", "expired",
+    "STALE", "FAIL", "bad_pass", "integrity", "unowned", "checkpoint", "incomplete_pending", "optional",
+    "receipt_changed", "decision_changed", "core_changed", "callback_changed", "proof_changed", "marker_gone", "pending_again", "provider_changed",
+    "guard_busy", "unclosed", "fixed_after_stage", "fixed_before_fallback", "fixed_nonstaged",
+])
+def test_fixed_refresh_fences_inner_and_outer_publication(monkeypatch, case):
+    from fwrouter_api.adapters import xray_common
+    from fwrouter_api.db import provider_managed as store
+    from fwrouter_api.services import logical_topology, native_proof, provider_managed, selector, servers
+    from fwrouter_api.services import subscription_pipeline as pipeline, xray_generation_views, xray_subscription_service
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    target = "synthetic-checkpoint-bound"
+    _verified_test_inventory(status="pending" if case == "incomplete_pending" else "verified")
+    before = _stored_generation_marker()
+    with db_session() as conn:
+        for module in ("core", "xray"):
+            conn.execute("INSERT INTO modules(module_name, desired_state, lifecycle_mode, runtime_state, apply_state) "
+                         "VALUES (?, 'enabled', 'managed', 'running', 'clean') ON CONFLICT(module_name) DO UPDATE SET "
+                         "desired_state='enabled', lifecycle_mode='managed', apply_state='clean'", (module,))
+        conn.execute("INSERT OR REPLACE INTO routing_global_state(id, desired_mode, applied_mode, selective_default, "
+                     "server_mode, desired_fixed_server_id, applied_fixed_server_id, fixed_server_until, apply_state) "
+                     "VALUES(1, 'vpn', 'vpn', 'direct', 'fixed', ?, ?, '2099-01-01', 'clean')", (target, target))
+        conn.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
+                     "VALUES ('fixed', 'fixture', 'applied', '2099', ?)", (read_core_intent_revision(conn),))
+        revision = read_selection_revision(conn)
+        if case in {"fixed_after_stage", "fixed_before_fallback"}:
+            conn.execute("UPDATE routing_global_state SET server_mode='auto', desired_fixed_server_id=NULL, "
+                         "applied_fixed_server_id=NULL, fixed_server_until=NULL WHERE id=1")
+        if case == "fixed_nonstaged":
+            conn.execute("UPDATE modules SET lifecycle_mode='external' WHERE module_name='xray'")
+
+    calls, terminals, logs = [], [], []
+    source = "http://127.0.0.1:9/synthetic"
+    prepared = {"ok": True, "refresh": {"ok": True, "stage": "inventory_synced",
+                                        "batch": {"items": [{"ok": True, "url": source}]}}}
+    binding = dict(source_ref=subscription._source_id(source), enabled=1, logical_server_id=target,
+                   provider_id="test", resource_id=3, protocol="vless", binding_revision=1,
+                   current_member_id=5, current_location_id=6, observed_protocol="vless", observed_at="now")
+    monkeypatch.setattr(store, "list_bindings", lambda conn: [binding])
+    monkeypatch.setattr(store, "get_binding", lambda conn, ref: None if case == "stale_handoff" else binding)
+    monkeypatch.setattr(provider_managed, "verify_provider_handoff", lambda p: calls.append("verify") or {"ok": True})
+    monkeypatch.setattr(provider_managed, "record_provider_applied", lambda p: calls.append("provider"))
+    monkeypatch.setattr(pipeline, "_write_subscription_terminal_event", lambda result: terminals.append(dict(result)))
+    monkeypatch.setattr(pipeline, "write_technical_log", lambda **kw: logs.append(kw))
+    monkeypatch.setattr(pipeline, "_maybe_select_vpn_auto_after_refresh", lambda **kw: pytest.fail("selector fallback"))
+    monkeypatch.setattr(pipeline, "get_routing_global_state", lambda **kw: pytest.fail("TTL expiry"))
+    monkeypatch.setattr(logical_topology, "get_logical_runtime_name", lambda server: "fixed-target")
+    monkeypatch.setattr(selector, "get_vpn_auto_state", lambda *, read_only: {
+        "selector_runtime": {"vpn_global_now": "fixed-target"}} if read_only else pytest.fail("selector write"))
+    monkeypatch.setattr(servers, "get_routing_global_state", lambda *, expire_ttl=True: {
+        "desired_fixed_server_id": target} if not expire_ttl else pytest.fail("TTL expiry"))
+    monkeypatch.setattr(pipeline, "_subscription_inventory_checkpoint_write_gate", lambda: {
+        "ok": case != "unclosed", "status": "clear" if case != "unclosed" else "pending"})
+    receipt = {"fingerprint_hash": "1" * 64, "active_config_hash": "2" * 64, "runtime_incarnation": "test"}
+    monkeypatch.setattr(fingerprints, "current_mihomo_input_fingerprint", lambda routing: {"hash": "1" * 64})
+    monkeypatch.setattr(fingerprints, "matching_mihomo_input_fingerprint", lambda profiles: (profiles[0], dict(receipt)))
+    monkeypatch.setattr(fingerprints, "mihomo_udp_policy_receipt_matches", lambda snapshot: snapshot == receipt)
+
+    def capture(**kw):
+        calls.append("capture")
+        if case == "expired":
+            with db_session() as conn:
+                conn.execute("UPDATE routing_global_state SET fixed_server_until='2001-01-01' WHERE id=1")
+        if case in {"decision_changed", "core_changed"}:
+            with db_session() as conn:
+                if case == "decision_changed":
+                    conn.execute("INSERT OR REPLACE INTO settings(key, value_json) VALUES ('routing.auto_selection_provenance', ?)",
+                                 (json.dumps({"decision_id": "other"}),))
+                else:
+                    conn.execute("UPDATE apply_versions SET apply_id='other' WHERE apply_id='fixed'")
+        if case == "receipt_changed":
+            receipt["runtime_incarnation"] = "other"
+        if case == "bad_pass":
+            return {"status": "PASS", "proof": {}}
+        return {"status": case if case in {"STALE", "FAIL"} else "INCOMPLETE", "reason": {
+            "integrity": "database_integrity_unverified", "unowned": "MIHOMO_OWNER_RECEIPT_UNAVAILABLE",
+            "checkpoint": "generation_checkpoint_unverifiable",
+        }.get(case, "native_readback_unavailable")}
+
+    def staged(*, verification_callback, _inventory_admission, **kw):
+        calls.append("stage")
+        if case in {"fixed_after_stage", "fixed_before_fallback", "fixed_nonstaged"}:
+            assert _inventory_admission.fixed is None
+            with db_session() as conn:
+                conn.execute("UPDATE routing_global_state SET server_mode='fixed', desired_fixed_server_id=?, "
+                             "applied_fixed_server_id=?, fixed_server_until='2099-01-01' WHERE id=1", (target, target))
+                conn.execute("UPDATE modules SET lifecycle_mode='managed' WHERE module_name='xray'")
+        if case in {"skipped", "fixed_before_fallback"}:
+            return {"ok": True, "status": "skipped"}
+        selection = verification_callback(operation_id="generation", expected_selection_revision=(
+            revision + 1 if case == "wrong_revision" else revision))
+        if case in {"fixed_after_stage", "fixed_nonstaged"}:
+            calls.append(selection["error_code"])
+        if not selection["ok"]:
+            return {"ok": False, "status": "pending"}
+        with xray_writer_guard():
+            promoted = subscription._promote_subscription_inventory_generation(_inventory_admission)
+        if not promoted.get("ok"):
+            return {"ok": False, "status": "pending"}
+        calls.append("promoted")
+        profile = xray_generation_views.build_publication_result(
+            dict(desired_nodes=[], created=[], deleted=[], recreated=[], reconcile_details={}, materialize_result={}),
+            {"profiles_count": 1, "nodes_count": 1}, selection,
+            generation_apply={"public_snapshots_changed": False, "final_mihomo": {"ok": True}},
+        )
+        profile.update(inventory_generation_promotion=promoted,
+                       staged_publication_receipt={"schema": 1, "staged_native_publication_complete": True})
+        if case == "callback_changed":
+            selection["operation_id"] = "other"
+        if case == "provider_changed":
+            binding["logical_server_id"] = "other"
+        if case == "guard_busy":
+            def busy(**kw):
+                raise TimeoutError
+            monkeypatch.setattr(xray_common, "xray_writer_guard", busy)
+        if case in {"proof_changed", "marker_gone", "pending_again"}:
+            with db_session() as conn:
+                if case == "marker_gone":
+                    conn.execute("DELETE FROM settings WHERE key=?", (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,))
+                else:
+                    other = dict(before, native_proof={"other": True})
+                    if case == "pending_again":
+                        other.update(status="pending", verified_digest=None, verified_revision=None)
+                    conn.execute("UPDATE settings SET value_json=? WHERE key=?",
+                                 (json.dumps(other), subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY))
+        return {**profile, "profile_reconcile": profile}
+
+    original_apply = pipeline._apply_prepared_subscription_refresh_under_xray_guard
+
+    def before_staging(prepared, *, inventory_admission):
+        with db_session() as conn:
+            if case == "scope":
+                conn.execute("UPDATE modules SET lifecycle_mode='external' WHERE module_name='xray'")
+            if case == "empty":
+                conn.execute("DELETE FROM settings WHERE key=?", (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,))
+                conn.execute("DELETE FROM subscription_server_memberships")
+                conn.execute("UPDATE servers SET provider_name='manual' WHERE server_id=?", (target,))
+        return original_apply(prepared, inventory_admission=inventory_admission)
+
+    monkeypatch.setattr(native_proof, "capture_native_generation_proof", capture)
+    monkeypatch.setattr(xray_subscription_service, "reconcile_xray_vpn_auto_subscription", staged)
+    if case == "fixed_nonstaged":
+        monkeypatch.setattr(pipeline, "reconcile_mihomo_runtime", staged)
+        monkeypatch.setattr(xray_subscription_service, "_restore_generation_auto_selection",
+                            lambda **kw: pytest.fail("unowned restore"))
+    monkeypatch.setattr(pipeline, "_apply_prepared_subscription_refresh_under_xray_guard", before_staging)
+    monkeypatch.setattr(pipeline, "_promote_subscription_inventory_generation", lambda *a: pytest.fail("outer write"))
+    with provider_managed.material_handoff(binding, {"server_id": 5, "location_id": 6, "protocol": "vless"},
+                                           select_logical=case == "select_logical"):
+        result = pipeline.apply_prepared_subscription_refresh(prepared)
+    assert len(terminals) == len(logs) == 1
+    assert terminals[0]["runtime_verified"] == result["runtime_verified"] == (case == "optional")
+    if case == "optional":
+        assert calls == ["stage", "verify", "capture", "promoted", "provider"]
+        assert result["ok"] and result["inventory_generation_promotion"]["native_proof_written"] is False
+    else:
+        assert not result["ok"] and not result["applied"] and result["reconcile_pending"]
+        assert result["outcome"] == "partial" and result["runtime_outcome"] == "unverified"
+        assert "provider" not in calls and logs[0]["level"] == "warning"
+        if case in {"select_logical", "stale_handoff", "scope", "empty"}:
+            assert not calls
+        elif case in {"fixed_after_stage", "fixed_nonstaged"}:
+            assert calls == ["stage", "FIXED_XRAY_ROUTING_SNAPSHOT_STALE"]
+        elif case == "fixed_before_fallback":
+            assert calls == ["stage"] and result["stage"] == "selection_verification"
+        elif case in {"wrong_revision", "skipped"}:
+            assert calls == ["stage"]
+        elif case in {"callback_changed", "proof_changed", "marker_gone", "pending_again", "provider_changed",
+                      "guard_busy", "unclosed"}:
+            assert calls == ["stage", "verify", "capture", "promoted"]
+        else:
+            assert calls == ["stage", "verify", "capture"]
+    if case not in {"marker_gone", "pending_again", "proof_changed", "empty"}:
+        assert _stored_generation_marker() == before
+    if case in {"pending_again", "proof_changed"}:
+        assert _stored_generation_marker()["native_proof"] == {"other": True}
+
+
+
 def _claim_optional_verified_generation() -> tuple[dict, object]:
     _seed_inventory("synthetic-optional-publication")
     with db_session() as connection:

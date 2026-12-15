@@ -394,7 +394,7 @@ def mark_rules_job_success(
                     apply_id=str(audit_change.get("apply_id") or "") or None,
                     entity_id=entity_id,
                 ),
-                details={"outcome": "intent_committed"},
+                details={"entity_type": "rules", "outcome": "intent_committed"},
                 connection=connection,
             )
     return updated

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +21,34 @@ def _ensure_seed_files(paths: dict[str, Path]) -> None:
             rules_service.atomic_write_text(path, "")
 
 
-def get_manual_rules_texts() -> dict[str, Any]:
-    state = get_rules_state()
+class ManualDraftConflict(RuntimeError):
+    code = "RULES_DRAFT_CONFLICT"
+    message = "Manual rules changed or the saved draft is missing. Reload before retrying."
+
+
+def _read_manual_pair(state: dict[str, Any]) -> dict[str, Any]:
+    def read(path: str) -> str | None:
+        try:
+            return Path(path).read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            return None
+
+    draft = read(state["manual_draft_path"])
+    active = read(state["manual_active_path"])
+    # Bind the configured owners and raw editor source, not its normalized rules.
+    source = [str(state["manual_draft_path"]), str(state["manual_active_path"]),
+              draft, active if draft is None else None]
+    return {
+        "draft_version": hashlib.sha256(json.dumps(source, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        "draft_present": draft is not None,
+        "draft_text": (draft or "").replace("\r\n", "\n").replace("\r", "\n"),
+        "active_text": (active or "").replace("\r\n", "\n").replace("\r", "\n"),
+    }
+
+
+def get_manual_rules_texts(*, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    if state is None:
+        state = get_rules_state()
     paths = {key: Path(value) for key, value in state.items() if key.endswith("_path")}
 
     return {
@@ -33,8 +61,7 @@ def get_manual_rules_texts() -> dict[str, Any]:
         "effective_json_path": paths["effective_json_path"],
         "effective_text_path": paths["effective_text_path"],
         "metadata_path": paths["metadata_path"],
-        "draft_text": _read_text_if_exists(paths["manual_draft_path"]) or "",
-        "active_text": _read_text_if_exists(paths["manual_active_path"]) or "",
+        **_read_manual_pair(state),
         "static_direct_text": _read_text_if_exists(paths["static_direct_path"]) or "",
         "big_direct_text": _read_text_if_exists(paths["big_direct_path"]) or "",
         "big_vpn_text": _read_text_if_exists(paths["big_vpn_path"]) or "",

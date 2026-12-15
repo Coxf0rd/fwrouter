@@ -954,9 +954,124 @@ def test_external_connection_interval_collector_only_runs_when_due(monkeypatch, 
     assert [item["connection_id"] for item in third] == ["connection-a"]
 
 
-def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: Path) -> None:
+def test_two_interval_external_collectors_isolate_failure_and_retry(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import external_collectors, external_connections_registry
+
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    collector_root = (tmp_path / "external-collectors").resolve()
+    collector_root.mkdir()
+    monkeypatch.setattr(external_collectors, "ALLOWED_FILE_ROOT", collector_root)
+    monkeypatch.setattr(external_collectors, "_LAST_RUN_AT", {})
+
+    def unexpected_io(*_args, **_kwargs):
+        raise AssertionError("This test permits only local file collection without accounting.")
+
+    for name in ("_read_http_json", "_read_local_accounting_json", "_run_command_json", "record_traffic_samples"):
+        monkeypatch.setattr(external_collectors, name, unexpected_io)
+
+    a, b = "collector-a", "collector-b"
+    shared_system_id = "shared-source"
+    path_a, path_b = collector_root / "a.json", collector_root / "b.json"
+
+    def write_status(path: Path, phase: str) -> None:
+        path.write_text(
+            json.dumps({"status": "ok", "details": {"phase": phase}, "traffic_samples": []}),
+            encoding="utf-8",
+        )
+
+    path_a.write_text("{", encoding="utf-8")
+    write_status(path_b, "b-first")
+
+    for connection_id, path, interval in ((a, path_a, 60), (b, path_b, 90)):
+        upsert_external_connection_record({
+            "connection_id": connection_id,
+            "system_id": shared_system_id,
+            "label": "Shared source",
+            "connection_type": "external_network_source",
+            "runtime_type": "provider-a",
+            "enabled": True,
+            "integration_mode": "file_read",
+            "refresh_mode": "interval",
+            "collector_config": {"path": str(path), "interval_seconds": interval, "apply_traffic": False},
+        })
+
+    # Hold creation time equal so the registry's connection_id tie-breaker puts A before B.
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE external_connections SET created_at = '2026-01-01 00:00:00' WHERE connection_id IN (?, ?)",
+            (a, b),
+        )
+    enabled = list_external_connections(enabled_only=True)
+    assert [(item["connection_id"], item["system_id"], item["runtime_type"]) for item in enabled] == [
+        (a, shared_system_id, "provider-a"), (b, shared_system_id, "provider-a"),
+    ]
+    assert [item["last_seen_at"] for item in enabled] == [None, None]
+
+    heartbeat_calls = []
+    mark_seen = external_connections_registry.mark_external_connection_seen
+
+    def track_heartbeat(connection_id):
+        mark_seen(connection_id)
+        heartbeat_calls.append(connection_id)
+
+    monkeypatch.setattr(external_connections_registry, "mark_external_connection_seen", track_heartbeat)
+
+    def collect(now, expected_ids, expected_attempts):
+        results = run_due_external_collectors_once(now=now)
+        assert [item["connection_id"] for item in results] == expected_ids
+        assert all(item["system_id"] == shared_system_id for item in results)
+        assert [external_connection_collector_last_run(key) for key in (a, b)] == expected_attempts
+        return results
+
+    def assert_success(result, phase):
+        assert result["ok"] is True and result["dry_run"] is False
+        assert result["payload_summary"]["status"] == "ok"
+        assert result["payload_summary"]["details"] == {"phase": phase}
+        assert result["payload_summary"]["traffic_samples_count"] == 0
+        assert result["traffic_result"] is None
+
+    failed_a, first_b = collect(1000.0, [a, b], [1000.0, 1000.0])
+    assert failed_a["ok"] is False
+    assert failed_a["error_code"] == "EXTERNAL_COLLECTOR_FAILED"
+    assert_success(first_b, "b-first")
+    assert heartbeat_calls == [b]
+    assert get_external_connection(a)["last_seen_at"] is None
+    assert get_external_connection(b)["last_seen_at"] is not None
+
+    write_status(path_a, "a-retry")
+    collect(1059.0, [], [1000.0, 1000.0])
+    assert heartbeat_calls == [b]
+    assert get_external_connection(a)["last_seen_at"] is None
+
+    (retried_a,) = collect(1060.0, [a], [1060.0, 1000.0])
+    assert_success(retried_a, "a-retry")
+    assert heartbeat_calls == [b, a]
+    assert get_external_connection(a)["last_seen_at"] is not None
+
+    write_status(path_b, "b-next")
+    (next_b,) = collect(1090.0, [b], [1060.0, 1090.0])
+    assert_success(next_b, "b-next")
+    assert heartbeat_calls == [b, a, b]
+
+
+def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import external_vpn, modules, runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    probe_calls = []
+
+    def forbid_probe(kind):
+        def probe(*_args, **_kwargs):
+            probe_calls.append(kind)
+            raise AssertionError(f"Unexpected readiness probe: {kind}")
+
+        return probe
+
+    monkeypatch.setattr(external_vpn, "_http_healthcheck_ready", forbid_probe("http"))
+    monkeypatch.setattr(external_vpn, "_tcp_port_ready", forbid_probe("tcp"))
 
     upsert_external_connection_record(
         {
@@ -991,14 +1106,99 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
     assert "subscription_base_url" in contract["api_guide"]["available_elements"]["endpoints"]
     assert "supports_client_api" in contract["api_guide"]["available_elements"]["capabilities"]
 
-    response = TestClient(create_app(enable_startup_tasks=False)).get(
-        "/api/v2/ui/external-connections/connection-a/contract"
-    )
+    client = TestClient(create_app(enable_startup_tasks=False))
+    contract_path = "/api/v2/ui/external-connections/connection-a/contract"
+    response = client.get(contract_path)
     assert response.status_code == 200
     payload = response.json()
     assert payload["ok"] is True
     assert payload["data"]["contract"]["replacement_target"] == "xray"
     assert payload["data"]["external_connection"]["external_system_id"] == "connection-a"
+    readiness = payload["data"]["external_connection"]["readiness"]
+    assert readiness["state"] == "active"
+    assert readiness["details"]["active_as_runtime_adapter"] is True
+    assert readiness["details"]["active_adapter"]["connection_id"] == "connection-a"
+    assert readiness["missing_fields"] == []
+
+    draft_id = "preview-only-xray"
+    healthcheck = {"healthcheck_url": "http://explicit-client.invalid/health"}
+    capabilities = {"supports_client_api": True}
+    stored_before = get_external_connection("connection-a")
+    etag_before = read_client_list_settings()["etag"]
+    assert get_external_connection(draft_id) is None
+    active_lookups = []
+
+    def forbid_active_lookup(target):
+        active_lookups.append(target)
+        raise AssertionError("A preview must not inspect the active runtime.")
+
+    def preview(target, endpoints, declared_capabilities, *, connection_id=draft_id):
+        with monkeypatch.context() as draft_patch:
+            draft_patch.setattr(runtime_adapters, "active_runtime_adapter_for_replacement_target", forbid_active_lookup)
+            response = client.post("/api/v2/ui/external-connections/preview", json={
+                "connection_id": connection_id,
+                "label": "Preview only",
+                "connection_type": "external_vpn_module",
+                "runtime_type": "provider-a",
+                "location": "host",
+                "replacement_target": target,
+                "endpoints": endpoints,
+                "capabilities": declared_capabilities,
+            })
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        data = payload["data"]
+        assert data["external_connection"]["connection_id"] == connection_id
+        assert get_external_connection(connection_id) == (None if connection_id == draft_id else stored_before)
+        assert data["external_connection"]["readiness"] == data["validation"]["readiness"]
+        details = data["validation"]["readiness"]["details"]
+        assert details["active_as_runtime_adapter"] is False
+        assert details["runtime_adapter_role"] is None
+        assert "active_adapter" not in details
+        return data["validation"]
+
+    configured = preview("  XrAy  ", healthcheck, capabilities)
+    assert configured["ok"] is True
+    assert configured["readiness"]["state"] == "ready"
+    assert configured["readiness"]["details"]["replacement_target"] == "xray"
+    assert configured["readiness"]["details"]["active_as_runtime_adapter"] is False
+    assert configured["readiness"]["missing_fields"] == []
+
+    for target, endpoints, declared_capabilities, missing in (
+        ("xray", {}, capabilities, ["controller_or_healthcheck_url"]),
+        ("xray", healthcheck, {}, ["capabilities"]),
+        *[
+            (target, healthcheck, capabilities, ["proxy_or_transparent_endpoint", "tcp_redir_port", "udp_tproxy_port"])
+            for target in ("mihomo", "", "unknown")
+        ],
+    ):
+        incomplete = preview(target, endpoints, declared_capabilities)
+        assert incomplete["ok"] is False
+        assert incomplete["readiness"]["state"] == "incomplete"
+        assert incomplete["readiness"]["details"]["active_as_runtime_adapter"] is False
+        assert incomplete["readiness"]["missing_fields"] == missing
+
+    incomplete_same_id = preview("xray", {}, {}, connection_id="connection-a")
+    assert incomplete_same_id["ok"] is False
+    assert incomplete_same_id["readiness"]["state"] == "incomplete"
+    assert incomplete_same_id["readiness"]["missing_fields"] == ["controller_or_healthcheck_url", "capabilities"]
+
+    ready_same_id = preview("xray", healthcheck, capabilities, connection_id="connection-a")
+    assert ready_same_id["ok"] is True
+    assert ready_same_id["readiness"]["state"] == "ready"
+    assert ready_same_id["readiness"]["missing_fields"] == []
+
+    assert active_lookups == []
+    assert probe_calls == []
+    assert get_external_connection("connection-a") == stored_before
+    assert read_client_list_settings()["etag"] == etag_before
+    response_after = client.get(contract_path)
+    assert response_after.status_code == 200
+    after = response_after.json()
+    assert after["ok"] is True
+    assert after["data"] == payload["data"]
+    assert probe_calls == []
 
 
 def test_external_management_contract_endpoint_requires_registered_connection_id(monkeypatch, tmp_path: Path) -> None:
@@ -1340,6 +1540,68 @@ def test_known_runtime_log_events_are_localized_in_ru_and_en() -> None:
     assert ru_events[2]["category"] == "settings"
 
 
+def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode, is_active)
+            VALUES ('docker:web', 'docker', 'docker_runtime', 'docker', 'web', 'vpn', 1),
+                   ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'direct', 1),
+                   ('host:past', 'host', 'host_runtime', 'host', 'past', 'direct', 1),
+                   ('fwrouter:none', 'fwrouter', 'router_core', 'fwrouter', 'none', 'direct', 1)
+        """)
+        connection.execute("INSERT INTO subject_docker (subject_id) VALUES ('docker:web'), ('docker:idle')")
+        connection.execute("INSERT INTO subject_host (subject_id) VALUES ('host:past')")
+        connection.execute("""
+            INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes, direct_tx_bytes,
+                                         vpn_rx_bytes, vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes)
+            VALUES ('docker:web', '2026-03', 1, 2, 3, 4, 5, 6),
+                   ('docker:web', '2026-02', 10, 0, 0, 0, 0, 0),
+                   ('docker:idle', '2026-03', 0, 0, 0, 0, 0, 0),
+                   ('host:past', '2026-02', 0, 0, 8, 0, 0, 0)
+        """)
+
+    settings = {**get_ui_display_settings(), "system_visibility": {"docker": True, "host": True}}
+    rows = {item["subject_id"]: item for role in ("docker_runtime", "host_runtime", "router_core")
+            for item in list_ui_settings_inventory(role=role, display_settings=settings, live_observations=False)}
+    web, idle = rows["docker:web"], rows["docker:idle"]
+    assert idle["desired_mode"] == "DIRECT" and "mode_support_state" not in idle
+    assert web["supported_admin_modes"] == idle["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["host:past"]["supported_admin_modes"] == ["direct", "disabled", "vpn"]
+    assert rows["fwrouter:none"]["supported_admin_modes"] == ["direct"]
+    assert (web["traffic_month_bytes"], web["traffic_total_bytes"]) == (21, 31)
+    assert [metric["bytes"] for metric in web["traffic_panel_metrics"]] == [3, 4]
+    assert idle["traffic_month_bytes"] == idle["traffic_total_bytes"] == 0
+    assert all(metric["available"] and metric["bytes"] == 0 for metric in idle["traffic_panel_metrics"])
+    past = rows["host:past"]
+    assert past["traffic_total_bytes"] == past["traffic_month"]["vpn_rx_total_bytes"] == 8
+    assert rows["fwrouter:none"]["traffic_total_bytes"] is None
+    for item in (past, rows["fwrouter:none"]):
+        assert item["traffic_month_bytes"] is None
+        assert all(item["traffic_month"][key] is None for key in ui_state_common.TRAFFIC_METRIC_KEYS)
+        assert all(not metric["available"] and metric["bytes"] is None for metric in item["traffic_panel_metrics"])
+    assert ui_state_common._traffic_maps()[2]["host:past"]["vpn_rx_bytes"] == 0
+
+
+def test_system_inventory_preserves_partial_external_directions_only_while_available(monkeypatch) -> None:
+    from fwrouter_api.services import ui_state_common
+
+    monkeypatch.setattr(ui_state_common, "get_external_traffic_accounting_owner", lambda: {"connection_id": "fixture"})
+    monkeypatch.setattr(ui_state_common, "_month_key", lambda: "2026-03")
+    row = {"subject_id": "docker:web", "period_month": "2026-03", "vpn_rx_bytes": 0, "vpn_tx_bytes": 7}
+    for state, expected in (("available", [0, 7]), ("stale", [None, None])):
+        snapshot = {"source_state": state, "traffic_monthly": [row]}
+        monkeypatch.setattr(ui_state_common, "get_external_traffic_monthly", lambda data=snapshot: data)
+        item = {"inventory_role": "docker_runtime", "subject_id": row["subject_id"]}
+        ui_state_common._populate_traffic(item, {}, *ui_state_common._load_traffic_maps())
+        assert item["traffic_month_bytes"] is None and item["traffic_total_bytes"] is None
+        assert [metric["bytes"] for metric in item["traffic_panel_metrics"]] == expected
+
+
 def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -1362,6 +1624,20 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
             },
         },
     )
+
+    original_scoped = next(
+        item for item in list_ui_settings_inventory(role="external_network_source", query="", limit=50)
+        if item["subject_id"] == "tailscale:node-1"
+    )
+    assert original_scoped["live_observation"] is None and original_scoped["live_state"] == "unknown"
+    assert original_scoped["online"] is True and original_scoped["hostname"] == "macbook"
+
+    # This node's positive observation is for the unscoped legacy subject.
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE subjects SET metadata_json = json_remove(metadata_json, '$.connection_id') WHERE subject_id = ?",
+            ("tailscale:node-1",),
+        )
 
     all_items = list_ui_settings_inventory(role="all", query="", limit=50)
     docker_items = list_ui_settings_inventory(role="docker_runtime", query="", limit=50)
@@ -1391,6 +1667,60 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
     workspace = get_ui_settings_workspace()
     assert workspace["counts"]["external_network_source"] == 1
     assert workspace["counts"]["vless_client"] == 0
+
+    from fwrouter_api.services import external_source_observations, ui_state_inventory
+    from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
+
+    scope = "tailscale-node"
+    subject_id = f"{scope}:shared-peer"
+    with db_session() as connection:
+        connection.execute(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
+                desired_mode, applied_mode, apply_state, runtime_state, is_active, metadata_json
+            ) VALUES (?, 'external_network_client', 'external_network_source', 'tailscale', ?, '',
+                      'direct', 'direct', 'clean', 'active', 1, json(?))
+            """,
+            (subject_id, subject_id, json.dumps({
+                "connection_id": scope,
+                "detail": {"provider_ip": "192.0.2.21", "online": False},
+            })),
+        )
+
+    sample = external_source_observations.external_source_observations_from_payload("tailscale", {
+        "Peer": [{
+            "ID": "shared-peer",
+            "Online": True,
+            "HostName": "unscoped-peer",
+            "TailscaleIPs": ["192.0.2.22"],
+        }],
+    })
+    assert sample["by_subject_id"][subject_id]["presence"] == "online"
+    cache_key = external_source_observations.external_source_observation_cache_key("tailscale")
+    calls = []
+
+    def fake_read(provider):
+        assert provider == "tailscale"
+        calls.append(provider)
+        return get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
+
+    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", fake_read)
+    clear_live_probe_cache()
+    # The blocking health projection can consult this same cache before the inventory reader.
+    get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
+    for live in (True, False):
+        assert peek_live_probe_cache(cache_key) == sample
+        item = next(
+            item for item in list_ui_settings_inventory(role="external_network_source", live_observations=live)
+            if item["subject_id"] == subject_id
+        )
+        assert calls == ["tailscale"]
+        assert item["live_observation"] is None and item["live_state"] == "unknown"
+        assert item["online"] is False
+        assert item["ip_address"] == "192.0.2.21"
+        assert item["hostname"] is None and item["display_name"] == "192.0.2.21"
+        assert item["committed_desired_mode"] == "DIRECT" and item["runtime_state"] == "active"
 
 
 def test_ui_settings_inventory_external_client_exposes_subscription_url(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
@@ -1471,6 +1801,90 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
     assert items[0]["live_state"] in {"unknown", "offline"}
     assert items[0]["health"]["state"] == "unknown"
     assert items[0]["health"]["reason"] == "HEALTH_EVIDENCE_NOT_LOADED"
+
+
+def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.services import provider_recovery, subject_policy, ui_state_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_ui_clients()
+    _seed_expired_fixed_routing_state()
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET desired_mode='selective',
+               fixed_server_until=datetime('now', '-1 hour') WHERE id=1"""
+        )
+        connection.execute("UPDATE subjects SET applied_mode='direct' WHERE subject_id='lan:aa-bb'")
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until)
+               VALUES ('lan:aa-bb', 'vpn', datetime('now', '+1 hour'))"""
+        )
+        connection.execute(
+            """UPDATE subjects SET desired_mode='selective', applied_mode='vpn', apply_state='pending'
+               WHERE subject_id='tailscale:node-1'"""
+        )
+        for desired in ("global", "direct", "disabled"):
+            subject_id = f"lan:{desired}"
+            connection.execute(
+                """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                          stable_key, desired_mode, applied_mode, is_active)
+                   VALUES (?, 'lan', 'lan_client', 'lan', ?, ?, ?, 1)""",
+                (subject_id, subject_id, desired, desired),
+            )
+            connection.execute("INSERT INTO subject_lan (subject_id) VALUES (?)", (subject_id,))
+
+    emergency = Mock(return_value=None)
+    forbidden = Mock(side_effect=AssertionError("unexpected per-subject read or runtime work"))
+    monkeypatch.setattr(provider_recovery, "emergency_override", emergency)
+    monkeypatch.setattr(subject_policy, "_load_active_user_override", forbidden)
+    monkeypatch.setattr(subject_policy, "_effective_binding", forbidden)
+    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", forbidden)
+    client = TestClient(create_app(enable_startup_tasks=False))
+
+    def inventory():
+        emergency.reset_mock()
+        before = database_table_snapshot()
+        response = client.get("/api/v2/ui/settings/inventory?live_observations=false")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        assert database_table_snapshot() == before
+        emergency.assert_called_once_with()
+        forbidden.assert_not_called()
+        rows = {item["subject_id"]: item for item in payload["data"]["items"]}
+        lan, external = rows["lan:aa-bb"], rows["tailscale:node-1"]
+        assert lan["committed_desired_mode"] == lan["desired_mode"] == "GLOBAL"
+        assert lan["applied_mode"] == "DIRECT"
+        assert external["committed_desired_mode"] == external["desired_mode"] == "SELECTIVE"
+        assert external["applied_mode"] == "VPN" and external["apply_state"] == "pending"
+        assert external["health"]["state"] == "unknown"
+        return {
+            key: (row["effective_mode"], row["mode_source"])
+            for key, row in rows.items()
+            if row["inventory_role"] in {"lan_client", "external_network_source"}
+        }
+
+    normal = {
+        "lan:aa-bb": ("VPN", "USER_OVERRIDE"),
+        "tailscale:node-1": ("SELECTIVE", "ADMIN_LOCKED"),
+        "lan:global": ("SELECTIVE", "GLOBAL"),
+        "lan:direct": ("DIRECT", "ADMIN_LOCKED"),
+        "lan:disabled": ("DISABLED", "ADMIN_LOCKED"),
+    }
+    assert inventory() == normal
+    emergency.return_value = {"provider_managed": True, "emergency_direct": True}
+    assert inventory() == {
+        **normal,
+        "lan:aa-bb": ("DIRECT", "EMERGENCY_DIRECT"),
+        "tailscale:node-1": ("DIRECT", "EMERGENCY_DIRECT"),
+        "lan:global": ("DIRECT", "EMERGENCY_DIRECT"),
+    }
+    emergency.return_value = None
+    assert inventory() == normal
 
 
 def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent(monkeypatch, tmp_path: Path) -> None:

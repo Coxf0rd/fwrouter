@@ -13,8 +13,9 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_vpn import (
     active_external_vpn_module_for_replacement_target,
     build_external_vpn_contour,
+    normalize_external_runtime_id,
 )
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.modules import get_module_state
 
 
@@ -66,24 +67,24 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
     adapter_id = _normalize_token(registration.adapter_id)
     if not role or not adapter_id:
         raise ValueError("Runtime adapter registration requires role and adapter_id.")
-    _RUNTIME_ADAPTER_REGISTRY[:] = [
+    normalized = RuntimeAdapterRegistration(
+        role=role,
+        adapter_id=adapter_id,
+        capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
+        priority=int(registration.priority),
+        replacement_targets=frozenset(
+            _normalize_token(item) for item in registration.replacement_targets if item
+        ),
+        resolver=registration.resolver,
+        operations_factory=registration.operations_factory,
+    )
+    updated = [
         item
         for item in _RUNTIME_ADAPTER_REGISTRY
         if not (item.role == role and item.adapter_id == adapter_id)
     ]
-    _RUNTIME_ADAPTER_REGISTRY.append(
-        RuntimeAdapterRegistration(
-            role=role,
-            adapter_id=adapter_id,
-            capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
-            priority=int(registration.priority),
-            replacement_targets=frozenset(
-                _normalize_token(item) for item in registration.replacement_targets if item
-            ),
-            resolver=registration.resolver,
-            operations_factory=registration.operations_factory,
-        )
-    )
+    updated.append(normalized)
+    _RUNTIME_ADAPTER_REGISTRY[:] = updated
 
 
 def registered_runtime_adapters(role: str | None = None) -> list[RuntimeAdapterRegistration]:
@@ -116,23 +117,6 @@ def _load_display_settings() -> dict[str, Any]:
     except sqlite3.OperationalError:
         return {}
     return _json_loads(row["value_json"]) if row else {}
-
-
-def _slugify_system_id(value: Any) -> str:
-    normalized = str(value or "").strip().lower()
-    result: list[str] = []
-    previous_dash = False
-    for char in normalized:
-        if char.isalnum():
-            result.append(char)
-            previous_dash = False
-        elif char == "_":
-            result.append("_")
-            previous_dash = False
-        elif char in {"-", ".", ":"} and not previous_dash:
-            result.append("-")
-            previous_dash = True
-    return "".join(result).strip("-")[:64]
 
 
 def _visible(settings: dict[str, Any], system_id: str) -> bool:
@@ -507,6 +491,48 @@ def is_managed_mihomo_health_registration(
     )
 
 
+def default_health_cache_applicable(role: str) -> bool:
+    """Reject ambiguous default evidence without resolving adapters or probing a replacement."""
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+
+    if role == RUNTIME_ROLE_VPN_DATAPLANE:
+        target, module_name = "mihomo", "vpn"
+        external_id, external_resolver = "external_vpn_module", _external_vpn_dataplane_adapter
+        cache_key = "external_vpn.active_module.mihomo"
+    elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
+        target, module_name = "xray", "xray"
+        external_id, external_resolver = "external_explicit_client_runtime", _external_explicit_client_runtime_adapter
+        cache_key = "runtime_adapters.external_explicit_client_runtime"
+    else:
+        return False
+
+    for registration in registered_runtime_adapters(role):
+        if (registration.adapter_id == external_id and registration.resolver is external_resolver
+                and registration.operations_factory is _no_runtime_operations):
+            if any(_normalize_token(item.get("connection_type")) == "external_vpn_module"
+                   and (_normalize_token(item.get("replacement_target")) or "mihomo") == target
+                   for item in list_external_connections(enabled_only=True)):
+                return False
+            if peek_live_probe_cache(cache_key) is not None:
+                return False
+            continue
+
+        # An earlier custom registration might win, even under a built-in ID.
+        if role == RUNTIME_ROLE_VPN_DATAPLANE:
+            if not (is_managed_mihomo_health_registration(registration)
+                    and RUNTIME_CAPABILITY_HEALTH in registration.capabilities):
+                return False
+        elif not (registration.adapter_id == "xray"
+                  and registration.resolver is _managed_xray_explicit_client_runtime_adapter
+                  and registration.operations_factory is _no_runtime_operations
+                  and RUNTIME_CAPABILITY_EXPLICIT_CLIENTS in registration.capabilities):
+            return False
+        module = _module_state(module_name)
+        return bool(module and module.get("lifecycle_mode") == "managed" and module.get("desired_state") == "enabled"
+                    and (role == RUNTIME_ROLE_VPN_DATAPLANE or module.get("runtime_state") in {"running", "degraded"}))
+    return False
+
+
 def runtime_role_for_replacement_target(target: str) -> str | None:
     normalized = _normalize_token(target)
     if not normalized:
@@ -535,8 +561,8 @@ def _active_external_explicit_client_runtime_uncached() -> dict[str, Any] | None
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue
-        system_id = _slugify_system_id(item.get("system_id") or item.get("connection_id"))
-        connection_id = _slugify_system_id(item.get("connection_id"))
+        system_id = normalize_external_runtime_id(item.get("system_id") or item.get("connection_id"))
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
         if not connection_id or not _visible(settings, connection_id):
             continue
         endpoints = item.get("endpoints") if isinstance(item.get("endpoints"), dict) else {}

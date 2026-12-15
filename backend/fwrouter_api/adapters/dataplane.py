@@ -14,6 +14,7 @@ from fwrouter_api.adapters.scripts import (
 from fwrouter_api.services.artifacts import write_job_text_artifact
 from fwrouter_api.services.dataplane_nft import OWNED_TABLE, REQUIRED_CHAINS
 from fwrouter_api.services.dataplane_status import build_runtime_enforcement_state
+from fwrouter_api.services.server_layout import SERVER_LAYOUT_CONTRACT_VERSION
 
 
 class DataplaneOperation(str, Enum):
@@ -32,7 +33,7 @@ class DataplanePlan:
     manifest_path: str | None = None
     rollback_path: str | None = None
     artifact_paths: dict[str, str] = field(default_factory=dict)
-    contract_version: str = "2026-05-07.control-plane"
+    contract_version: str = SERVER_LAYOUT_CONTRACT_VERSION
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

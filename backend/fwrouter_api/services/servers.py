@@ -46,6 +46,7 @@ def update_server_preferences(
     vpn_auto: bool | None = None,
     vpn_auto_priority: int | None = None,
     global_list: bool | None = None,
+    expected_preferences: dict[str, Any] | None = None,
     reconcile_mihomo: bool = True,
     requested_by: str = "admin",
 ) -> dict[str, Any]:
@@ -54,6 +55,7 @@ def update_server_preferences(
         vpn_auto=vpn_auto,
         vpn_auto_priority=vpn_auto_priority,
         global_list=global_list,
+        expected_preferences=expected_preferences,
         reconcile_mihomo=reconcile_mihomo,
         requested_by=requested_by,
         reconcile_after_preferences=_reconcile_mihomo_after_server_preferences,

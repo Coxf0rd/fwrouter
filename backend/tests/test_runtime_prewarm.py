@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from threading import Event
+from types import SimpleNamespace
+
+import pytest
 
 from fwrouter_api.services import runtime_prewarm
+from fwrouter_api.services.application_lifecycle import ApplicationLifecycle, ApplicationLifecycleOperations
 
 
 def test_ordinary_component_fixture_rejects_incidental_prewarm_thread(monkeypatch) -> None:
@@ -155,3 +160,162 @@ def test_shutdown_closes_prewarm_admission_until_next_lifespan(monkeypatch, cont
     assert runtime_prewarm.prime_runtime_read_models_async() is False
     assert runtime_prewarm.resume_runtime_read_models_prewarm() is True
     assert runtime_prewarm._PREWARM_STOP.is_set() is False
+
+
+class _InertPrewarmThread:
+    def __init__(self, *, target, kwargs, start_error=None, fail_before_start=False, **_):
+        self.target = target
+        self.kwargs = kwargs
+        self.start_error = start_error
+        self.fail_before_start = fail_before_start
+        self.started = False
+        self.alive = False
+        self.join_timeouts: list[float] = []
+
+    def start(self) -> None:
+        if not self.fail_before_start:
+            self.started = self.alive = True
+        if self.start_error is not None:
+            raise self.start_error
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def join(self, *, timeout: float) -> None:
+        self.join_timeouts.append(timeout)
+        assert self.started, "shutdown tried to join an unstarted worker"
+        assert not runtime_prewarm._PREWARM_LOCK.locked()
+
+    def finish(self) -> None:
+        assert self.alive
+        try:
+            self.target(**self.kwargs)
+        finally:
+            self.alive = False
+
+
+@pytest.mark.no_database_autoinit
+@pytest.mark.parametrize("fail_at", ["constructor", "before-start"])
+def test_prewarm_start_failure_preserves_lifespan_error(
+    monkeypatch, controlled_runtime_prewarm, fail_at,
+) -> None:
+    failure = RuntimeError("synthetic prewarm launch failure")
+    fail_launch = True
+    handles: list[_InertPrewarmThread] = []
+    calls: list[tuple[str, float]] = []
+    lifespan_body: list[bool] = []
+    manager = SimpleNamespace(wait_for_idle=lambda *, timeout_seconds: calls.append(("jobs", timeout_seconds)))
+
+    def make_worker(**kwargs):
+        if fail_launch and fail_at == "constructor":
+            raise failure
+        worker = _InertPrewarmThread(
+            **kwargs, start_error=failure if fail_launch else None, fail_before_start=fail_launch,
+        )
+        handles.append(worker)
+        return worker
+
+    def stop_prewarm(*, timeout_seconds: float) -> bool:
+        calls.append(("prewarm", timeout_seconds))
+        return runtime_prewarm.stop_runtime_read_models_prewarm(timeout_seconds=timeout_seconds)
+
+    lifecycle = ApplicationLifecycle(ApplicationLifecycleOperations(
+        bootstrap=lambda: {"database_schema": {"ok": True}},
+        settings_provider=lambda: SimpleNamespace(paths=SimpleNamespace(
+            operational_log_dir="unused-op", technical_log_dir="unused-tech",
+        )),
+        scrub_logs=lambda _paths: None,
+        job_manager_provider=lambda: manager,
+        register_extended_handlers=lambda _manager: None,
+        start_schedulers=(),
+        stop_schedulers=(lambda *, timeout_seconds: calls.append(("scheduler", timeout_seconds)),),
+        resume_prewarm=runtime_prewarm.resume_runtime_read_models_prewarm,
+        prime_prewarm=runtime_prewarm.prime_runtime_read_models_async,
+        stop_prewarm=stop_prewarm,
+        monotonic=lambda: 0.0,
+    ))
+
+    async def exercise_lifespan() -> None:
+        async with lifecycle.run(startup_tasks_enabled=True):
+            lifespan_body.append(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_prewarm, "_PREWARM_THREAD", None)
+        patch.setattr(runtime_prewarm, "_PREWARM_STOP", Event())
+        patch.setattr(runtime_prewarm, "Thread", make_worker)
+        patch.setattr(runtime_prewarm, "warm_runtime_read_models", lambda **_: None)
+        with pytest.raises(RuntimeError) as exc:
+            asyncio.run(exercise_lifespan())
+        assert exc.value is failure
+        assert lifespan_body == []
+        assert len(handles) == (0 if fail_at == "constructor" else 1)
+        assert all(not worker.started and worker.join_timeouts == [] for worker in handles)
+        assert calls == [
+            ("scheduler", 0.0), ("prewarm", 0.0),
+            ("scheduler", 14.0), ("prewarm", 14.0), ("jobs", 14.0),
+        ]
+        assert runtime_prewarm._PREWARM_THREAD is None
+        assert runtime_prewarm._PREWARM_RUNNING is False
+        assert runtime_prewarm._PREWARM_STOP.is_set()
+        assert runtime_prewarm.resume_runtime_read_models_prewarm()
+        fail_launch = False
+        try:
+            assert runtime_prewarm.prime_runtime_read_models_async()
+        finally:
+            for worker in handles:
+                if worker.is_alive():
+                    worker.finish()
+        assert runtime_prewarm.stop_runtime_read_models_prewarm(timeout_seconds=0.0)
+        assert runtime_prewarm.resume_runtime_read_models_prewarm()
+        assert runtime_prewarm._PREWARM_RUNNING is False
+    assert controlled_runtime_prewarm == []
+
+
+@pytest.mark.no_database_autoinit
+def test_prewarm_retains_live_owner_after_start_failure(monkeypatch, controlled_runtime_prewarm) -> None:
+    failure = RuntimeError("synthetic prewarm post-start failure")
+    handles: list[_InertPrewarmThread] = []
+    warm_calls: list[tuple[bool, bool]] = []
+
+    def make_worker(**kwargs):
+        worker = _InertPrewarmThread(**kwargs, start_error=failure)
+        handles.append(worker)
+        return worker
+
+    def inert_warm(*, include_global_profiles: bool) -> None:
+        warm_calls.append((include_global_profiles, runtime_prewarm._PREWARM_STOP.is_set()))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_prewarm, "_PREWARM_THREAD", None)
+        patch.setattr(runtime_prewarm, "_PREWARM_STOP", Event())
+        patch.setattr(runtime_prewarm, "Thread", make_worker)
+        patch.setattr(runtime_prewarm, "warm_runtime_read_models", inert_warm)
+
+        try:
+            with pytest.raises(RuntimeError) as exc:
+                runtime_prewarm.prime_runtime_read_models_async(include_global_profiles=False)
+            assert exc.value is failure
+            assert runtime_prewarm._PREWARM_STOP.is_set()
+            (worker,) = handles
+            assert worker.is_alive() and worker.join_timeouts == []
+            assert runtime_prewarm._PREWARM_THREAD is worker
+            assert runtime_prewarm._PREWARM_RUNNING is True
+            assert not runtime_prewarm.prime_runtime_read_models_async()
+            assert not runtime_prewarm.resume_runtime_read_models_prewarm()
+            assert not runtime_prewarm.stop_runtime_read_models_prewarm(timeout_seconds=0.25)
+            assert worker.join_timeouts == [0.25]
+            assert runtime_prewarm._PREWARM_THREAD is worker
+            assert runtime_prewarm._PREWARM_STOP.is_set()
+            assert len(handles) == 1
+        finally:
+            for worker in handles:
+                if worker.is_alive():
+                    worker.finish()
+
+        assert warm_calls == [(False, True)]
+        assert not worker.is_alive()
+        assert runtime_prewarm._PREWARM_RUNNING is False
+        assert runtime_prewarm.stop_runtime_read_models_prewarm(timeout_seconds=0.0)
+        assert runtime_prewarm.resume_runtime_read_models_prewarm()
+        assert not runtime_prewarm._PREWARM_STOP.is_set()
+    assert controlled_runtime_prewarm == []

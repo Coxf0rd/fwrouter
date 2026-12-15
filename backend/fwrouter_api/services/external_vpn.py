@@ -24,7 +24,7 @@ def _json_loads(value: str | None) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
-def _slugify_system_id(value: Any) -> str:
+def normalize_external_runtime_id(value: Any) -> str:
     normalized = str(value or "").strip().lower()
     result = []
     previous_dash = False
@@ -134,8 +134,8 @@ def _active_external_vpn_module_uncached(
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue
-        system_id = _slugify_system_id(item.get("system_id") or item.get("connection_id"))
-        connection_id = _slugify_system_id(item.get("connection_id"))
+        system_id = normalize_external_runtime_id(item.get("system_id") or item.get("connection_id"))
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
         if connection_id and visibility.get(connection_id) is False:
             continue
         endpoints = item.get("endpoints")

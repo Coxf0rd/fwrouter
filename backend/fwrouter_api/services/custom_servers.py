@@ -304,13 +304,14 @@ def list_servers_api(
     include_provider_legacy: bool = False,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
+    safe_limit = max(1, min(limit, 1000))
     servers = [
         enrich_server_with_custom_metadata(server)
         for server in list_servers(
             inventory_state=inventory_state,
             vpn_auto=vpn_auto,
             global_list=global_list,
-            limit=limit,
+            limit=safe_limit,
             observe_runtime=True,
             include_provider_legacy=include_provider_legacy,
         )
@@ -320,16 +321,27 @@ def list_servers_api(
 
     provider_groups = provider_members_by_logical_id()
     servers_by_id = {str(item.get("server_id") or ""): item for item in servers}
-    for logical_id, provider_members in provider_groups.items():
+    candidates = []
+    for logical_id in provider_groups:
         existing = servers_by_id.get(logical_id)
         if existing is not None:
             existing["provider_admin_group"] = True
             existing["provider_group_label"] = "Provider vpn"
-            continue
-        if inventory_state not in (None, "active"):
-            continue
-        if vpn_auto is True or global_list is True:
-            continue
+        elif inventory_state in (None, "active") and vpn_auto is not True and global_list is not True:
+            candidates.append(logical_id)
+
+    if candidates:
+        # A filtered or truncated real row must not reappear as an active provider group.
+        with db_session() as connection:
+            real_ids = {row["server_id"] for row in connection.execute(
+                "SELECT server_id FROM servers WHERE server_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(candidates),),
+            )}
+        candidates = [logical_id for logical_id in candidates if logical_id not in real_ids]
+
+    # All synthetic groups share a sort key. Later ones cannot survive the final limit.
+    for logical_id in candidates[:safe_limit]:
+        provider_members = provider_groups[logical_id]
         topology = get_runtime_logical_topology(logical_id) or {}
         health = topology.get("health") if isinstance(topology.get("health"), dict) else {}
         servers.append({
@@ -380,12 +392,13 @@ def list_servers_api(
             str(item.get("server_name") or "").lower(),
         )
     )
+    servers = servers[:safe_limit]
     if (
         include_virtual_xray_vpn_auto
         and (inventory_state is None or inventory_state == "active")
         and (vpn_auto is None or vpn_auto)
         and (global_list is None or global_list)
-        and len(servers) < max(1, limit)
+        and len(servers) < safe_limit
     ):
         servers.append(build_virtual_xray_vpn_auto_server())
     return servers

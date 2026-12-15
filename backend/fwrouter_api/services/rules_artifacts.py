@@ -5,8 +5,9 @@ from typing import Any
 from fwrouter_api.services import rules as rules_service
 
 
-def prepare_manual_rules_candidate(*, job_id: str) -> dict[str, Any]:
-    texts = rules_service.get_manual_rules_texts()
+def prepare_manual_rules_candidate(*, job_id: str, texts: dict[str, Any] | None = None) -> dict[str, Any]:
+    if texts is None:
+        texts = rules_service.get_manual_rules_texts()
     manual_validation = rules_service.validate_manual_rules(texts["draft_text"] or "")
     static_direct_validation = rules_service.validate_value_list(
         texts["static_direct_text"] or "",

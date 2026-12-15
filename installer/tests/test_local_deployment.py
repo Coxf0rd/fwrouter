@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import fcntl
 import os
@@ -24,6 +24,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "installer" / "install.sh"
 MODULE = ROOT / "installer" / "local_deploy.py"
+INSTALLED_UPDATER_REVISION = "f919e27f182293b8c395096fe2cca7d3615f30d2"
 
 
 def command(argv: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
@@ -278,8 +279,98 @@ def test_stable_eligibility_report_keeps_noop_and_health_separate(deployment_fix
     assert calls == before
     unhealthy = deploy.replace(paths, runtime_healthy=False)
     assert deploy.main(args, paths_override=unhealthy) == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "FAILED"
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["status"] == "FAILED" and failure["acceptance"]["status"] == "NOT_VERIFIED"
     assert calls == before
+
+    # A fresh proof can pass a read-only check, but only the exact-source retry can accept it.
+    deploy._write_config(paths.config, source, sha, paths.owner_uid)
+    proof = {"status": "PASS", "reason": None, "scope": "ui", "proof_sha256": "e" * 64}
+    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: dict(proof))
+    record = deploy._read_identity(paths)
+    assert deploy.main([*args, "--check"], paths_override=paths) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["native_proof"]["status"] == "PASS"
+    assert checked["acceptance"]["status"] == "NOT_VERIFIED"
+    assert deploy._read_identity(paths) == record
+    assert deploy.main(args, paths_override=paths) == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert retry["content_noop"] and retry["acceptance"]["status"] == "VERIFIED"
+    assert retry["storage"]["stable_current"] == sha
+    assert retry["deployment_identity"] == deploy._read_identity(paths)
+    assert calls == before
+
+    # Losing fresh proof does not revoke the installed pin or verify this attempt.
+    accepted = deploy._identity_path(paths).read_bytes()
+    proof = {"status": "NOT_VERIFIED", "reason": "fresh proof unavailable"}
+    assert deploy.main(args, paths_override=paths) == 3
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["result"] == incomplete["status"] == "INCOMPLETE" and incomplete["content_noop"]
+    assert incomplete["source_commit"] == incomplete["installed_version"] == sha
+    assert incomplete["stages"]["Identity"]["status"] == "PASS"
+    assert incomplete["native_proof"]["status"] == incomplete["acceptance"]["status"] == "NOT_VERIFIED"
+    assert incomplete["deployment_identity"] == retry["deployment_identity"]
+    assert deploy._installed_stable_accepted(incomplete["deployment_identity"])
+    assert deploy._identity_path(paths).read_bytes() == accepted and calls == before
+    deploy._emit_result(incomplete, as_json=False)
+    output = capsys.readouterr().out
+    assert "Result: INCOMPLETE" in output and f"Active Stable: {sha[:12]}" in output
+    assert "Recorded Stable acceptance: VERIFIED" in output
+    assert "Current attempt acceptance: NOT_VERIFIED" in output
+    assert "Installed Stable acceptance:" not in output
+
+
+def test_stable_check_reports_pending_updater_without_changing_acceptance(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
+    source = pristine_checkout(old_source.parent / "selected")
+    sha = deploy._source_commit(source, paths.owner_uid)
+    evidence = _qualification(sha)
+
+    @contextmanager
+    def fixture_source(_paths, recovery):
+        assert recovery is None
+        yield deploy.StableSource(source, evidence)
+
+    monkeypatch.setattr(deploy, "_temporary_main", fixture_source)
+    monkeypatch.setattr(deploy, "_current_main", lambda: sha)
+    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
+        "status": "PASS", "reason": None, "scope": "ui", "proof_sha256": "e" * 64})
+    assert deploy.main(["--stable", "--json"], paths_override=paths, owner_driver=owner_driver,
+                       system_driver=system_driver) == 0
+    accepted = json.loads(capsys.readouterr().out)["deployment_identity"]
+    deploy._write_config(paths.config, source, sha, paths.owner_uid)
+    assert deploy.main(["--check", "--json"], paths_override=paths) == 0
+    assert json.loads(capsys.readouterr().out)["acceptance"]["status"] == "VERIFIED"
+
+    record = dict(accepted, operation={
+        "kind": "self_upgrade", "status": "PENDING", "source_sha": sha, "source_path": str(source),
+        "operation_id": str(uuid.uuid4()), "candidate_module_sha256": "a" * 64,
+        "old_module_sha256": "b" * 64, "wrapper_sha256": "c" * 64, "verifier_sources": [],
+        "acceptance": {"status": "NOT_VERIFIED"},
+    })
+    for admitted, healthy, expected, status in (
+        (False, True, 3, "INCOMPLETE"), (False, False, 1, "FAILED"), (True, True, 3, "STABLE_RECOVERY_PENDING"),
+    ):
+        if admitted:
+            record.update(stable_admission=evidence)
+            record["operation"]["source_path"] = deploy.MAIN_ORIGIN
+        deploy._write_identity(paths, record)
+        before = deploy._identity_path(paths).read_bytes()
+        args = ["--stable"] if admitted else []
+        assert deploy.main([*args, "--check", "--json"],
+                           paths_override=deploy.replace(paths, runtime_healthy=healthy)) == expected
+        result = json.loads(capsys.readouterr().out)
+        updater = result["stages"]["Updater"]
+        assert updater["status"] == "INCOMPLETE"
+        assert ("--self-upgrade" in updater["detail"]) is (not admitted)
+        if admitted:
+            assert "--stable" in result["stages"]["Recovery"]["detail"]
+            assert "return protection" not in result["stages"]["Recovery"]["detail"]
+            assert result["rollback_database_backup"] == "NOT_REQUIRED"
+        assert result["status"] == status
+        assert result["acceptance"]["status"] == "VERIFIED"
+        assert deploy._identity_path(paths).read_bytes() == before
 
 
 def test_stable_staging_recovers_exact_source_and_cleans_up_after_interrupt(
@@ -354,6 +445,59 @@ def test_human_and_verbose_check_avoid_dumping_identity(deployment_fixture, monk
     assert "installed version is UNKNOWN" in rendered
     assert "deployment_identity" not in rendered
     assert not paths.state_dir.exists()
+    assert "Next:" not in rendered
+
+    report = {"mode": "DEV", "status": "FAILED", "warnings": ["keep checkpoint"],
+              "stages": {"Lifecycle": {"status": "INCOMPLETE", "detail": "pending"}},
+              "health": {"API": {"status": "FAIL", "detail": "probe detail"}}}
+    deploy._emit_result(report, as_json=False)
+    rendered = capsys.readouterr().out
+    assert rendered.splitlines()[1] == "First reported issue: API. Next: check the service readiness reported below."
+    assert rendered.count("Next:") == rendered.count("probe detail") == 1
+    assert "[INCOMPLETE] Lifecycle" in rendered and "Action: keep checkpoint" in rendered
+    deploy._emit_result(dict(report, result="NOOP"), as_json=False)
+    assert "Next:" not in capsys.readouterr().out
+
+    report = {"mode": "STABLE", "result": "INCOMPLETE",
+              "stages": {"Rollback database": {"status": "INCOMPLETE", "detail": "not verified"}}}
+    deploy._emit_result(report, as_json=False, heading=False)
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "First reported issue: Rollback database. Next: compare the backup identity with the return target."
+    )
+    report.update(result="FAILED", stages={"CI": {"status": "FAIL", "detail": "not verified"}})
+    deploy._emit_result(report, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "First reported issue: CI. Next: compare the Release Acceptance evidence with the selected SHA."
+    )
+    deploy._emit_result({"mode": "STABLE", "result": "FAILED"}, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == "Next: review the result and diagnostics in this report."
+
+
+def test_stable_report_separates_recorded_acceptance_from_current_identity(deployment_fixture, capsys) -> None:
+    deploy, *_ = deployment_fixture
+    identity, content, _ = _idle_stable_updater_identity(deploy)
+    last = identity["last_verified_install"]
+    last.update(source_content=content, acceptance={"status": "VERIFIED", "verified_at": "2026-11-19T00:00:00Z"},
+                native_proof={"status": "PASS", "evidence_refs": ["f" * 64]})
+    identity["stable_current"] = deploy._accepted_stable_pin(last)
+    sha = last["git_sha"]
+    result = {"installed_version": sha, "deployment_identity": identity, "storage": {"stable_current": sha},
+              "acceptance": last["acceptance"]}
+    for status in ("FAIL", "INCOMPLETE"):
+        result["stages"] = {"Identity": {"status": status, "detail": "current content not verified"}}
+        deploy._emit_result(result, as_json=False)
+        output = capsys.readouterr().out
+        assert f"Last recorded STABLE: {sha[:12]}" in output
+        assert f"Last accepted Stable: {sha[:12]}" in output
+        assert "Recorded Stable acceptance: VERIFIED" in output
+        assert "Active Stable:" not in output
+    result["stages"] = {"Identity": {"status": "PASS", "detail": "content matches"}}
+    result["health"] = {"API": {"status": "FAIL", "detail": "unavailable"}}
+    deploy._emit_result(result, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Installed STABLE: {sha[:12]}" in output
+    assert f"Active Stable: {sha[:12]}" in output
+    assert "Installed Stable acceptance: VERIFIED" in output
 
 
 def test_stable_check_inspects_configured_health_without_remote_actions(
@@ -553,9 +697,7 @@ def test_self_upgrade_requires_actual_main_pins_and_replaces_only_module(self_up
     assert identity_path.read_bytes() == identity_before_check
 
 
-def test_app_identity_and_updater_provenance_survive_both_transition_directions(
-        self_upgrade_fixture) -> None:
-    deploy, paths, source, sha, _module_path, _wrapper_path, args, _api_calls = self_upgrade_fixture
+def _install_local_app(deploy, paths, source, sha):
     install_env = os.environ.copy()
     install_env["PYTHONDONTWRITEBYTECODE"] = "1"
     result = subprocess.run(["sh", str(source / "installer/install.sh"), "--deploy", "--component", "backend",
@@ -566,6 +708,13 @@ def test_app_identity_and_updater_provenance_survive_both_transition_directions(
     first_app_operation = str(uuid.uuid4())
     deploy._record_operation(paths, lock, source, sha, lifecycle, ui, first_app_operation,
                              "complete", "VERIFIED_CONTENT")
+    return lifecycle, lock, ui
+
+
+def test_app_identity_and_updater_provenance_survive_both_transition_directions(
+        self_upgrade_fixture) -> None:
+    deploy, paths, source, sha, _module_path, _wrapper_path, args, _api_calls = self_upgrade_fixture
+    lifecycle, lock, ui = _install_local_app(deploy, paths, source, sha)
     first_app_identity = deploy._read_identity(paths)["last_verified_install"]
 
     deploy._self_upgrade(paths, source, sha, args)
@@ -623,6 +772,172 @@ def test_self_upgrade_retries_atomic_replacement_left_pending_after_interruption
     recovered = deploy._self_upgrade(paths, source, sha, args)
     assert recovered["status"] == "UPDATER_UPGRADED"
     assert deploy._read_identity(paths)["operation"]["status"] == "COMPLETE"
+
+
+def _load_checked_updater(module_path, name, expected, monkeypatch):
+    from types import ModuleType
+
+    # Execute exactly the checked bytes, never a cached module or a second disk read.
+    payload = module_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        pytest.fail("Unexpected installed updater bytes")
+    module = ModuleType(name)
+    module.__file__ = str(module_path)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(compile(payload, str(module_path), "exec"), module.__dict__)
+    return module
+
+
+def _load_f919e27(deploy, module_path, monkeypatch):
+    revision = INSTALLED_UPDATER_REVISION
+    old_digest = "df84518437eca6359ab80d247d636b8ff370dd79381c15a1f2ecd44101c4433e"
+    blob = deploy._run_bytes(["/usr/bin/git", "-C", str(ROOT), "cat-file", "blob",
+                              f"{revision}:installer/local_deploy.py"], timeout=20)
+    if blob.returncode:
+        pytest.fail(f"Full local Git history containing {revision} is required for this updater test")
+    if hashlib.sha256(blob.stdout).hexdigest() != old_digest:
+        pytest.fail("Historical updater differs from the pinned installed module")
+    module_path.write_bytes(blob.stdout)
+    return _load_checked_updater(module_path, "test_installed_f919e27", old_digest, monkeypatch), old_digest
+
+
+def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
+        self_upgrade_fixture, tmp_path, monkeypatch) -> None:
+    """Explicit updater handoff only; no Stable admission, live backup or native qualification."""
+    deploy, paths, source, sha, module_path, wrapper_path, args, api_calls = self_upgrade_fixture
+    old, old_digest = _load_f919e27(deploy, module_path, monkeypatch)
+    wrapper = wrapper_path.read_bytes()
+    candidate_digest = deploy._digest(source / "installer/local_deploy.py")
+    assert candidate_digest != old_digest
+    args.expected_installed_module_sha256 = old_digest
+
+    for name in ("_gh_api", "_gh_artifact_zip", "_run"):
+        monkeypatch.setattr(old, name, getattr(deploy, name))
+    app = pristine_checkout(tmp_path / "app")
+    app_sha = old._source_commit(app, paths.owner_uid)
+    assert app_sha != sha
+    old._write_config(paths.config, app, app_sha, paths.owner_uid)
+    lifecycle, _, ui = _install_local_app(old, paths, app, app_sha)
+    original = old._read_identity(paths)
+    installed = original["last_verified_install"]
+    assert installed["git_sha"] == app_sha and installed["mode"] == "UNKNOWN"
+    assert installed["provenance"] == "local_git" and installed["acceptance"]["status"] == "NOT_VERIFIED"
+    old._write_config(paths.config, source, sha, paths.owner_uid)
+    write_identity = old._write_identity
+
+    def interrupt_completion(target, record):
+        operation = record["operation"]
+        if operation["kind"] == "self_upgrade" and operation["status"] == "COMPLETE":
+            raise KeyboardInterrupt
+        return write_identity(target, record)
+
+    monkeypatch.setattr(old, "_write_identity", interrupt_completion)
+    with pytest.raises(KeyboardInterrupt):
+        old._self_upgrade(paths, source, sha, args)
+    pending = old._read_identity(paths)
+    transition = pending["operation"]
+    assert transition["kind"] == "self_upgrade" and transition["status"] == "PENDING"
+    assert transition["old_module_sha256"] == old_digest
+    assert transition["candidate_module_sha256"] == candidate_digest
+    assert pending["last_verified_install"] == installed and pending["components"] == original["components"]
+    assert api_calls["main"] == 2 and wrapper_path.read_bytes() == wrapper
+
+    resumed = _load_checked_updater(module_path, "test_handoff_candidate", candidate_digest, monkeypatch)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Offline resume must not fetch, replace or write on a rejected transition")
+
+    for name in ("_gh_api", "_gh_artifact_zip", "_atomic_replace_module"):
+        monkeypatch.setattr(resumed, name, unexpected)
+    wrong = SimpleNamespace(**{**vars(args), "expected_installed_module_sha256": candidate_digest})
+    with monkeypatch.context() as rejected:
+        rejected.setattr(resumed, "_write_identity", unexpected)
+        with pytest.raises(resumed.DeploymentError, match="unfinished deployment operation"):
+            resumed._self_upgrade(paths, source, sha, wrong)
+    assert resumed._read_identity(paths) == pending
+
+    result = resumed._self_upgrade(paths, source, sha, args)
+    assert result["status"] == "UPDATER_UPGRADED" and result["operation_id"] == transition["operation_id"]
+    assert result["native_proof"] == result["acceptance"] == "NOT_VERIFIED"
+    final = resumed._read_identity(paths)
+    assert final["operation"]["status"] == "COMPLETE"
+    assert final["operation"]["operation_id"] == transition["operation_id"]
+    assert final["components"]["updater"]["installed_sha256"] == candidate_digest
+    assert final["last_verified_install"] == installed
+    for component in ("backend", "ui", "host_pair"):
+        assert final["components"][component] == original["components"][component]
+    assert resumed._installed_content_identity(app, paths, lifecycle, ui) == installed["installed_content"]
+    monkeypatch.setattr(resumed, "_write_identity", unexpected)
+    retry = resumed._self_upgrade(paths, source, sha, args)
+    assert retry["status"] == "UPDATER_ALREADY_INSTALLED" and retry["operation_id"] == transition["operation_id"]
+    assert resumed._read_identity(paths) == final
+    assert resumed._digest(module_path) == candidate_digest and wrapper_path.read_bytes() == wrapper
+
+
+def test_self_upgrade_resumes_d1_pending_record_from_replaced_module(self_upgrade_fixture, monkeypatch) -> None:
+    """Exercise the saved D1 handoff, not qualification or execution of a historical updater."""
+    import importlib.util
+
+    deploy, paths, source, sha, module_path, wrapper_path, args, _api_calls = self_upgrade_fixture
+    wrapper = wrapper_path.read_bytes()
+    candidate = (source / "installer/local_deploy.py").read_bytes()
+    assert candidate == MODULE.read_bytes() + b"\n# exact self-upgrade candidate\n"
+    wrapper_digest = hashlib.sha256(wrapper).hexdigest()
+    candidate_digest = hashlib.sha256(candidate).hexdigest()
+    old_digest = args.expected_installed_module_sha256
+    assert old_digest != candidate_digest
+
+    # D1 (96b6f7b): the module rename succeeded, but COMPLETE was never written.
+    operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+        f"fwrouter-updater:{sha}:{args.run_id}:{args.run_attempt}:{args.artifact_id}:"
+        f"{args.artifact_digest}:{old_digest}:{wrapper_digest}:{candidate_digest}"))
+    pending = {
+        "schema": "fwrouter-deployment-identity/v1", "last_verified_install": None,
+        "components": {"backend": None, "ui": None, "host_pair": None, "updater": None},
+        "operation": {
+            "kind": "self_upgrade", "status": "PENDING", "operation_id": operation_id,
+            "source_sha": sha, "source_path": str(source), "source_mode": "UNKNOWN",
+            "provenance": "verified_actual_main_ci", "run_id": args.run_id,
+            "run_attempt": args.run_attempt, "artifact_id": args.artifact_id,
+            "artifact_digest": args.artifact_digest, "old_module_sha256": old_digest,
+            "candidate_module_sha256": candidate_digest, "wrapper": "unchanged",
+            "wrapper_sha256": wrapper_digest,
+            "verifier_sources": deploy._verify_candidate_tree(source, sha, paths.owner_uid),
+            "acceptance": {"status": "NOT_VERIFIED", "scope": "updater_self_upgrade_only"},
+        },
+    }
+    identity = paths.state_dir / "deployment-identity.json"
+    identity.write_text(json.dumps(pending, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    identity.chmod(0o600)
+    before = identity.read_bytes()
+    deploy._atomic_replace_module(module_path, candidate, paths.owner_uid)
+    assert module_path.read_bytes() == candidate
+
+    spec = importlib.util.spec_from_file_location("test_resumed_d2_updater", module_path)
+    resumed = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, resumed)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec.loader.exec_module(resumed)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("post-rename resume must not fetch evidence or replace the module again")
+
+    for name in ("_gh_api", "_gh_artifact_zip", "_atomic_replace_module"):
+        monkeypatch.setattr(resumed, name, unexpected)
+    wrong = SimpleNamespace(**{**vars(args), "expected_installed_module_sha256": candidate_digest})
+    with pytest.raises(resumed.DeploymentError, match="unfinished deployment operation"):
+        resumed._self_upgrade(paths, source, sha, wrong)
+    assert identity.read_bytes() == before
+
+    result = resumed._self_upgrade(paths, source, sha, args)
+    assert result["status"] == "UPDATER_UPGRADED" and result["operation_id"] == operation_id
+    assert result["native_proof"] == result["acceptance"] == "NOT_VERIFIED"
+    final = resumed._read_identity(paths)
+    assert final["operation"]["status"] == "COMPLETE" and final["operation"]["operation_id"] == operation_id
+    assert final["operation"]["old_module_sha256"] == old_digest
+    assert final["components"]["updater"]["installed_sha256"] == candidate_digest
+    assert final["last_verified_install"] is None
+    assert module_path.read_bytes() == candidate and wrapper_path.read_bytes() == wrapper
 
 
 def test_self_upgrade_interruption_before_rename_keeps_old_module_and_resumes(
@@ -863,8 +1178,61 @@ def test_self_upgrade_rejects_wrong_attempt_expired_artifact_and_bad_verifier_re
     assert deploy._read_identity(paths)["status"] == "UNKNOWN"
 
 
+@pytest.fixture(scope="module")
+def _deployment_seed(tmp_path_factory, request) -> tuple[Path, str]:
+    """Bootstrap once; only independent copies enter the deployment lifecycle."""
+    root = tmp_path_factory.mktemp("deployment-seed")
+    request.addfinalizer(lambda: cleanup_test_tmp_path(root))
+    old_source = pristine_checkout(root)
+    revision = command(["/usr/bin/git", "-C", str(old_source), "rev-parse", "HEAD"]).stdout.strip()
+    target = root / "host"
+    (target / "opt").mkdir(parents=True)
+    for relative in ("etc/systemd/system", "usr/local/libexec/fwrouter"):
+        (target / relative).mkdir(parents=True)
+    command(["sh", str(old_source / "installer/install.sh"), "--deploy", "--component", "backend",
+             "--target", str(target)])
+    backend_env = target / "opt/fwrouter-api/.env"
+    backend_env.write_text("FWROUTER_TEST_SETTING=preserve\n", encoding="utf-8")
+    backend_env.chmod(0o600)
+    marker = target / "var/lib/fwrouter-v2/state/preserve-me.db"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"sqlite-marker\x00with-existing-bytes")
+
+    ui_target = target / "opt/fwrouter-ui"
+    shutil.copytree(old_source / "ui", ui_target, symlinks=True)
+
+    for source_rel, target_rel in (
+            ("host/libexec/fwrouter/fwrouter-boot-preflight.sh",
+             "usr/local/libexec/fwrouter/fwrouter-boot-preflight.sh"),
+            ("host/systemd/fwrouter-api.service", "etc/systemd/system/fwrouter-api.service")):
+        destination = target / target_rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"previous source\n")
+        destination.chmod(0o755 if source_rel.endswith(".sh") else 0o644)
+
+    for path in target.rglob("*"):
+        mode = path.lstat().st_mode
+        assert stat.S_ISDIR(mode) or stat.S_ISREG(mode), path
+    for path in sorted(ui_target.rglob("*"), reverse=True):
+        if path.is_dir():
+            path.chmod(0o775)
+        else:
+            path.chmod(0o664)
+    ui_target.chmod(0o775)
+    return target, revision
+
+
 @pytest.fixture
-def deployment_fixture(tmp_path: Path, request):
+def deployment_fixture(tmp_path: Path, request, _deployment_seed):
+    return _prepare_deployment(tmp_path, request, _deployment_seed, with_old_source=True)
+
+
+@pytest.fixture
+def deployment_target_only(tmp_path: Path, request, _deployment_seed):
+    return _prepare_deployment(tmp_path, request, _deployment_seed, with_old_source=False)
+
+
+def _prepare_deployment(tmp_path: Path, request, _deployment_seed, *, with_old_source: bool):
     target = tmp_path / "host"
     release_root = target / "opt/.fwrouter-ui-releases"
 
@@ -881,36 +1249,19 @@ def deployment_fixture(tmp_path: Path, request):
 
     request.addfinalizer(cleanup_immutable_releases)
     source = ROOT
-    old_source = pristine_checkout(tmp_path)
-    (target / "opt").mkdir(parents=True)
-    for relative in ("etc/systemd/system", "usr/local/libexec/fwrouter"):
-        (target / relative).mkdir(parents=True)
-    command(["sh", str(old_source / "installer/install.sh"), "--deploy", "--component", "backend",
-             "--target", str(target)])
+    old_source = pristine_checkout(tmp_path) if with_old_source else None
+    seed, revision = _deployment_seed
+    revision_root = old_source if old_source is not None else source
+    assert command(["/usr/bin/git", "-C", str(revision_root), "rev-parse", "HEAD"]).stdout.strip() == revision
+    shutil.copytree(seed, target, symlinks=True, copy_function=shutil.copy2)
+    lock = "opt/.fwrouter-component-install.lock"
+    original = (seed / lock).lstat()
+    copied = (target / lock).lstat()
+    assert (copied.st_dev, copied.st_ino) != (original.st_dev, original.st_ino)
+    assert stat.S_ISREG(copied.st_mode) and stat.S_IMODE(copied.st_mode) == 0o600
+    assert copied.st_uid == os.geteuid() and copied.st_nlink == 1
     backend_env = target / "opt/fwrouter-api/.env"
-    backend_env.write_text("FWROUTER_TEST_SETTING=preserve\n", encoding="utf-8")
-    backend_env.chmod(0o600)
     marker = target / "var/lib/fwrouter-v2/state/preserve-me.db"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_bytes(b"sqlite-marker\x00with-existing-bytes")
-
-    ui_target = target / "opt/fwrouter-ui"
-    shutil.copytree(old_source / "ui", ui_target)
-    for path in sorted(ui_target.rglob("*"), reverse=True):
-        if path.is_dir():
-            path.chmod(0o775)
-        else:
-            path.chmod(0o664)
-    ui_target.chmod(0o775)
-
-    for source_rel, target_rel in (
-            ("host/libexec/fwrouter/fwrouter-boot-preflight.sh",
-             "usr/local/libexec/fwrouter/fwrouter-boot-preflight.sh"),
-            ("host/systemd/fwrouter-api.service", "etc/systemd/system/fwrouter-api.service")):
-        destination = target / target_rel
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(b"previous source\n")
-        destination.chmod(0o755 if source_rel.endswith(".sh") else 0o644)
 
     import importlib.util
     spec = importlib.util.spec_from_file_location("test_local_deploy", MODULE)
@@ -1325,8 +1676,8 @@ def test_schema2_checkpoint_transfers_through_real_owner_compatibility(
     ids=("active", "inactive", "failed", "malformed", "nonzero", "command-error", "timeout"),
 )
 def test_production_check_observes_xray_read_only_and_fails_closed(
-        deployment_fixture, monkeypatch, xray_result, expected_status) -> None:
-    deploy, paths, source, _old_source, _marker, _backend_env, _active, _calls, _owner_driver, _system_driver = deployment_fixture
+        deployment_target_only, monkeypatch, xray_result, expected_status) -> None:
+    deploy, paths, source, _old_source, _marker, _backend_env, _active, _calls, _owner_driver, _system_driver = deployment_target_only
     from dataclasses import replace
 
     paths = replace(paths, test_driver=False)
@@ -1435,7 +1786,7 @@ def test_staging_cleanup_requires_expired_owner_marker_and_unlocked_lease(
     assert deploy._cleanup_expired_staging(paths) == {"reclaimed_bytes": 0, "failures": []}
 
 
-def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, accept_latest=True):
+def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, accept_latest=True, change_backend=True):
     deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
     origin = pristine_checkout(old_source.parent / "rollback-origin")
     monkeypatch.setattr(deploy, "MAIN_ORIGIN", str(origin))
@@ -1454,7 +1805,7 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
     for version in ("stable-a", "stable-b", "stable-c"):
         (origin / "ui/index.html").write_text(version)
         command(["/usr/bin/git", "-C", str(origin), "add", "ui/index.html"])
-        if version == "stable-c":
+        if version == "stable-c" and change_backend:
             marker = origin / "backend/fwrouter_api/__init__.py"
             with marker.open("a", encoding="utf-8") as stream:
                 stream.write("\n# newer backend content\n")
@@ -1462,8 +1813,8 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
                 (marker.parent / name).write_text("{}\n")
             command(["/usr/bin/git", "-C", str(origin), "add", "backend/fwrouter_api/__init__.py",
                      "backend/fwrouter_api/new-a.json", "backend/fwrouter_api/new-b.json"])
-            if not accept_latest:
-                proof.update(status="NOT_VERIFIED", reason="awaiting native proof")
+        if version == "stable-c" and not accept_latest:
+            proof.update(status="NOT_VERIFIED", reason="awaiting native proof")
         command(["/usr/bin/git", "-C", str(origin), "-c", "user.name=FWRouter Test",
                  "-c", "user.email=fwrouter-test@example.invalid", "commit", "--quiet", "-m", version])
         sha = command(["/usr/bin/git", "-C", str(origin), "rev-parse", "HEAD"]).stdout.strip()
@@ -1477,14 +1828,639 @@ def _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, *, acc
         assert code == 0, result["stages"]
         assert result["status"] == "SUCCESS"
         assert result["storage"]["stable_current"] == sha
-        assert result["backup"]["status"] == ("SKIP" if version == "stable-c" else "NOT_CREATED")
+        assert result["backup"]["status"] == ("SKIP" if version == "stable-c" and change_backend else "NOT_CREATED")
     return invoke, shas, proof
+
+
+def _isolate_forward_preflight(monkeypatch, deploy, source, lifecycle, *, updater_only=False):
+    monkeypatch.setattr(deploy, "_temporary_main", lambda *_: nullcontext(source))
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, None))
+    monkeypatch.setattr(deploy, "check", lambda *_: "NOOP" if updater_only else "READY_TO_APPLY")
+    monkeypatch.setattr(deploy, "_facts", lambda *_: (updater_only, True, True))
+    monkeypatch.setattr(deploy, "_stable_updater_args", lambda *_: object())
+    monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: {"backend_sha256": "f" * 64})
+    _isolate_forward_host(monkeypatch, deploy)
+
+
+def _isolate_forward_host(monkeypatch, deploy):
+    monkeypatch.setattr(deploy, "_prepare_backend_retirements", lambda *_: [])
+    monkeypatch.setattr(deploy, "_strict_database_preflight", lambda *a, **kw: "canonical")
+    monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda _, raw: {**raw, "observed": True})
+    for name in ("_storage_preflight", "_verify_dependency_compatibility", "_find_source_commit"):
+        monkeypatch.setattr(deploy, name, lambda *_: None)
+
+
+def test_forward_admission_from_f919e27_blocks_unaccepted_return_without_recovery_pin(
+        deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, missing_backup=False)
+
+
+def test_forward_admission_from_f919e27_blocks_unaccepted_return_with_missing_pinned_backup(
+        deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, missing_backup=True)
+
+
+def _compare_forward_refusal(deployment_fixture, tmp_path, monkeypatch, capsys, *, missing_backup: bool) -> None:
+    deploy, paths, _, _, marker, env, _, calls, *_ = deployment_fixture
+    invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, accept_latest=False)
+    origin = Path(deploy.MAIN_ORIGIN)
+    deploy._write_config(paths.config, origin, shas[2], paths.owner_uid)
+    policy = paths.target("etc/fwrouter/deploy-acceptance.json")
+    owner, _, ui = deploy._source_modules(origin, paths)
+    original = deploy._read_identity(paths)
+    last = original["last_verified_install"]
+    acceptance = {"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+                  "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/"}
+    backup = tmp_path / "external.bak"
+    if missing_backup:
+        assert not os.path.lexists(backup)
+        acceptance["recovery"] = {"backup_path": str(backup), "backup_sha256": hashlib.sha256(b"snapshot").hexdigest(),
+                                  "installed_backend_sha256": last["installed_content"]["backend_sha256"]}
+    policy.write_text(json.dumps(acceptance))
+    policy.chmod(0o600)
+    operation = original["operation"]
+    identity_file = deploy._identity_path(paths)
+    before = identity_file.read_bytes()
+    checkpoint = paths.state_dir / "pending.json"
+    protected = {path: path.read_bytes() for path in (checkpoint, marker, env, policy, paths.config)}
+    previous_calls = calls.copy()
+    assert last["git_sha"] == shas[2] and last["acceptance"]["status"] == "NOT_VERIFIED"
+    assert operation["status"] == "VERIFIED_CONTENT" and operation["lifecycle_status"] == "complete"
+    assert operation["operation_id"] == last["operation_id"]
+    saved = owner._read_checkpoint(checkpoint)
+    assert saved["status"] == "complete" and saved["backend_manifest_sha256"] == last["installed_content"]["backend_sha256"]
+    assert deploy._rollback_target(original)["source_sha"] == shas[1]
+    assert deploy._unaccepted_stable_backend(original) == last["installed_content"]["backend_sha256"]
+
+    # Only the admission and backup gates run with the disposable-target shortcut off.
+    old, _ = _load_f919e27(deploy, tmp_path / "historical.py", monkeypatch)
+    source = deploy.StableSource(tmp_path, _qualification("d" * 40))
+    lifecycle = SimpleNamespace(
+        PERSISTENT_TIMERS=(), _traffic_timer_update_required=lambda _: False,
+        _preflight_timer_restore=lambda *_: None, _validate_state_dir=lambda _: None,
+        _read_checkpoint=owner._read_checkpoint, _backend_manifest=owner._backend_manifest,
+        _manifest_digest=owner._manifest_digest)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Forward preflight must not start a process, reserve a backup or publish")
+
+    for module, reason in ((deploy, "qualified recovery backup pin"),
+                           (old, "exact accepted current Stable identity")):
+        with monkeypatch.context() as isolated:
+            isolated.setattr(module, "MAIN_ORIGIN", deploy.MAIN_ORIGIN)
+            isolated.setattr(module, "_current_main", lambda: source.commit)
+            _isolate_forward_preflight(isolated, module, source, lifecycle)
+            isolated.setattr(subprocess, "Popen", forbidden)
+            for name in ("_run", "_run_bytes", "_gh_api", "_gh_artifact_zip", "_prepare_managed_backup",
+                         "_pin_retired_ui_release", "_self_upgrade", "apply"):
+                isolated.setattr(module, name, forbidden)
+            if module is deploy:
+                isolated.setattr(module, "_write_identity", forbidden)
+            error = module.DeploymentIncomplete
+            if missing_backup:
+                isolated.setattr(module, "_managed_rollback_backup", forbidden)
+                error = module.DeploymentError
+                reason = "recovery backup could not be read safely"
+            with pytest.raises(error, match=reason) as failure:
+                module._stable_deploy(deploy.replace(paths, test_driver=False), {"stages": {}},
+                                      owner_driver=forbidden, system_driver=forbidden, progress=lambda _: None)
+            if missing_backup:
+                assert isinstance(failure.value.__cause__, FileNotFoundError)
+                assert failure.value.__cause__.filename == str(backup)
+                assert not os.path.lexists(backup)
+        if module is deploy:
+            assert identity_file.read_bytes() == before
+            assert deploy._rollback_target(deploy._read_identity(paths)) == original["stable_current"]
+
+    admitted = deploy._read_identity(paths)
+    assert admitted == {**original, "stable_admission": source.qualification}
+    assert deploy._rollback_target(admitted) is None
+    assert deploy._installed_content_identity(origin, paths, owner, ui) == last["installed_content"]
+    pinned = identity_file.read_bytes()
+    code, report = invoke("--stable", "--check")
+    assert code == 3 and report["status"] == "STABLE_RECOVERY_PENDING", report["stages"]
+    assert report["storage"]["stable_current"] == shas[1] and report["installed_version"] == shas[2]
+    assert report["storage"]["stable_rollback"] is None and report["rollback_database_backup"] == "NOT_VERIFIED"
+    assert report["stages"]["Rollback database"]["status"] == "INCOMPLETE"
+    recovery = report["stages"]["Recovery"]
+    assert recovery["status"] == "INCOMPLETE" and f"--stable to resume {source.commit[:12]}" in recovery["detail"]
+    assert "No rollback target" in recovery["detail"] and "return protection is not verified" in recovery["detail"]
+    assert identity_file.read_bytes() == pinned and calls == previous_calls
+    assert all(path.read_bytes() == content for path, content in protected.items())
+
+
+def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
+        deployment_fixture, tmp_path, monkeypatch, capsys) -> None:
+    """Interrupt a qualified updater replacement, then stop before application publication."""
+    from contextlib import closing
+    import sqlite3
+
+    from fwrouter_api.db.schema_state import inspect_database_schema
+
+    deploy, paths, _, _, marker, env, _, calls, *_ = deployment_fixture
+    _, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys, accept_latest=False)
+    origin = Path(deploy.MAIN_ORIGIN)
+    deploy._write_config(paths.config, origin, shas[2], paths.owner_uid)
+    original = deploy._read_identity(paths)
+    installed = original["last_verified_install"]
+    digest = installed["installed_content"]["backend_sha256"]
+    assert original["stable_current"]["source_sha"] == shas[1] and installed["git_sha"] == shas[2]
+    assert deploy._unaccepted_stable_backend(original) == digest
+    checkpoint = paths.state_dir / "pending.json"
+    owner, _, ui = deploy._source_modules(origin, paths)
+    saved = owner._read_checkpoint(checkpoint)
+    assert saved["status"] == "complete" and saved["backend_manifest_sha256"] == digest
+
+    # D changes only the backend relative to C. Its updater must be the exact CI checkout blob.
+    git = ["/usr/bin/git", "-C", str(origin)]
+    relative = "backend/fwrouter_api/__init__.py"
+    with (origin / relative).open("a", encoding="utf-8") as stream:
+        stream.write("\n# stable-d\n")
+    command([*git, "-c", "user.name=FWRouter Test", "-c", "user.email=fwrouter-test@example.invalid",
+             "commit", "--quiet", "-m", "stable-d", "--", relative])
+    sha = deploy._source_commit(origin, paths.owner_uid)
+    command([*git, "update-ref", "refs/heads/main", sha])
+    source = deploy.StableSource(origin, _qualification(sha))
+    assert deploy._source_content_identity(origin, owner, ui, paths)["backend_sha256"] != digest
+    candidate = deploy._git_blob_bytes(ROOT, "HEAD", "installer/local_deploy.py")
+    if deploy._git_blob_bytes(origin, sha, "installer/local_deploy.py") != candidate:
+        pytest.fail("Disposable Stable candidate differs from the Git checkout")
+    wrapper_source = "host/sbin/fwrouter-deploy"
+    expected_wrapper = deploy._git_blob_bytes(ROOT, "HEAD", wrapper_source)
+    if deploy._git_blob_bytes(origin, sha, wrapper_source) != expected_wrapper:
+        pytest.fail("Disposable Stable wrapper differs from the Git checkout")
+    candidate_digest = hashlib.sha256(candidate).hexdigest()
+    module_path = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+    old, old_digest = _load_f919e27(deploy, module_path, monkeypatch)
+    module_path.chmod(0o644)
+    assert candidate_digest != old_digest
+    if deploy._git_blob_bytes(ROOT, INSTALLED_UPDATER_REVISION, wrapper_source) != expected_wrapper:
+        pytest.fail("Historical updater wrapper differs from the Git checkout")
+    wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+    wrapper.parent.mkdir(exist_ok=True)
+    wrapper.write_bytes(expected_wrapper)
+    wrapper.chmod(0o755)
+
+    backup = tmp_path / "external.bak"
+    backup.touch(mode=0o600)
+    with closing(sqlite3.connect(backup)) as db:
+        db.executescript((origin / "backend/fwrouter_api/db/schema.sql").read_text(encoding="utf-8"))
+    backup_sha = deploy._digest(backup)
+    backup_inode = backup.stat().st_ino
+    policy = paths.target("etc/fwrouter/deploy-acceptance.json")
+    policy.write_text(json.dumps({"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+                                  "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/",
+                                  "recovery": {"backup_path": str(backup), "backup_sha256": backup_sha,
+                                               "installed_backend_sha256": digest}}))
+    policy.chmod(0o600)
+    protected = {p: p.read_bytes() for p in (checkpoint, marker, env, policy, paths.config, wrapper, backup)}
+    previous_calls = calls.copy()
+    lifecycle = SimpleNamespace(
+        PERSISTENT_TIMERS=(), _traffic_timer_update_required=lambda _: False, _api_health=lambda: False,
+        _preflight_timer_restore=lambda *_: None, _validate_state_dir=lambda _: None,
+        _read_checkpoint=owner._read_checkpoint, _backend_manifest=owner._backend_manifest,
+        _manifest_digest=owner._manifest_digest, _verified_backend_interpreter=lambda: "fixture-python")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Unexpected process, owner, replacement or publication during Stable handoff")
+
+    # The real updater checks the clean Git root through _run and reads exact blobs directly.
+    reads = [["rev-parse", "--show-toplevel"], ["rev-parse", "--show-object-format"],
+             ["rev-parse", "--verify", "HEAD^{commit}"],
+             ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"]]
+    popen = subprocess.Popen
+
+    def local_only(argv, **kwargs):
+        blob = len(argv) == 6 and argv[3:5] == ["cat-file", "blob"] and argv[5].startswith(sha + ":")
+        if (argv[:3] != git or (argv[3:] not in reads and not blob)
+                or kwargs.get("shell") or kwargs.get("executable")):
+            forbidden()
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_only)
+    events = []
+
+    def verify(argv, **kwargs):
+        if argv[:3] == git and argv[3:] in reads:
+            return deploy._run(argv, **kwargs)
+        # Stand in for the installed interpreter, not for the updater's file, pin or stamp checks.
+        assert argv[:4] == ["fixture-python", "-I", "-B", "-c"]
+        assert "_validate_database_file" in argv[4] and "_hash_regular_file" in argv[4]
+        assert argv[5:] == [str(backup), backup_sha, deploy.DEPLOYMENT_LEGACY_SCHEMA27]
+        assert kwargs == {"timeout": 180, "host_environment": True}
+        with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            assert [row[0] for row in db.execute("PRAGMA integrity_check")] == ["ok"]
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            schema = inspect_database_schema(db, allow_legacy_schema27_profiles=False)
+            assert schema["ok"] and schema["actual_schema_version"] == "27" and not schema.get("compatibility_profile")
+        assert deploy._digest(backup) == backup_sha
+        events.append("verified C")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def isolate(module):
+        def selected(_paths, recovery):
+            assert recovery == (None if module is old else source.qualification)
+            return nullcontext(source)
+
+        _isolate_forward_host(monkeypatch, module)
+        monkeypatch.setattr(module, "MAIN_ORIGIN", deploy.MAIN_ORIGIN)
+        monkeypatch.setattr(module, "_temporary_main", selected)
+        monkeypatch.setattr(module, "_current_main", (lambda: sha) if module is old else forbidden)
+        monkeypatch.setattr(module, "_source_modules", lambda *_: (lifecycle, None, ui))
+        monkeypatch.setattr(module, "_run", verify)
+        for name in ("_run_bytes", "_gh_api", "_gh_artifact_zip", "_managed_rollback_backup",
+                     "_prepare_managed_backup", "_pin_retired_ui_release", "_read_health", "_native_acceptance", "apply"):
+            monkeypatch.setattr(module, name, forbidden)
+
+    def forward(module, result):
+        module._stable_deploy(deploy.replace(paths, test_driver=False), result, owner_driver=forbidden,
+                              system_driver=forbidden, progress=lambda _: None)
+
+    isolate(old)
+    write = old._write_identity
+
+    def interrupt_completion(target, record):
+        if record["operation"].get("kind") == "self_upgrade":
+            if record["operation"]["status"] == "COMPLETE":
+                events.append("interrupted")
+                raise KeyboardInterrupt
+            events.append("pending")
+        return write(target, record)
+
+    monkeypatch.setattr(old, "_write_identity", interrupt_completion)
+    first = {"stages": {}}
+    with pytest.raises(KeyboardInterrupt):
+        forward(old, first)
+    assert first["backup"]["status"] == "REUSED" and events == ["verified C", "pending", "interrupted"]
+    resumed = _load_checked_updater(module_path, "test_stable_handoff_candidate", candidate_digest, monkeypatch)
+    isolate(resumed)
+    monkeypatch.setattr(resumed, "_atomic_replace_module", forbidden)
+    pending = resumed._read_identity(paths)
+    transition = pending["operation"]
+    assert transition["kind"] == "self_upgrade" and transition["status"] == "PENDING"
+    assert transition["source_sha"] == sha and transition["old_module_sha256"] == old_digest
+    assert transition["candidate_module_sha256"] == candidate_digest
+    assert pending == {**original, "stable_admission": source.qualification, "operation": transition}
+    identity = resumed._identity_path(paths)
+    before = identity.read_bytes()
+    held = backup.rename(tmp_path / "held.bak")
+    try:
+        with monkeypatch.context() as missing:
+            missing.setattr(resumed, "_self_upgrade", forbidden)
+            missing.setattr(resumed, "_write_identity", forbidden)
+            with pytest.raises(resumed.DeploymentError, match="recovery backup could not be read safely"):
+                forward(resumed, {"stages": {}})
+    finally:
+        held.rename(backup)
+    assert identity.read_bytes() == before and backup.stat().st_ino == backup_inode
+    assert events == ["verified C", "pending", "interrupted"]
+
+    class BeforeApply(Exception):
+        pass
+
+    def stop(selected, root, commit, **_kwargs):
+        assert selected.stable_source == source and root == origin and commit == sha
+        events.append("before apply")
+        raise BeforeApply
+
+    monkeypatch.setattr(resumed, "apply", stop)
+    retry = {"stages": {}}
+    with pytest.raises(BeforeApply):
+        forward(resumed, retry)
+    assert retry["backup"]["status"] == "REUSED"
+    assert events == ["verified C", "pending", "interrupted", "verified C", "before apply"]
+    final = resumed._read_identity(paths)
+    operation = final["operation"]
+    assert operation["kind"] == "self_upgrade" and operation["status"] == "COMPLETE"
+    assert operation["operation_id"] == transition["operation_id"] and operation["source_sha"] == sha
+    updater = final["components"]["updater"]
+    assert updater["source_sha"] == sha and updater["installed_sha256"] == candidate_digest
+    assert final == {**pending, "operation": operation, "components": {**original["components"], "updater": updater}}
+
+    # D's updater is complete, but C is still installed. A retry must recheck C without repeating D1.
+    completed = identity.read_bytes()
+    prior_events = events.copy()
+
+    def assert_unchanged():
+        assert identity.read_bytes() == completed and backup.stat().st_ino == backup_inode
+        assert resumed._installed_content_identity(origin, paths, owner, ui) == installed["installed_content"]
+        assert module_path.read_bytes() == candidate and calls == previous_calls
+        assert all(p.read_bytes() == content for p, content in protected.items())
+
+    assert_unchanged()
+    monkeypatch.setattr(resumed, "_write_identity", forbidden)
+    monkeypatch.setattr(resumed, "_self_upgrade", forbidden)
+    refused = {"stages": {}}
+    held = backup.rename(tmp_path / "held.bak")
+    try:
+        with pytest.raises(resumed.DeploymentError) as error:
+            forward(resumed, refused)
+        assert str(error.value) == "recovery backup could not be read safely"
+        cause = error.value.__cause__
+        assert isinstance(cause, FileNotFoundError) and cause.filename == str(backup)
+        assert "backup" not in refused and "Updater" not in refused["stages"]
+        assert events == prior_events
+    finally:
+        held.rename(backup)
+    assert_unchanged()
+
+    restored = {"stages": {}}
+    with pytest.raises(BeforeApply):
+        forward(resumed, restored)
+    assert events == prior_events + ["verified C", "before apply"]
+    assert restored["backup"]["status"] == "REUSED" and "Updater" not in restored["stages"]
+    assert restored["source_commit"] == sha and restored["qualification"] == source.qualification
+    assert_unchanged()
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("no-policy", []), ("wrong-pin", []), ("unsafe-mode", []), ("missing-file", []),
+    ("dangling-sidecar", []),
+    ("backend-is-current", []), ("corrupt", ["verify"]),
+    ("replaced", ["verify", "lock"]), ("sidecar", ["verify", "lock"]),
+    ("policy", ["verify", "lock"]), ("manifest", ["verify", "lock"]),
+    ("identity", ["verify", "lock"]), ("became-unaccepted", ["lock"]),
+    ("valid", ["verify", "lock", "write", "verify", "publish"]),
+    ("changed-after-admission", ["verify", "lock", "write", "verify"]),
+    ("sidecar-during-final-check", ["verify", "lock", "write", "verify"]),
+    ("resuming", ["lock", "verify", "publish"]), ("updater-only", ["lock", "write", "publish"]),
+    ("same-backend", ["lock", "write", "verify", "publish"]),
+])
+def test_unaccepted_stable_forward_checks_external_backup_before_admission(
+        tmp_path, monkeypatch, case, expected) -> None:
+    # Exercise the real Stable preflight, component mutex, policy and file gates on a disposable target.
+    # Do not use the test driver: it deliberately skips recovery verification.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("test_admission", MODULE)
+    deploy = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, deploy)
+    spec.loader.exec_module(deploy)
+    paths = deploy.Paths(target_root=tmp_path, state_dir=tmp_path / "state", owner_uid=os.geteuid(),
+                         config=tmp_path / "config", test_driver=False)
+    paths.target("opt").mkdir(mode=0o755)
+    source = deploy.StableSource(tmp_path, _qualification("f" * 40))
+    installed, current = "b" * 64, "c" * 64
+    actual = current if case == "backend-is-current" else installed
+    last = {"mode": "STABLE", "acceptance": {"status": "NOT_VERIFIED"},
+            "installed_content": {"backend_sha256": installed}, "git_sha": "b" * 40}
+    identity = {"last_verified_install": last,
+                "stable_current": {"source_sha": "c" * 40, "installed_content": {"backend_sha256": current}}}
+    if case == "resuming":
+        identity["stable_admission"] = source.qualification
+    accepted = identity["stable_current"]
+    if case in {"same-backend", "became-unaccepted"}:
+        identity["stable_current"] = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": installed}}
+
+    backup = tmp_path / "external.bak"
+    backup.write_bytes(b"snapshot")
+    backup.chmod(0o644 if case == "unsafe-mode" else 0o600)
+    policy = {"schema": "fwrouter-deploy-acceptance/v1", "xray_image": "sha256:" + "a" * 64,
+              "mihomo_image": "sha256:" + "d" * 64, "ui_port": 5055, "ui_path": "/",
+              "recovery": {"backup_path": str(backup), "backup_sha256": hashlib.sha256(b"snapshot").hexdigest(),
+                           "installed_backend_sha256": current if case == "wrong-pin" else installed}}
+    policy_path = paths.target("etc/fwrouter/deploy-acceptance.json")
+    if case != "no-policy":
+        policy_path.parent.mkdir(parents=True)
+        policy_path.write_text(json.dumps(policy))
+        policy_path.chmod(0o600)
+    if case == "missing-file":
+        backup.unlink()
+    if case == "dangling-sidecar":
+        backup.with_name(backup.name + "-wal").symlink_to(tmp_path / "missing")
+    if case == "corrupt":
+        backup.write_bytes(b"invalid")
+
+    events = []
+    writes = []
+    expected_admission = json.loads(json.dumps({**identity, "stable_admission": source.qualification}))
+    mutex = deploy._configuration_component_lock
+
+    if case == "replaced":
+        verifier = deploy._verify_backend_recovery
+
+        def replace_after_verification(*args):
+            result = verifier(*args)
+            replacement = tmp_path / "replacement"
+            shutil.copyfile(backup, replacement)
+            replacement.chmod(0o600)
+            replacement.replace(backup)
+            return result
+
+        monkeypatch.setattr(deploy, "_verify_backend_recovery", replace_after_verification)
+
+    @contextmanager
+    def lock(target):
+        events.append("lock")
+        if case == "identity":
+            identity["last_verified_install"] = {**last, "acceptance": {"status": "VERIFIED"}}
+        if case == "became-unaccepted":
+            identity["stable_current"] = accepted
+        with mutex(target):
+            yield
+
+    def current_main():
+        nonlocal actual
+        if case == "manifest":
+            actual = current
+        if case == "sidecar":
+            backup.with_name(backup.name + "-wal").touch()
+        if case == "policy":
+            policy_path.write_text(json.dumps({**policy, "ui_port": 5056}))
+        return source.commit
+
+    def verify(argv, **kwargs):
+        # Stand in for the installed SQLite owner, not the updater's pin/stamp checks.
+        assert argv[0] == "fixture-python" and argv[-3] == str(backup)
+        events.append("verify")
+        failed = hashlib.sha256(backup.read_bytes()).hexdigest() != argv[-2]
+        if case == "sidecar-during-final-check" and writes:
+            backup.with_name(backup.name + "-wal").touch()
+        return subprocess.CompletedProcess(argv, int(failed), "", "")
+
+    def write(_paths, record):
+        assert record["stable_admission"] == source.qualification
+        writes.append(json.loads(json.dumps(record)))
+        events.append("write")
+        if case == "changed-after-admission":
+            backup.write_bytes(b"changed")
+
+    class BeforePublication(Exception):
+        pass
+
+    def publish(*_):
+        events.append("publish")
+        raise BeforePublication
+
+    lifecycle = SimpleNamespace(
+        PERSISTENT_TIMERS=(), _traffic_timer_update_required=lambda _: False,
+        _preflight_timer_restore=lambda *_: None, _validate_state_dir=lambda _: None,
+        _backend_manifest=lambda _: actual, _manifest_digest=lambda manifest: manifest,
+        _verified_backend_interpreter=lambda: "fixture-python")
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: dict(identity))
+    monkeypatch.setattr(deploy, "_write_identity", write)
+    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
+    monkeypatch.setattr(deploy, "_current_main", current_main)
+    _isolate_forward_preflight(monkeypatch, deploy, source, lifecycle, updater_only=case == "updater-only")
+    monkeypatch.setattr(deploy, "_self_upgrade", publish)
+    monkeypatch.setattr(deploy, "_managed_rollback_backup", lambda *_: pytest.fail("unexpected backup reservation"))
+    monkeypatch.setattr(deploy, "_run", verify)
+
+    result = {"stages": {}}
+    error = deploy.DeploymentError if case in {"unsafe-mode", "missing-file", "corrupt", "sidecar",
+                                              "dangling-sidecar", "sidecar-during-final-check",
+                                              "changed-after-admission"} else deploy.DeploymentIncomplete
+    with pytest.raises(BeforePublication if "publish" in expected else error):
+        deploy._stable_deploy(paths, result, owner_driver=None, system_driver=None, progress=lambda _: None)
+    assert events == expected
+    if case == "sidecar-during-final-check":
+        assert writes == [expected_admission]
+    if case in {"valid", "resuming"}:
+        assert result["backup"]["status"] == "REUSED"
+    if case == "no-policy":
+        assert deploy._rollback_target(identity) == identity["stable_current"]
+
+
+@pytest.mark.parametrize(("accepted", "change_backend"), [
+    pytest.param(False, True, id="False"),
+    pytest.param(True, True, id="True"),
+    pytest.param(False, False, id="unaccepted-ui-only"),
+])
+def test_stable_content_noop_reports_only_the_installed_application_pin(
+        deployment_fixture, monkeypatch, capsys, accepted, change_backend) -> None:
+    deploy, paths, _, _, _, _, _, calls, *_ = deployment_fixture
+    invoke, shas, proof = _stable_rollback_generations(
+        deployment_fixture, monkeypatch, capsys, accept_latest=accepted, change_backend=change_backend)
+    proof.update(status="PASS", reason=None)
+    initial = deploy._read_identity(paths)
+    before = calls.copy()
+    origin = Path(deploy.MAIN_ORIGIN)
+
+    def updater(_paths, source, commit, _args):
+        module = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
+        wrapper = paths.target("usr/local/sbin/fwrouter-deploy")
+        wrapper.parent.mkdir(exist_ok=True)
+        module.write_bytes((source / "installer/local_deploy.py").read_bytes())
+        module.chmod(0o644)
+        wrapper.write_bytes((source / "host/sbin/fwrouter-deploy").read_bytes())
+        wrapper.chmod(0o755)
+        record = deploy._read_identity(paths)
+        record["operation"] = {
+            "kind": "self_upgrade", "status": "COMPLETE", "source_sha": commit,
+            "operation_id": str(uuid.uuid4()), "candidate_module_sha256": deploy._digest(module),
+            "old_module_sha256": "b" * 64, "wrapper_sha256": deploy._digest(wrapper), "verifier_sources": [],
+            "acceptance": {"status": "NOT_VERIFIED"}}
+        deploy._write_identity(paths, record)
+
+    for relative in ("installer/README.md", "installer/local_deploy.py"):
+        with (origin / relative).open("a", encoding="utf-8") as stream:
+            stream.write("\n# non-application change\n")
+        command(["/usr/bin/git", "-C", str(origin), "-c", "user.name=FWRouter Test",
+                 "-c", "user.email=fwrouter-test@example.invalid", "commit", "--quiet", "-m", relative, "--", relative])
+        selected = command(["/usr/bin/git", "-C", str(origin), "rev-parse", "HEAD"]).stdout.strip()
+        command(["/usr/bin/git", "-C", str(origin), "update-ref", "refs/heads/main", selected])
+        changing_updater = relative.endswith(".py")
+        if changing_updater:
+            monkeypatch.setattr(deploy, "_stable_updater_args", lambda *_: object())
+            monkeypatch.setattr(deploy, "_self_upgrade", updater)
+        code, result = invoke("--stable")
+        assert code == (0 if accepted else 3), result["stages"]
+        assert result["content_noop"] and result["native_proof"]["status"] == "PASS"
+        assert result["source_commit"] == selected and result["installed_version"] == shas[2]
+        assert result["components"]["updated"] == (["Updater"] if changing_updater else [])
+        assert result["acceptance"]["status"] == ("VERIFIED" if accepted else "NOT_VERIFIED")
+        if accepted:
+            assert shas[2][:12] in result["stages"]["Acceptance"]["detail"]
+        assert result["result"] == (("SUCCESS" if changing_updater else "NOOP") if accepted else "INCOMPLETE")
+        final = deploy._read_identity(paths)
+        assert result["deployment_identity"] == final
+        assert all(final[key] == initial[key] for key in ("last_verified_install", "stable_current", "stable_previous"))
+        assert result["storage"]["stable_current"] == initial["stable_current"]["source_sha"]
+        assert calls == before
+        deploy._emit_result(result, as_json=False)
+        output = capsys.readouterr().out
+        assert ("Active Stable: " + shas[2][:12] in output) is accepted
+        assert "Active Stable: " + selected[:12] not in output
+        assert "Installed Stable acceptance: " + result["acceptance"]["status"] in output
+
+    # A verified copy for B (or no backend change) does not prove that C can be retired.
+    deploy._write_config(paths.config, origin, selected, paths.owner_uid)
+    target = deploy._rollback_target(final)
+    assert target["source_sha"] == shas[1]
+    backend = target["installed_content"]["backend_sha256"]
+    assert (backend != final["last_verified_install"]["installed_content"]["backend_sha256"]) is change_backend
+    verified = []
+    if change_backend:
+        candidate = {"id": "c" * 32, "source_sha": shas[1], "schema": 27, "backend_sha256": backend,
+                     "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+        if accepted:
+            # A and B share a backend. A's pin cannot protect the selected return to B.
+            assert shas[0] != shas[1]
+            assert not {"database_rollback", "dev_baseline_backup", "database_rollback_candidate"} & final.keys()
+            assert "recovery" not in deploy._read_acceptance_policy(paths)
+            stale = {**final, "database_rollback_candidate": {**candidate, "source_sha": shas[0]}}
+            deploy._write_identity(paths, stale)
+            assert deploy._read_identity(paths) == stale
+            pinned = deploy._identity_path(paths).read_bytes()
+            with monkeypatch.context() as audit:
+                audit.setattr(deploy, "_write_identity", lambda *_: pytest.fail("unexpected identity write"))
+                audit.setattr(deploy, "_validate_managed_backup", lambda *_: pytest.fail("wrong generation"))
+                code, check = invoke("--stable", "--check")
+            assert code == 3 and check["status"] == check["result"] == "INCOMPLETE"
+            assert check["deployment_identity"] == stale and deploy._identity_path(paths).read_bytes() == pinned
+            assert calls == before and check["acceptance"]["status"] == "VERIFIED"
+            assert check["installed_version"] == check["storage"]["stable_current"] == shas[2]
+            assert check["storage"]["stable_previous"] == check["storage"]["stable_rollback"] == shas[1]
+            assert check["rollback_database_backup"] == "INCOMPLETE"
+            stages = check["stages"]
+            assert stages["Rollback database"] == {
+                "status": "INCOMPLETE", "detail": "required return backup is missing or invalid"}
+            assert all(row["status"] in {"PASS", "SKIP"} for name, row in stages.items()
+                       if name != "Rollback database")
+            assert all(stages[name]["status"] == "PASS" for name in ("Identity", "Updater", "Native proof"))
+            assert check["health"]["API"]["status"] == check["health"]["Runtime"]["status"] == "PASS"
+            deploy._emit_result(check, as_json=False)
+            lines = capsys.readouterr().out.splitlines()
+            assert f"Active Stable: {shas[2][:12]}" in lines
+            assert "Installed Stable acceptance: VERIFIED" in lines
+            assert f"Stable rollback: {shas[1][:12]}" in lines
+            assert "Rollback database backup: INCOMPLETE" in lines
+
+        final["database_rollback_candidate"] = candidate
+        deploy._write_identity(paths, final)
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, pin: verified.append(pin))
+    monkeypatch.setattr(deploy, "_write_identity", lambda *_: pytest.fail("unexpected identity write"))
+    identity = deploy._identity_path(paths).read_bytes()
+    code, report = invoke("--stable", "--check")
+    stages = report["stages"]
+    assert report["deployment_identity"] == final and report["installed_version"] == shas[2]
+    assert report["acceptance"]["status"] == ("VERIFIED" if accepted else "NOT_VERIFIED")
+    assert report["storage"]["stable_rollback"] == shas[1]
+    assert all(stages[name]["status"] == "PASS" for name in ("Identity", "Updater", "Native proof"))
+    assert report["rollback_database_backup"] == ("VERIFIED" if change_backend else "NOT_REQUIRED")
+    assert stages["Rollback database"]["status"] == ("PASS" if change_backend else "SKIP")
+    assert verified == ([candidate] if change_backend else [])
+    assert all(row["status"] in {"PASS", "SKIP"} for name, row in stages.items() if name != "Stable rollback")
+    assert all(row["status"] == "PASS" for row in report["health"].values())
+    assert deploy._identity_path(paths).read_bytes() == identity and calls == before
+    if accepted:
+        assert code == 0 and report["status"] == "CHECKED" and "Stable rollback" not in stages
+        return
+    assert code == 3 and report["status"] == report["result"] == "INCOMPLETE"
+    assert stages["Stable rollback"]["status"] == "INCOMPLETE"
+    assert "VERIFIED_CONTENT" in stages["Stable rollback"]["detail"]
+    code, blocked = invoke("--rollback")
+    assert code == 3 and blocked["source_commit"] == shas[1]
+    assert blocked["stages"]["CI"] == {
+        "status": "INCOMPLETE", "detail": "Stable rollback requires a completed, content-verified installation."}
+    assert deploy._identity_path(paths).read_bytes() == identity and calls == before
 
 
 def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previous_source(
         deployment_fixture, monkeypatch, capsys) -> None:
-    deploy, paths, _, _source, _marker, _env, active, calls, *_ = deployment_fixture
-    invoke, shas, _ = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys)
+    deploy, paths, _, _source, marker, env, active, calls, *_ = deployment_fixture
+    database_bytes, env_bytes = marker.read_bytes(), env.read_bytes()
+    invoke, shas, proof = _stable_rollback_generations(deployment_fixture, monkeypatch, capsys)
     accepted = deploy._read_identity(paths)
     assert accepted["stable_current"]["source_sha"] == shas[2]
     assert accepted["stable_previous"]["source_sha"] == shas[1]
@@ -1492,6 +2468,8 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     before = calls.copy()
     code, result = invoke("--stable")
     assert code == 0 and result["content_noop"]
+    assert result["acceptance"]["status"] == "VERIFIED"
+    assert result["deployment_identity"] == accepted
     assert calls == before
 
     corrupt = json.loads(json.dumps(accepted))
@@ -1507,6 +2485,12 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     wrong_owner = json.loads(json.dumps(accepted))
     wrong_owner["stable_current"]["proof_sha256"] = "0" * 64
     deploy._write_identity(paths, wrong_owner)
+    code, rejected = invoke("--stable")
+    assert code == 3 and rejected["content_noop"] and rejected["native_proof"]["status"] == "PASS"
+    assert rejected["acceptance"]["status"] == "NOT_VERIFIED"
+    deploy._emit_result(rejected, as_json=False)
+    assert "Active Stable:" not in capsys.readouterr().out
+    assert deploy._read_identity(paths) == wrong_owner
     assert invoke("--rollback")[0] == 3
     assert calls == before
     deploy._write_identity(paths, accepted)
@@ -1521,6 +2505,43 @@ def test_verified_stable_generations_rotate_and_rollback_reconstructs_the_previo
     assert not paths.target("opt/fwrouter-api/fwrouter_api/new-a.json").exists()
     assert not paths.target("opt/fwrouter-api/fwrouter_api/new-b.json").exists()
     assert active["fwrouter-xray.service"] and active["fwrouter-mihomo.service"]
+
+    # Reinstall C after the rollback to B. The old C content is reusable, not its proof.
+    rolled_back = deploy._read_identity(paths)["stable_current"]
+    assert rolled_back["source_sha"] == shas[1]
+    proof["proof_sha256"] = "d" * 64
+    code, restored = invoke("--stable")
+    assert code == 0 and restored["result"] == "SUCCESS", restored["stages"]
+    assert restored["source_commit"] == restored["installed_version"] == shas[2]
+    assert restored["storage"]["stable_rollback"] == shas[1]
+    assert restored["acceptance"]["status"] == "VERIFIED"
+    final = deploy._read_identity(paths)
+    assert final == restored["deployment_identity"]
+    assert "stable_admission" not in final and "rollback_admission" not in final
+    assert final["stable_previous"] == rolled_back
+    current = final["stable_current"]
+    last = final["last_verified_install"]
+    assert current["source_sha"] == last["git_sha"] == shas[2]
+    assert current["proof_sha256"] == proof["proof_sha256"] != accepted["stable_current"]["proof_sha256"]
+    assert last["native_proof"]["evidence_refs"] == [proof["proof_sha256"]]
+
+    origin = Path(deploy.MAIN_ORIGIN)
+    lifecycle, _, ui = deploy._source_modules(origin, paths)
+    expected = deploy._source_content_identity(origin, lifecycle, ui, paths)
+    assert expected == accepted["stable_current"]["installed_content"] == current["installed_content"]
+    assert last["source_content"] == last["installed_content"] == expected
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+    assert paths.target("opt/fwrouter-ui/index.html").read_text() == "stable-c"
+    assert "# newer backend content" in paths.target("opt/fwrouter-api/fwrouter_api/__init__.py").read_text()
+
+    identity_file = paths.state_dir / "deployment-identity.json"
+    before_noop = identity_file.read_bytes()
+    before = calls.copy()
+    code, noop = invoke("--stable")
+    assert code == 0 and noop["result"] == "NOOP" and noop["content_noop"], noop["stages"]
+    assert not noop["components"]["updated"] and calls == before
+    assert noop["deployment_identity"] == final and identity_file.read_bytes() == before_noop
+    assert marker.read_bytes() == database_bytes and env.read_bytes() == env_bytes
 
 
 def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollback(
@@ -1613,6 +2634,8 @@ def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollba
     code, result = invoke("--rollback")
     assert code == 3 and result["installed_content"] == "VERIFIED", result["stages"]
     assert not second.exists() and result["storage"]["stable_rollback"] == shas[1]
+    assert result["rollback_database_backup"] == "VERIFIED"
+    assert verified[-1] == candidate
     code, retry = invoke("--rollback")
     assert code == 3 and retry["content_noop"]
     assert deploy._read_identity(paths)["rollback_admission"] == pending["rollback_admission"]
@@ -1625,6 +2648,8 @@ def test_unaccepted_stable_returns_to_current_and_resumes_only_its_pinned_rollba
     assert final["stable_current"]["source_sha"] == shas[1]
     assert final["stable_previous"] == pending["stable_previous"]
     assert final["database_rollback"] == previous and final["database_rollback_candidate"] == candidate
+    assert accepted["storage"]["stable_rollback"] == shas[0]
+    assert accepted["rollback_database_backup"] == "VERIFIED" and verified[-1] == previous
     assert "database_rollback_retired" not in final and "dev_baseline_backup" not in final
     assert marker.read_bytes() == b"sqlite-marker\x00with-existing-bytes"
     assert env.read_text() == "FWROUTER_TEST_SETTING=preserve\n"
@@ -1655,10 +2680,10 @@ def test_retired_backup_is_preserved_while_configured_recovery_references_it(
                                       "current_baseline", "completed_updater", "pending_updater",
                                       "failed_updater", "unknown_complete"])
 def test_obsolete_dev_baseline_backup_is_removed_after_valid_stable_rollback(
-        deployment_fixture, monkeypatch, scenario) -> None:
+        deployment_target_only, monkeypatch, scenario) -> None:
     import sqlite3
 
-    deploy, paths, *_ = deployment_fixture
+    deploy, paths, *_ = deployment_target_only
     paths.state_dir.mkdir(mode=0o700, parents=True)
     root = paths.state_dir / "deploy-rollback-backups"
     root.mkdir(mode=0o700)
@@ -1802,10 +2827,10 @@ def test_backup_storage_alias_matches_complete_and_reservation_pins(deployment_f
                                       "wrong_replacement", "missing_replacement",
                                       "interrupted_alias_write", "interrupted_final_write"])
 def test_retired_backup_cleanup_retires_stale_baseline_alias_before_deletion(
-        deployment_fixture, monkeypatch, scenario) -> None:
+        deployment_target_only, monkeypatch, scenario) -> None:
     import sqlite3
 
-    deploy, paths, *_ = deployment_fixture
+    deploy, paths, *_ = deployment_target_only
     paths.state_dir.mkdir(mode=0o700, parents=True)
     root = paths.state_dir / "deploy-rollback-backups"
     root.mkdir(mode=0o700)
@@ -1921,6 +2946,13 @@ def test_stable_acceptance_pin_requires_independent_verified_proof(deployment_fi
             "native_proof": {"status": "PASS", "evidence_refs": ["f" * 64]},
             "source_content": content, "installed_content": content}
     assert deploy._accepted_stable_pin(last)["source_sha"] == sha
+    identity = {"last_verified_install": last, "stable_current": deploy._accepted_stable_pin(last)}
+    assert deploy._installed_stable_accepted(identity)
+    identity["stable_current"]["lifecycle_owner_sha"] = "9" * 40
+    assert deploy._installed_stable_accepted(identity)
+    identity["stable_current"]["accepted_at"] = "2026-11-18T00:00:00Z"
+    assert not deploy._installed_stable_accepted(identity)
+    assert not deploy._installed_stable_accepted({})
     last["native_proof"] = {"status": "NOT_VERIFIED", "evidence_refs": []}
     assert deploy._accepted_stable_pin(last) is None
 
@@ -2053,6 +3085,11 @@ def test_deployment_json_excludes_progress_and_failure_is_diagnostic_on_stderr(
     assert report["result"] == "FAILED"
     assert "fixture storage unavailable" in output.err
     assert "Checking storage preflight" not in output.out
+    assert "Next:" not in output.out + output.err
+    deploy._emit_result(report, as_json=False)
+    assert capsys.readouterr().out.splitlines()[1] == (
+        "First reported issue: Preflight. Next: review this check in the report below."
+    )
 
 
 def test_dev_cli_defaults_to_srv_and_passes_explicit_acknowledgement(
@@ -2070,9 +3107,8 @@ def test_dev_cli_defaults_to_srv_and_passes_explicit_acknowledgement(
     assert resolved == [(Path("/srv/fwrouter"), True)]
 
 
-def test_shared_runtime_switches_stable_dirty_dev_and_back_without_requalifying_dev(
-        deployment_fixture, monkeypatch, capsys) -> None:
-    deploy, paths, _, old_source, database_marker, env, active, calls, owner_driver, system_driver = deployment_fixture
+def _shared_runtime_sources(deployment_fixture, monkeypatch, capsys):
+    deploy, paths, _, old_source, *_, owner_driver, system_driver = deployment_fixture
     real_report = deploy._report_lifecycle
 
     def report_fixture(target, target_paths, lifecycle):
@@ -2115,6 +3151,13 @@ def test_shared_runtime_switches_stable_dirty_dev_and_back_without_requalifying_
                            system_driver=system_driver)
         return code, json.loads(capsys.readouterr().out)
 
+    return origin, developer, sha, qualification_calls, invoke
+
+
+def test_shared_runtime_switches_stable_dirty_dev_and_back_without_requalifying_dev(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, _, database_marker, env, active, calls, *_ = deployment_fixture
+    origin, developer, sha, qualification_calls, invoke = _shared_runtime_sources(deployment_fixture, monkeypatch, capsys)
     code, stable = invoke("--stable")
     assert code == 0, stable["stages"]
     baseline = deploy._read_identity(paths)
@@ -2175,9 +3218,14 @@ def test_shared_runtime_switches_stable_dirty_dev_and_back_without_requalifying_
     assert code == 0 and noop["result"] == "NOOP"
     assert identity_file.read_bytes() == existing and calls == before
     code, checked = invoke("--dev", "--check")
-    assert code == 0
+    assert code == 3 and checked["result"] == "INCOMPLETE"
+    assert checked["rollback_database_backup"] == "INCOMPLETE"
+    assert checked["stages"]["Rollback database"] == {
+        "status": "INCOMPLETE", "detail": "required return backup is missing or invalid"}
+    assert checked["native_proof"]["status"] == "PASS"
     assert checked["storage"]["dev_current"]
     assert checked["storage"]["stable_rollback"] == sha
+    assert checked["deployment_identity"] == json.loads(existing)
     assert identity_file.read_bytes() == existing
 
     component_installs = []
@@ -2214,6 +3262,128 @@ def test_shared_runtime_switches_stable_dirty_dev_and_back_without_requalifying_
     assert tracked.read_text() == "dirty DEV UI only\n"
     assert database_marker.read_bytes() == database_bytes and env.read_bytes() == env_bytes
     assert active["fwrouter-xray.service"] and active["fwrouter-mihomo.service"]
+
+
+def test_dirty_dev_promotes_new_stable_only_after_proof_and_retains_previous_pin(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, _, _, marker, env, _, calls, *_ = deployment_fixture
+    origin, developer, b, qualifications, invoke = _shared_runtime_sources(deployment_fixture, monkeypatch, capsys)
+    protected = {p: p.read_bytes() for p in (marker, env, developer / ".git/index")}
+    code, stable = invoke("--stable")
+    assert code == 0 and stable["installed_version"] == b, stable["stages"]
+    baseline = deploy._read_identity(paths)
+    accepted = baseline["stable_current"]
+    assert accepted["source_sha"] == b and stable["acceptance"]["status"] == "VERIFIED"
+
+    backend = "backend/fwrouter_api/__init__.py"
+    index = "ui/index.html"
+    for generation in ("X", "Y"):
+        with (developer / backend).open("a", encoding="utf-8") as stream:
+            stream.write(f"\n# dirty DEV {generation}\n")
+        (developer / index).write_text(f"dirty DEV {generation}\n")
+        protected.update({p: p.read_bytes() for p in (developer / backend, developer / index)})
+        ack = ["--acknowledge-stable-replacement"] if generation == "X" else []
+        code, dev = invoke("--dev", "--source", str(developer), *ack)
+        assert code == 0 and dev["result"] == "SUCCESS", dev["stages"]
+        assert dev["storage"]["stable_rollback"] == b and dev["stages"]["CI"]["status"] == "SKIP"
+        assert paths.target("opt/fwrouter-ui/index.html").read_bytes() == protected[developer / index]
+        assert paths.target("opt/fwrouter-api/fwrouter_api/__init__.py").read_bytes() == protected[developer / backend]
+    active = deploy._read_identity(paths)
+    assert active["last_verified_install"]["mode"] == "DEV" and active["dev_current"]["dirty"]
+    assert active["stable_current"] == accepted and qualifications == [b]
+    assert dev["storage"]["dev_current"] == active["dev_current"]
+    dev_label = active["dev_current"]["base_git_sha"][:12] + " (dirty)"
+    deploy._emit_result(dev, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Active DEV: {dev_label}" in output and "Retained DEV:" not in output
+    capsule = Path(active["dev_current"]["snapshot_path"])
+    assert capsule.is_file()
+
+    # Advance the private Main, not the developer checkout. C differs from both Y and B.
+    with (origin / backend).open("a", encoding="utf-8") as stream:
+        stream.write("\n# new Stable C\n")
+    (origin / index).write_text("new Stable C\n")
+    git = ["/usr/bin/git", "-C", str(origin)]
+    command([*git, "-c", "user.name=FWRouter Test", "-c", "user.email=fwrouter-test@example.invalid",
+             "commit", "--quiet", "-m", "stable-c", "--", backend, index])
+    c = deploy._source_commit(origin, paths.owner_uid)
+    assert c != b
+    command([*git, "update-ref", "refs/heads/main", c])
+    monkeypatch.setattr(deploy, "_current_main", lambda: c)
+    lifecycle, _, ui = deploy._source_modules(origin, paths)
+    expected = deploy._source_content_identity(origin, lifecycle, ui, paths)
+    proof = {"status": "NOT_VERIFIED", "reason": "awaiting C proof"}
+
+    def read_proof(_paths, _lifecycle, manifest, _policy):
+        assert manifest == expected["backend_sha256"]
+        return dict(proof)
+
+    monkeypatch.setattr(deploy, "_native_acceptance", read_proof)
+    code, partial = invoke("--stable")
+    assert code == 3 and partial["status"] == partial["result"] == "INCOMPLETE", partial["stages"]
+    assert partial["source_commit"] == partial["installed_version"] == c and not partial["content_noop"]
+    assert partial["installed_content"] == "VERIFIED" and partial["acceptance"]["status"] == "NOT_VERIFIED"
+    assert partial["storage"]["stable_current"] == partial["storage"]["stable_rollback"] == b
+    assert partial["backup"]["status"] == "SKIP" and partial["rollback_database_backup"] == "INCOMPLETE"
+    pending = deploy._read_identity(paths)
+    assert partial["deployment_identity"] == pending and "stable_admission" not in pending
+    assert pending["stable_current"] == accepted and pending.get("stable_previous") == baseline.get("stable_previous")
+    assert pending["dev_current"] == active["dev_current"] and capsule.is_file()
+    assert pending["operation"]["status"] == "VERIFIED_CONTENT" and pending["operation"]["lifecycle_status"] == "complete"
+    operation_id = pending["operation"]["operation_id"]
+    installed = pending["last_verified_install"]
+    assert installed["operation_id"] == operation_id and installed["git_sha"] == c
+    assert installed["acceptance"]["status"] == "NOT_VERIFIED"
+    assert installed["source_content"] == installed["installed_content"] == expected
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+    assert partial["storage"]["dev_current"] == active["dev_current"]
+    deploy._emit_result(partial, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Installed STABLE: {c[:12]}" in output and f"Last accepted Stable: {b[:12]}" in output
+    assert f"Stable rollback: {b[:12]}" in output
+    assert f"Retained DEV: {dev_label}" in output and "Active DEV:" not in output
+    assert "Installed Stable acceptance: NOT_VERIFIED" in output
+
+    # The first content NOOP accepts C; only the second must preserve the identity bytes.
+    identity = deploy._identity_path(paths)
+    unaccepted = identity.read_bytes()
+    before = calls.copy()
+    proof.update(status="PASS", reason=None, scope="ui", proof_sha256="d" * 64)
+    code, promoted = invoke("--stable")
+    assert code == 0 and promoted["status"] == promoted["result"] == "NOOP", promoted["stages"]
+    assert promoted["content_noop"] and not promoted["components"]["updated"] and calls == before
+    assert promoted["source_commit"] == promoted["installed_version"] == c
+    assert promoted["acceptance"]["status"] == "VERIFIED" and promoted["storage"]["stable_rollback"] == b
+    final = deploy._read_identity(paths)
+    assert final == promoted["deployment_identity"] and final["stable_previous"] == accepted
+    assert not any(key in final for key in ("stable_admission", "rollback_admission", "dev_admission",
+                                             "dev_current", "dev_retired"))
+    assert not capsule.exists()
+    deploy._emit_result(promoted, as_json=False)
+    output = capsys.readouterr().out
+    assert f"Active Stable: {c[:12]}" in output
+    assert "Active DEV: None" in output and "Retained DEV:" not in output
+    current, last = final["stable_current"], final["last_verified_install"]
+    assert current["source_sha"] == last["git_sha"] == c and current["qualification"] == _qualification(c)
+    assert final["operation"]["operation_id"] == last["operation_id"] == operation_id
+    assert last["acceptance"]["status"] == "VERIFIED"
+    assert current["proof_sha256"] == proof["proof_sha256"] != accepted["proof_sha256"]
+    assert last["native_proof"]["evidence_refs"] == [proof["proof_sha256"]]
+    assert current["installed_content"] == last["installed_content"] == last["source_content"] == expected
+    accepted_bytes = identity.read_bytes()
+    assert accepted_bytes != unaccepted
+
+    code, noop = invoke("--stable")
+    assert code == 0 and noop["status"] == noop["result"] == "NOOP", noop["stages"]
+    assert noop["content_noop"] and not noop["components"]["updated"] and calls == before
+    assert noop["source_commit"] == noop["installed_version"] == noop["storage"]["stable_current"] == c
+    assert noop["acceptance"]["status"] == "VERIFIED" and noop["installed_content"] == "VERIFIED"
+    assert noop["storage"]["stable_previous"] == noop["storage"]["stable_rollback"] == b
+    assert noop["rollback_database_backup"] == "INCOMPLETE"  # No real DB backup on this disposable target.
+    assert noop["deployment_identity"] == final and identity.read_bytes() == accepted_bytes
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+    assert qualifications == [b, c, c, c]
+    assert all(p.read_bytes() == content for p, content in protected.items())
 
 
 @pytest.mark.parametrize("accept_dev_before_rollback", [False, True])
@@ -2291,8 +3461,35 @@ def test_interrupted_dev_resumes_and_rolls_back_after_original_source_is_deleted
     assert code == 0, rolled_back["stages"]
     assert not paths.target("opt/fwrouter-api/dev-resume-local.py").exists()
     identity = deploy._read_identity(paths)
-    assert identity["last_verified_install"]["mode"] == "STABLE"
-    assert identity["stable_current"]["source_sha"] == sha
+    original = stable["deployment_identity"]["stable_current"]
+    current, last = identity["stable_current"], identity["last_verified_install"]
+    assert last["mode"] == "STABLE" and rolled_back["deployment_identity"] == identity
+    assert original["source_sha"] == current["source_sha"] == last["git_sha"] == sha
+    assert rolled_back["source_commit"] == rolled_back["installed_version"] == sha
+    assert original["qualification"] == current["qualification"] == last["qualification"]
+    assert last["acceptance"]["status"] == rolled_back["acceptance"]["status"] == "VERIFIED"
+    assert not {"dev_admission", "stable_admission", "rollback_admission"} & identity.keys()
+    lifecycle, _, ui = deploy._source_modules(origin, paths)
+    expected = deploy._source_content_identity(origin, lifecycle, ui, paths)
+    assert original["installed_content"] == current["installed_content"] == expected
+    assert last["source_content"] == last["installed_content"] == expected
+    assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
+
+    # Only the Stable entry point can repeat --stable. Exercise the return from an unaccepted DEV.
+    if not retained_updater and not accept_dev_before_rollback:
+        pinned = deploy._identity_path(paths).read_bytes()
+        before = calls.copy()
+        with monkeypatch.context() as repeat:
+            for name in ("apply", "_run_installer", "_write_identity"):
+                repeat.setattr(deploy, name, lambda *_a, **_kw: pytest.fail("unexpected publication on NOOP"))
+            code, noop = invoke("--stable")
+        assert code == 0 and noop["status"] == noop["result"] == "NOOP", noop["stages"]
+        assert noop["content_noop"] and noop["stages"]["Install"]["status"] == "SKIP"
+        assert not noop["components"]["updated"] and calls == before
+        assert noop["source_commit"] == noop["installed_version"] == noop["storage"]["stable_current"] == sha
+        assert noop["acceptance"]["status"] == noop["installed_content"] == "VERIFIED"
+        assert noop["deployment_identity"] == identity and deploy._identity_path(paths).read_bytes() == pinned
+        assert deploy._installed_content_identity(origin, paths, lifecycle, ui) == expected
 
 
 def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
@@ -2319,7 +3516,7 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
         assert identity["dev_baseline_backup"] == reservation
         created.append(reservation)
         return {**reservation, "filename": "rollback-" + "d" * 32 + ".bak",
-                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
+                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}, "CREATED"
 
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
@@ -2347,6 +3544,184 @@ def test_dev_baseline_recovery_creates_a_separate_verified_pin_and_reuses_it(
     with pytest.raises(deploy.DeploymentIncomplete, match="no verified SQLite recovery backup"):
         deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result, returning=True)
     assert len(created) == 1 and len(writes) == 2
+
+    # The owner published the backup before the complete baseline pin was recorded.
+    current_manifest[0] = manifest
+    identity = writes[0].copy()
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", lambda *_: (pin, "REUSED"))
+    recovered = {}
+    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, recovered)
+    assert recovered["backup"]["status"] == "REUSED" and verified == [pin, pin, pin]
+    assert len(writes) == 3 and writes[-1]["dev_baseline_backup"] == pin
+    assert identity["database_rollback"] == previous
+
+
+def test_managed_rollback_backup_reports_creation_and_verified_reuse(
+        deployment_fixture, monkeypatch, capsys) -> None:
+    deploy, paths, *_ = deployment_fixture
+    paths = deploy.replace(paths, test_driver=False)
+    admission = _qualification("d" * 40)
+    backend = "b" * 64
+    reservation = {"id": "1" * 32, "source_sha": "c" * 40, "backend_sha256": backend, "schema": 27}
+    pin = {**reservation, "filename": "rollback-" + "2" * 32 + ".bak",
+           "sha256": "3" * 64, "snapshot_sha256": "4" * 64}
+    previous = {**pin, "id": "5" * 32, "source_sha": "a" * 40}
+    current = {"source_sha": reservation["source_sha"], "installed_content": {"backend_sha256": backend}}
+    initial = {"stable_admission": admission, "database_rollback": previous, "stable_current": current,
+               "database_rollback_candidate": reservation}
+    complete = {**initial, "database_rollback_candidate": pin}
+    events = []
+
+    def prepare(_paths, _lifecycle, reserved):
+        assert reserved == reservation
+        events.append("prepare")
+        return pin, action
+
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: initial.copy())
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
+    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, item: events.append(("verify", item)))
+    monkeypatch.setattr(deploy, "_write_identity", lambda _p, record: events.append(("write", record)))
+    for action in ("CREATED", "REUSED"):
+        events.clear()
+        result = {}
+        assert deploy._managed_rollback_backup(paths, None, backend, admission, result) == pin
+        assert events == ["prepare", ("verify", pin), ("write", complete)]
+        assert result["backup"]["status"] == action
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("A complete candidate must not be prepared or written again")
+
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: complete.copy())
+    monkeypatch.setattr(deploy, "_prepare_managed_backup", forbidden)
+    monkeypatch.setattr(deploy, "_write_identity", forbidden)
+    events.clear()
+    retry = {}
+    assert deploy._managed_rollback_backup(paths, None, backend, admission, retry) == pin
+    assert events == [("verify", pin)]
+    deploy._emit_result(retry, as_json=True)
+    assert json.loads(capsys.readouterr().out)["backup"]["status"] == "REUSED"
+    deploy._emit_result(retry, as_json=False)
+    assert "Deployment backup: REUSED" in capsys.readouterr().out
+
+    def reject(_paths, _lifecycle, candidate):
+        assert candidate == pin
+        raise deploy.DeploymentError("candidate integrity failed")
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", reject)
+    failed = {}
+    with pytest.raises(deploy.DeploymentError, match="candidate integrity failed"):
+        deploy._managed_rollback_backup(paths, None, backend, admission, failed)
+    assert failed == {}
+
+
+def test_managed_storage_distinguishes_zero_from_missing_or_partial_totals(deployment_fixture, capsys) -> None:
+    deploy, paths, *_ = deployment_fixture
+
+    def show(storage):
+        deploy._emit_result({"storage": storage}, as_json=False)
+        return capsys.readouterr().out
+
+    assert "Managed storage: NOT_VERIFIED. Reclaimed: 0 bytes" in show({"managed_release_bytes": 64})
+    assert "Managed storage: 0 bytes. Reclaimed: 0 bytes" in show({"managed_bytes": 0})
+    missing = {"id": "c" * 32, "source_sha": "a" * 40, "backend_sha256": "b" * 64, "schema": 27,
+               "filename": "rollback-" + "c" * 32 + ".bak", "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    for key in ("database_rollback", "database_rollback_retired"):
+        result = {}
+        deploy._refresh_storage_summary(paths, result, identity={key: missing})
+        assert result["storage"]["managed_bytes"] > 0
+        assert "Managed storage: NOT_VERIFIED." in show(result["storage"])
+
+
+def test_rollback_report_follows_selected_generation_and_checks_only_its_pin(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    target = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": "b" * 64},
+              "qualification": _qualification("a" * 40)}
+    reservation = {"id": "c" * 32, "source_sha": target["source_sha"], "schema": 27,
+                   "backend_sha256": target["installed_content"]["backend_sha256"]}
+    candidate = {**reservation, "filename": "rollback-" + "c" * 32 + ".bak",
+                 "sha256": "d" * 64, "snapshot_sha256": "e" * 64}
+    old = {**candidate, "source_sha": "f" * 40, "id": "1" * 32}
+    last = {"mode": "STABLE", "installed_content": {"backend_sha256": "9" * 64},
+            "acceptance": {"status": "NOT_VERIFIED"}}
+    record = {"stable_current": target, "last_verified_install": last, "database_rollback": old}
+    verified = []
+
+    def validate(_paths, _lifecycle, pin):
+        verified.append(pin)
+        if pin["sha256"] == "0" * 64:
+            raise deploy.DeploymentError("corrupt backup")
+
+    monkeypatch.setattr(deploy, "_validate_managed_backup", validate)
+    monkeypatch.setattr(deploy, "_read_identity", lambda *_: pytest.fail("report re-read the identity"))
+    monkeypatch.setattr(deploy, "_write_identity", lambda *_: pytest.fail("report mutated the identity"))
+    monkeypatch.setattr(deploy, "_verify_backend_recovery", lambda *_: pytest.fail("unexpected fallback"))
+
+    def report(identity, *, lifecycle=object(), policy=None):
+        before = json.loads(json.dumps(identity))
+        verified.clear()
+        result = {}
+        deploy._refresh_storage_summary(deploy.replace(paths, test_driver=False), result, lifecycle,
+                                        identity=identity, policy=policy)
+        assert identity == before
+        assert result["storage"]["stable_rollback"] == target["source_sha"]
+        return result["rollback_database_backup"]
+
+    assert report(record) == "INCOMPLETE" and not verified
+    for bad in (reservation, old, {**candidate, "backend_sha256": "9" * 64}, {**candidate, "schema": 26}):
+        assert report({**record, "database_rollback_candidate": bad}) == "INCOMPLETE" and not verified
+    selected = {**record, "database_rollback_candidate": candidate}
+    assert report(selected, lifecycle=None) == "NOT_VERIFIED" and not verified
+    assert report(selected) == "VERIFIED" and verified == [candidate]
+    baseline = {**candidate, "id": "2" * 32}
+    assert report({**selected, "dev_baseline_backup": baseline}) == "VERIFIED" and verified == [baseline]
+    corrupt = {**candidate, "sha256": "0" * 64}
+    policy = {"recovery": {"installed_backend_sha256": candidate["backend_sha256"]}}
+    assert report({**selected, "database_rollback_candidate": corrupt}, policy=policy) == "INCOMPLETE"
+    assert verified == [corrupt]
+    assert report({**selected, "dev_baseline_backup": corrupt}, policy=policy) == "INCOMPLETE"
+    assert verified == [corrupt]
+    pending = {**record, "stable_admission": target["qualification"], "rollback_admission": target["qualification"],
+               "last_verified_install": {**last, "installed_content": target["installed_content"]}}
+    assert report(pending) == "INCOMPLETE" and not verified
+    assert report({**pending, "database_rollback_candidate": candidate}) == "VERIFIED" and verified == [candidate]
+    assert report({**record, "last_verified_install": {**last, "installed_content": {}}}) == "NOT_VERIFIED"
+    # Even identical digests do not prove a UI-only switch if the installed owner is unknown.
+    unknown = {**last, "mode": "UNKNOWN", "installed_content": target["installed_content"]}
+    previous = {**record, "last_verified_install": unknown, "stable_previous": target}
+    assert report(previous) == "NOT_VERIFIED" and not verified
+    assert report({**selected, "database_rollback": baseline}) == "VERIFIED"
+    assert verified == [baseline]
+
+
+def test_external_return_backup_needs_owner_verification_for_target_backend(deployment_fixture, monkeypatch) -> None:
+    deploy, paths, *_ = deployment_fixture
+    backend = "b" * 64
+    target = {"source_sha": "a" * 40, "installed_content": {"backend_sha256": backend}}
+    identity = {"stable_current": target, "last_verified_install": {
+        "mode": "DEV", "installed_content": {"backend_sha256": "c" * 64}}}
+    policy = {"recovery": {"installed_backend_sha256": backend}}
+    calls = []
+
+    def verify(_paths, _lifecycle, supplied, digest):
+        assert supplied == policy and digest == backend
+        calls.append(digest)
+        if len(calls) == 1:
+            raise deploy.DeploymentError("unavailable")
+        return {"status": "SKIP" if len(calls) == 2 else "REUSED"}
+
+    monkeypatch.setattr(deploy, "_verify_backend_recovery", verify)
+    disposable = deploy.replace(paths, test_driver=False)
+    status = deploy._rollback_backup_status
+    assert status(paths, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, None, identity, target, policy, {}) == "NOT_VERIFIED"
+    wrong = {"recovery": {"installed_backend_sha256": "c" * 64}}
+    assert status(disposable, object(), identity, target, wrong, {}) == "INCOMPLETE"
+    assert not calls
+    assert status(disposable, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, object(), identity, target, policy, {}) == "NOT_VERIFIED"
+    assert status(disposable, object(), identity, target, policy, {}) == "VERIFIED"
+    assert calls == [backend] * 3
 
 
 def test_dev_baseline_reuses_verified_stable_rollback_candidate_without_copy(
@@ -2426,7 +3801,7 @@ def test_dev_baseline_never_accepts_mismatched_or_corrupt_rollback_candidate(
         def prepare(_paths, _lifecycle, reservation, **_kwargs):
             assert reservation == replacement
             return {**replacement, "filename": "rollback-" + "1" * 32 + ".bak",
-                    "sha256": "2" * 64, "snapshot_sha256": "3" * 64}
+                    "sha256": "2" * 64, "snapshot_sha256": "3" * 64}, "CREATED"
 
         monkeypatch.setattr(deploy, "_write_identity", lambda _paths, record: None)
         monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
@@ -2480,7 +3855,7 @@ def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_att
         assert replacement["id"] != reservation["id"]
         assert backup.exists() and wal.exists() and shm.exists()
         return {**replacement, "filename": "rollback-" + "e" * 32 + ".bak",
-                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
+                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}, "CREATED"
 
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
@@ -2545,6 +3920,13 @@ def test_byte_identical_dev_returns_to_stable_without_publication(
     assert dev["stages"]["Install"]["status"] == "SKIP"
     pin = deploy._read_identity(paths)["dev_current"]
     assert pin["dirty"] is True and Path(pin["snapshot_path"]).is_file()
+
+    before_check = deploy._read_identity(paths)
+    code, checked = invoke("--dev", "--check")
+    assert code == 0 and checked["storage"]["stable_rollback"] == sha
+    assert checked["rollback_database_backup"] == "NOT_REQUIRED"
+    assert checked["stages"]["Rollback database"]["status"] == "SKIP"
+    assert checked["deployment_identity"] == deploy._read_identity(paths) == before_check
 
     code, stable = invoke(stable_command)
     assert code == 0, stable["stages"]

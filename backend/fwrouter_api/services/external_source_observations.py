@@ -177,6 +177,44 @@ def external_source_observations_from_payload(
     }
 
 
+def resolve_unscoped_subject_observation(
+    provider: str,
+    subject_id: str,
+    subject_connection_id: Any,
+    state: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Use a provider-wide probe only for legacy subjects without a connection binding."""
+    if subject_connection_id is not None and (
+        not isinstance(subject_connection_id, str) or subject_connection_id.strip()
+    ):
+        return None, "unconfirmed"
+    if not isinstance(state, dict):
+        return None, "unavailable"
+    if state.get("provider", provider) != provider or state.get("provider_connection_id") is not None:
+        return None, "unconfirmed"
+    if state.get("ok") is False:
+        return None, "unavailable"
+    observations = state.get("by_subject_id")
+    if state.get("ok") is not True or not isinstance(observations, dict):
+        return None, "unconfirmed"
+    if subject_id not in observations:
+        return None, "missing"
+
+    observation = observations[subject_id]
+    if not isinstance(observation, dict):
+        return None, "unconfirmed"
+    metadata = observation.get("metadata")
+    if (
+        observation.get("provider", provider) != provider
+        or observation.get("subject_id", subject_id) != subject_id
+        or observation.get("provider_connection_id") is not None
+        or (isinstance(metadata, dict) and metadata.get("connection_id") is not None)
+        or observation.get("is_local_identity") is True
+    ):
+        return None, "unconfirmed"
+    return observation, "matched"
+
+
 def read_external_source_observations(
     provider: str,
     *,

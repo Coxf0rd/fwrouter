@@ -58,6 +58,7 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
         "last_seen_at": row["last_seen_at"],
         "missing_since": row["missing_since"],
         "updated_at": row["updated_at"],
+        "preferences_version_supported": True,
         "preferences": {
             "vpn_auto": bool(row["vpn_auto"]) if row["vpn_auto"] is not None else False,
             "vpn_auto_priority": int(row["vpn_auto_priority"] or 0),
@@ -265,7 +266,9 @@ def list_servers(
 def get_server(server_id: str, *, observe_runtime: bool = False) -> dict[str, Any] | None:
     """Return one server by server_id."""
 
-    servers = list_servers(limit=1000, observe_runtime=observe_runtime)
+    if not server_id or server_id != server_id.strip():
+        return None
+    servers = list_servers(server_ids=[server_id], limit=1, observe_runtime=observe_runtime)
     for server in servers:
         if server["server_id"] == server_id:
             return server

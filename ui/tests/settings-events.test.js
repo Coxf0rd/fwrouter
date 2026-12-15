@@ -59,11 +59,11 @@ const i18nAsset = readVersionedAsset(
   "i18n script",
 );
 assert.match(i18nAsset.source, /setLocale/);
-assert.match(indexHtml, /fwrouter-labels\.js\?v=20260929b/);
-assert.match(indexHtml, /fwrouter-settings-inventory\.js\?v=20261001a/);
+assert.match(indexHtml, /fwrouter-labels\.js\?v=20261214b/);
+assert.match(indexHtml, /fwrouter-settings-inventory\.js\?v=20261214a/);
 assert.match(indexHtml, /fwrouter-settings-events\.js\?v=20260930a/);
 assert.match(indexHtml, /fwrouter-settings-journal\.js\?v=20260930a/);
-assert.match(indexHtml, /fwrouter-settings-domain-state\.js\?v=20260930a/);
+assert.match(indexHtml, /fwrouter-settings-domain-state\.js\?v=20261214a/);
 assert.match(indexHtml, /fwrouter-settings-lazy-read\.js\?v=20260929a/);
 const linkedSettingsJs = readVersionedAsset(
   indexHtml.match(/<script src="([^"]*settings\.js\?v=([^"]+))"/),
@@ -274,6 +274,38 @@ for (const locale of ["ru", "en"]) {
   }
 }
 i18n.setLocale("ru");
+{
+  const previousLocale = i18n.locale();
+  const entityId = `external-connection:${"a".repeat(64)}`;
+  try {
+    for (const [locale, title] of [
+      ["ru", "Реестр внешних подключений изменён"],
+      ["en", "External connections registry changed"],
+    ]) {
+      i18n.setLocale(locale);
+      const event = events.toTypedEvent({
+        event_id: "external-registry-audit",
+        event_code: "external_connection.registry_changed",
+        action: "external_connection_updated",
+        source: "external_connections_registry",
+        entity_type: "external_connection",
+        entity_id: entityId,
+        entity_label_source: "missing",
+        connection_id: null,
+        result: "success",
+        details: { outcome: "intent_committed", changed_fields: ["label", "endpoints"] },
+      }, "audit");
+      assert.strictEqual(event.title, title);
+      assert.strictEqual(event.message, title);
+      assert.strictEqual(event.entity_id, entityId);
+      assert.strictEqual(event.entity_label, "");
+      assert.strictEqual(event.safe_summary, "");
+      assert(!JSON.stringify({ ...event, entity_id: null }).includes(entityId));
+    }
+  } finally {
+    i18n.setLocale(previousLocale);
+  }
+}
 const explicitUnknownCode = events.toTypedEvent({
   event_id: "unknown-explicit-code",
   event_type: "unknown_explicit_code",

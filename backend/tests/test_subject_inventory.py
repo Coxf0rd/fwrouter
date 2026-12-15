@@ -369,6 +369,107 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     assert subjects_by_id["connection-b:shared-node"]["runtime_state"] == "active"
 
 
+def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from fwrouter_api.services.subject_policy import resolve_effective_capture_mode
+    from fwrouter_api.services.subject_taxonomy import transparent_ingress_contract_for_subject
+    from fwrouter_api.services.subjects import get_subject
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    for connection_id, tag in (("synthetic-a", "scope-a"), ("synthetic-b", "scope-b")):
+        upsert_external_connection_record({
+            "connection_id": connection_id,
+            "connection_type": "external_network_source",
+            "runtime_type": "tailscale",
+            "integration_mode": "command_probe",
+            "refresh_mode": "manual",
+            "collector_config": {"script_id": "tailscale_status", "extra_args": [tag]},
+        })
+
+    peer_id = "shared-peer"
+    subject_a, subject_b = "synthetic-a:shared-peer", "synthetic-b:shared-peer"
+    peers = {
+        "scope-a": {"ID": peer_id, "Online": False, "through_fwrouter": True},
+        "scope-b": {"ID": peer_id, "Online": True, "TailscaleIPs": ["192.0.2.24"]},
+    }
+    script_calls = []
+
+    def fake_run(script_id, extra_args=None):
+        assert script_id == "tailscale_status" and extra_args in (["scope-a"], ["scope-b"])
+        tag = extra_args[0]
+        script_calls.append(tag)
+        return _FakeScriptResult(script_id, json.dumps({"Peer": {peer_id: peers[tag]}}))
+
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: [])
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", fake_run)
+
+    def sync(*, include_all=False):
+        result = sync_subject_inventory(
+            requested_by="pytest", discover_docker=False, discover_host=False, discover_xray=False,
+            discover_external_ingress_providers=["tailscale"], include_all_external_ingress_peers=include_all,
+        )
+        assert result["warnings"] == []
+        assert result["external_ingress_policy"]["connections"] == ["synthetic-a", "synthetic-b"]
+        assert result["synced_counts"]["external_network_client"] == 2
+
+    def checked_subject(subject_id, *, active, reason):
+        subject = get_subject(subject_id)
+        assert subject is not None
+        assert subject["subject_type"] == "external_network_client"
+        contract = transparent_ingress_contract_for_subject(
+            subject["subject_type"], subject["implementation_kind"],
+        )
+        assert contract["provider"] == "tailscale"
+        assert subject["metadata"]["connection_id"] == subject_id.split(":")[0]
+        assert subject["metadata"]["import_reason"] == reason
+        assert subject["is_active"] is active
+        assert subject["runtime_state"] == ("active" if active else "inactive")
+        assert subject["applied_mode"] is None
+        return subject
+
+    sync()
+    before_a = checked_subject(subject_a, active=False, reason="routing_hint")
+    before_b = checked_subject(subject_b, active=True, reason="online_provider_ip")
+    assert before_a["desired_mode"] == before_b["desired_mode"] == "global"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by) "
+            "VALUES (?, 'direct', datetime('now', ?), 'pytest')",
+            [(subject_a, "+1 hour"), (subject_b, "-1 hour")],
+        )
+    routing = {"desired_mode": "selective"}
+    assert resolve_effective_capture_mode(before_a, routing) == ("direct", "user_override")
+    assert resolve_effective_capture_mode(before_b, routing) == ("selective", "global")
+
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE subjects SET desired_mode = 'vpn', apply_state = 'pending' WHERE subject_id = ?",
+            (subject_a,),
+        )
+        connection.execute(
+            "UPDATE subject_user_overrides SET override_until = datetime('now', '+1 hour') WHERE subject_id = ?",
+            (subject_b,),
+        )
+        overrides = [tuple(row) for row in connection.execute("SELECT * FROM subject_user_overrides ORDER BY subject_id")]
+
+    peers["scope-a"] = {"ID": peer_id, "Online": False}
+    sync(include_all=True)
+    after_a = checked_subject(subject_a, active=False, reason="include_all_peers")
+    after_b = checked_subject(subject_b, active=True, reason="online_provider_ip")
+    assert after_a["metadata"]["routing_hint"] is False
+    assert after_a["desired_mode"] == "vpn" and after_a["apply_state"] == "pending"
+    assert after_b["desired_mode"] == "global" and after_b["apply_state"] == before_b["apply_state"]
+    assert resolve_effective_capture_mode(after_a, routing) == ("vpn", "admin_locked")
+    assert resolve_effective_capture_mode(after_b, routing) == ("direct", "user_override")
+    assert script_calls == ["scope-a", "scope-b"] * 2
+    with db_session() as connection:
+        assert [tuple(row) for row in connection.execute(
+            "SELECT * FROM subject_user_overrides ORDER BY subject_id"
+        )] == overrides
+
+
 def test_subject_inventory_sync_preserves_existing_desired_mode(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

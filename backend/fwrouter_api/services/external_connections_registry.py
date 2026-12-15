@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-import json
+import hashlib
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_for_connection
+from fwrouter_api.services.external_vpn import normalize_external_runtime_id
+from fwrouter_api.services.live_probe_cache import (
+    clear_live_probe_cache_for_connection,
+    clear_live_probe_cache_matching,
+)
 from fwrouter_api.services.ui_display_settings_common import (
     _json_dumps,
     _json_loads,
@@ -43,18 +47,30 @@ def _row_to_connection(row: Any) -> dict[str, Any]:
     return item
 
 
-def list_external_connections(*, enabled_only: bool = False) -> list[dict[str, Any]]:
+def _list_external_connections(connection: Any, *, enabled_only: bool) -> list[dict[str, Any]]:
     where = "WHERE enabled = 1" if enabled_only else ""
-    with db_session() as connection:
-        rows = connection.execute(
-            f"""
-            SELECT *
-            FROM external_connections
-            {where}
-            ORDER BY created_at, connection_id
-            """
-        ).fetchall()
+    rows = connection.execute(
+        f"""
+        SELECT *
+        FROM external_connections
+        {where}
+        ORDER BY created_at, connection_id
+        """
+    ).fetchall()
     return [_row_to_connection(row) for row in rows]
+
+
+def list_external_connections(*, enabled_only: bool = False) -> list[dict[str, Any]]:
+    with db_session() as connection:
+        return _list_external_connections(connection, enabled_only=enabled_only)
+
+
+def _get_external_connection(connection: Any, connection_id: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT * FROM external_connections WHERE connection_id = ?",
+        (connection_id,),
+    ).fetchone()
+    return _row_to_connection(row) if row is not None else None
 
 
 def get_external_connection(connection_id: str) -> dict[str, Any] | None:
@@ -62,15 +78,59 @@ def get_external_connection(connection_id: str) -> dict[str, Any] | None:
     if not normalized:
         return None
     with db_session() as connection:
-        row = connection.execute(
-            """
-            SELECT *
-            FROM external_connections
-            WHERE connection_id = ?
-            """,
-            (normalized,),
-        ).fetchone()
-    return _row_to_connection(row) if row else None
+        return _get_external_connection(connection, normalized)
+
+
+_MIHOMO_SELECTION_CACHE_KEY = "external_vpn.active_module.mihomo"
+_XRAY_SELECTION_CACHE_KEY = "runtime_adapters.external_explicit_client_runtime"
+
+
+def _selection_cache_key(item: dict[str, Any] | None) -> str | None:
+    if (
+        item is None
+        or not item.get("enabled")
+        or str(item.get("connection_type") or "").strip().lower() != "external_vpn_module"
+    ):
+        return None
+    target = str(item.get("replacement_target") or "").strip().lower()
+    if target in {"", "mihomo"}:
+        # Resolver compatibility: blank targets belong only to Mihomo.
+        return _MIHOMO_SELECTION_CACHE_KEY
+    if target == "xray":
+        return _XRAY_SELECTION_CACHE_KEY
+    return None
+
+
+def _selection_cache_keys_for_visibility(
+    connection: Any, previous: object, current: object,
+) -> set[str]:
+    before = previous if isinstance(previous, dict) else {}
+    after = current if isinstance(current, dict) else {}
+    identities = before.keys() | after.keys()
+    # Do not compare mappings for equality: in legacy data, 0 == False,
+    # but Mihomo skips only explicit False. Xray uses truthiness.
+    changed = {
+        _MIHOMO_SELECTION_CACHE_KEY: {
+            key for key in identities if (before.get(key) is False) != (after.get(key) is False)
+        },
+        _XRAY_SELECTION_CACHE_KEY: {
+            key for key in identities if bool(before.get(key, True)) != bool(after.get(key, True))
+        },
+    }
+    if not any(changed.values()):
+        return set()
+    affected = set()
+    for item in _list_external_connections(connection, enabled_only=True):
+        key = _selection_cache_key(item)
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
+        if key is not None and connection_id and connection_id in changed[key]:
+            affected.add(key)
+    return affected
+
+
+def _clear_changed_selection_cache(keys: set[str]) -> None:
+    if keys:
+        clear_live_probe_cache_matching(keys.__contains__)
 
 
 def _connection_conflict_target(item: dict[str, Any]) -> str:
@@ -85,14 +145,18 @@ def _connection_conflict_target(item: dict[str, Any]) -> str:
     return ""
 
 
-def _validate_external_vpn_conflict(item: dict[str, Any]) -> None:
+def _validate_external_vpn_conflict(item: dict[str, Any], *, connection: Any | None = None) -> None:
     if item.get("enabled") is False:
         return
     target = _connection_conflict_target(item)
     if not target:
         return
     connection_id = str(item.get("connection_id") or "")
-    for existing in list_external_connections(enabled_only=True):
+    enabled = (
+        list_external_connections(enabled_only=True) if connection is None
+        else _list_external_connections(connection, enabled_only=True)
+    )
+    for existing in enabled:
         if str(existing.get("connection_id") or "") == connection_id:
             continue
         if _connection_conflict_target(existing) == target:
@@ -103,6 +167,40 @@ def _validate_external_vpn_conflict(item: dict[str, Any]) -> None:
                 "Only one active external VPN module can own one replacement target.",
                 {"replacement_target": "conflict"},
             )
+
+
+_AUDITED_CONFIG_FIELDS = (
+    "system_id", "label", "connection_type", "location", "address", "runtime_type",
+    "replacement_target", "capabilities", "endpoints", "integration_mode",
+    "refresh_mode", "collector_config", "description", "enabled",
+)
+_REGISTRY_AUDIT_CODE = "external_connection.registry_changed"
+
+
+def _audit_registry_change(
+    connection: Any, connection_id: str, *, action: str, changed_fields: list[str] | None = None,
+) -> None:
+    from fwrouter_api.services.event_contract import current_event_context, isolated_event_context
+    from fwrouter_api.services.events import create_event_context, write_audit_event
+
+    reference = "external-connection:" + hashlib.sha256(connection_id.encode("utf-8")).hexdigest()
+    details: dict[str, Any] = {"entity_type": "external_connection"}
+    if changed_fields is not None:
+        details["changed_fields"] = changed_fields
+    # Carry request correlation, not an ambient raw connection or runtime ID.
+    with isolated_event_context(request_id=current_event_context().get("request_id")):
+        write_audit_event(
+            actor=None,
+            source="external_connections_registry",
+            action=action,
+            event_code=_REGISTRY_AUDIT_CODE,
+            legacy_event_type=_REGISTRY_AUDIT_CODE,
+            entity_type="external_connection",
+            entity_id=reference,
+            context=create_event_context(entity_id=reference),
+            details=details,
+            connection=connection,
+        )
 
 
 def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
@@ -157,9 +255,11 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 {"collector_config.accounting_source": "invalid_endpoint"},
             ) from exc
     with db_session() as connection:
+        # Keep the early validation order, then serialize claims and their writes.
+        connection.execute("BEGIN IMMEDIATE")
+        _validate_external_vpn_conflict(stored, connection=connection)
+        previous = _get_external_connection(connection, connection_id)
         if isinstance(accounting_config, dict) and accounting_config.get("accounting_source") is True:
-            # Serialize claim and persistence across API threads/processes.
-            connection.execute("BEGIN IMMEDIATE")
             candidates = connection.execute(
                 "SELECT value_json FROM external_connections WHERE enabled = 1 AND connection_id != ?",
                 (connection_id,),
@@ -234,6 +334,26 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 ),
             ),
         )
+        # Compare the same persisted projection on both sides of the write.
+        current = _get_external_connection(connection, connection_id)
+        if current is None:
+            raise RuntimeError("External connection missing after upsert.")
+        changed_fields = []
+        if previous is None:
+            _audit_registry_change(connection, connection_id, action="external_connection_created")
+        else:
+            changed_fields = [
+                field for field in _AUDITED_CONFIG_FIELDS if previous.get(field) != current.get(field)
+            ]
+            if changed_fields:
+                _audit_registry_change(
+                    connection, connection_id, action="external_connection_updated",
+                    changed_fields=changed_fields,
+                )
+    if previous is None or changed_fields:
+        _clear_changed_selection_cache({
+            key for item in (previous, current) if (key := _selection_cache_key(item)) is not None
+        })
     clear_live_probe_cache_for_connection(connection_id)
     return get_external_connection(connection_id) or stored
 
@@ -243,6 +363,8 @@ def delete_external_connection_record(connection_id: str) -> bool:
     if not normalized:
         return False
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous = _get_external_connection(connection, normalized)
         deleted = connection.execute(
             """
             DELETE FROM external_connections
@@ -250,7 +372,12 @@ def delete_external_connection_record(connection_id: str) -> bool:
             """,
             (normalized,),
         ).rowcount
+        if deleted:
+            _audit_registry_change(connection, normalized, action="external_connection_deleted")
     if deleted:
+        key = _selection_cache_key(previous)
+        if key is not None:
+            _clear_changed_selection_cache({key})
         from fwrouter_api.services.external_collectors import clear_external_connection_collector_state
 
         clear_external_connection_collector_state(normalized)
@@ -267,31 +394,38 @@ def mark_external_connection_seen(
     if not normalized:
         return
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            """
-            SELECT value_json
-            FROM external_connections
-            WHERE connection_id = ?
-            """,
+            "SELECT value_json FROM external_connections WHERE connection_id = ?",
             (normalized,),
         ).fetchone()
         if row is None:
             return
-        payload = _json_loads(row["value_json"]) or {}
+        payload = _json_loads(row["value_json"])
+        if payload is None:
+            return
         if details:
             payload["last_event"] = dict(details)
-        connection.execute(
-            """
-            UPDATE external_connections
-            SET value_json = ?, last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE connection_id = ?
-            """,
-            (
-                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-                normalized,
-            ),
-        )
-    clear_live_probe_cache_for_connection(normalized)
+            updated = connection.execute(
+                """
+                UPDATE external_connections
+                SET value_json = ?, last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE connection_id = ?
+                """,
+                (_json_dumps(payload), normalized),
+            )
+        else:
+            updated = connection.execute(
+                """
+                UPDATE external_connections
+                SET last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE connection_id = ?
+                """,
+                (normalized,),
+            )
+        changed = updated.rowcount > 0
+    if changed:
+        clear_live_probe_cache_for_connection(normalized)
 
 
 def get_external_connection_generated_state(connection_id: str) -> dict[str, Any] | None:

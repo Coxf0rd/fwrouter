@@ -443,35 +443,23 @@ def _effective_binding(
     }
 
 
-def enrich_subject_with_effective_state(
+def project_emergency_mode(effective_mode: str, mode_source: str, *, emergency: bool) -> tuple[str, str]:
+    """Project the temporary policy without changing intent or consulting runtime."""
+    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
+        return "direct", "emergency_direct"
+    return effective_mode, mode_source
+
+
+def _resolve_subject_policy(
     subject: dict[str, Any],
     *,
-    routing: dict[str, Any] | None = None,
-    user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
-    server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
-    runtime_enforcement: dict[str, Any] | None = None,
-    bypass_state: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    routing_snapshot = routing or _routing_snapshot()
-    resolved_user_override = (
-        user_override
-        if user_override is not _OVERRIDE_NOT_PROVIDED
-        else _load_active_user_override(subject["subject_id"])
-    )
-    resolved_server_override = (
-        server_override
-        if server_override is not _OVERRIDE_NOT_PROVIDED
-        else _load_active_server_override(subject["subject_id"])
-    )
-    resolved_bypass_state = bypass_state or get_core_bypass_state()
-    resolved_runtime_enforcement = (
-        runtime_enforcement
-        if runtime_enforcement is not None
-        else _default_subject_runtime_enforcement(
-            routing=routing_snapshot,
-            bypass_state=resolved_bypass_state,
-        )
-    )
+    routing_snapshot: dict[str, Any],
+    resolved_user_override: dict[str, Any] | None | object,
+    resolved_server_override: dict[str, Any] | None | object,
+    resolved_runtime_enforcement: dict[str, Any],
+    resolved_bypass_state: dict[str, Any],
+    emergency: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
     effective_mode, mode_source = _effective_mode_with_override(
         subject,
         routing_snapshot,
@@ -484,10 +472,13 @@ def enrich_subject_with_effective_state(
         routing=routing_snapshot,
         runtime_enforcement=resolved_runtime_enforcement,
     )
-    from fwrouter_api.services.provider_recovery import emergency_override
-    emergency = emergency_override()
-    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
-        effective_mode, mode_source = "direct", "emergency_direct"
+    if emergency is _OVERRIDE_NOT_PROVIDED:
+        from fwrouter_api.services.provider_recovery import emergency_override
+
+        emergency = emergency_override()
+    bound_mode = effective_mode
+    effective_mode, mode_source = project_emergency_mode(bound_mode, mode_source, emergency=bool(emergency))
+    if effective_mode != bound_mode:
         binding = _effective_binding(
             effective_mode, subject_type=str(subject.get("subject_type") or ""),
             subject_server_override=None, routing=routing_snapshot,
@@ -522,6 +513,46 @@ def enrich_subject_with_effective_state(
             (resolved_runtime_enforcement.get("supported_modes") or {}).get("vpn", False)
         ),
         bypass_enabled=bool(resolved_bypass_state.get("enabled")),
+    )
+    return effective_mode, mode_source, binding, scoped_runtime
+
+
+def enrich_subject_with_effective_state(
+    subject: dict[str, Any],
+    *,
+    routing: dict[str, Any] | None = None,
+    user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    runtime_enforcement: dict[str, Any] | None = None,
+    bypass_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    routing_snapshot = routing or _routing_snapshot()
+    resolved_user_override = (
+        user_override
+        if user_override is not _OVERRIDE_NOT_PROVIDED
+        else _load_active_user_override(subject["subject_id"])
+    )
+    resolved_server_override = (
+        server_override
+        if server_override is not _OVERRIDE_NOT_PROVIDED
+        else _load_active_server_override(subject["subject_id"])
+    )
+    resolved_bypass_state = bypass_state or get_core_bypass_state()
+    resolved_runtime_enforcement = (
+        runtime_enforcement
+        if runtime_enforcement is not None
+        else _default_subject_runtime_enforcement(
+            routing=routing_snapshot,
+            bypass_state=resolved_bypass_state,
+        )
+    )
+    effective_mode, mode_source, binding, scoped_runtime = _resolve_subject_policy(
+        subject,
+        routing_snapshot=routing_snapshot,
+        resolved_user_override=resolved_user_override,
+        resolved_server_override=resolved_server_override,
+        resolved_runtime_enforcement=resolved_runtime_enforcement,
+        resolved_bypass_state=resolved_bypass_state,
     )
 
     enriched = dict(subject)
@@ -559,6 +590,7 @@ def _subject_effective_state_summary(
     bypass_state: dict[str, Any],
     user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
     server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    emergency: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
 ) -> dict[str, Any]:
     resolved_user_override = (
         user_override
@@ -570,48 +602,14 @@ def _subject_effective_state_summary(
         if server_override is not _OVERRIDE_NOT_PROVIDED
         else _load_active_server_override(subject["subject_id"])
     )
-    effective_mode, mode_source = _effective_mode_with_override(
+    effective_mode, mode_source, binding, scoped_runtime = _resolve_subject_policy(
         subject,
-        routing,
-        user_override=resolved_user_override if isinstance(resolved_user_override, dict) else None,
-    )
-    binding = _effective_binding(
-        effective_mode,
-        subject_type=str(subject.get("subject_type") or ""),
-        subject_server_override=resolved_server_override if isinstance(resolved_server_override, dict) else None,
-        routing=routing,
-        runtime_enforcement=runtime_enforcement,
-    )
-    from fwrouter_api.services.provider_recovery import emergency_override
-    scoped_runtime = build_scoped_subject_runtime(
-        subject,
-        dataplane_path=str(binding["dataplane_path"]),
-        global_mode="direct" if emergency_override() else str(routing.get("desired_mode") or "direct"),
-        selected_server_id=(
-            str(binding["selected_server_id"])
-            if binding.get("selected_server_id") is not None
-            else None
-        ),
-        selected_server_source=(
-            str(binding["selected_server_source"])
-            if binding.get("selected_server_source") is not None
-            else None
-        ),
-        vpn_target_id=(
-            str(binding["vpn_target_id"])
-            if binding.get("vpn_target_id") is not None
-            else None
-        ),
-        vpn_target_source=(
-            str(binding["vpn_target_source"])
-            if binding.get("vpn_target_source") is not None
-            else None
-        ),
-        server_override=resolved_server_override if isinstance(resolved_server_override, dict) else None,
-        vpn_supported=bool(
-            (runtime_enforcement.get("supported_modes") or {}).get("vpn", False)
-        ),
-        bypass_enabled=bool(bypass_state.get("enabled")),
+        routing_snapshot=routing,
+        resolved_user_override=resolved_user_override,
+        resolved_server_override=resolved_server_override,
+        resolved_runtime_enforcement=runtime_enforcement,
+        resolved_bypass_state=bypass_state,
+        emergency=emergency,
     )
     return {
         "subject_id": subject["subject_id"],
@@ -714,15 +712,22 @@ def list_subjects_effective_summaries(
         include_detail=True,
         limit=limit,
     )
+    if not subjects:
+        return []
+
+    from fwrouter_api.services.provider_recovery import emergency_override
+
     subject_ids = [str(subject["subject_id"]) for subject in subjects]
     user_overrides = _load_active_user_overrides(subject_ids)
     server_overrides = _load_active_server_overrides(subject_ids)
+    emergency = emergency_override()
     return [
         _subject_effective_state_summary(
             subject,
             routing=routing,
             runtime_enforcement=resolved_runtime_enforcement,
             bypass_state=resolved_bypass_state,
+            emergency=emergency,
             user_override=user_overrides.get(str(subject["subject_id"])),
             server_override=server_overrides.get(str(subject["subject_id"])),
         )

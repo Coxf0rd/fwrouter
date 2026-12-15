@@ -9,8 +9,10 @@ import {
   errorText,
   requireComplete,
   readOnly,
+  readDenied,
+  observationTime,
 } from "../core/backend.js";
-import { createTable, searchable } from "../core/table.js";
+import { createTable, orderRows, searchable } from "../core/table.js";
 import { stamp } from "../core/format.js";
 import { subscribeToActivity, notify } from "../core/activity.js";
 import { initialEvents } from "../demo/data.js";
@@ -24,19 +26,11 @@ let journalTab = "all",
   journalError = "",
   revision = null,
   demoId = initialEvents.length;
-const categories = [
-  "all",
-  "error",
-  "watchdog",
-  "routing",
-  "server",
-  "host",
-  "diagnostic",
-  "rules",
-  "diagnostics",
-  "controls",
-];
 const tools = ["rules", "diagnostics", "controls"];
+const eventClasses = readOnly
+  ? ["audit", "operational", "diagnostic"]
+  : ["watchdog", "routing", "server", "host", "diagnostic"];
+const categories = ["all", "error", ...eventClasses, ...tools];
 function demoEvent(e, index) {
   const date = new Date();
   const [h, m, s] = e[0].split(":").map(Number);
@@ -60,11 +54,38 @@ const levels = {
 };
 const levelFor = (e) =>
   Object.hasOwn(levels, e.level) ? levels[e.level] : ["—", "neutral", null];
+export const eventTimeColumn = {
+  key: "time", label: () => t("time"), sort: (e) => e.time, type: "date",
+};
+export function eventWindow(rows) {
+  // Only audit and operational events are known to originate in SQLite UTC.
+  // Diagnostic events can also come from a technical log with no time zone.
+  const events = rows.map(({ id, category, level, message, time }) => {
+    if (["audit", "operational"].includes(category) && typeof time === "string" &&
+        /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time))
+      time = time.replace(" ", "T") + "Z";
+    const instant = observationTime(time);
+    return {
+      id, category, level, message,
+      time: Number.isFinite(instant) ? new Date(instant).toISOString() : null,
+    };
+  });
+  // The facade sorts strings. Order the bounded window before the first page.
+  return orderRows(events, eventTimeColumn, "desc");
+}
+export function eventTimeLabel(e) {
+  if (!readOnly)
+    return e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—");
+  // eventWindow already normalized the instant to ISO UTC. The facade supplies no server zone.
+  const iso = e.time;
+  if (iso?.length !== 24) return l("Неизвестно", "Unknown");
+  return `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(2, 4)} ${iso.slice(11, 19)} UTC`;
+}
 const journalTable = createTable({
   id: "adminEventsList",
   label: () => t("journal"),
   columns: [
-    { key: "time", label: () => t("time"), sort: (e) => e.time, type: "date" },
+    eventTimeColumn,
     {
       key: "level",
       label: () => t("level"),
@@ -78,48 +99,46 @@ const journalTable = createTable({
     },
   ],
   renderRow: (e) =>
-    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—"))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${esc(message(e))}</td></tr>`,
+    `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(eventTimeLabel(e))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${readOnly && eventClasses.includes(e.category) ? `<small>${esc(t(e.category))} · </small>` : ""}${esc(message(e))}</td></tr>`,
 });
+export function filterEvents(events, tab, level, query) {
+  return events.filter(
+    (e) =>
+      (tab === "all" ||
+        (tab === "error" ? e.level === "error" : e.category === tab)) &&
+      (!level || e.level === level) &&
+      searchable(
+        [e.id, e.time, e.shortTime, readOnly ? eventTimeLabel(e) : null, e.category, t(e.category ?? ""),
+          levelFor(e)[0], e.level, message(e)],
+        query,
+      ),
+  );
+}
 function renderJournalTable() {
   const q = $("adminEventsSearch").value,
     level = $("adminEventsLevel").value;
-  const rows = (api ? (liveEvents ?? []) : demo).filter(
-    (e) =>
-      (journalTab === "all" ||
-        (journalTab === "error"
-          ? e.level === "error"
-          : e.category === journalTab)) &&
-      (!level || e.level === level) &&
-      searchable(
-        [
-          e.id,
-          e.time,
-          e.shortTime,
-          t(e.category ?? ""),
-          levelFor(e)[0],
-          e.level,
-          message(e),
-        ],
-        q,
-      ),
-  );
+  const rows = filterEvents(api ? (liveEvents ?? []) : demo, journalTab, level, q);
   $("journalReset").disabled = !q && !level && journalTab === "all";
   $("adminLogsRefresh").disabled = journalBusy || (!!api && !has("getEvents"));
   $("adminLogsRefresh").classList.toggle("table-busy-icon", journalBusy);
   showPending($("adminLogsRefresh"), journalBusy);
-  $("journalTableStatus").textContent = !api
+  const status = !api
     ? l("Демонстрационный журнал", "Demo journal")
     : !has("getEvents")
       ? l("API журнала не подключён.", "The journal API is not connected.")
       : journalBusy
-        ? l("Чтение журнала…", "Loading the journal…")
-        : journalError ||
-          (readOnly
-            ? l(
-                "Последние доступные записи · ограниченная выборка",
-                "Most recent available entries · bounded snapshot",
-              )
-            : "");
+        ? l("Чтение журнала…", "Loading the journal…") +
+          (readOnly && journalError && liveEvents
+            ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+            : "")
+        : journalError;
+  const counts = readOnly && liveEvents
+    ? l(
+        `В выборке: ${liveEvents.length}. По фильтрам: ${rows.length}. Поиск только в этой выборке.`,
+        `Bounded snapshot: ${liveEvents.length}. Matching entries: ${rows.length}. Search covers this snapshot only.`,
+      )
+    : "";
+  $("journalTableStatus").textContent = [status, counts].filter(Boolean).join(" · ");
   journalTable.update({
     rows,
     phase: journalBusy
@@ -160,10 +179,10 @@ export function renderEvents() {
 export async function loadJournal() {
   if (!has("getEvents") || journalBusy) return;
   journalBusy = true;
-  journalError = "";
+  if (!readOnly) journalError = "";
   renderJournalTable();
   try {
-    const result = requireComplete(await api.getEvents());
+    const result = requireComplete(await api.getEvents(), readOnly);
     const rows = result?.items;
     if (
       !Array.isArray(rows) ||
@@ -179,12 +198,23 @@ export async function loadJournal() {
       throw new Error(
         l("Получен более старый снимок.", "An older snapshot was received."),
       );
+    liveEvents = readOnly ? eventWindow(rows) : rows;
     if (Number.isSafeInteger(result.revision)) revision = result.revision;
-    liveEvents = rows;
+    journalError = "";
     reportRead("journal", null, loadJournal);
     return true;
   } catch (e) {
-    reportRead("journal", e, loadJournal);
+    reportRead("journal", e, readOnly ? null : loadJournal);
+    if (readOnly && (e?.status === 401 || e?.status === 403)) {
+      // Re-render with no rows, even when the journal is hidden or filtered.
+      liveEvents = null;
+      revision = null;
+      const search = $("adminEventsSearch");
+      search.value = search.defaultValue = "";
+      journalTable.firstPage();
+      journalError = l("Журнал недоступен.", "Journal unavailable.");
+      return false;
+    }
     journalError =
       l("Не удалось обновить журнал: ", "Could not refresh the journal: ") +
       errorText(e) +
@@ -198,6 +228,8 @@ export async function loadJournal() {
   }
 }
 export function loadVisibleJournal() {
+  // Changing views or filters is not an explicit retry.
+  if (readOnly && journalError) return;
   if (!tools.includes(journalTab) && !liveEvents) return loadJournal();
 }
 export const isHealthTab = () => journalTab === "diagnostics";
@@ -216,8 +248,9 @@ export function setupJournal() {
     renderEvents();
     if (journalTab === "diagnostics") loadInitialHealth();
     else if (journalTab === "rules") loadInitialPolicy();
-    else if (journalTab === "controls") loadSubscriptions();
-    else loadVisibleJournal();
+    else if (journalTab === "controls") {
+      if (!readDenied("subscriptions")) loadSubscriptions();
+    } else loadVisibleJournal();
     $("settingsSourceTabs")
       .querySelector(`[data-event-tab="${journalTab}"]`)
       ?.focus();

@@ -4,6 +4,7 @@ from _test_support import configure_test_state_dir as _configure_env
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fwrouter_api.adapters.mihomo import MihomoDelayResult
@@ -167,6 +168,258 @@ def test_server_ping_resolves_custom_server_by_stable_id(monkeypatch, tmp_path: 
     assert target["runtime_target"] == "Proxy не заходить"
     assert measured["runtime_target"] == "Proxy не заходить"
     assert adapter.checked_targets == ["Proxy не заходить"]
+
+
+def _active_ping_state_rows():
+    with db_session() as connection:
+        return [tuple(row) for row in connection.execute("SELECT * FROM server_ping_state ORDER BY server_id")]
+
+
+def _assert_active_ping_refusal(response, code: str, *, checked_by: str, timeout_ms: int) -> None:
+    assert response.ok is False and response.error is None
+    ping = response.data["ping"]
+    assert ping == {
+        "ok": False,
+        "server_id": None,
+        "status": "failed",
+        "last_ping_ms": None,
+        "latency_label": "n/a",
+        "checked_by": checked_by,
+        "test_url": server_ping.DEFAULT_TEST_URL,
+        "timeout_ms": timeout_ms,
+        "error_code": code,
+        "error_message": ping["error_message"],
+        "updated_state": False,
+    }
+    assert ping["error_message"]
+
+
+@pytest.mark.parametrize("case", [
+    "undeclared", "missing-method", "noncallable", "declared",
+    "lookup-error", "read-error", "none-model", "missing-field", "malformed-target", "no-target",
+])
+def test_active_ping_requires_declared_runtime_health(monkeypatch, tmp_path: Path, case: str) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.routes import server_ping as ping_routes
+    from fwrouter_api.services import runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server_id, alias = "active-ping-server", "active-ping-runtime-alias"
+    _seed_server(server_id, raw_json={"_fwrouter_runtime_name": alias})
+    server_ping.record_ping_result(
+        server_id=server_id, status="success", latency_ms=19,
+        runtime_target=alias, checked_by="earlier-manual-ping",
+        error_code=None, error_message=None,
+    )
+
+    before = _active_ping_state_rows()
+    factory_calls: list[str] = []
+    health_lookups: list[str] = []
+    health_calls: list[str] = []
+    private_marker = "synthetic-private-health-error"
+
+    def health():
+        health_calls.append(alias)
+        if case == "read-error":
+            raise RuntimeError(private_marker)
+        if case == "none-model":
+            return None
+        if case == "missing-field":
+            return SimpleNamespace(runtime_state="running")
+        if case == "malformed-target":
+            return SimpleNamespace(active_server_id={"target": private_marker})
+        if case == "no-target":
+            return SimpleNamespace(active_server_id=None if len(health_calls) == 1 else " \t")
+        return SimpleNamespace(active_server_id=alias)
+
+    class Runtime(_FakeMihomoAdapter):
+        def __getattr__(self, name: str):
+            if name != "health":
+                raise AttributeError(name)
+            health_lookups.append(name)
+            if case == "lookup-error":
+                raise RuntimeError(private_marker)
+            if case == "missing-method":
+                raise AttributeError(name)
+            if case == "noncallable":
+                return object()
+            return health
+
+    runtime = Runtime()
+    role = runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE
+    adapter_id = "synthetic-active-ping"
+    capabilities = frozenset() if case == "undeclared" else frozenset({runtime_adapters.RUNTIME_CAPABILITY_HEALTH})
+
+    def operations_factory(adapter):
+        factory_calls.append(adapter["adapter_id"])
+        return runtime
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    runtime_adapters.register_runtime_adapter(
+        runtime_adapters.RuntimeAdapterRegistration(
+            role=role,
+            adapter_id=adapter_id,
+            capabilities=capabilities,
+            priority=100,
+            replacement_targets=frozenset({adapter_id}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": False},
+            operations_factory=operations_factory,
+        )
+    )
+    if case != "declared":
+        monkeypatch.setattr(
+            server_ping, "_confirmed_active_ping_server_id",
+            lambda *args, **kwargs: pytest.fail("unverified health reached active inventory resolution"),
+        )
+
+    response = ping_routes.get_active_server_ping_endpoint()
+    if case == "declared":
+        ping = response.data["ping"]
+        assert response.ok is True and response.error is None
+        assert ping["ok"] is True and ping["updated_state"] is False
+        assert ping["server_id"] == server_id
+        assert ping["runtime_target"] == alias
+        assert ping["probe_backend"] == "local_fallback"
+        assert ping["last_ping_ms"] == 42
+        assert health_lookups == ["health"] and health_calls == [alias]
+        assert runtime.checked_targets == [alias]
+    else:
+        posted = ping_routes.update_active_server_ping_endpoint(ping_routes.CheckActiveServerPingRequest())
+        code = "MIHOMO_ACTIVE_SERVER_MISSING" if case == "no-target" else "RUNTIME_HEALTH_UNAVAILABLE"
+        _assert_active_ping_refusal(
+            response, code, checked_by="api_dry_run", timeout_ms=server_ping.DEFAULT_TIMEOUT_MS,
+        )
+        _assert_active_ping_refusal(posted, code, checked_by="api", timeout_ms=server_ping.DEFAULT_TIMEOUT_MS)
+        assert private_marker not in str(response.data) and private_marker not in str(posted.data)
+        assert factory_calls == ([] if case == "undeclared" else [adapter_id, adapter_id])
+        assert health_lookups == ([] if case == "undeclared" else ["health", "health"])
+        expected_calls = [] if case in {"undeclared", "missing-method", "noncallable", "lookup-error"} else [alias, alias]
+        assert health_calls == expected_calls
+        assert runtime.checked_targets == []
+    assert _active_ping_state_rows() == before
+
+
+@pytest.mark.parametrize("case", [
+    "builtin-custom-name", "custom-canonical", "custom-id-and-alias-same-row",
+    "duplicate-alias", "custom-id-alias-conflict", "builtin-id-only",
+    "builtin-obsolete-custom-alias", "inventory-read-error",
+])
+def test_active_ping_confirms_unique_server_identity(monkeypatch, tmp_path: Path, case: str) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.routes import server_ping as ping_routes
+    from fwrouter_api.services import runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server_id, alias = "ping-inventory-owner", "Inventory Owner Runtime"
+    if case == "custom-id-and-alias-same-row":
+        alias = server_id
+    obsolete_alias = "Former Inventory Owner Alias"
+    custom_https = case in {"builtin-custom-name", "builtin-obsolete-custom-alias"}
+    _seed_server(
+        server_id,
+        server_name=alias,
+        raw_json={"_fwrouter_runtime_name": obsolete_alias if custom_https else alias},
+    )
+    if custom_https:
+        with db_session() as connection:
+            connection.execute(
+                "INSERT INTO server_custom_https_proxy (server_id, proxy_type, host, port) VALUES (?, ?, ?, ?)",
+                (server_id, "socks5", "active-ping-fixture.invalid", 1080),
+            )
+
+    observed = alias
+    if case in {"custom-canonical", "custom-id-alias-conflict", "builtin-id-only"}:
+        observed = server_id
+    if case == "builtin-obsolete-custom-alias":
+        observed = obsolete_alias
+    if case in {"duplicate-alias", "custom-id-alias-conflict"}:
+        _seed_server("newer-ping-inventory-sibling", raw_json={"_fwrouter_runtime_name": observed})
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE servers SET updated_at='2099-01-01' WHERE server_id='newer-ping-inventory-sibling'",
+            )
+    if case == "inventory-read-error":
+        # The real SQLite json_extract fails before a target can be confirmed.
+        with db_session() as connection:
+            connection.execute("UPDATE servers SET raw_json = ? WHERE server_id = ?", ("not-json", server_id))
+
+    server_ping.record_ping_result(
+        server_id=server_id, status="success", latency_ms=19,
+        runtime_target=alias, checked_by="earlier-manual-ping",
+        error_code=None, error_message=None,
+    )
+    before = _active_ping_state_rows()
+    health_calls: list[str] = []
+
+    class Runtime(_FakeMihomoAdapter):
+        def health(self):
+            health_calls.append(observed)
+            return SimpleNamespace(active_server_id=observed)
+
+    runtime = Runtime()
+    role = runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE
+    builtin = next(
+        item for item in runtime_adapters.registered_runtime_adapters(role)
+        if runtime_adapters.is_managed_mihomo_health_registration(item)
+    )
+    if case.startswith("custom-"):
+        monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+        runtime_adapters.register_runtime_adapter(
+            runtime_adapters.RuntimeAdapterRegistration(
+                role=role,
+                adapter_id=builtin.adapter_id,
+                capabilities=frozenset({runtime_adapters.RUNTIME_CAPABILITY_HEALTH}),
+                priority=100,
+                replacement_targets=builtin.replacement_targets,
+                resolver=lambda: {"lifecycle_mode": "external", "ready": False},
+                operations_factory=lambda _adapter: runtime,
+            )
+        )
+    else:
+        monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [builtin])
+        monkeypatch.setattr(runtime_adapters, "_module_state", lambda _name: None)
+        monkeypatch.setattr(runtime_adapters, "DEFAULT_MIHOMO_ADAPTER", runtime)
+
+    confirmed = case in {"builtin-custom-name", "custom-canonical", "custom-id-and-alias-same-row"}
+    if not confirmed:
+        monkeypatch.setattr(
+            server_ping, "check_server_delay",
+            lambda *args, **kwargs: pytest.fail("unconfirmed active inventory reached a ping"),
+        )
+
+    read = ping_routes.get_active_server_ping_endpoint()
+    assert _active_ping_state_rows() == before
+    checked_by, timeout_ms = "fixture-active-ping", 1700
+    written = ping_routes.update_active_server_ping_endpoint(
+        ping_routes.CheckActiveServerPingRequest(checked_by=checked_by, timeout_ms=timeout_ms),
+    )
+    assert health_calls == [observed, observed]
+    if confirmed:
+        for response, update in ((read, False), (written, True)):
+            assert response.ok is True and response.error is None
+            ping = response.data["ping"]
+            assert ping["ok"] is True and ping["updated_state"] is update
+            assert ping["server_id"] == server_id and ping["runtime_target"] == alias
+            assert ping["last_ping_ms"] == 42
+        assert runtime.checked_targets == [alias, alias]
+        with db_session() as connection:
+            rows = connection.execute(
+                "SELECT server_id, last_ping_ms, manual_ping_ms, checked_by FROM server_ping_state",
+            ).fetchall()
+        assert [tuple(row) for row in rows] == [(server_id, 42, 42, checked_by)]
+    else:
+        code = "RUNTIME_HEALTH_UNAVAILABLE" if case == "inventory-read-error" else "MIHOMO_ACTIVE_SERVER_MISSING"
+        _assert_active_ping_refusal(read, code, checked_by="api_dry_run", timeout_ms=server_ping.DEFAULT_TIMEOUT_MS)
+        _assert_active_ping_refusal(written, code, checked_by=checked_by, timeout_ms=timeout_ms)
+        assert observed not in str(read.data) and observed not in str(written.data)
+        if case == "inventory-read-error":
+            assert written.data["ping"]["error_message"] == "Active server inventory could not be verified."
+        assert runtime.checked_targets == []
+        assert _active_ping_state_rows() == before
 
 
 def test_manual_ping_state_survives_background_failure(monkeypatch, tmp_path: Path) -> None:

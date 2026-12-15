@@ -977,9 +977,9 @@ def sync_subject_inventory(
             ],
             "include_all_peers": include_all_provider_peers,
             "note": (
-                "Routed peers and online peers with usable provider IP identity are "
-                "auto-imported by default. include_all_peers additionally keeps "
-                "offline overlay-only peers with usable IP identity."
+                "Provider discovery is scoped by registered connection and requires a non-empty inventory key. "
+                "By default, peers also need a routing hint or both an online flag and a non-empty mapped provider address. "
+                "include_all_peers relaxes this extra filter. Listing a peer neither verifies connectivity nor applies policy."
             ),
         },
     }

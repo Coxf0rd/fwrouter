@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from fwrouter_api.services.state_projection import build_vpn_state_projection
 from fwrouter_api.services.state_snapshot import StateSnapshot
 
@@ -65,6 +67,91 @@ def test_unconfigured_vpn_projection_does_not_probe_or_fabricate_health(monkeypa
     assert vpn["intent"]["source"] == "configuration"
     assert vpn["intent"]["mode"] is None
     assert vpn["intent"]["source"] == "configuration"
+
+
+@pytest.mark.parametrize("selective_default", ["direct", "vpn"])
+def test_core_only_selective_readback_keeps_unavailable_vpn_distinct_from_peer_health(
+    monkeypatch, selective_default,
+) -> None:
+    from _test_support import database_table_diff, database_table_snapshot
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.routes.state import get_state_vpn_endpoint
+    from fwrouter_api.services import external_vpn, modules
+    from fwrouter_api.services.reconcile import VpnReconciler, _summarize
+
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    with db_session() as connection:
+        connection.execute("DELETE FROM modules WHERE module_name IN ('vpn', 'xray')")
+        connection.execute("DELETE FROM external_connections")
+        connection.execute("DELETE FROM subjects")
+        connection.execute("DELETE FROM routing_global_state")
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('selected-only', 'Selected', 'active')"
+        )
+        connection.execute(
+            """INSERT INTO routing_global_state (
+                id, desired_mode, applied_mode, selective_default, server_mode, active_auto_server_id, apply_state
+            ) VALUES (1, 'selective', 'selective', ?, 'auto', 'selected-only', 'clean')""",
+            (selective_default,),
+        )
+
+    calls = {"mihomo": 0, "external": 0}
+
+    def forbidden_health():
+        calls["mihomo"] += 1
+        pytest.fail("an unavailable managed adapter must not be probed")
+
+    def forbidden_external(_module):
+        calls["external"] += 1
+        pytest.fail("no external VPN is registered")
+
+    monkeypatch.setattr(mihomo.DEFAULT_MIHOMO_ADAPTER, "health", forbidden_health)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbidden_external)
+    before = database_table_snapshot()
+    assert not before["server_ping_state"]
+
+    snapshot = StateSnapshot(force_refresh=True)
+    assert snapshot.vpn_policy_requires_runtime() is True
+    assert snapshot.vpn_not_configured() is False
+    model, health = snapshot.vpn_dataplane_health_observation()
+    assert model.runtime_state == mihomo.MihomoRuntimeState.UNKNOWN
+    assert health["runtime_state"] == "unknown"
+    assert health["readiness"] == "unavailable"
+    assert health["checked_at"] is None
+    assert health["active_server_id"] is None
+
+    vpn_item = build_vpn_state_projection(snapshot=snapshot)["vpn"]
+    result = VpnReconciler(snapshot=snapshot, projection=vpn_item).check()
+    assert result.observed_state["runtime_state"] == "unknown"
+    assert result.observed_state["active_server_id"] is None
+    assert (result.reconcile_state, result.reason) == ("unknown", "runtime_unverified")
+    assert _summarize([result])["healthy"] == 0
+
+    # A missing local dependency degrades the policy, not the selected remote peer.
+    response = get_state_vpn_endpoint()
+    assert response.ok is True
+    assert response.data["vpn"] == vpn_item
+    observation = vpn_item["observation"]
+    assert observation["state"] == "unknown"
+    assert observation["observed_at"] is None
+    assert observation["evidence"]["health"] == health
+    assert observation["evidence"]["routing"]["selective_default"] == selective_default
+    assert vpn_item["intent"]["mode"] == "selective"
+    assert vpn_item["reconcile"]["state"] == "runtime_drift"
+    assert vpn_item["reconcile"]["reason_code"] == "VPN_ADAPTER_UNAVAILABLE"
+    assert vpn_item["projection"]["state"] == "degraded"
+    assert vpn_item["projection"]["severity"] == "warning"
+    assert vpn_item["effective"]["active_server_id"] is None
+    peers = vpn_item["effective"]["server_health"]
+    assert peers["active"] is None
+    assert peers["selected"]["server_id"] == "selected-only"
+    assert peers["selected"]["health_status"] is None
+    assert peers["selected"]["checked_at"] is None
+    assert snapshot.probe_counts.get("mihomo_health_model", 0) == 0
+    assert calls == {"mihomo": 0, "external": 0}
+    after = database_table_snapshot()
+    assert after == before, database_table_diff(before, after)
 
 
 def test_module_runtime_context_skips_unconfigured_vpn_probe_but_checks_core(monkeypatch) -> None:
