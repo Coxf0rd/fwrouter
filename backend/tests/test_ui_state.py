@@ -955,8 +955,22 @@ def test_external_connection_interval_collector_only_runs_when_due(monkeypatch, 
 
 
 def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import external_vpn, modules
+
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    probe_calls = []
+
+    def forbid_probe(kind):
+        def probe(*_args, **_kwargs):
+            probe_calls.append(kind)
+            raise AssertionError(f"Unexpected readiness probe: {kind}")
+
+        return probe
+
+    monkeypatch.setattr(external_vpn, "_http_healthcheck_ready", forbid_probe("http"))
+    monkeypatch.setattr(external_vpn, "_tcp_port_ready", forbid_probe("tcp"))
 
     upsert_external_connection_record(
         {
@@ -991,14 +1005,63 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
     assert "subscription_base_url" in contract["api_guide"]["available_elements"]["endpoints"]
     assert "supports_client_api" in contract["api_guide"]["available_elements"]["capabilities"]
 
-    response = TestClient(create_app(enable_startup_tasks=False)).get(
-        "/api/v2/ui/external-connections/connection-a/contract"
-    )
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.get("/api/v2/ui/external-connections/connection-a/contract")
     assert response.status_code == 200
     payload = response.json()
     assert payload["ok"] is True
     assert payload["data"]["contract"]["replacement_target"] == "xray"
     assert payload["data"]["external_connection"]["external_system_id"] == "connection-a"
+    readiness = payload["data"]["external_connection"]["readiness"]
+    assert readiness["state"] == "active"
+    assert readiness["details"]["active_as_runtime_adapter"] is True
+    assert readiness["details"]["active_adapter"]["connection_id"] == "connection-a"
+    assert readiness["missing_fields"] == []
+
+    draft_id = "preview-only-xray"
+    healthcheck = {"healthcheck_url": "http://explicit-client.invalid/health"}
+    capabilities = {"supports_client_api": True}
+
+    def preview(target, endpoints, declared_capabilities):
+        response = client.post("/api/v2/ui/external-connections/preview", json={
+            "connection_id": draft_id,
+            "label": "Preview only",
+            "connection_type": "external_vpn_module",
+            "runtime_type": "provider-a",
+            "location": "host",
+            "replacement_target": target,
+            "endpoints": endpoints,
+            "capabilities": declared_capabilities,
+        })
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        assert payload["data"]["external_connection"]["connection_id"] == draft_id
+        assert get_external_connection(draft_id) is None
+        return payload["data"]["validation"]
+
+    configured = preview("  XrAy  ", healthcheck, capabilities)
+    assert configured["ok"] is True
+    assert configured["readiness"]["state"] == "ready"
+    assert configured["readiness"]["details"]["replacement_target"] == "xray"
+    assert configured["readiness"]["details"]["active_as_runtime_adapter"] is False
+    assert configured["readiness"]["missing_fields"] == []
+
+    for target, endpoints, declared_capabilities, missing in (
+        ("xray", {}, capabilities, ["controller_or_healthcheck_url"]),
+        ("xray", healthcheck, {}, ["capabilities"]),
+        *[
+            (target, healthcheck, capabilities, ["proxy_or_transparent_endpoint", "tcp_redir_port", "udp_tproxy_port"])
+            for target in ("mihomo", "", "unknown")
+        ],
+    ):
+        incomplete = preview(target, endpoints, declared_capabilities)
+        assert incomplete["ok"] is False
+        assert incomplete["readiness"]["state"] == "incomplete"
+        assert incomplete["readiness"]["details"]["active_as_runtime_adapter"] is False
+        assert incomplete["readiness"]["missing_fields"] == missing
+
+    assert probe_calls == []
 
 
 def test_external_management_contract_endpoint_requires_registered_connection_id(monkeypatch, tmp_path: Path) -> None:

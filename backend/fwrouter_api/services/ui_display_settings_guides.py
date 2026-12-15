@@ -368,11 +368,12 @@ def _external_connection_readiness(system: dict[str, Any]) -> dict[str, Any]:
         details["tcp_redir_port_present"] = bool(endpoints.get("tcp_redir_port"))
         details["udp_tproxy_port_present"] = bool(endpoints.get("udp_tproxy_port"))
         details["healthcheck_configured"] = bool(endpoints.get("healthcheck_url"))
+        target_role = runtime_role_for_replacement_target(replacement_target)
+        xray_explicit_client = replacement_target == "xray" and target_role == RUNTIME_ROLE_EXPLICIT_CLIENT
         has_proxy_endpoint = bool(endpoints.get("http_proxy_url") or endpoints.get("socks_proxy_url"))
         has_transparent_endpoint = bool(endpoints.get("tcp_redir_port") or endpoints.get("udp_tproxy_port"))
-        if not has_proxy_endpoint and not has_transparent_endpoint:
+        if not xray_explicit_client and not has_proxy_endpoint and not has_transparent_endpoint:
             missing.append("proxy_or_transparent_endpoint")
-        target_role = runtime_role_for_replacement_target(replacement_target)
         if target_role == RUNTIME_ROLE_VPN_DATAPLANE:
             if not endpoints.get("tcp_redir_port"):
                 missing.append("tcp_redir_port")
