@@ -1785,7 +1785,9 @@ class MihomoHttpAdapter(MihomoAdapter):
                     else:
                         response.raise_for_status()
                         payload = response.json()
-                        return target, payload if isinstance(payload, dict) else {}, None, None
+                        if not isinstance(payload, dict):
+                            raise ValueError("Logical group delay response must be a JSON object.")
+                        return target, payload, None, None
             except (httpx.HTTPError, OSError, ValueError, yaml.YAMLError) as exc:
                 return target, None, {
                     "ok": False,

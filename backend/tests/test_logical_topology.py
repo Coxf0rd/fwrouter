@@ -1249,12 +1249,27 @@ def test_native_auto_bulk_publishes_only_bound_observations(monkeypatch, native_
     "alias-outside-batch", "member-drift", "effective-drift", "runtime-owner-drift", "older", "batch-exception",
     "future-group", "future-effective", "future-other", "group-error-shape", "member-error-shape",
     "invalid-status", "bool-latency", "http-error-with-timeout-in-url",
+    "incarnation-pre-empty", "incarnation-pre-throw", "incarnation-post-empty", "incarnation-post-throw",
 ])
 def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_auto_bulk, case) -> None:
     f = native_auto_bulk
     a, b = f.ids
     before = _native_bulk_rows()
     probe_groups = f.runtime.probe_logical_groups
+    incarnation_case = case.startswith("incarnation-")
+    if incarnation_case:
+        failed_read = 1 if case.startswith("incarnation-pre-") else 2
+        read_incarnation = f.runtime.runtime_incarnation
+
+        def read_unstable_incarnation():
+            current = read_incarnation()
+            if len(f.incarnation_reads) != failed_read:
+                return current
+            if case.endswith("-throw"):
+                raise RuntimeError("Synthetic incarnation read failure")
+            return ""
+
+        monkeypatch.setattr(f.runtime, "runtime_incarnation", read_unstable_incarnation)
     if case == "alias-outside-batch":
         other = _server("alias-owner-not-in-batch", "Native A", [])
         _seed_servers(other)
@@ -1328,7 +1343,7 @@ def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_au
     assert all(row["logical_server_id"] != a for row in after["health"])
     assert all(row["server_id"] != a for row in after["ping"])
     assert all(json.loads(row["details_json"]).get("logical_server_id") != a for row in after["events"])
-    if case in {"runtime-owner-drift", "batch-exception"}:
+    if case in {"runtime-owner-drift", "batch-exception"} or incarnation_case:
         assert results[1]["status"] == "unknown" and after == before
     else:
         assert results[1]["status"] == "success" and results[1]["updated_state"] is (not readonly)
@@ -1340,6 +1355,10 @@ def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_au
             assert all(row["logical_server_id"] != a for row in after["groups"])
     if case == "alias-outside-batch":
         assert f.runtime.bulk_probes == [["Native B"]]
+    if incarnation_case:
+        assert all(item["checked_at"] is None and item["updated_state"] is False for item in results)
+        assert len(f.incarnation_reads) == 2
+        assert f.runtime.bulk_probes == ([] if failed_read == 1 else [["Native A", "Native B"]])
     _assert_no_native_probe_payload(results, after)
 
 
@@ -1474,6 +1493,8 @@ def test_native_bulk_http_adapter_types_only_target_timeout_and_keeps_real_zero(
             if target == "http-error":
                 assert "timeout=" in str(request.url)
                 return mihomo.httpx.Response(503, request=request)
+            if target == "non-object":
+                return mihomo.httpx.Response(200, request=request, json=[0])
             assert target == "healthy"
             return mihomo.httpx.Response(200, request=request, json={"healthy": 0})
 
@@ -1485,18 +1506,27 @@ def test_native_bulk_http_adapter_types_only_target_timeout_and_keeps_real_zero(
     monkeypatch.setattr(mihomo.httpx, "Client", InertClient)
     monkeypatch.setattr(mihomo, "ThreadPoolExecutor", InlineExecutor)
     monkeypatch.setattr(adapter, "_headers", lambda: {})
-    monkeypatch.setattr(adapter, "get_logical_groups_state", lambda targets: [
-        _snapshot(target, target, [(target, "unknown", None, None)]) for target in targets
-    ])
-    targets = ["timed", "http-error", "pooled", "healthy"]
+    history_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+
+    def group_readback(targets):
+        return [
+            {**_snapshot(target, target, [
+                (target, "healthy", 37, history_at) if target == "non-object" else (target, "unknown", None, None),
+            ]), "error_code": None, "error_message": None}
+            for target in targets
+        ]
+
+    monkeypatch.setattr(adapter, "get_logical_groups_state", group_readback)
+    targets = ["timed", "http-error", "pooled", "non-object", "healthy"]
     replies = adapter.probe_logical_groups(targets, test_url="https://synthetic.invalid/", timeout_ms=2000)
-    assert seen == targets
+    assert seen == targets and [item["logical_runtime_target"] for item in replies] == targets
     assert [item["error_code"] for item in replies] == [
         "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT", "RUNTIME_LOGICAL_GROUP_PROBE_FAILED",
-        "RUNTIME_LOGICAL_GROUP_PROBE_FAILED", None,
+        "RUNTIME_LOGICAL_GROUP_PROBE_FAILED", "RUNTIME_LOGICAL_GROUP_PROBE_FAILED", None,
     ]
-    assert [item["members"] for item in replies[:3]] == [[], [], []]
-    assert replies[3]["members"][0]["status"] == "healthy" and replies[3]["members"][0]["latency_ms"] == 0
+    assert all(item["ok"] is False and item["members"] == [] for item in replies[:4])
+    assert replies[4]["ok"] is True and replies[4]["error_message"] is None
+    assert replies[4]["members"][0]["status"] == "healthy" and replies[4]["members"][0]["latency_ms"] == 0
 
 
 def test_runtime_without_native_capability_uses_local_probe(monkeypatch, tmp_path: Path) -> None:
