@@ -135,7 +135,7 @@ def _audit_draft_change(connection: Any, current: dict[str, Any], text: str, req
         previous_value=_manual_rules_audit_summary(current["draft_text"], present=current["draft_present"]),
         new_value=_manual_rules_audit_summary(text),
         context=create_event_context(request_id=request_id, entity_id=entity_id),
-        details={"outcome": "intent_committed"},
+        details={"entity_type": "rules", "outcome": "intent_committed"},
         connection=connection,
     )
 

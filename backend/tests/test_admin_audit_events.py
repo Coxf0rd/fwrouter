@@ -6,6 +6,7 @@ import json
 import pytest
 
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.routes.events import list_recent_events_endpoint
 from fwrouter_api.services.apply_orchestrator_commits import (
     _commit_global_mode,
     _commit_global_server_mode,
@@ -53,6 +54,18 @@ def _audit_rows(event_code: str) -> list[dict[str, object]]:
         if details.get("event_code") == event_code:
             matching.append({"event_id": row["event_id"], "subject_id": row["subject_id"], "level": row["level"], "event_type": row["event_type"], "details": details})
     return matching
+
+
+def _audit_summary_by_id(rows: list[dict[str, object]]) -> dict[str, dict]:
+    summary = list_recent_events_endpoint(type="audit", limit=100, view="summary")
+    audit = summary["audit"]
+    assert isinstance(audit, list)
+    expected_ids = {row["event_id"] for row in rows}
+    matched = [event for event in audit if event["event_id"] in expected_ids]
+    assert len(matched) == len(rows)
+    by_id = {event["event_id"]: event for event in matched}
+    assert by_id.keys() == expected_ids
+    return by_id
 
 
 def _event_rows(event_code: str) -> list[dict[str, object]]:
@@ -310,7 +323,8 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
     assert vpn["connection_id"] in generated_ids
     assert explicit["connection_id"] not in generated_ids
 
-    details = [row["details"] for row in _audit_rows(event_code)]
+    rows = _audit_rows(event_code)
+    details = [row["details"] for row in rows]
     assert len(details) == 4
     expected = {
         ("external_connection_created", vpn["connection_id"]),
@@ -333,7 +347,33 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
         )
         assert "connection_id" not in event and "connection_id" not in event["event_context"]
         assert "previous_value" not in event and "new_value" not in event
-    encoded = json.dumps(details)
+    projected = _audit_summary_by_id(rows)
+    for row in rows:
+        event = row["details"]
+        summary = projected[str(row["event_id"])]
+        assert {key: summary[key] for key in (
+            "event_code", "entity_type", "entity_id", "action", "result", "source",
+            "request_id", "job_id", "apply_id", "entity_label_source",
+        )} == {
+            "event_code": event_code,
+            "entity_type": "external_connection",
+            "entity_id": event["entity_id"],
+            "action": event["action"],
+            "result": "success",
+            "source": "external_connections_registry",
+            "request_id": "registry-request",
+            "job_id": None,
+            "apply_id": None,
+            "entity_label_source": "missing",
+        }
+        assert summary.get("connection_id") is None
+        assert "event_context" not in summary and "event_context" not in summary["details"]
+        assert "changed_fields" not in summary and "outcome" not in summary
+        assert summary["details"]["outcome"] == "intent_committed"
+        assert summary["details"].get("changed_fields") == event.get("changed_fields")
+        for field in ("previous_value", "new_value"):
+            assert field not in summary and field not in summary["details"]
+    encoded = json.dumps([details, list(projected.values())])
     for private in (
         vpn["connection_id"], explicit["connection_id"], vpn["system_id"], vpn["label"],
         changed["label"], vpn["address"], "private-controller.invalid", "synthetic-secret",
@@ -455,10 +495,14 @@ def test_external_registry_rolls_back_registry_generated_state_and_audit(monkeyp
 
 def test_rules_manual_draft_audit_is_safe_and_identical_save_is_a_true_noop() -> None:
     draft = "VPN example.invalid\n"
-    save_manual_draft(draft, requested_by="pytest:ui")
-    state_after_change = get_rules_state()
-    save_manual_draft(draft, requested_by="pytest:ui")
-    state_after_noop = get_rules_state()
+    context = set_event_context(request_id="rules-draft-audit-request")
+    try:
+        save_manual_draft(draft, requested_by="pytest:ui")
+        state_after_change = get_rules_state()
+        save_manual_draft(draft, requested_by="pytest:ui")
+        state_after_noop = get_rules_state()
+    finally:
+        reset_event_context(context)
 
     rows = _audit_rows("rules.manual_draft_changed")
     assert len(rows) == 1
@@ -469,6 +513,33 @@ def test_rules_manual_draft_audit_is_safe_and_identical_save_is_a_true_noop() ->
     assert event["new_value"]["rule_count"] == 1
     assert "example.invalid" not in json.dumps(event)
     assert state_after_noop["updated_at"] == state_after_change["updated_at"]
+
+    [summary] = _audit_summary_by_id(rows).values()
+    assert {key: summary[key] for key in (
+        "event_code", "entity_type", "entity_id", "action", "result", "source",
+        "request_id", "job_id", "apply_id",
+    )} == {
+        "event_code": "rules.manual_draft_changed",
+        "entity_type": "rules",
+        "entity_id": "manual-draft",
+        "action": "manual_rules_draft_changed",
+        "result": "success",
+        "source": "rules_admin_api",
+        "request_id": "rules-draft-audit-request",
+        "job_id": None,
+        "apply_id": None,
+    }
+    assert not {"outcome", "previous_value", "new_value"} & summary.keys()
+    assert summary["details"]["outcome"] == "intent_committed"
+    assert summary["details"]["previous_value"] == event["previous_value"]
+    assert set(summary["details"]["previous_value"]) == {"present", "sha256", "rule_count", "valid"}
+    assert summary["details"]["new_value"] == {
+        "present": True,
+        "sha256": hashlib.sha256(draft.encode("utf-8")).hexdigest(),
+        "rule_count": 1,
+        "valid": True,
+    }
+    assert "example.invalid" not in json.dumps(summary)
 
 
 def test_manual_active_set_audit_records_changed_set_once_without_rule_text() -> None:
@@ -481,22 +552,26 @@ def test_manual_active_set_audit_records_changed_set_once_without_rule_text() ->
             "INSERT INTO jobs (job_id, job_type, status) VALUES ('job-manual-apply-audit', 'apply', 'success')"
         )
 
-    mark_rules_job_success(
-        job_id="job-manual-apply-audit",
-        update_type="manual_apply",
-        audit_change={
-            "changed": True,
-            "requested_by": "pytest:ui",
-            "apply_id": "apply-manual-apply-audit",
-            "previous_value": {"sha256": old_hash, "rule_count": 1},
-            "new_value": {"sha256": new_hash, "rule_count": 1},
-        },
-    )
-    mark_rules_job_success(
-        job_id="job-manual-apply-audit",
-        update_type="manual_apply",
-        audit_change={"changed": False, "requested_by": "pytest:ui"},
-    )
+    context = set_event_context(request_id="rules-active-audit-request")
+    try:
+        mark_rules_job_success(
+            job_id="job-manual-apply-audit",
+            update_type="manual_apply",
+            audit_change={
+                "changed": True,
+                "requested_by": "pytest:ui",
+                "apply_id": "apply-manual-apply-audit",
+                "previous_value": {"sha256": old_hash, "rule_count": 1},
+                "new_value": {"sha256": new_hash, "rule_count": 1},
+            },
+        )
+        mark_rules_job_success(
+            job_id="job-manual-apply-audit",
+            update_type="manual_apply",
+            audit_change={"changed": False, "requested_by": "pytest:ui"},
+        )
+    finally:
+        reset_event_context(context)
 
     rows = _audit_rows("rules.manual_set_activated")
     assert len(rows) == 1
@@ -509,6 +584,29 @@ def test_manual_active_set_audit_records_changed_set_once_without_rule_text() ->
     assert details["new_value"] == {"sha256": new_hash, "rule_count": 1}
     assert old_text not in json.dumps(details)
     assert new_text not in json.dumps(details)
+
+    [summary] = _audit_summary_by_id(rows).values()
+    assert {key: summary[key] for key in (
+        "event_code", "entity_type", "entity_id", "action", "result", "source",
+        "request_id", "job_id", "apply_id",
+    )} == {
+        "event_code": "rules.manual_set_activated",
+        "entity_type": "rules",
+        "entity_id": "manual-active",
+        "action": "manual_rules_set_activated",
+        "result": "success",
+        "source": "rules_admin_api",
+        "request_id": "rules-active-audit-request",
+        "job_id": "job-manual-apply-audit",
+        "apply_id": "apply-manual-apply-audit",
+    }
+    assert not {"outcome", "previous_value", "new_value"} & summary.keys()
+    assert summary["details"]["outcome"] == "intent_committed"
+    assert summary["details"]["previous_value"] == {"sha256": old_hash, "rule_count": 1}
+    assert summary["details"]["new_value"] == {"sha256": new_hash, "rule_count": 1}
+    encoded_summary = json.dumps(summary)
+    assert "old.example" not in encoded_summary
+    assert "new.example" not in encoded_summary
 
 
 def test_global_mode_audit_records_only_actual_persistent_change() -> None:
