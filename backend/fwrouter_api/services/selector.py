@@ -440,7 +440,10 @@ def restore_auto_selection_snapshot(
                             "runtime_observed": observed_before}
                 return {"ok": True, "changed": False, "selection_revision": expected_revision,
                         "runtime_target": target}
-            applied = runtime_operations.apply_server(target)
+            apply_server = getattr(runtime_operations, "apply_server", None)
+            if not callable(apply_server):
+                return {"ok": False, "error_code": "VPN_AUTO_RUNTIME_APPLY_UNAVAILABLE"}
+            applied = apply_server(target)
             details = getattr(applied, "details", None)
             observed = str((details or {}).get("selector_after") or "").strip() or None if isinstance(details, dict) else None
             if not bool(getattr(applied, "ok", False)) or observed != target:
