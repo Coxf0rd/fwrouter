@@ -836,9 +836,11 @@ _XRAY_OWNER_KEY = "runtime_adapters.external_explicit_client_runtime"
 
 def _freshness_fixture(monkeypatch, tmp_path: Path):
     from fwrouter_api.services import apply_orchestrator_handler_common, external_vpn, live_probe_cache
+    from fwrouter_api.services import modules
 
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
     monkeypatch.setattr(live_probe_cache, "monotonic", lambda: 100.0)
     monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", lambda module: True)
     managed = {"managed_reconcile": True}
