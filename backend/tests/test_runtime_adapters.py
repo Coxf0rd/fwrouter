@@ -225,8 +225,15 @@ def test_runtime_health_refresh_is_scoped_to_vpn_auto_servers(monkeypatch, tmp_p
     assert calls == ["auto-server"]
 
 
-@pytest.mark.parametrize("operation", ["member", "refresh"])
-@pytest.mark.parametrize("declaration", ["absent", "null", "malformed", "mixed", "noncallable"])
+@pytest.mark.parametrize(
+    ("declaration", "operation"),
+    [
+        (declaration, operation)
+        for declaration in ("absent", "null", "malformed", "mixed", "noncallable")
+        for operation in ("member", "refresh")
+    ]
+    + [("missing-managed-lifecycle", "refresh"), ("missing-mihomo-identity", "member")],
+)
 def test_runtime_recovery_operations_require_declared_capability(monkeypatch, operation, declaration) -> None:
     from fwrouter_api.services import vpn_runtime_control
 
@@ -234,7 +241,13 @@ def test_runtime_recovery_operations_require_declared_capability(monkeypatch, op
     capabilities = {
         "absent": [], "null": None, "malformed": capability, "mixed": [capability, None], "noncallable": [capability],
     }
-    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": capabilities[declaration]})
+    if declaration == "missing-managed-lifecycle":
+        descriptor = {"adapter_id": "test", "lifecycle_mode": " Managed "}
+    elif declaration == "missing-mihomo-identity":
+        descriptor = {"adapter_id": " MiHoMo "}
+    else:
+        descriptor = {"adapter_id": "test", "capabilities": capabilities[declaration]}
+    controller = VpnRuntimeController(descriptor)
     resolutions = []
 
     def never():

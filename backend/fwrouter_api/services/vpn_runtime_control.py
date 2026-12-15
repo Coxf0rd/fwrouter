@@ -128,6 +128,11 @@ class VpnRuntimeController:
                 or capability not in declared
             ):
                 return None
+        elif (
+            str(self.vpn_adapter.get("lifecycle_mode") or "").strip().lower() == "managed"
+            or str(self.vpn_adapter.get("adapter_id") or "").strip().lower() == "mihomo"
+        ):
+            return None
         operation = getattr(runtime_adapter_operations(self.vpn_adapter), method, None)
         return operation if callable(operation) else None
 
