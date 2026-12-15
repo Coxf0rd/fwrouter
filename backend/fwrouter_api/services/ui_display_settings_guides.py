@@ -335,7 +335,7 @@ def _external_collection_guide(system: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _external_connection_readiness(system: dict[str, Any]) -> dict[str, Any]:
+def _external_connection_readiness(system: dict[str, Any], *, observe_active: bool = True) -> dict[str, Any]:
     connection_type = str(system.get("connection_type") or "")
     missing: list[str] = []
     details: dict[str, Any] = {}
@@ -385,12 +385,14 @@ def _external_connection_readiness(system: dict[str, Any]) -> dict[str, Any]:
                 missing.append("controller_or_healthcheck_url")
         if not any(bool(value) for value in capabilities.values()):
             missing.append("capabilities")
-        try:
-            from fwrouter_api.services.runtime_adapters import active_runtime_adapter_for_replacement_target
+        runtime_adapter = None
+        if observe_active:
+            try:
+                from fwrouter_api.services.runtime_adapters import active_runtime_adapter_for_replacement_target
 
-            runtime_adapter = active_runtime_adapter_for_replacement_target(replacement_target)
-        except Exception:
-            runtime_adapter = None
+                runtime_adapter = active_runtime_adapter_for_replacement_target(replacement_target)
+            except Exception:
+                runtime_adapter = None
         adapter_source = runtime_adapter.get("source") if isinstance(runtime_adapter, dict) else {}
         adapter_source = adapter_source if isinstance(adapter_source, dict) else {}
         active_connection_id = str(adapter_source.get("connection_id") or "")

@@ -1056,7 +1056,7 @@ def test_two_interval_external_collectors_isolate_failure_and_retry(monkeypatch,
 
 
 def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.services import external_vpn, modules
+    from fwrouter_api.services import external_vpn, modules, runtime_adapters
 
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -1107,7 +1107,8 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
     assert "supports_client_api" in contract["api_guide"]["available_elements"]["capabilities"]
 
     client = TestClient(create_app(enable_startup_tasks=False))
-    response = client.get("/api/v2/ui/external-connections/connection-a/contract")
+    contract_path = "/api/v2/ui/external-connections/connection-a/contract"
+    response = client.get(contract_path)
     assert response.status_code == 200
     payload = response.json()
     assert payload["ok"] is True
@@ -1122,24 +1123,40 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
     draft_id = "preview-only-xray"
     healthcheck = {"healthcheck_url": "http://explicit-client.invalid/health"}
     capabilities = {"supports_client_api": True}
+    stored_before = get_external_connection("connection-a")
+    etag_before = read_client_list_settings()["etag"]
+    assert get_external_connection(draft_id) is None
+    active_lookups = []
 
-    def preview(target, endpoints, declared_capabilities):
-        response = client.post("/api/v2/ui/external-connections/preview", json={
-            "connection_id": draft_id,
-            "label": "Preview only",
-            "connection_type": "external_vpn_module",
-            "runtime_type": "provider-a",
-            "location": "host",
-            "replacement_target": target,
-            "endpoints": endpoints,
-            "capabilities": declared_capabilities,
-        })
+    def forbid_active_lookup(target):
+        active_lookups.append(target)
+        raise AssertionError("A preview must not inspect the active runtime.")
+
+    def preview(target, endpoints, declared_capabilities, *, connection_id=draft_id):
+        with monkeypatch.context() as draft_patch:
+            draft_patch.setattr(runtime_adapters, "active_runtime_adapter_for_replacement_target", forbid_active_lookup)
+            response = client.post("/api/v2/ui/external-connections/preview", json={
+                "connection_id": connection_id,
+                "label": "Preview only",
+                "connection_type": "external_vpn_module",
+                "runtime_type": "provider-a",
+                "location": "host",
+                "replacement_target": target,
+                "endpoints": endpoints,
+                "capabilities": declared_capabilities,
+            })
         assert response.status_code == 200
         payload = response.json()
         assert payload["ok"] is True
-        assert payload["data"]["external_connection"]["connection_id"] == draft_id
-        assert get_external_connection(draft_id) is None
-        return payload["data"]["validation"]
+        data = payload["data"]
+        assert data["external_connection"]["connection_id"] == connection_id
+        assert get_external_connection(connection_id) == (None if connection_id == draft_id else stored_before)
+        assert data["external_connection"]["readiness"] == data["validation"]["readiness"]
+        details = data["validation"]["readiness"]["details"]
+        assert details["active_as_runtime_adapter"] is False
+        assert details["runtime_adapter_role"] is None
+        assert "active_adapter" not in details
+        return data["validation"]
 
     configured = preview("  XrAy  ", healthcheck, capabilities)
     assert configured["ok"] is True
@@ -1162,6 +1179,25 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
         assert incomplete["readiness"]["details"]["active_as_runtime_adapter"] is False
         assert incomplete["readiness"]["missing_fields"] == missing
 
+    incomplete_same_id = preview("xray", {}, {}, connection_id="connection-a")
+    assert incomplete_same_id["ok"] is False
+    assert incomplete_same_id["readiness"]["state"] == "incomplete"
+    assert incomplete_same_id["readiness"]["missing_fields"] == ["controller_or_healthcheck_url", "capabilities"]
+
+    ready_same_id = preview("xray", healthcheck, capabilities, connection_id="connection-a")
+    assert ready_same_id["ok"] is True
+    assert ready_same_id["readiness"]["state"] == "ready"
+    assert ready_same_id["readiness"]["missing_fields"] == []
+
+    assert active_lookups == []
+    assert probe_calls == []
+    assert get_external_connection("connection-a") == stored_before
+    assert read_client_list_settings()["etag"] == etag_before
+    response_after = client.get(contract_path)
+    assert response_after.status_code == 200
+    after = response_after.json()
+    assert after["ok"] is True
+    assert after["data"] == payload["data"]
     assert probe_calls == []
 
 
