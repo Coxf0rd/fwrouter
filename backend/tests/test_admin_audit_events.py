@@ -269,6 +269,8 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
         "connection_type": "external_vpn_module",
         "replacement_target": "mihomo",
         "label": "Private instance label",
+        # The stored 240th character is a space until the readback strips it.
+        "description": "d" * 239 + " suffix",
         "address": "private-host.invalid",
         "endpoints": {"tcp_redir_port": "11001", "udp_tproxy_port": "11002"},
     }
@@ -281,7 +283,7 @@ def test_external_registry_audit_tracks_only_configuration_and_redacts_values() 
     event_code = "external_connection.registry_changed"
     context = set_event_context(request_id="registry-request", connection_id=vpn["connection_id"])
     try:
-        registry.upsert_external_connection_record(vpn)
+        assert registry.upsert_external_connection_record(vpn)["description"] == "d" * 239
         registry.upsert_external_connection_record(explicit)
         registry.mark_external_connection_seen(vpn["connection_id"], details={"synthetic_observation": True})
         registry.upsert_external_connection_record(vpn)

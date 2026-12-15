@@ -279,11 +279,15 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 ),
             ),
         )
+        # Compare the same persisted projection on both sides of the write.
+        current = _get_external_connection(connection, connection_id)
+        if current is None:
+            raise RuntimeError("External connection missing after upsert.")
         if previous is None:
             _audit_registry_change(connection, connection_id, action="external_connection_created")
         else:
             changed_fields = [
-                field for field in _AUDITED_CONFIG_FIELDS if previous.get(field) != stored.get(field)
+                field for field in _AUDITED_CONFIG_FIELDS if previous.get(field) != current.get(field)
             ]
             if changed_fields:
                 _audit_registry_change(
