@@ -1,3 +1,5 @@
+import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
 
@@ -7,12 +9,14 @@ from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
 from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE_MANY,
     RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE,
+    RUNTIME_CAPABILITY_MEMBER_RESELECT,
     RUNTIME_ROLE_VPN_DATAPLANE,
     RuntimeAdapterRegistration,
     active_runtime_adapter,
@@ -167,6 +171,8 @@ def test_managed_vpn_runtime_declares_logical_health_operations(monkeypatch, tmp
         RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE,
         RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY,
         RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE,
+        RUNTIME_CAPABILITY_MEMBER_RESELECT,
+        RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
     }.issubset(set(adapter["capabilities"]))
     assert callable(operations.get_logical_group_state)
     assert callable(operations.get_logical_groups_state)
@@ -217,6 +223,297 @@ def test_runtime_health_refresh_is_scoped_to_vpn_auto_servers(monkeypatch, tmp_p
 
     assert result["logical_servers"] == 1
     assert calls == ["auto-server"]
+
+
+@pytest.mark.parametrize("operation", ["member", "refresh"])
+@pytest.mark.parametrize("declaration", ["absent", "null", "malformed", "noncallable"])
+def test_runtime_recovery_operations_require_declared_capability(monkeypatch, operation, declaration) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    capability = RUNTIME_CAPABILITY_MEMBER_RESELECT if operation == "member" else RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH
+    capabilities = {"absent": [], "null": None, "malformed": capability, "noncallable": [capability]}
+    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": capabilities[declaration]})
+    resolutions = []
+
+    def never():
+        pytest.fail("undeclared recovery must not read state or invoke a runtime operation")
+
+    class Operations:
+        request_member_reselection = request_group_health_refresh = None if declaration == "noncallable" else staticmethod(never)
+
+    def factory(adapter):
+        resolutions.append(adapter)
+        return Operations()
+
+    monkeypatch.setattr(controller, "get_state", never)
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", factory)
+    result = controller.request_member_reselection() if operation == "member" else controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is False and result["supported"] is False
+    assert result["error_code"] == (
+        "RUNTIME_MEMBER_RESELECT_UNSUPPORTED" if operation == "member" else "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED"
+    )
+    assert resolutions == ([controller.vpn_adapter] if declaration == "noncallable" else [])
+
+
+@pytest.mark.parametrize("case", [
+    "confirmed", "before-missing-now", "before-coerced-now", "before-unowned-now", "singleton", "no-alternate",
+    "after-missing-now", "after-wrong-group", "after-different-member", "after-outside-roster",
+])
+def test_runtime_member_reselection_requires_matching_native_readback(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('logical-choice', 'Group Owned')")
+    group = {"type": "Fallback", "now": "peer-a", "all": ["peer-a", "peer-b"]}
+    before = {"Group Owned": dict(group), "peer-a": {}, "peer-b": {}, "123": {}}
+    after = {**before, "Group Owned": {**group, "now": "peer-b"}}
+    if case == "before-missing-now":
+        before["Group Owned"].pop("now")
+    elif case == "before-coerced-now":
+        before["Group Owned"].update(now=123, all=["123", "peer-b"])
+    elif case == "before-unowned-now":
+        before["Group Owned"]["now"] = "alien"
+    elif case == "no-alternate":
+        before["Group Owned"]["all"] = ["peer-a"]
+    elif case == "singleton":
+        before["Group Owned"] = {"type": "Socks5"}
+    elif case == "after-missing-now":
+        after["Group Owned"].pop("now")
+    elif case == "after-wrong-group":
+        after["Group Elsewhere"] = after.pop("Group Owned")
+    elif case == "after-different-member":
+        after["Group Owned"]["now"] = "peer-a"
+    elif case == "after-outside-roster":
+        after["Group Owned"]["all"] = ["peer-a"]
+
+    journal = []
+    adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
+
+    def read_proxies():
+        step = before if not journal else after
+        journal.append("read")
+        return step
+
+    monkeypatch.setattr(adapter, "_proxies", read_proxies)
+    monkeypatch.setattr(adapter, "_put_json", lambda path, payload: journal.append((path, payload)))
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: adapter)
+    controller = VpnRuntimeController({"adapter_id": "mihomo", "capabilities": [RUNTIME_CAPABILITY_MEMBER_RESELECT]})
+    result = controller.request_member_reselection(logical_server_id="logical-choice", exclude_member_runtime_identity="peer-a")
+
+    assert result["logical_server_id"] == "logical-choice" and result["logical_runtime_target"] == "Group Owned"
+    assert result["supported"] is True and result["ok"] is (case == "confirmed")
+    writes = case == "confirmed" or case.startswith("after-")
+    assert journal == (["read", ("/proxies/Group%20Owned", {"name": "peer-b"}), "read"] if writes else ["read"])
+    if case == "confirmed":
+        assert result["active_member_runtime_identity"] == "peer-b"
+    else:
+        assert "active_member_runtime_identity" not in result
+        assert result["error_code"] == (
+            "NO_ALTERNATE_MEMBER" if case in {"no-alternate", "singleton"} else "MEMBER_RESELECTION_FAILED"
+        )
+
+
+@pytest.mark.parametrize("case", ["truthy", "wrong-target", "missing-member", "typed-refusal"])
+def test_runtime_member_reselection_binds_generic_receipt(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('logical-choice', 'Group Owned')")
+    receipt = {"ok": True, "logical_runtime_target": "Group Owned", "active_member_runtime_identity": "new-member"}
+    if case == "truthy":
+        receipt["ok"] = 1
+    elif case == "wrong-target":
+        receipt["logical_runtime_target"] = "Group Elsewhere"
+    elif case == "missing-member":
+        receipt.pop("active_member_runtime_identity")
+    else:
+        receipt = {"ok": False, "supported": False, "logical_server_id": "other", "logical_runtime_target": "Group Elsewhere",
+                   "error_code": "NO_ALTERNATE_MEMBER"}
+
+    class Operations:
+        def request_member_reselection(self, target, **_kwargs):
+            assert target == "Group Owned"
+            return receipt
+
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
+    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_MEMBER_RESELECT]})
+    result = controller.request_member_reselection(logical_server_id="logical-choice")
+    assert result["ok"] is False and result["supported"] is True
+    assert (result["logical_server_id"], result["logical_runtime_target"]) == ("logical-choice", "Group Owned")
+    assert result["error_code"] == ("NO_ALTERNATE_MEMBER" if case == "typed-refusal" else "RUNTIME_MEMBER_RESELECT_FAILED")
+
+
+def _seed_recovery_targets():
+    with db_session() as connection:
+        for logical_id, name in (("alpha", "Group A"), ("beta", "Group B")):
+            connection.execute("INSERT INTO servers (server_id, server_name) VALUES (?, ?)", (logical_id, name))
+            connection.execute("INSERT INTO server_preferences (server_id, vpn_auto) VALUES (?, 1)", (logical_id,))
+            connection.execute(
+                """INSERT INTO logical_server_topology (logical_server_id, topology_kind, selection_policy, active_member_id)
+                   VALUES (?, 'structured_profile', 'fallback', ?)""", (logical_id, f"{logical_id}-before"),
+            )
+            connection.executemany(
+                """INSERT INTO logical_server_members (logical_server_id, member_id, member_runtime_name,
+                       member_config_json, transport_fingerprint, member_order, is_active)
+                   VALUES (?, ?, ?, '{}', 'synthetic', ?, 1)""",
+                [(logical_id, f"{logical_id}-{suffix}", f"{name} {suffix}", index)
+                 for index, suffix in enumerate(("before", "after"))],
+            )
+
+
+def _recovery_evidence():
+    with db_session() as connection:
+        return {
+            "group": {row["logical_server_id"]: row["outcome"] for row in connection.execute(
+                "SELECT logical_server_id, outcome FROM logical_server_group_probe_outcome",
+            )},
+            "member": {row["logical_server_id"]: (row["status"], row["latency_ms"]) for row in connection.execute(
+                "SELECT logical_server_id, status, latency_ms FROM logical_server_member_health",
+            )},
+            "active": {row["logical_server_id"]: row["active_member_id"] for row in connection.execute(
+                "SELECT logical_server_id, active_member_id FROM logical_server_topology",
+            )},
+            "events": {json.loads(row["details_json"]).get("logical_server_id") for row in connection.execute(
+                """SELECT details_json FROM operational_logs WHERE event_type IN
+                   ('logical_group_probe_transition', 'logical_member_health_transition', 'logical_effective_member_changed')""",
+            )},
+        }
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-target", "missing-target", "wrong-member", "truthy-status", "bound-failure", "bound-partial",
+    "ambiguous-alias", "duplicate-active-name", "target-drift",
+])
+def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_observation(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_recovery_targets()
+    now = datetime.now(timezone.utc).isoformat()
+    calls = []
+    if case in {"ambiguous-alias", "duplicate-active-name"}:
+        with db_session() as connection:
+            if case == "ambiguous-alias":
+                connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('outside-vpn-auto', 'Group A')")
+            else:
+                connection.execute(
+                    "UPDATE logical_server_members SET member_runtime_name = 'Group A after' WHERE member_id = 'alpha-before'",
+                )
+
+    class Operations:
+        def request_group_health_refresh(self, target, *, timeout_ms):
+            calls.append(target)
+            assert timeout_ms == 1000
+            effective = f"{target} after"
+            snapshot = {
+                "ok": True, "logical_runtime_target": target, "effective_member_runtime_identity": effective,
+                "observed_at": now, "members": [
+                    {"runtime_identity": effective, "status": "healthy", "latency_ms": 0, "checked_at": now},
+                ],
+            }
+            if target == "Group A":
+                if case == "wrong-target":
+                    snapshot["logical_runtime_target"] = "Group B"
+                elif case == "missing-target":
+                    snapshot.pop("logical_runtime_target")
+                elif case == "wrong-member":
+                    snapshot["members"][0]["runtime_identity"] = "Group B after"
+                elif case == "truthy-status":
+                    snapshot["ok"] = 1
+                elif case == "bound-failure":
+                    snapshot.update(ok=False, members=[], effective_member_runtime_identity=None,
+                                    probe_outcome="timeout", error_code="RUNTIME_LOGICAL_GROUP_PROBE_FAILED")
+                elif case == "bound-partial":
+                    snapshot.update(ok=False, probe_outcome="transport_error", error_code="PARTIAL_HEALTH_OBSERVATION")
+                    snapshot["members"][0].update(status="failed", latency_ms=None)
+                elif case == "target-drift":
+                    with db_session() as connection:
+                        connection.execute("UPDATE servers SET server_name='Renamed' WHERE server_id='alpha'")
+            return snapshot
+
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
+    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
+    result = controller.full_health_refresh(timeout_ms=1000)
+    assert result["supported"] is True and result["ok"] is False and result["logical_servers"] == 2
+    first, second = result["results"]
+    assert (first["logical_server_id"], second["logical_server_id"]) == ("alpha", "beta")
+    assert first["ok"] is False and second["ok"] is True and second["imported"] == 1
+    assert calls == (["Group B"] if case == "ambiguous-alias" else ["Group A", "Group B"])
+    evidence = _recovery_evidence()
+    assert evidence["active"] == {"alpha": "alpha-before", "beta": "beta-after"}
+    groups, members, events = {"beta": "success"}, {"beta": ("healthy", 0)}, {"beta"}
+    if case in {"bound-failure", "bound-partial"}:
+        assert first["member_id"] is None and first["member_runtime_name"] is None
+        groups["alpha"] = "timeout" if case == "bound-failure" else "transport_error"
+        events.add("alpha")
+        if case == "bound-partial":
+            members["alpha"] = ("failed", None)
+    else:
+        assert first["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
+    assert evidence["group"] == groups and evidence["member"] == members and evidence["events"] == events
+
+
+def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_history(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_recovery_targets()
+    calls = []
+
+    class InertClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url, *, headers, params):
+            assert url in {"http://adapter.invalid/group/Group%20A/delay", "http://adapter.invalid/group/Group%20B/delay"}
+            assert headers == {} and params["timeout"] == 1000
+            label = "Group A" if "Group%20A" in url else "Group B"
+            calls.append(("delay", label))
+            request = mihomo.httpx.Request("GET", url, params=params)
+            return mihomo.httpx.Response(200, request=request, json=[0] if label == "Group A" else {"Group B after": 0})
+
+    def readback(label):
+        calls.append(("readback", label))
+        history = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        return {
+            "ok": True, "logical_runtime_target": label, "effective_member_runtime_identity": f"{label} after",
+            "observed_at": history, "members": [
+                {"runtime_identity": f"{label} after", "status": "healthy", "checked_at": history, "latency_ms": 37},
+            ],
+        }
+
+    adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
+    monkeypatch.setattr(mihomo.httpx, "Client", InertClient)
+    monkeypatch.setattr(adapter, "_headers", lambda: {})
+    monkeypatch.setattr(adapter, "get_logical_group_state", readback)
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: adapter)
+    controller = VpnRuntimeController({"adapter_id": "mihomo", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
+
+    result = controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is False and result["results"][0]["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
+    assert result["results"][1]["ok"] is True and result["results"][1]["imported"] == 1
+    assert calls == [("delay", "Group A"), ("delay", "Group B"), ("readback", "Group B")]
+    assert _recovery_evidence() == {
+        "group": {"beta": "success"}, "member": {"beta": ("healthy", 0)},
+        "active": {"alpha": "alpha-before", "beta": "beta-after"}, "events": {"beta"},
+    }
+    legacy = adapter.probe_logical_group("Group A", timeout_ms=1000)
+    assert legacy["ok"] is True and legacy["members"][0]["latency_ms"] == 37
+    assert calls[-2:] == [("delay", "Group A"), ("readback", "Group A")]
 
 
 def test_runtime_controller_does_not_report_unconfirmed_apply_as_failover(monkeypatch) -> None:
