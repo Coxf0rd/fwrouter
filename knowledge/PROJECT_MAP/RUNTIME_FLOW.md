@@ -109,7 +109,8 @@ input, control grant, or proof of working egress.
 
 The current registry resolves two roles: `vpn_dataplane` (managed Mihomo or an
 external transparent contour) and `explicit_client_runtime` (managed Xray or an
-external explicit-client replacement). Core retains routing and selection authority.
+external explicit-client replacement). Core retains authority over its own
+routing and selector; external selectors remain provider-owned.
 A ready contour is not switch permission, functional health, or egress proof.
 Tailscale is a separate ingress provider, not a runtime role. See
 [component ownership](ARCHITECTURE.md#component-relationships).
@@ -128,30 +129,39 @@ limits, and the CLI's socket timeout is not a wall-clock budget.
 | Evidence boundary and entrypoint | Representative executable cases |
 | --- | --- |
 | Manual Watchdog (`POST /api/v2/watchdog/vpn/check` route function) and the Core selector API: a ready external contour or a controller read failure does not authorize a Core switch. The unmanaged restart service refuses external/none without changing selection. Direct route/service tests are not HTTP or E2E; external preview/NOOP is not an applied change. | [`test_ready_external_vpn_contour_does_not_authorize_core_selector_switch`](../../backend/tests/test_modules_lifecycle.py), [`test_manual_watchdog_runtime_authority[external-read-error]`](../../backend/tests/test_watchdog.py), [`test_unmanaged_mihomo_restart_preserves_selection[external]` and `[none]`](../../backend/tests/test_mihomo_runtime.py) |
-| Absent runtime, incompatible operation, and disabled automation are distinct: a declared callable is required for selector restore; an absent or disabled selector module defers automatic work before runtime or probes. | [`test_member_ping_runtime_capability_contract[absent]`](../../backend/tests/test_logical_topology.py), [`test_selector_restore_requires_declared_callable_apply_selector[undeclared]` and `[missing]`](../../backend/tests/test_selector.py), [`test_disabled_selector_defers_automatic_work_before_runtime_or_probes[disabled]` and `[missing]`](../../backend/tests/test_selector.py) |
-| Explicit-client replacement and independent identities: hiding or losing a compatible endpoint affects only that role. Distinct connections can share a system ID, but there is only one enabled external VPN owner per replacement target. | [`test_external_runtime_ownership_preserves_connection_and_role_boundaries`](../../backend/tests/test_runtime_adapters.py) |
+| Absent runtime, incompatible operation, and disabled automation are distinct: a declared callable is required for selector restore; an absent or disabled selector module defers automatic work before runtime or probes. | [`test_member_ping_runtime_capability_contract[absent]`](../../backend/tests/test_logical_topology.py), [`test_selector_restore_requires_declared_callable_apply_selector[undeclared]` and `[missing]`](../../backend/tests/test_selector.py), [`test_startup_selector_restore_requires_callable_inventory[missing]`](../../backend/tests/test_selector.py), [`test_disabled_selector_defers_automatic_work_before_runtime_or_probes[disabled]` and `[missing]`](../../backend/tests/test_selector.py) |
+| Explicit-client replacement and independent identities: hiding or losing a compatible endpoint affects only that role. Distinct connections can share a system ID. The registry writer rejects a second enabled claim on one external VPN replacement target; this is not an inventory guarantee for legacy records. | [`test_external_runtime_ownership_preserves_connection_and_role_boundaries`](../../backend/tests/test_runtime_adapters.py) |
 | Tailscale inventory observation versus per-subject intent: sharing a peer ID does not share policy across connections. An offline peer alone does not establish an admission defect. | [`test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent`](../../backend/tests/test_subject_inventory.py) |
 | Trusted-host readback keeps absent intent distinct from DIRECT. External Connections CRUD and Rules save/apply reach the ordinary audit summary: registry audit references are hashed and omit configuration values, visibility is presentation, and an unchanged active set adds no activation audit even if the apply job completes. A pre-publication refusal retains the prior active set. | [`test_routing_show_reads_serialized_state[missing-intent]`](../../backend/tests/test_config_cli.py), [`test_external_registry_audit_tracks_only_configuration_and_redacts_values`](../../backend/tests/test_admin_audit_events.py), [`test_external_registry_http_keeps_sibling_connections_and_typed_audit_separate`](../../backend/tests/test_admin_audit_events.py), [`test_manual_rules_http_links_draft_and_terminal_apply_to_typed_audit`](../../backend/tests/test_admin_audit_events.py) |
 | `GET/POST /api/v2/server-ping/active`: exact built-in Mihomo alias, or custom alias/canonical ID, must resolve to one active owner. A missing/ambiguous target or unverified health/inventory returns `MIHOMO_ACTIVE_SERVER_MISSING` or `RUNTIME_HEALTH_UNAVAILABLE` without a probe or write. | [`test_active_ping_confirms_unique_server_identity[builtin-custom-name]` and `[custom-id-alias-conflict]`](../../backend/tests/test_server_ping_sync.py) |
 | Automatic Watchdog recovery uses declared callable member reselection and group refresh for managed/Mihomo descriptors; other legacy descriptors without declarations retain the callable fallback. Reselection needs matching readback; unbound refresh fails, while an owned partial failure can record telemetry without adopting a new effective member. | [`test_runtime_recovery_operations_require_declared_capability[noncallable-member]`](../../backend/tests/test_runtime_adapters.py), [`test_runtime_member_reselection_requires_matching_native_readback[after-different-member]`](../../backend/tests/test_runtime_adapters.py), [`test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_observation[bound-partial]`](../../backend/tests/test_runtime_adapters.py) |
 | `POST /api/v2/subscription/sources/{source_ref}/provider` queues a job; its service and protocol parsers keep specialized formats. Extended settings are refused after only `get_configs`; unsupported outbounds cannot be dropped to publish a subset. | [`test_extended_protocol_settings_reject_before_mutation`](../../backend/tests/test_provider_protocol_flow.py), [`test_provider_json_cannot_publish_a_subset_with_unsupported_outbounds`](../../backend/tests/test_provider_protocol_flow.py) |
-| [Job terminal outcomes](../JOB_TERMINAL_OUTCOMES.md): status and safe `job.terminal_outcome` commit together. The protected terminal projection only exposes validated server-side correlation; `terminal_commit` is not `retention_observation`, and neither proves domain apply or native effects. | [`test_sqlite_terminal_event_insert_abort_rolls_back_and_retry_succeeds`](../../backend/tests/test_job_manager.py), [`test_secure_job_terminal_event_projects_only_validated_snapshot`](../../backend/tests/test_secure_events_api.py) |
+| [Job terminal outcomes](../JOB_TERMINAL_OUTCOMES.md): status and safe `job.terminal_outcome` commit together. The protected terminal projection only exposes validated server-side correlation; `terminal_commit` is not `retention_observation`, and neither proves domain apply or native effects. | [`test_sqlite_terminal_event_insert_abort_rolls_back_and_retry_succeeds`](../../backend/tests/test_job_manager.py), [`test_secure_job_terminal_event_projects_only_validated_snapshot`](../../backend/tests/test_secure_events_api.py), [`test_secure_event_read_requires_registry_scope_and_redacts_projection`](../../backend/tests/test_secure_events_api.py) |
 
-**Qualification.** On an approved exact candidate, use the
-[gate manifest](../../tests/gates/manifest.json) for routine L1 component,
+**Qualification.** Qualify an approved candidate in GitHub Actions, not on
+the installed host. Verify that the run's actual commit SHA equals the reviewed
+candidate ([safe deployment sequence](../INSTALL_AND_DEPLOY.md#safe-deployment-sequence)).
+Use the [gate manifest](../../tests/gates/manifest.json) for routine L1 component,
 L2 API/audit, and L3 integration selection. File defaults are not the exact
 [qualified-child node list](../../tests/acceptance/qualified-child-scenarios.json);
 pinned profiles do not establish broad version compatibility. The
 [hosted inventory](../../tests/acceptance/scenarios.json) covers functional
 Xray readback, Core/Mihomo selection recovery, and packet profiles,
-including the named Fixed two-startup case. Push-fast, pre-PR, and actual-main
-have separate coverage. These are instructions for obtaining evidence, not
-results or a new gate.
+including the named Fixed two-startup case. Push-fast and full pre-PR
+qualification do not replace Release Acceptance on the exact actual Main push
+or authorize rollout ([development](../../installer/README.md#a-develop-in-git),
+[installed-host gate](../../installer/README.md#b-change-an-installed-host)).
+These are instructions for obtaining evidence, not results or a new gate.
 
 [Host launch and recovery](SYSTEMD.md) distinguish Core admission and preflight,
-adapter readiness, and runtime readback. This map does not establish concurrent
-multi-egress, controlled external E2E, strict Fixed/native proof on the installed
-host, or live acceptance. See [native proof](../NATIVE_PROOF.md).
+adapter readiness, and runtime readback. VPN-dependent startup recovery defers
+when declared health has no operations, but can use a ready external contour
+without a bundled health probe
+([`test_startup_recovery_requires_adapter_health_authority[live-declared-no-ops]`
+and `[intended-external]`](../../backend/tests/test_bootstrap.py)).
+This map does not establish concurrent multi-egress, controlled external E2E,
+strict Fixed/native proof on the installed host, or live acceptance. See
+[native proof](../NATIVE_PROOF.md).
 
 ## VPN-auto Selection Ownership (Source Checkpoint)
 
