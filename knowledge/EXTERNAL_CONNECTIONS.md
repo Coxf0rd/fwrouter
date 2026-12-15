@@ -42,7 +42,7 @@ The external system is still owned by the developer or operator. FWRouter does n
 - `external_management`
   External automation calls FWRouter API. It does not carry traffic. Many management clients may be registered. Logs update last-seen/action context, but logs are not the source of truth.
 - `external_vpn_module`
-  External VPN/runtime provides transparent egress endpoints. FWRouter may use it as VPN dataplane adapter only when it is alive. Only one active external VPN module may own one replacement target such as `mihomo` or `xray`.
+  A user-managed runtime may supply either a transparent VPN contour or an explicit-client replacement. The registry writer permits only one enabled external claim per replacement target, independently of selection or health. For claim validation, a blank target counts as `mihomo` only if a transparent port field is set. The runtime registry can have several implementations but resolves one descriptor at a time for each role; this is not support for multiple concurrent egresses.
 - `external_network_source`
   External system describes client inventory, interface, or CIDR. Multiple connections of the same provider are allowed; their IDs, collector state, generated state, and imported subject prefixes must stay independent.
 - `display_only`
@@ -54,7 +54,7 @@ The external system is still owned by the developer or operator. FWRouter does n
 
 The persistent registry is the only source of concrete external connection instances. Provider contracts are capabilities; they do not create runtime state by themselves. Generic subject taxonomy exposes only generic external subject classes such as `external_network_client` and `explicit_external_client`; concrete provider fields stay in provider registry contracts, adapter/parser code, or subject metadata/detail.
 
-Per-connection generated state lives in `external_connection_generated_state` and is keyed only by `connection_id`. Creating or updating a connection regenerates that row idempotently. Deleting a connection cascade-deletes the generated row, clears that connection's collector scheduler state, and clears only live-probe cache entries scoped to that `connection_id`.
+Per-connection generated state lives in `external_connection_generated_state` and is keyed only by `connection_id`. Creating or updating a connection regenerates that row idempotently. Deleting a connection cascade-deletes the generated row, clears that connection's collector scheduler state and scoped live-probe cache, and invalidates the affected role's selection cache when applicable. Cache invalidation is local to the API process, not a cross-process freshness guarantee.
 
 External ingress inventory is also instance-scoped. A provider discovery request is resolved to enabled `external_network_source` connections with matching `runtime_type`; if no such connection exists, FWRouter returns a warning and does not run a provider probe or import subjects. Imported external-ingress subjects use a `connection_id`-scoped subject prefix and store `metadata.connection_id`, so two connections of the same provider do not share subjects or stale-state decisions.
 
@@ -77,7 +77,7 @@ Each connection can declare `integration_mode`:
 
 - `on_change` - external push only, no background polling.
 - `manual` - collector runs only through API/UI manual refresh.
-- `interval` - backend scheduler runs the collector by `collector_config.interval_seconds`. Minimum is 30 seconds, default is 300 seconds. Successful ticks are not logged; failures are deduped.
+- `interval` - backend scheduler runs the collector by `collector_config.interval_seconds`, clamped to 30–86400 seconds. If omitted, the default is 60 seconds for an explicitly selected accounting source and 300 seconds otherwise. Successful ticks are not logged; failures are deduped.
 
 Manual check:
 
@@ -90,12 +90,11 @@ Collector execution rules:
 
 - `api_push` always uses `refresh_mode=on_change`; the backend does not poll it.
 - `manual` runs only from UI/API.
-- `interval` is checked by the backend scheduler. The collector's own `interval_seconds` is clamped to 30..86400 seconds and defaults to 300 seconds.
-- Hidden custom connections are skipped by the interval scheduler.
-- Collector responses are limited to 256 KiB and must be JSON object or JSON list.
-- `file_read` can read only under `/var/lib/fwrouter-v2/external-collectors/`.
-- `command_probe` runs only an allowlisted `script_id`; arbitrary shell commands from UI are not accepted.
-- Traffic samples are applied only when `collector_config.apply_traffic=true` and the collection run is not `dry_run`.
+- The scheduler tracks due time by `connection_id` using monotonic time. It skips disabled connections and ordinary interval connections whose visibility is explicitly `false`. Hiding an enabled interval accounting owner (`accounting_source: true`) does not unschedule it. A collector that returns a failure result does not cancel another due connection.
+- Ordinary HTTP and file responses are limited to 256 KiB and must be JSON objects or lists. `file_read` can read only under `/var/lib/fwrouter-v2/external-collectors/`.
+- The accounting snapshot path is separate: an enabled interval HTTP external network source must have traffic ingestion enabled and a registered metrics adapter. Only its admitted literal loopback HTTP endpoint and adapter-defined snapshot path use the 2 MiB limit, with a 1–5 second total request budget and no proxy or redirects. Accounting also requires a validated complete snapshot; the generic JSON example below is not that contract.
+- `command_probe` runs only an allowlisted `script_id` with structured arguments, without a shell. Its JSON stdout uses the script runner and timeout, not the HTTP/file body limit.
+- `dry_run` can read a source, run an allowlisted script, and log a failure. It does not ingest traffic or record a successful heartbeat. Traffic ingestion requires `collector_config.apply_traffic=true` and a non-dry run.
 
 ## Field Reference
 
@@ -121,7 +120,7 @@ Common accepted fields:
 
 Allowed `location`: `docker`, `host`, `ip`, `manual`.
 
-Allowed `replacement_target`: empty, `mihomo`, `xray`. Use `mihomo` for a transparent VPN dataplane replacement. Use `xray` only for the explicit-client runtime contract; full automatic replacement of every built-in Xray management route still requires compatible adapter code.
+Allowed `replacement_target`: empty, `mihomo`, `xray`. For selection, the Mihomo resolver treats a legacy blank target as `mihomo` and still requires both valid transparent ports and its runtime readiness check; HTTP/SOCKS endpoints alone do not qualify. `xray` is only the explicit-client replacement contract. Its resolver checks for a configured controller or health-check URL, not reachability, egress, or authority to manage the runtime.
 
 Allowed `endpoints` keys:
 
@@ -171,8 +170,11 @@ external owner.
 Allowed `collector_config` base keys:
 
 ```text
-interval_seconds, timeout_seconds, apply_traffic, trigger
+interval_seconds, timeout_seconds, apply_traffic, accounting_source
 ```
+
+`accounting_source` is a boolean and only one connection can own traffic accounting.
+`trigger` is a compatibility field derived from integration and refresh mode, not a caller-controlled action.
 
 Mode-specific `collector_config` keys:
 
@@ -195,7 +197,7 @@ Ask the backend to validate and normalize a draft before saving it:
 POST /api/v2/ui/external-connections/preview
 ```
 
-Preview requires a draft `connection_id` and does not save the connection. In this Headscale example it does not contact the placeholder URLs:
+Preview requires a draft `connection_id`. It validates the draft without saving it, looking up the active runtime, or probing endpoints, even if the ID already belongs to a saved connection. It does not reserve a replacement target or replace validation on save:
 
 ```json
 {
@@ -218,7 +220,7 @@ Preview requires a draft `connection_id` and does not save the connection. In th
 }
 ```
 
-HTTP 200 with top-level `ok: true` means the draft was normalized. Check `data.validation.ok` and `data.validation.readiness` for completeness. A ready draft does not prove a working connection.
+HTTP 200 with top-level `ok: true` means the draft was normalized. Check `data.validation.ok` and `data.validation.readiness` for completeness (`ready` or `incomplete`). A saved connection can separately report `active` when its `connection_id` matches the selected runtime descriptor. Neither a ready draft nor that selection proves traffic delivery or grants runtime management authority.
 
 To create with `POST /api/v2/ui/external-connections`, omit both `connection_id` and `id`; the backend allocates the ID. `PUT /api/v2/ui/external-connections/<connection-id>` creates or fully replaces the record at that path. `PATCH` on the same path updates an existing record only. `system_id` is a mutable display identifier, not the connection's identity.
 
@@ -350,7 +352,7 @@ Validation failure shape:
 }
 ```
 
-Collector accepts a JSON object or list. Universal object shape:
+Generic collector payload example (not an accounting snapshot):
 
 ```json
 {
