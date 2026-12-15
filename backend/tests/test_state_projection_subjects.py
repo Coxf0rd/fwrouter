@@ -446,19 +446,27 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
     monkeypatch.setattr(state_snapshot.StateSnapshot, "runtime_enforcement", lambda self: runtime)
 
     def direct():
-        response = get_state_subjects_endpoint(include_deleted=False, limit=20, include_legacy=False)
+        response = get_state_subjects_endpoint(include_deleted=False, limit=20, include_legacy=True)
         assert response.ok is True
         return {item["entity"]["id"]: item for item in response.data["subjects"]["items"]}
 
-    def assert_unconfirmed(subject):
+    def assert_unconfirmed(subject, *, with_legacy):
         assert subject["intent"]["mode"] == "direct"
         assert subject["execution"]["applied_mode"] == "direct"
         assert subject["observation"]["state"] == "unknown"
+        assert subject["observation"]["source"] == "external_source_observation+database"
         assert subject["observation"]["observed_at"] is None
         assert subject["observation"]["stale_after"] is None
         assert subject["observation"]["evidence"]["external_source_observation"] == {"presence": "unknown"}
         assert subject["reconcile"]["reason_code"] == "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
         assert subject["projection"]["state"] == "unknown"
+        if with_legacy:
+            raw = subject["legacy"]["raw"]
+            assert raw["subject_id"] == subject["entity"]["id"]
+            assert raw["last_seen_at"] == "2026-01-01T00:00:00Z"
+            assert "_external_source_observation" not in raw
+        else:
+            assert "legacy" not in subject
 
     direct_items = direct()
     assert len(calls) == 1
@@ -470,11 +478,12 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
     }
     assert len(calls) == 2
 
-    for items in (direct_items, snapshot_items):
+    for items, with_legacy in ((direct_items, True), (snapshot_items, False)):
         for key in scoped:
-            assert_unconfirmed(items[key])
+            assert_unconfirmed(items[key], with_legacy=with_legacy)
         assert items[legacy]["observation"]["state"] == "active"
         assert items[legacy]["reconcile"]["state"] == "in_sync"
+    assert direct_items[legacy]["legacy"]["raw"]["_external_source_observation"]["subject_id"] == legacy
 
     cached = external_source_observations.external_source_observations_from_payload("tailscale", {
         "Peer": [{"ID": "legacy-peer", "Online": True}],
@@ -498,4 +507,4 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
     ]
     for invalid in invalid_states:
         monkeypatch.setattr(state_projection, "cached_external_source_observations", lambda _provider, value=invalid: value)
-        assert_unconfirmed(direct()[legacy])
+        assert_unconfirmed(direct()[legacy], with_legacy=True)

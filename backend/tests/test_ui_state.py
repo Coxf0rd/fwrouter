@@ -1469,6 +1469,7 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
     assert workspace["counts"]["vless_client"] == 0
 
     from fwrouter_api.services import external_source_observations, ui_state_inventory
+    from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 
     scope = "tailscale-node"
     subject_id = f"{scope}:shared-peer"
@@ -1506,7 +1507,10 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
 
     monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", fake_read)
     clear_live_probe_cache()
+    # The blocking health projection can consult this same cache before the inventory reader.
+    get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
     for live in (True, False):
+        assert peek_live_probe_cache(cache_key) == sample
         item = next(
             item for item in list_ui_settings_inventory(role="external_network_source", live_observations=live)
             if item["subject_id"] == subject_id

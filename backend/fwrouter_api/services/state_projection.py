@@ -571,8 +571,14 @@ def build_module_state_projection(*, snapshot: StateSnapshot | None = None) -> d
     return {"items": items, "summary": _summary(items)}
 
 
-def _subject_observation(subject: dict[str, Any], scoped_runtime: dict[str, Any] | None) -> StateObservationDTO:
-    external_observation = subject.get("_external_source_observation")
+def _subject_observation(
+    subject: dict[str, Any],
+    scoped_runtime: dict[str, Any] | None,
+    *,
+    external_observation: Any = None,
+) -> StateObservationDTO:
+    if external_observation is None:
+        external_observation = subject.get("_external_source_observation")
     runtime_state = str(subject.get("runtime_state") or "unknown")
     is_active = bool(subject.get("is_active"))
     state = "active" if is_active and runtime_state in {"active", "running"} else runtime_state
@@ -633,7 +639,9 @@ def _subject_observation(subject: dict[str, Any], scoped_runtime: dict[str, Any]
     )
 
 
-def _project_subject(subject: dict[str, Any], *, include_legacy: bool = True) -> EntityStateProjectionDTO:
+def _project_subject(
+    subject: dict[str, Any], *, include_legacy: bool = True, external_observation_unconfirmed: bool = False,
+) -> EntityStateProjectionDTO:
     effective = subject.get("effective_state") if isinstance(subject.get("effective_state"), dict) else {}
     scoped_runtime = effective.get("scoped_runtime") if isinstance(effective.get("scoped_runtime"), dict) else None
     desired_mode = str(subject.get("desired_mode") or "global")
@@ -649,8 +657,10 @@ def _project_subject(subject: dict[str, Any], *, include_legacy: bool = True) ->
             "server_override": effective.get("server_override"),
         },
     )
-    observation = _subject_observation(subject, scoped_runtime)
-    external_observation = subject.get("_external_source_observation")
+    external_observation = (
+        {"presence": "unknown"} if external_observation_unconfirmed else subject.get("_external_source_observation")
+    )
+    observation = _subject_observation(subject, scoped_runtime, external_observation=external_observation)
     external_presence = str((external_observation or {}).get("presence") or "")
     external_missing_active = (
         isinstance(external_observation, dict)
@@ -872,6 +882,7 @@ def build_subject_state_projection(
     }
 
     enriched = []
+    unconfirmed_subject_ids: set[str] = set()
     for subject in subjects:
         enriched_subject = enrich_subject_with_effective_state(
             subject,
@@ -896,7 +907,7 @@ def build_subject_state_projection(
                 provider_state,
             )
             if resolution == "unconfirmed":
-                live_observation = {"presence": "unknown"}
+                unconfirmed_subject_ids.add(subject_key)
             elif resolution == "missing":
                 live_observation = {
                     "provider": implementation_kind,
@@ -915,10 +926,12 @@ def build_subject_state_projection(
     enriched_by_id = {str(item.get("subject_id")): item for item in enriched}
     items = []
     for item in subjects:
+        subject_key = str(item["subject_id"])
         projected = _dump(
             _project_subject(
-                enriched_by_id.get(str(item["subject_id"]), item),
+                enriched_by_id.get(subject_key, item),
                 include_legacy=include_legacy,
+                external_observation_unconfirmed=subject_key in unconfirmed_subject_ids,
             )
         )
         if not include_legacy:
