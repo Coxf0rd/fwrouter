@@ -197,7 +197,11 @@ def _commit_display_delta(
     expected_etag: str | None = None,
     traffic_pair: dict[str, Any] | None = None,
     visibility: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], set[str]]:
+    from fwrouter_api.services.external_connections_registry import (
+        _selection_cache_keys_for_visibility,
+    )
+
     raw = _read_raw(connection)
     current = _decode(raw)
     if protected_value is not None:
@@ -242,7 +246,11 @@ def _commit_display_delta(
     else:
         protected_changed = False
     changed = row != current["row"]
+    selection_cache_keys: set[str] = set()
     if changed:
+        selection_cache_keys = _selection_cache_keys_for_visibility(
+            connection, current["row"].get("system_visibility"), row.get("system_visibility"),
+        )
         _write_row(connection, row)
     raw_written = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {
@@ -250,7 +258,7 @@ def _commit_display_delta(
         "changed": changed,
         "protected_changed": protected_changed,
         "previous_value": current["show_inactive"],
-    }
+    }, selection_cache_keys
 
 
 def _require_grant() -> None:
@@ -307,6 +315,8 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
                expected_etag: str | None = None,
                traffic_pair: dict[str, Any] | None = None,
                visibility: dict[str, Any] | None = None) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import _clear_changed_selection_cache
+
     connection = connect()
     try:
         connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
@@ -318,8 +328,10 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         # row, so queued work cannot outlive request admission.
         if protected_value is not None:
             _require_grant()
-        result = _commit_display_delta(connection, delta, protected_value=protected_value,
-                                       expected_etag=expected_etag, traffic_pair=traffic_pair, visibility=visibility)
+        result, selection_cache_keys = _commit_display_delta(
+            connection, delta, protected_value=protected_value,
+            expected_etag=expected_etag, traffic_pair=traffic_pair, visibility=visibility,
+        )
         if result["protected_changed"]:
             from fwrouter_api.services.api_client_attribution import current_attribution_snapshot
             from fwrouter_api.services.events import write_audit_event
@@ -366,6 +378,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         raise
     finally:
         connection.close()
+    _clear_changed_selection_cache(selection_cache_keys)
     if result["changed"]:
         from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
         clear_live_probe_cache_matching(
@@ -404,6 +417,11 @@ def save_display_settings_delta(
 
 
 def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
+    from fwrouter_api.services.external_connections_registry import (
+        _clear_changed_selection_cache,
+        _selection_cache_keys_for_visibility,
+    )
+
     connection = connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -420,6 +438,9 @@ def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
             row["system_visibility"] = visibility
         else:
             row.pop("system_visibility", None)
+        selection_cache_keys = _selection_cache_keys_for_visibility(
+            connection, current["row"].get("system_visibility"), row.get("system_visibility"),
+        )
         _write_row(connection, row)
         connection.commit()
     except Exception:
@@ -427,6 +448,7 @@ def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
         raise
     finally:
         connection.close()
+    _clear_changed_selection_cache(selection_cache_keys)
     from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
     clear_live_probe_cache_matching(
         lambda key: key == "ui_state.settings_workspace"

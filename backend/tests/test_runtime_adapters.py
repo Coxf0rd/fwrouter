@@ -828,3 +828,180 @@ def test_external_runtime_ownership_preserves_connection_and_role_boundaries(mon
     dataplane, clients = owners()
     assert dataplane["source"]["connection_id"] == vpn_key
     expect_managed(clients, "xray")
+
+
+_MIHOMO_OWNER_KEY = "external_vpn.active_module.mihomo"
+_XRAY_OWNER_KEY = "runtime_adapters.external_explicit_client_runtime"
+
+
+def _freshness_fixture(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import apply_orchestrator_handler_common, external_vpn, live_probe_cache
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(live_probe_cache, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", lambda module: True)
+    managed = {"managed_reconcile": True}
+    monkeypatch.setattr(
+        apply_orchestrator_handler_common, "reconcile_mihomo_runtime", lambda **kwargs: managed,
+    )
+
+    def reconcile():
+        return apply_orchestrator_handler_common._reconcile_vpn_runtime_for_apply({}, job_id="pytest")
+
+    return reconcile, managed, live_probe_cache
+
+
+def _external_row_for_freshness(target: str) -> dict:
+    return {
+        "connection_id": "external-owner",
+        "system_id": "external-runtime",
+        "label": "Synthetic external owner",
+        "connection_type": "external_vpn_module",
+        "runtime_type": "generic",
+        "replacement_target": target,
+        "endpoints": (
+            {"controller_url": "http://127.0.0.1:18080/api"}
+            if target == "xray" else {"tcp_redir_port": "16080", "udp_tproxy_port": "16081"}
+        ),
+    }
+
+
+def test_external_owner_cache_follows_committed_registry_changes(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import events, external_connections_registry as registry
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    neighbor_key = "external_vpn.active_module.mihomo-other"
+    neighbor = cache.get_live_probe_cache(neighbor_key, ttl_seconds=2.0, loader=lambda: {"other": True})
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    mihomo = _external_row_for_freshness("")
+    assert registry.upsert_external_connection_record(mihomo)["replacement_target"] == ""
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    cached_mihomo = peek(_MIHOMO_OWNER_KEY)
+    assert cached_mihomo is not None and cached_mihomo[0]["tproxy_port"] == 16081
+
+    registry.upsert_external_connection_record(mihomo)
+    registry.mark_external_connection_seen("external-owner")
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_mihomo[0]
+
+    xray = _external_row_for_freshness("xray")
+
+    def fail_audit(**kwargs):
+        raise RuntimeError("synthetic audit failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(events, "write_audit_event", fail_audit)
+        with pytest.raises(RuntimeError, match="synthetic audit failure"):
+            registry.upsert_external_connection_record(xray)
+    assert registry.get_external_connection("external-owner")["replacement_target"] == ""
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_mihomo[0]
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    registry.upsert_external_connection_record(xray)
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+
+    registry.upsert_external_connection_record({**xray, "enabled": False})
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    registry.upsert_external_connection_record(xray)
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "external_explicit_client_runtime"
+    assert registry.delete_external_connection_record("external-owner") is True
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(neighbor_key)[0] is neighbor
+
+
+@pytest.mark.parametrize("legacy_zero", [False, True], ids=["visibility", "legacy-zero"])
+def test_mihomo_owner_cache_follows_committed_visibility(monkeypatch, tmp_path: Path, legacy_zero):
+    from fwrouter_api.services import external_connections_registry as registry
+    from fwrouter_api.services import ui_client_list_settings as settings
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    registry.upsert_external_connection_record(_external_row_for_freshness("mihomo"))
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    if legacy_zero:
+        with db_session() as connection:
+            connection.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (settings.SETTINGS_KEY, '{"system_visibility":{"external-owner":0}}'),
+            )
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    cached_owner = peek(_MIHOMO_OWNER_KEY)[0]
+
+    def forbid_registry_read(*args, **kwargs):
+        pytest.fail("unrelated visibility settings must not query the registry")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "_list_external_connections", forbid_registry_read)
+        settings.save_display_settings_delta(
+            {"hidden_subject_ids": ["other-subject"]}, update_fields={"hidden_subject_ids"},
+        )
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_owner
+
+    if legacy_zero:
+        hidden = {"system_visibility": {"external-owner": False}}
+        result = settings.save_display_settings_delta(hidden, update_fields=set(hidden))
+        assert result["changed"] is False
+        assert peek(_MIHOMO_OWNER_KEY)[0] is cached_owner
+        with_sibling = {**hidden, "show_internal_vless": True}
+        result = settings.save_display_settings_delta(with_sibling, update_fields=set(with_sibling))
+    else:
+        result = settings.save_visibility_update(
+            "system_visibility", {"system_id": "external-owner", "visible": False}, {"external-owner"},
+        )
+    assert result["changed"] is True
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert reconcile() is managed
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    settings.merge_external_visibility_delta({"external-owner": True})
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)  # setdefault preserves an explicit hide
+    if legacy_zero:
+        settings.merge_external_visibility_delta({"external-owner": None})
+    else:
+        settings.save_visibility_update(
+            "system_visibility", {"system_id": "external-owner", "visible": True}, {"external-owner"},
+        )
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+
+def test_xray_owner_cache_follows_committed_visibility(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import ui_client_list_settings as settings
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    upsert_external_connection_record(_external_row_for_freshness("xray"))
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+
+    settings.save_visibility_update(
+        "system_visibility", {"system_id": "external-owner", "visible": False}, {"external-owner"},
+    )
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    settings.save_visibility_update(
+        "system_visibility", {"system_id": "external-owner", "visible": True}, {"external-owner"},
+    )
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)

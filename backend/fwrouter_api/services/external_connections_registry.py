@@ -5,7 +5,11 @@ import json
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_for_connection
+from fwrouter_api.services.external_vpn import normalize_external_runtime_id
+from fwrouter_api.services.live_probe_cache import (
+    clear_live_probe_cache_for_connection,
+    clear_live_probe_cache_matching,
+)
 from fwrouter_api.services.ui_display_settings_common import (
     _json_dumps,
     _json_loads,
@@ -76,6 +80,58 @@ def get_external_connection(connection_id: str) -> dict[str, Any] | None:
         return None
     with db_session() as connection:
         return _get_external_connection(connection, normalized)
+
+
+_MIHOMO_SELECTION_CACHE_KEY = "external_vpn.active_module.mihomo"
+_XRAY_SELECTION_CACHE_KEY = "runtime_adapters.external_explicit_client_runtime"
+
+
+def _selection_cache_key(item: dict[str, Any] | None) -> str | None:
+    if (
+        item is None
+        or not item.get("enabled")
+        or str(item.get("connection_type") or "").strip().lower() != "external_vpn_module"
+    ):
+        return None
+    target = str(item.get("replacement_target") or "").strip().lower()
+    if target in {"", "mihomo"}:
+        # Resolver compatibility: blank targets belong only to Mihomo.
+        return _MIHOMO_SELECTION_CACHE_KEY
+    if target == "xray":
+        return _XRAY_SELECTION_CACHE_KEY
+    return None
+
+
+def _selection_cache_keys_for_visibility(
+    connection: Any, previous: object, current: object,
+) -> set[str]:
+    before = previous if isinstance(previous, dict) else {}
+    after = current if isinstance(current, dict) else {}
+    identities = before.keys() | after.keys()
+    # Do not compare mappings for equality: in legacy data, 0 == False,
+    # but Mihomo skips only explicit False. Xray uses truthiness.
+    changed = {
+        _MIHOMO_SELECTION_CACHE_KEY: {
+            key for key in identities if (before.get(key) is False) != (after.get(key) is False)
+        },
+        _XRAY_SELECTION_CACHE_KEY: {
+            key for key in identities if bool(before.get(key, True)) != bool(after.get(key, True))
+        },
+    }
+    if not any(changed.values()):
+        return set()
+    affected = set()
+    for item in _list_external_connections(connection, enabled_only=True):
+        key = _selection_cache_key(item)
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
+        if key is not None and connection_id and connection_id in changed[key]:
+            affected.add(key)
+    return affected
+
+
+def _clear_changed_selection_cache(keys: set[str]) -> None:
+    if keys:
+        clear_live_probe_cache_matching(keys.__contains__)
 
 
 def _connection_conflict_target(item: dict[str, Any]) -> str:
@@ -283,6 +339,7 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
         current = _get_external_connection(connection, connection_id)
         if current is None:
             raise RuntimeError("External connection missing after upsert.")
+        changed_fields = []
         if previous is None:
             _audit_registry_change(connection, connection_id, action="external_connection_created")
         else:
@@ -294,6 +351,10 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                     connection, connection_id, action="external_connection_updated",
                     changed_fields=changed_fields,
                 )
+    if previous is None or changed_fields:
+        _clear_changed_selection_cache({
+            key for item in (previous, current) if (key := _selection_cache_key(item)) is not None
+        })
     clear_live_probe_cache_for_connection(connection_id)
     return get_external_connection(connection_id) or stored
 
@@ -303,6 +364,8 @@ def delete_external_connection_record(connection_id: str) -> bool:
     if not normalized:
         return False
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous = _get_external_connection(connection, normalized)
         deleted = connection.execute(
             """
             DELETE FROM external_connections
@@ -313,6 +376,9 @@ def delete_external_connection_record(connection_id: str) -> bool:
         if deleted:
             _audit_registry_change(connection, normalized, action="external_connection_deleted")
     if deleted:
+        key = _selection_cache_key(previous)
+        if key is not None:
+            _clear_changed_selection_cache({key})
         from fwrouter_api.services.external_collectors import clear_external_connection_collector_state
 
         clear_external_connection_collector_state(normalized)
