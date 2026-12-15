@@ -1018,12 +1018,6 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
         state = read_group(runtime_name)
         if not isinstance(state, dict):
             return unavailable
-        if handoff.get("select_logical"):
-            read_active = getattr(operations, "get_active_server_id", None)
-            if not callable(read_active):
-                return unavailable
-            if read_active() != runtime_name:
-                return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
 
         confirmed = state.get("ok", True)
         target = state.get("logical_runtime_target", runtime_name)
@@ -1037,6 +1031,12 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
             return unavailable
         if not confirmed or target != runtime_name or not actual or any(error and error.strip() for error in errors):
             return unconfirmed
+        if handoff.get("select_logical"):
+            read_active = getattr(operations, "get_active_server_id", None)
+            if not callable(read_active):
+                return unavailable
+            if read_active() != runtime_name:
+                return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
         with db_session() as conn:
             row = conn.execute("SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=? AND is_active=1",
                                (binding["logical_server_id"], expected)).fetchone()

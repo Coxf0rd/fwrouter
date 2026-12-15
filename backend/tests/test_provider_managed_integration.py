@@ -893,7 +893,7 @@ def test_provider_handoff_requires_declared_consistent_readback(monkeypatch, cas
                 result = provider_managed.execute_provider_operation("source-a", "protocol", protocol="hysteria2", _adapter=fake)
         else:
             with provider_managed.material_handoff(
-                binding, material, select_logical=case in {"missing-active", "verified-selected"},
+                binding, material, select_logical=case in {"explicit-refusal", "missing-active", "verified-selected"},
             ):
                 result = provider_managed.verify_provider_handoff()
     finally:
