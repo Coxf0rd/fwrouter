@@ -4,6 +4,7 @@ from _test_support import configure_test_state_dir as _configure_env
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fwrouter_api.adapters.mihomo import MihomoDelayResult
@@ -167,6 +168,88 @@ def test_server_ping_resolves_custom_server_by_stable_id(monkeypatch, tmp_path: 
     assert target["runtime_target"] == "Proxy не заходить"
     assert measured["runtime_target"] == "Proxy не заходить"
     assert adapter.checked_targets == ["Proxy не заходить"]
+
+
+@pytest.mark.parametrize("case", ["undeclared", "missing-method", "noncallable", "declared"])
+def test_active_ping_requires_declared_runtime_health(monkeypatch, tmp_path: Path, case: str) -> None:
+    from types import SimpleNamespace
+
+    from fwrouter_api.routes import server_ping as ping_routes
+    from fwrouter_api.services import runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server_id, alias = "active-ping-server", "active-ping-runtime-alias"
+    _seed_server(server_id, raw_json={"_fwrouter_runtime_name": alias})
+    server_ping.record_ping_result(
+        server_id=server_id, status="success", latency_ms=19,
+        runtime_target=alias, checked_by="earlier-manual-ping",
+        error_code=None, error_message=None,
+    )
+
+    def stored_pings():
+        with db_session() as connection:
+            return [tuple(row) for row in connection.execute("SELECT * FROM server_ping_state ORDER BY server_id")]
+
+    before = stored_pings()
+    health_lookups: list[str] = []
+    health_calls: list[str] = []
+
+    def health():
+        health_calls.append(alias)
+        return SimpleNamespace(active_server_id=alias)
+
+    class Runtime(_FakeMihomoAdapter):
+        def __getattr__(self, name: str):
+            if name != "health":
+                raise AttributeError(name)
+            health_lookups.append(name)
+            if case == "missing-method":
+                raise AttributeError(name)
+            if case == "noncallable":
+                return object()
+            return health
+
+    runtime = Runtime()
+    role = runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE
+    adapter_id = "synthetic-active-ping"
+    capabilities = frozenset() if case == "undeclared" else frozenset({runtime_adapters.RUNTIME_CAPABILITY_HEALTH})
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    runtime_adapters.register_runtime_adapter(
+        runtime_adapters.RuntimeAdapterRegistration(
+            role=role,
+            adapter_id=adapter_id,
+            capabilities=capabilities,
+            priority=100,
+            replacement_targets=frozenset({adapter_id}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": False},
+            operations_factory=lambda _adapter: runtime,
+        )
+    )
+
+    response = ping_routes.get_active_server_ping_endpoint()
+    if case == "declared":
+        ping = response.data["ping"]
+        assert response.ok is True and response.error is None
+        assert ping["ok"] is True and ping["updated_state"] is False
+        assert ping["server_id"] == server_id
+        assert ping["runtime_target"] == alias
+        assert ping["probe_backend"] == "local_fallback"
+        assert ping["last_ping_ms"] == 42
+        assert health_lookups == ["health"] and health_calls == [alias]
+        assert runtime.checked_targets == [alias]
+    else:
+        posted = ping_routes.update_active_server_ping_endpoint(ping_routes.CheckActiveServerPingRequest())
+        for refused in (response, posted):
+            assert refused.ok is False and refused.error is None
+            ping = refused.data["ping"]
+            assert ping["ok"] is False and ping["updated_state"] is False
+            assert ping["status"] == "failed" and ping["last_ping_ms"] is None
+            assert ping["error_code"] == "RUNTIME_HEALTH_UNAVAILABLE"
+        assert health_lookups == ([] if case == "undeclared" else ["health", "health"])
+        assert health_calls == []
+        assert runtime.checked_targets == []
+    assert stored_pings() == before
 
 
 def test_manual_ping_state_survives_background_failure(monkeypatch, tmp_path: Path) -> None:

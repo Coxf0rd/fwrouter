@@ -14,6 +14,7 @@ from fwrouter_api.services.logical_topology import (
     persist_logical_server_probe_result,
 )
 from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter,
     runtime_adapter_operations,
@@ -1040,7 +1041,12 @@ def check_active_server_delay(
 ) -> dict[str, Any]:
     runtime_adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
     runtime_operations = runtime_adapter_operations(runtime_adapter)
-    if not callable(getattr(runtime_operations, "health", None)):
+    read_health = (
+        getattr(runtime_operations, "health", None)
+        if RUNTIME_CAPABILITY_HEALTH in (runtime_adapter.get("capabilities") or ())
+        else None
+    )
+    if not callable(read_health):
         return {
             "ok": False,
             "server_id": None,
@@ -1054,7 +1060,7 @@ def check_active_server_delay(
             "error_message": "Active runtime adapter does not expose runtime health.",
             "updated_state": False,
         }
-    health = runtime_operations.health()
+    health = read_health()
 
     if not health.active_server_id:
         return {
