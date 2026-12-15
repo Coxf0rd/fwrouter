@@ -178,17 +178,116 @@ def test_standard_structured_material_can_change_but_unknown_extended_state_cann
         profiles.validate_change_preflight('hysteria2',current)
 
 
-@pytest.mark.parametrize('verified',[True,False])
-def test_same_protocol_noop_requires_fresh_local_readback_without_provider_http(monkeypatch,verified):
-    conn,binding,fake,_=setup(monkeypatch)
-    monkeypatch.setattr(service,'verify_provider_handoff',lambda:{'ok':verified,'error_code':'PROVIDER_MEMBER_READBACK_UNCONFIRMED'})
-    result=service.execute_provider_operation('source-a','protocol',protocol='hysteria2',_adapter=fake)
-    assert result['ok'] is verified
-    assert bool(result.get('runtime_verified')) is verified
-    assert result['outcome']==('noop' if verified else 'failed')
-    assert store.get_binding(conn,'source-a')['last_outcome']==result['outcome']
-    assert fake.calls==[]
-    assert store.get_binding(conn,'source-a')['binding_revision']==binding['binding_revision']
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("verified", id="True"),
+        pytest.param("refused", id="False"),
+        "observed-after-readback", "status-after-readback", "status-after-refusal",
+        "applied-revision-after-readback", "publication-error",
+    ],
+)
+def test_same_protocol_noop_requires_fresh_local_readback_without_provider_http(monkeypatch, case):
+    from contextlib import contextmanager
+
+    from fwrouter_api.adapters import xray_common
+    from fwrouter_api.services import logical_topology, runtime_adapters, server_ping
+
+    conn, _, fake, _ = setup(monkeypatch)
+    source_ref = "source-a"
+    if case == "verified":
+        conn.execute("UPDATE provider_bindings SET last_outcome=NULL WHERE source_ref=?", (source_ref,))
+    before = store.get_binding(conn, source_ref)
+    logical_id = before["logical_server_id"]
+    runtime_name, member_runtime_name = "provider-group-runtime", "provider-member-runtime"
+    member_id = service.provider_runtime_member_id(before, 900, "hysteria2")
+    conn.execute("INSERT INTO servers (server_id, server_name) VALUES (?, ?)", (logical_id, runtime_name))
+    conn.execute("INSERT INTO logical_server_members VALUES (?, ?, ?, 1)", (logical_id, member_id, member_runtime_name))
+    monkeypatch.setattr(logical_topology, "db_session", service.db_session)
+
+    steps, observed_owner, operation_outcomes = [], [], []
+    fake.record_operation_outcome = operation_outcomes.append
+    refused = case in {"refused", "status-after-refusal"}
+
+    def publish_newer_test_state():
+        if case == "observed-after-readback":
+            store.record_config(conn, source_ref, before["binding_revision"], {
+                "server_id": 900, "location_id": 6, "protocol": "hysteria2",
+            }, observed_at=before["observed_at"] + 1)
+        elif case in {"status-after-readback", "status-after-refusal"}:
+            conn.execute("UPDATE provider_bindings SET last_outcome='partial' WHERE source_ref=?", (source_ref,))
+        elif case == "applied-revision-after-readback":
+            conn.execute("UPDATE provider_bindings SET applied_revision=NULL WHERE source_ref=?", (source_ref,))
+        observed_owner.append(store.get_binding(conn, source_ref))
+
+    class Runtime:
+        def get_logical_group_state(self, target):
+            assert target == runtime_name
+            steps.append("group")
+            if case == "status-after-refusal":
+                publish_newer_test_state()
+            return {
+                "ok": True, "logical_runtime_target": target,
+                "effective_member_runtime_identity": "old-member" if refused else member_runtime_name,
+            }
+
+    def check_delay(target, *, source, checked_by):
+        assert (target, source, checked_by) == (logical_id, "provider_validation", "provider_generation")
+        steps.append("probe")
+        publish_newer_test_state()
+        return {"ok": True}
+
+    @contextmanager
+    def writer_guard(*, timeout_seconds):
+        assert timeout_seconds == 5.0
+        steps.append("writer")
+        yield
+
+    def unexpected_refresh(*_args, **_kwargs):
+        pytest.fail("A same-protocol no-op must not refresh provider material")
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    runtime_adapters.register_runtime_adapter(runtime_adapters.RuntimeAdapterRegistration(
+        role=runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE,
+        adapter_id="provider-noop-test",
+        capabilities=frozenset({runtime_adapters.RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE}),
+        priority=0,
+        replacement_targets=frozenset(),
+        resolver=lambda: {"ready": True, "lifecycle_mode": "managed"},
+        operations_factory=lambda _: Runtime(),
+    ))
+    monkeypatch.setattr(server_ping, "check_server_delay", check_delay)
+    monkeypatch.setattr(xray_common, "xray_writer_guard", writer_guard)
+    monkeypatch.setattr(service, "_refresh_with_material", unexpected_refresh)
+    if case == "publication-error":
+        conn.execute("""
+            CREATE TEMP TRIGGER fail_noop_outcome BEFORE UPDATE OF last_outcome ON provider_bindings
+            WHEN NEW.last_outcome = 'noop'
+            BEGIN SELECT RAISE(ABORT, 'fixture-publication-error'); END
+        """)
+    expected = {
+        "verified": ("noop", None),
+        "refused": ("failed", "PROVIDER_MEMBER_READBACK_UNCONFIRMED"),
+        "publication-error": ("failed", "PROVIDER_OPERATION_FAILED"),
+    }.get(case, ("deferred", "PROVIDER_BINDING_REVISION_CONFLICT"))
+
+    with service.provider_operation_reservation_already_owned():
+        result = service.execute_provider_operation(source_ref, "protocol", protocol="hysteria2", _adapter=fake)
+
+    assert result["ok"] is (case == "verified")
+    assert bool(result.get("runtime_verified")) is (case == "verified")
+    assert (result["outcome"], result.get("error_code")) == expected
+    assert operation_outcomes == [expected[0]]
+    assert fake.calls == [] and steps == (["group", "writer"] if refused else ["group", "probe", "writer"])
+    current = store.get_binding(conn, source_ref)
+    if case in {"verified", "refused"}:
+        assert current == {**before, "last_outcome": expected[0]}
+        if case == "verified":
+            assert result["changed"] is False
+    else:
+        assert current == observed_owner[0]
+        assert result["last_good_retained"] is True and result["mutation_attempted"] is False
+    assert "fixture-publication-error" not in repr(result)
 
 
 def test_provider_vless_unknown_uri_option_rejects_without_echoing_material():

@@ -715,14 +715,44 @@ def execute_provider_operation(source_ref: str, action: str, *, member_id: str |
                 if (protocol == binding["protocol"] and protocol == binding["observed_protocol"]
                         and binding["applied_revision"] == binding["binding_revision"]):
                     with material_handoff(binding, {"server_id": binding["current_member_id"],
+                                                   "location_id": binding["current_location_id"],
                                                    "protocol": binding["observed_protocol"]},
                                           select_logical=_select_logical):
                         readback = verify_provider_handoff()
-                    if not readback.get("ok"):
-                        raise ProviderError(readback.get("error_code") or "PROVIDER_LOCAL_VERIFICATION_FAILED")
-                    outcome = "noop"
-                    with db_session() as conn:
-                        conn.execute("UPDATE provider_bindings SET last_outcome=? WHERE source_ref=?", (outcome, source_ref))
+                    failure = {
+                        "ok": False, "last_good_retained": True, "requested_member_id": member_id,
+                        "mutation_attempted": False, "switch_attempted": False,
+                        "provider_status_code": None, "retry_after_seconds": None, "not_before": None,
+                    }
+                    if not isinstance(readback, dict) or type(readback.get("ok")) is not bool:
+                        outcome = "failed"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+                    verified_outcome = "noop" if readback["ok"] else "failed"
+                    # Keep publication under the existing writer, not the readback. A failure
+                    # here must not fall through to the general operation outcome writer.
+                    published = False
+                    try:
+                        with xray_writer_guard(timeout_seconds=5.0):
+                            if _provider_binding_is_current(binding):
+                                with db_session() as conn:
+                                    updated = conn.execute(
+                                        """UPDATE provider_bindings SET last_outcome=?
+                                           WHERE source_ref=? AND binding_revision=?
+                                             AND last_outcome IS ? AND applied_revision IS ?""",
+                                        (verified_outcome, source_ref, binding["binding_revision"],
+                                         binding["last_outcome"], binding["applied_revision"]),
+                                    )
+                                    published = updated.rowcount == 1
+                    except Exception:
+                        outcome = "failed"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_OPERATION_FAILED"}
+                    if not published:
+                        outcome = "deferred"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_BINDING_REVISION_CONFLICT"}
+                    outcome = verified_outcome
+                    if not readback["ok"]:
+                        return {**failure, "outcome": outcome,
+                                "error_code": readback.get("error_code") or "PROVIDER_LOCAL_VERIFICATION_FAILED"}
                     return {"ok": True, "outcome": outcome, "changed": False, "runtime_verified": True}
                 from fwrouter_api.services.provider_adapters import validate_provider_protocol_change
                 configs = adapter.get_configs(int(binding["resource_id"]), budget=budget, max_age_s=0)
