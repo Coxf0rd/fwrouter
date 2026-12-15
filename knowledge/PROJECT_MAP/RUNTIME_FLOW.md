@@ -105,6 +105,30 @@ non-boolean values, the VPN resolver tests literal false while the explicit-clie
 resolver uses truthiness. This describes saved-state readback, not a registration
 input, control grant, or proof of working egress.
 
+## Adapter boundary evidence map (v1)
+
+The current registry resolves two roles: `vpn_dataplane` (managed Mihomo or an
+external transparent contour) and `explicit_client_runtime` (managed Xray or an
+external explicit-client replacement). Tailscale is a separate ingress provider,
+not a runtime role. Readiness is neither functional health nor egress proof.
+See [component ownership](ARCHITECTURE.md#component-relationships) and the
+[API/CLI readbacks](../API_AND_CLI.md#cli--runner-entrypoints). This map labels
+current source contracts; it does not introduce a wire version or a gate.
+
+| Evidence boundary | Existing executable cases |
+| --- | --- |
+| VPN contour readiness without Core switch authority; controller read failure does not imply a switch | [`test_ready_external_vpn_contour_does_not_authorize_core_selector_switch`](../../backend/tests/test_modules_lifecycle.py), [`test_manual_watchdog_runtime_authority[external-read-error]`](../../backend/tests/test_watchdog.py) |
+| Absent VPN runtime and incompatible operations; callable but undeclared differs from declared but missing | [`test_member_ping_runtime_capability_contract[absent]`](../../backend/tests/test_logical_topology.py), [`test_selector_restore_requires_declared_callable_apply_selector[undeclared]` and `[missing]`](../../backend/tests/test_selector.py) |
+| Explicit-client replacement and independent identities: hiding or losing a compatible endpoint affects only that role | [`test_external_runtime_ownership_preserves_connection_and_role_boundaries`](../../backend/tests/test_runtime_adapters.py) |
+| Ingress observation/identity versus per-subject intent; sharing a peer ID does not share policy across registered connections | [`test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent`](../../backend/tests/test_subject_inventory.py) |
+| Trusted-host readback keeps absent intent distinct from DIRECT; typed registry audit records configuration, not private values or runtime effects | [`test_routing_show_reads_serialized_state[missing-intent]`](../../backend/tests/test_config_cli.py), [`test_external_registry_audit_tracks_only_configuration_and_redacts_values`](../../backend/tests/test_admin_audit_events.py) |
+
+The [gate manifest](../../tests/gates/manifest.json) owns routine selection.
+The [hosted scenario inventory](../../tests/acceptance/scenarios.json) separately
+defines functional Xray readback and Core packet checks. These are test references,
+not results. None establishes concurrent multi-egress, installed-host acceptance,
+or [native proof](../NATIVE_PROOF.md).
+
 ## VPN-auto Selection Ownership (Source Checkpoint)
 
 Core owns the global `vpn-auto` selector target, `routing_global_state.active_auto_server_id`, and selection provenance. Watchdog and manual recovery provide a revision-bound decision snapshot; they do not write selection state directly. Core snapshots intent, eligibility, active/provenance, and runtime identity, then performs bounded network probes outside the shared writer guard. It reacquires the guard, revalidates the snapshot and candidate path, applies and reads back the exact target, and commits selection with a revision CAS.
