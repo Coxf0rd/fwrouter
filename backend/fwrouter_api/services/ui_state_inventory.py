@@ -6,6 +6,7 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_source_observations import (
     cached_external_source_observations,
     external_source_observation_cache_key,
+    resolve_unscoped_subject_observation,
 )
 from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
@@ -184,6 +185,7 @@ def list_ui_settings_inventory(
                     SELECT
                         s.subject_id, s.subject_type, s.subject_role, s.implementation_kind, s.display_name, s.alias, s.desired_mode, s.applied_mode,
                         s.apply_state, s.runtime_state, s.is_active, s.last_seen_at, s.last_traffic_at,
+                        json_extract(s.metadata_json, '$.connection_id') AS provider_connection_id,
                         json_extract(s.metadata_json, '$.detail.provider_ip') AS provider_ip,
                         json_extract(s.metadata_json, '$.detail.tailscale_ip') AS legacy_provider_ip,
                         json_extract(s.metadata_json, '$.detail.ip_address') AS ip_address,
@@ -214,23 +216,16 @@ def list_ui_settings_inventory(
                         cached_state = peek_live_probe_cache(external_source_observation_cache_key(provider))
                         if isinstance(cached_state, dict):
                             provider_states[provider] = cached_state
-                provider_observations = {
-                    provider: (
-                        state.get("by_subject_id")
-                        if isinstance(state.get("by_subject_id"), dict)
-                        else {}
-                    )
-                    for provider, state in provider_states.items()
-                    if isinstance(state, dict)
-                }
                 user_override_modes = _active_user_override_modes([str(row["subject_id"]) for row in rows])
                 for row in rows:
                     subject_id = str(row["subject_id"])
                     desired = str(row["desired_mode"] or "global").upper()
                     applied = str(row["applied_mode"] or row["desired_mode"] or "global").upper()
                     implementation_kind = str(row["implementation_kind"] or row["subject_type"] or "external_network_client")
-                    live_observation = provider_observations.get(implementation_kind.strip().lower(), {}).get(subject_id)
-                    live_observation = live_observation if isinstance(live_observation, dict) else None
+                    provider = implementation_kind.strip().lower()
+                    live_observation, _ = resolve_unscoped_subject_observation(
+                        provider, subject_id, row["provider_connection_id"], provider_states.get(provider)
+                    )
                     live_presence = str((live_observation or {}).get("presence") or "")
                     live_online = live_presence == "online" if live_presence else None
                     live_ip = live_observation.get("ip_address") if live_observation else None

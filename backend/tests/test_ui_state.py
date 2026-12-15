@@ -1425,6 +1425,20 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
         },
     )
 
+    original_scoped = next(
+        item for item in list_ui_settings_inventory(role="external_network_source", query="", limit=50)
+        if item["subject_id"] == "tailscale:node-1"
+    )
+    assert original_scoped["live_observation"] is None and original_scoped["live_state"] == "unknown"
+    assert original_scoped["online"] is True and original_scoped["hostname"] == "macbook"
+
+    # This node's positive observation is for the unscoped legacy subject.
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE subjects SET metadata_json = json_remove(metadata_json, '$.connection_id') WHERE subject_id = ?",
+            ("tailscale:node-1",),
+        )
+
     all_items = list_ui_settings_inventory(role="all", query="", limit=50)
     docker_items = list_ui_settings_inventory(role="docker_runtime", query="", limit=50)
     lan_items = list_ui_settings_inventory(role="lan_client", query="desk", limit=50)
@@ -1453,6 +1467,60 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
     workspace = get_ui_settings_workspace()
     assert workspace["counts"]["external_network_source"] == 1
     assert workspace["counts"]["vless_client"] == 0
+
+    from fwrouter_api.services import external_source_observations, ui_state_inventory
+    from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
+
+    scope = "tailscale-node"
+    subject_id = f"{scope}:shared-peer"
+    with db_session() as connection:
+        connection.execute(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
+                desired_mode, applied_mode, apply_state, runtime_state, is_active, metadata_json
+            ) VALUES (?, 'external_network_client', 'external_network_source', 'tailscale', ?, '',
+                      'direct', 'direct', 'clean', 'active', 1, json(?))
+            """,
+            (subject_id, subject_id, json.dumps({
+                "connection_id": scope,
+                "detail": {"provider_ip": "192.0.2.21", "online": False},
+            })),
+        )
+
+    sample = external_source_observations.external_source_observations_from_payload("tailscale", {
+        "Peer": [{
+            "ID": "shared-peer",
+            "Online": True,
+            "HostName": "unscoped-peer",
+            "TailscaleIPs": ["192.0.2.22"],
+        }],
+    })
+    assert sample["by_subject_id"][subject_id]["presence"] == "online"
+    cache_key = external_source_observations.external_source_observation_cache_key("tailscale")
+    calls = []
+
+    def fake_read(provider):
+        assert provider == "tailscale"
+        calls.append(provider)
+        return get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
+
+    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", fake_read)
+    clear_live_probe_cache()
+    # The blocking health projection can consult this same cache before the inventory reader.
+    get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
+    for live in (True, False):
+        assert peek_live_probe_cache(cache_key) == sample
+        item = next(
+            item for item in list_ui_settings_inventory(role="external_network_source", live_observations=live)
+            if item["subject_id"] == subject_id
+        )
+        assert calls == ["tailscale"]
+        assert item["live_observation"] is None and item["live_state"] == "unknown"
+        assert item["online"] is False
+        assert item["ip_address"] == "192.0.2.21"
+        assert item["hostname"] is None and item["display_name"] == "192.0.2.21"
+        assert item["committed_desired_mode"] == "DIRECT" and item["runtime_state"] == "active"
 
 
 def test_ui_settings_inventory_external_client_exposes_subscription_url(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
