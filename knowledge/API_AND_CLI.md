@@ -55,6 +55,20 @@ default is `null` when rules are not configured. An `in_sync` projection does
 not verify live enforcement. The local API may carry extra details in either
 response; these commands do not echo or save them.
 
+`fwrouter clients summary` makes one `GET /api/v2/state/subjects?limit=10&include_legacy=false`.
+The API returns a sample of up to 10 non-deleted subjects before the CLI classifies
+them. The command reports the sample size, how many were recognized as clients,
+how many had an unrecognized type, and counts by API projection state for clients
+only. Host, Docker and router Core subjects are not clients. This is not a full
+client inventory or a network diagnosis. A successful read does not prove that a
+client is online or that its traffic is routed. The bounded API response can
+contain identities and other client details in memory; the command prints only
+aggregate counts and does not save the response.
+
+Use this command once, not for polling. It is not fully passive: on a cache miss
+the API can run its usual Tailscale, Mihomo and dataplane probes, including active
+DNS queries for already configured rules that can populate runtime sets.
+
 `fwrouter status --diagnostics` makes one `GET /api/v2/diagnose?view=summary`.
 It prints only `ok`, the reported overall `status`, and the six section statuses:
 database, subjects, routing, VPN, connections, and watchdog. It exits 0 only

@@ -15,6 +15,11 @@ from urllib.request import (
 )
 
 from fwrouter_api.services.health_contract import USER_HEALTH_STATES
+from fwrouter_api.services.subject_taxonomy import (
+    CLIENT_PLANE_SUBJECT_TYPES,
+    CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES,
+    normalize_subject_type,
+)
 
 
 _HEALTH_URL = "http://127.0.0.1:5000/api/v2/health"
@@ -25,6 +30,8 @@ _ROUTING_URL = "http://127.0.0.1:5000/api/v2/state/routing"
 _EVENTS_SAMPLE_LIMIT = 10
 _EVENTS_URL = f"http://127.0.0.1:5000/api/v2/events/recent?type=operational&limit={_EVENTS_SAMPLE_LIMIT}&view=summary"
 _RULES_URL = "http://127.0.0.1:5000/api/v2/state/rules"
+_SUBJECT_SAMPLE_LIMIT = 10
+_SUBJECTS_URL = f"http://127.0.0.1:5000/api/v2/state/subjects?limit={_SUBJECT_SAMPLE_LIMIT}&include_legacy=false"
 _RESPONSE_LIMIT = 64 * 1024
 _SOCKET_TIMEOUT = 5.0
 _MODULE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -246,6 +253,44 @@ def _project_rules(document: dict[str, object]) -> dict[str, object] | None:
     }}
 
 
+def _project_clients(document: dict[str, object]) -> dict[str, object] | None:
+    if document.get("ok") is not True or "error" not in document or document["error"] is not None:
+        return None
+    data = document.get("data")
+    subjects = data.get("subjects") if isinstance(data, dict) else None
+    if not isinstance(subjects, dict):
+        return None
+    items, summary = subjects.get("items"), subjects.get("summary")
+    total = summary.get("total_count") if isinstance(summary, dict) else None
+    if not isinstance(items, list) or type(total) is not int or total != len(items) or total > _SUBJECT_SAMPLE_LIMIT:
+        return None
+
+    counts = dict.fromkeys(USER_HEALTH_STATES, 0)
+    unclassified = 0
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        intent, projection = item.get("intent"), item.get("projection")
+        details = intent.get("details") if isinstance(intent, dict) else None
+        subject_type = details.get("subject_type") if isinstance(details, dict) else None
+        state = projection.get("state") if isinstance(projection, dict) else None
+        if not isinstance(subject_type, str) or not subject_type.strip() or not _state_token(state, USER_HEALTH_STATES):
+            return None
+        kind = normalize_subject_type(subject_type)
+        if kind in CLIENT_PLANE_SUBJECT_TYPES:
+            counts[state] += 1
+        elif kind not in CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES:
+            unclassified += 1
+
+    return {
+        "ok": True,
+        "sampled_subject_count": total,
+        "sampled_client_count": sum(counts.values()),
+        "unclassified_subject_count": unclassified,
+        "client_projection_counts": counts,
+    }
+
+
 def _failure(code: str) -> int:
     print(json.dumps({"ok": False, "error_code": code}, sort_keys=True))
     return 1
@@ -265,6 +310,15 @@ def main(command: str, argv: list[str]) -> int:
     elif command == "rules":
         parser.add_argument("action", choices=("show",))
         url, project = _RULES_URL, _project_rules
+    elif command == "clients":
+        parser.description = (
+            "One sample of up to 10 non-deleted subjects, filtered to client types after sampling. "
+            "Not a complete client list or a network diagnosis. Not fully passive: on a cache miss the API "
+            "may run its usual Tailscale, Mihomo, and dataplane probes, including active DNS queries "
+            "for configured rules that can populate runtime sets. Use once, not for polling."
+        )
+        parser.add_argument("action", choices=("summary",))
+        url, project = _SUBJECTS_URL, _project_clients
     elif command == "status":
         parser.add_argument("--diagnostics", action="store_true", help="Read the diagnostic status summary.")
         url, project = _HEALTH_URL, _project_status

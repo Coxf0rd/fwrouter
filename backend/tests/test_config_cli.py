@@ -86,6 +86,7 @@ def test_global_help_exposes_configuration_client_without_running_operation(caps
     assert "routing" in help_text
     assert "events" in help_text
     assert "rules" in help_text
+    assert "clients" in help_text
 
 
 class _ResponseBody(BytesIO):
@@ -578,11 +579,118 @@ def test_status_diagnostics_rejects_incomplete_or_invalid_status(monkeypatch, ca
     _assert_read_request(requests, _DIAGNOSTICS_SUMMARY_PATH)
 
 
+_CLIENTS_SAMPLE_PATH = "state/subjects?limit=10&include_legacy=false"
+
+
+def test_clients_summary_reads_serialized_subject_sample(monkeypatch, capsys, tmp_path: Path):
+    from fwrouter_api.cli import main
+    from fwrouter_api.core.config import get_settings
+    from fwrouter_api.db.connection import db_session, readonly_db_session_scope
+    from fwrouter_api.routes.state import get_state_subjects_endpoint
+    from fwrouter_api.services import provider_recovery, state_projection
+
+    assert get_settings().paths.db_path.is_relative_to(tmp_path)
+    monkeypatch.setattr(provider_recovery, "emergency_override", lambda: None)
+    monkeypatch.setattr(state_projection, "build_runtime_enforcement_state", lambda: {
+        "supported_modes": {"direct": True, "vpn": False, "selective": False},
+    })
+    monkeypatch.setattr(
+        state_projection, "cached_external_source_observations",
+        lambda provider: {"ok": True, "provider": provider, "provider_connection_id": None, "by_subject_id": {}},
+    )
+
+    fixtures = [
+        # Highest priority but deleted, therefore not part of the ten-row window.
+        ("lan", "lan_client", "native", "direct", "clean", 1, 1),
+        ("lan", "lan_client", "native", "direct", "failed", 1, 0),
+        ("tailscale", "external_network_source", "tailscale", "direct", "clean", 1, 0),
+        ("xray", "vless_client", "xray", "disabled", "clean", 1, 0),
+        ("host", "host_runtime", "native", "direct", "clean", 1, 0),
+        ("docker", "docker_runtime", "native", "direct", "clean", 1, 0),
+        ("fwrouter", "router_core", "native", "direct", "clean", 1, 0),
+        ("future-kind", "unknown", "unknown", "direct", "clean", 1, 0),
+        ("host", "host_runtime", "native", "direct", "clean", 1, 0),
+        ("host", "host_runtime", "native", "direct", "clean", 1, 0),
+        ("lan", "lan_client", "native", "direct", "clean", 0, 0),
+        ("lan", "lan_client", "native", "direct", "clean", 0, 0),  # Outside the window.
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, desired_mode, apply_state,
+                is_active, is_deleted, applied_mode, runtime_state, stable_key, alias, last_seen_at, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'direct', 'active', ?, ?, ?, ?)
+            """,
+            [
+                (f"private-subject-{index}", *row, f"private-key-{index}", f"private-alias-{index}",
+                 f"2026-01-{31 - index:02d}T00:00:00Z",
+                 json.dumps({"connection_id": "private-connection"}) if index == 2 else None)
+                for index, row in enumerate(fixtures)
+            ],
+        )
+
+    with readonly_db_session_scope():
+        payload = get_state_subjects_endpoint(include_deleted=False, limit=10, include_legacy=False).model_dump(mode="json")
+    items = payload["data"]["subjects"]["items"]
+    assert {item["entity"]["id"] for item in items} == {f"private-subject-{index}" for index in range(1, 11)}
+    assert all("legacy" not in item for item in items)
+    data = json.dumps(payload).encode()
+    assert b"private-subject-2" in data and b"private-alias-2" in data
+    requests, body = _fake_read_api(monkeypatch, data)
+
+    assert main(["clients", "summary"]) == 0
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {
+        "ok": True, "sampled_subject_count": 10, "sampled_client_count": 4, "unclassified_subject_count": 1,
+        "client_projection_counts": {
+            "healthy": 0, "warning": 0, "degraded": 0, "failed": 1, "inactive": 1, "disabled": 1, "unknown": 1,
+        },
+    }
+    _assert_read_request(requests, _CLIENTS_SAMPLE_PATH)
+    assert body.read_sizes == [64 * 1024 + 1] and body.closed
+
+
+@pytest.mark.parametrize("case", ["missing-intent", "type-nonstring", "state-enum", "total-type", "oversized", "api-refused"])
+def test_clients_summary_rejects_invalid_sample_without_partial_output(monkeypatch, capsys, case):
+    from fwrouter_api.cli import main
+
+    row = {
+        "intent": {"details": {"subject_type": "lan"}},
+        "projection": {"state": "healthy"},
+        "entity": {"label": "synthetic-private-label"},
+    }
+    subjects = {"items": [row], "summary": {"total_count": 1}}
+    payload = {"ok": True, "error": None, "data": {"subjects": subjects}}
+    if case == "missing-intent":
+        del row["intent"]
+    elif case == "type-nonstring":
+        row["intent"]["details"]["subject_type"] = []
+    elif case == "state-enum":
+        row["projection"]["state"] = "synthetic-private-state"
+    elif case == "total-type":
+        subjects["summary"]["total_count"] = True
+    elif case == "oversized":
+        subjects["items"] *= 11
+        subjects["summary"]["total_count"] = 11
+    else:
+        payload.update(ok=False, error={"message": "synthetic-private-error"})
+
+    requests, _ = _fake_read_api(monkeypatch, json.dumps(payload).encode())
+    assert main(["clients", "summary"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {"ok": False, "error_code": "LOCAL_API_RESPONSE_INVALID"}
+    _assert_read_request(requests, _CLIENTS_SAMPLE_PATH)
+
+
 @pytest.mark.parametrize(("argv", "path"), [
     (["events", "summary"], _EVENTS_SAMPLE_PATH),
     (["rules", "show"], "state/rules"),
     (["status", "--diagnostics"], _DIAGNOSTICS_SUMMARY_PATH),
-], ids=["events", "rules", "status-diagnostics"])
+    (["clients", "summary"], _CLIENTS_SAMPLE_PATH),
+], ids=["events", "rules", "status-diagnostics", "clients"])
 @pytest.mark.parametrize(("status", "payload", "code", "reads"), [
     (302, b"synthetic-private-redirect", "LOCAL_API_REQUEST_FAILED", []),
     (403, b"synthetic-private-denial", "LOCAL_API_REQUEST_FAILED", []),
@@ -603,7 +711,9 @@ def test_summary_cli_preserves_bounded_trusted_transport(monkeypatch, capsys, ar
     ["rules", "show", "--url", "http://invalid.example"],
     ["status", "--diag"],
     ["status", "--diagnostics", "--url", "http://invalid.example"],
-], ids=["events", "rules", "status-diagnostics-abbreviated", "status-diagnostics-extra"])
+    ["clients", "list"],
+    ["clients", "summary", "--limit", "11"],
+], ids=["events", "rules", "status-diagnostics-abbreviated", "status-diagnostics-extra", "clients-list", "clients-extra"])
 def test_summary_cli_rejects_extra_arguments_before_transport(monkeypatch, argv):
     from fwrouter_api.cli import main
 
