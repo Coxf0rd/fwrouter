@@ -352,7 +352,7 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     modules, connections, cached = _managed_health_modules(monkeypatch)
     monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
     monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
-    _xray_health_clock(monkeypatch)
+    _health_clock(monkeypatch)
     monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
         "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
