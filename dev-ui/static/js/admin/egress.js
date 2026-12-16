@@ -2,15 +2,18 @@ import { notify } from "../core/activity.js";
 import { reportRead, showPending } from "../core/interaction.js";
 import { $ } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid, errorText } from "../core/backend.js";
+import { api, has, isObj, invalid, errorText, readOnly } from "../core/backend.js";
 import { egressSample } from "../demo/data.js";
 import { stamp, na } from "../core/format.js";
 let egress = null,
   egressBusy = false,
   egressError = "";
 export function renderEgress() {
-  const result = api ? egress : egressSample;
   const btn = $("refreshEgress");
+  const unsupported = readOnly && !has("getEgressIps");
+  btn.closest(".egress").hidden = unsupported;
+  if (unsupported) return;
+  const result = api ? egress : egressSample;
   for (const k of ["direct", "vpn"]) {
     const output = $(k === "direct" ? "egressDirectIp" : "egressVpnIp");
     output.textContent = result?.[k] || "—";

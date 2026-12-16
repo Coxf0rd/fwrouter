@@ -56,6 +56,11 @@
   let currentClientIp = "";
   let currentSubjectId = "";
   let currentSubject = null;
+  let whoamiReadId = 0;
+  let acceptedWhoamiReadId = 0;
+  let failedAuthoritativeWhoamiReadId = 0;
+  let pendingForcedWhoami = null;
+  let currentSubjectServerId = null;
   let currentServerName = "DIRECT";
   let currentUserMode = "SELECTIVE";
   let currentUserModeSource = "GLOBAL";
@@ -342,21 +347,34 @@
 
     const isAuto = isAutoOverride(userServerOverride || "VPN-AUTO");
     const hasServer = Boolean(currentServerName && currentServerName !== "DIRECT");
+    const scopedRuntime = effectiveStateOf(currentSubject)?.scoped_runtime;
+    const pendingScopedVpn =
+      (currentUserMode === "VPN" || currentUserMode === "SELECTIVE")
+      && currentUserModeSource !== "EMERGENCY_DIRECT"
+      && !!currentSubjectId && scopedRuntime?.subject_id === currentSubjectId
+      && [
+        "pending_missing_vpn_runtime",
+        "pending_unresolved_subject_match",
+        "pending_core_bypass",
+      ].includes(scopedRuntime.status);
+    const statusActive = hasServer && !pendingScopedVpn;
     const parsed = parseCurrentServerName(currentServerName);
     const mode = modeStatusLabel();
     const serverSource = isAuto ? "VPN-auto" : "Manual";
 
     let statusText = t("user.status.off");
 
-    if (hasServer) {
+    if (statusActive) {
       statusText = t("user.status.connected", { server: parsed.full, source: serverSource, mode });
+    } else if (hasServer) {
+      statusText = mode;
     } else {
       statusText = t("user.status.disconnected", { source: serverSource, mode });
     }
 
     node.textContent = statusText;
 
-    setStatusChip("userStatusState", hasServer ? t("user.status.active") : t("user.status.inactive"), hasServer ? "green" : "neutral");
+    setStatusChip("userStatusState", statusActive ? t("user.status.active") : t("user.status.inactive"), statusActive ? "green" : "neutral");
     setStatusChip("userStatusSource", modeSourceLabel(currentUserModeSource), modeSourceTone());
 
     if (currentUserMode === "DIRECT") {
@@ -373,7 +391,7 @@
     const titleNode = el("serverCurrentName");
     const protoNode = el("serverCurrentProto");
 
-    const text = String(name || "DIRECT");
+    const text = name === null ? "" : String(name || "DIRECT");
     const displayText = text === "DIRECT" ? text : window.FwrouterLabels.safeHumanServerLabel(text);
     currentServerName = text;
 
@@ -588,22 +606,105 @@
     return String(match?.server_name || normalized).trim();
   }
 
-  async function loadCurrentWhoami(options) {
-    const opts = options || {};
-    const data = dataStore
-      ? await dataStore.getWhoami({ force: Boolean(opts.force) })
-      : await fetchApiV2("/ui/whoami", { cache: "no-store" });
-    const whoami = data.whoami || {};
-    const subject = whoami.subject || null;
-    const detail = subject && typeof subject.detail === "object" ? subject.detail : {};
+  function observedServerOverrideId(override, subjectId) {
+    if (!subjectId) return null;
+    if (override === null) return "";
+    return override?.subject_id === subjectId && typeof override.selected_server_id === "string"
+      ? override.selected_server_id.trim() || null : null;
+  }
 
+  function subjectServerControlOverride(subject, overrideId) {
+    if (overrideId === "") return "VPN-AUTO";
+    return overrideId && effectiveStateOf(subject)?.server_override?.apply_state === "clean"
+      ? getKnownServerName(overrideId) : "";
+  }
+
+  function identityIsUnconfirmed() {
+    return failedAuthoritativeWhoamiReadId > acceptedWhoamiReadId;
+  }
+
+  function canUseGlobalServerLabel() {
+    const effective = effectiveStateOf(currentSubject);
+    const source = currentSubject?.mode_source || effective?.mode_source;
+    return currentSubjectServerId === "" && !identityIsUnconfirmed()
+      && String(source || "").toUpperCase() !== "EMERGENCY_DIRECT";
+  }
+
+  function recordedSubjectServerLabel(subject, overrideId) {
+    const effective = effectiveStateOf(subject) || {};
+    const source = String(subject?.mode_source || effective.mode_source || "").toUpperCase();
+    const applied = String(subject?.applied_mode || "").toUpperCase();
+    const effectiveMode = String(subject?.effective_mode || effective.effective_mode || "").toUpperCase();
+    const mode = applied === "GLOBAL" ? effectiveMode : applied;
+    if (mode === "DIRECT" || mode === "DISABLED" || (source === "EMERGENCY_DIRECT" && effectiveMode === "DIRECT")) {
+      return "DIRECT";
+    }
+    return overrideId && ["VPN", "SELECTIVE"].includes(mode) && effective.server_override?.apply_state === "clean"
+      && effective.selected_server_source === "subject_override" && effective.selected_server_id === overrideId
+      ? getKnownServerName(overrideId) : null;
+  }
+
+  async function loadCurrentWhoami(options) {
+    if (pendingForcedWhoami) return pendingForcedWhoami;
+    const force = Boolean(options?.force);
+    const read = readCurrentWhoami(force);
+    if (!force) return read;
+    pendingForcedWhoami = read;
+    try {
+      return await read;
+    } finally {
+      pendingForcedWhoami = null;
+    }
+  }
+
+  async function readCurrentWhoami(force) {
+    const readId = ++whoamiReadId;
+    const authoritative = force || !dataStore;
+    let whoami, subject, subjectId;
+    try {
+      const data = dataStore
+        ? await dataStore.getWhoami({ force })
+        : await fetchApiV2("/ui/whoami", { cache: "no-store" });
+      if (!force && pendingForcedWhoami) return pendingForcedWhoami;
+      whoami = data?.whoami;
+      subject = whoami?.subject;
+      subjectId = typeof subject?.subject_id === "string" ? subject.subject_id.trim() : "";
+      if ((subject !== null && !subjectId)
+          || readId < Math.max(acceptedWhoamiReadId, failedAuthoritativeWhoamiReadId)
+          || (!authoritative && identityIsUnconfirmed())) {
+        throw new Error(t("state.apply_unconfirmed"));
+      }
+    } catch (error) {
+      if (authoritative && readId > Math.max(acceptedWhoamiReadId, failedAuthoritativeWhoamiReadId)) {
+        failedAuthoritativeWhoamiReadId = readId;
+        setServerCurrentLabel(null);
+        syncModeSegment();
+      }
+      throw error;
+    }
+
+    const subjectChanged = subjectId !== currentSubjectId;
+    const overrideId = observedServerOverrideId(effectiveStateOf(subject)?.server_override, subjectId);
+    const selectionChanged = subjectChanged || overrideId !== currentSubjectServerId;
+    const controlOverride = subjectServerControlOverride(subject, overrideId);
+    const controlsChanged = selectionChanged || controlOverride !== userServerOverride;
+    acceptedWhoamiReadId = readId;
     currentSubject = subject;
-    currentClientIp = String(detail.ip_address || whoami.client_ip || currentClientIp || "").trim();
-    currentSubjectId = String(subject?.subject_id || currentSubjectId || "").trim();
+    currentClientIp = String(subject?.detail?.ip_address || whoami.client_ip || (subjectChanged ? "" : currentClientIp)).trim();
+    currentSubjectId = subjectId;
+    currentSubjectServerId = overrideId;
     currentAdminMode = subject ? adminModeOf(subject) : "GLOBAL";
+    userServerOverride = controlOverride;
+    if (subjectChanged) {
+      preferredServer = "";
+      lastAutoPreferred = "";
+    }
+    const label = recordedSubjectServerLabel(subject, overrideId);
+    if (label !== null || selectionChanged || overrideId !== "") setServerCurrentLabel(label);
+    if (controlsChanged) syncSelectionStateFromOverride();
     syncModeSegment();
 
-    return { whoami, subject };
+    return { whoami, subject, subjectId, readId };
   }
 
   async function loadCurrentUiClient() {
@@ -618,19 +719,20 @@
 
   async function loadUserServerOverride(options) {
     const opts = options || {};
+    let readId = 0;
     try {
-      const { subject } = await loadCurrentWhoami({ force: Boolean(opts.force) });
-      const uiClient = subject || await loadCurrentUiClient();
+      const { subject, subjectId, readId: observationId } = await loadCurrentWhoami({ force: Boolean(opts.force) });
+      readId = observationId;
+      if (!subjectId || readId !== acceptedWhoamiReadId || identityIsUnconfirmed()) return null;
+      const uiClient = subject;
       const [routerData, overrideData] = await Promise.all([
         dataStore ? dataStore.getRouterSummary({ force: Boolean(opts.force) }) : fetchApiV2("/ui/router-summary", { cache: "no-store" }),
-        currentSubjectId
-          ? fetchApiV2(`/subjects/${encodeURIComponent(currentSubjectId)}/server-override`, { cache: "no-store" })
-          : Promise.resolve({}),
+        fetchApiV2(`/subjects/${encodeURIComponent(subjectId)}/server-override`, { cache: "no-store" }),
       ]);
-
-      const override = overrideData.server_override || null;
-      const overrideId = String(override?.selected_server_id || "").trim();
-      const overrideName = overrideId ? getKnownServerName(overrideId) : "";
+      if (readId !== acceptedWhoamiReadId || subjectId !== currentSubjectId || identityIsUnconfirmed()) return null;
+      const overrideId = observedServerOverrideId(overrideData?.server_override, subjectId);
+      if (overrideId === null || overrideId !== currentSubjectServerId) return null;
+      const controlOverride = subjectServerControlOverride(uiClient, overrideId);
       const effectiveState = effectiveStateOf(uiClient);
       const appliedMode = String(uiClient?.applied_mode || subject?.applied_mode || uiClient?.desired_mode || subject?.desired_mode || "GLOBAL").toUpperCase();
       const effectiveMode = String(uiClient?.effective_mode || effectiveState.effective_mode || subject?.effective_mode || "").toUpperCase();
@@ -638,9 +740,10 @@
       currentUserMode = resolveUserMode(appliedMode === "GLOBAL" ? (effectiveMode || "SELECTIVE") : (appliedMode === "DISABLED" ? "DIRECT" : appliedMode));
       const router = routerData.router || {};
       const routerTarget = String(router.current_server_name || "").trim();
-      const effectiveTarget = overrideName || (appliedMode === "DIRECT" ? "DIRECT" : routerTarget || t("routing.server_name_unavailable"));
+      const effectiveTarget = recordedSubjectServerLabel(uiClient, overrideId)
+        || (overrideId || !canUseGlobalServerLabel() ? null : routerTarget || null);
 
-      userServerOverride = overrideName || "VPN-AUTO";
+      userServerOverride = controlOverride;
 
       const nextPreferred = effectiveTarget && effectiveTarget !== "DIRECT" ? String(effectiveTarget).trim() : "";
       if (nextPreferred) {
@@ -654,9 +757,7 @@
 
       syncSelectionStateFromOverride();
 
-      if (effectiveTarget) {
-        setServerCurrentLabel(effectiveTarget);
-      }
+      setServerCurrentLabel(effectiveTarget);
 
       updatePowerModeTone();
       updateUserStatus();
@@ -672,6 +773,7 @@
         },
       };
     } catch (e) {
+      if (readId && (readId !== acceptedWhoamiReadId || identityIsUnconfirmed())) return null;
       setText("serversState", t("status.error_prefix", { message: actionMessage(e) }));
       return null;
     }
@@ -703,7 +805,7 @@
     fillAutoPicker(autoRows.map((r) => r.name), visibleAllRows);
     fillAllPicker(visibleAllRows);
 
-    if (!currentServerName || currentServerName === "DIRECT") {
+    if (canUseGlobalServerLabel() && (!currentServerName || currentServerName === "DIRECT")) {
       setServerCurrentLabel(srv.now || "DIRECT");
     } else {
       syncCurrentHighlights();
@@ -1013,6 +1115,14 @@
     return false;
   }
 
+  function currentPowerSelectionTarget() {
+    if (!currentSubjectId || identityIsUnconfirmed() || currentSubjectServerId === null) return "";
+    if (currentSubjectServerId !== "") {
+      return effectiveStateOf(currentSubject)?.server_override?.apply_state === "clean" ? "VPN-AUTO" : "";
+    }
+    return currentSelectionToTarget() || getRememberedAutoTarget() || currentServerName || activeAllValue || activeAutoValue;
+  }
+
   async function onPowerClick() {
     if (powerApplyInFlight) return;
     if (isUserPowerLockedByAdmin()) {
@@ -1026,17 +1136,7 @@
 
     const power = el("powerConnect");
 
-    const candidate = currentSelectionToTarget();
-    const currentOverride = String(userServerOverride || "");
-    const hasManualOverride = Boolean(currentOverride && !isAutoOverride(currentOverride));
-
-    let target = "";
-
-    if (hasManualOverride) {
-      target = "VPN-AUTO";
-    } else {
-      target = candidate || getRememberedAutoTarget() || currentServerName || activeAllValue || activeAutoValue;
-    }
+    const target = currentPowerSelectionTarget();
 
     if (!target || target === "__empty__" || (target !== "VPN-AUTO" && !proxyAllNames.includes(target))) {
       setText("serversState", t("status.error_prefix", { message: t("user.error.no_available_server") }));
@@ -1416,10 +1516,9 @@
 
   function applyUserRoutingSummary(router) {
     if ((document.documentElement.dataset.view || "") !== "user" || powerApplyInFlight) return;
-    const isSubjectFixed = !isAutoOverride(userServerOverride || "VPN-AUTO");
     const provenance = el("userCurrentProvenance");
     const inheritsGlobal = currentUserModeSource === "GLOBAL";
-    if (isSubjectFixed || (currentUserMode === "DIRECT" && !inheritsGlobal)) {
+    if (!canUseGlobalServerLabel() || (currentUserMode === "DIRECT" && !inheritsGlobal)) {
       if (provenance) { provenance.hidden = true; provenance.textContent = ""; }
       return;
     }

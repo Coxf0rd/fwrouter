@@ -314,6 +314,7 @@ def list_servers_api(
             limit=safe_limit,
             observe_runtime=True,
             include_provider_legacy=include_provider_legacy,
+            catalog_order=True,
         )
     ]
     from fwrouter_api.services.provider_admin_projection import provider_members_by_logical_id

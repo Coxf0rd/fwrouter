@@ -296,20 +296,37 @@ def _repair_stale_running_rules_state(state: dict[str, Any]) -> dict[str, Any]:
 
     from fwrouter_api.services import jobs as jobs_service
 
-    active_job = jobs_service.find_active_lock_conflict(rules_service.LOCK_RULES_APPLY)
-    if active_job is not None:
+    lock = rules_service.LOCK_RULES_APPLY
+    if jobs_service.find_active_lock_conflict(lock) is not None:
         return state
 
-    now = rules_service._utc_now_iso()
-    return _upsert_rules_state_record(
-        {
-            **state,
-            "status": "failed",
-            "last_failed_at": now,
-            "error_code": "RULES_JOB_STALE",
-            "error_message": "Rules state was running, but no active rules job exists.",
-        }
-    )
+    # The first probe can race with a new job or a change to the observed marker.
+    with rules_service.db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = get_rules_state(connection)
+        if current != state:
+            return current
+        if jobs_service._find_active_lock_conflict(connection, jobs_service._lock_tokens(lock)) is not None:
+            return current
+
+        connection.execute(
+            """
+            UPDATE rules_state SET status = 'failed', last_failed_at = ?,
+                error_code = 'RULES_JOB_STALE', error_message = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = 1 AND status = 'running' AND last_update_job_id IS ?
+              AND last_apply_job_id IS ? AND updated_at IS ?
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
+                  AND (job_type = ? OR job_id IN (rules_state.last_update_job_id, rules_state.last_apply_job_id))
+              )
+            """,
+            (
+                rules_service._utc_now_iso(), "Rules state was running, but no active rules job exists.",
+                state["last_update_job_id"], state["last_apply_job_id"], state["updated_at"],
+                rules_service.JOB_TYPE_RULES_FULL_UPDATE,
+            ),
+        )
+        return get_rules_state(connection)
 
 
 def mark_rules_job_failed(

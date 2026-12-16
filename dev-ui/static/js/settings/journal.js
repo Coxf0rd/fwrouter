@@ -17,7 +17,7 @@ import { stamp } from "../core/format.js";
 import { subscribeToActivity, notify } from "../core/activity.js";
 import { initialEvents } from "../demo/data.js";
 import { renderContext } from "./context.js";
-import { loadInitialHealth } from "./health.js";
+import { loadInitialHealth, renderHealth } from "./health.js";
 import { loadInitialPolicy } from "./rules.js";
 
 let journalTab = "all",
@@ -229,6 +229,7 @@ export async function loadJournal() {
 }
 export function loadVisibleJournal() {
   // Changing views or filters is not an explicit retry.
+  if (readOnly && journalTab === "diagnostics") return renderHealth();
   if (readOnly && journalError) return;
   if (!tools.includes(journalTab) && !liveEvents) return loadJournal();
 }
@@ -246,8 +247,10 @@ export function setupJournal() {
     journalTab = b.dataset.eventTab;
     journalTable.firstPage();
     renderEvents();
-    if (journalTab === "diagnostics") loadInitialHealth();
-    else if (journalTab === "rules") loadInitialPolicy();
+    if (journalTab === "diagnostics") {
+      if (readOnly) loadVisibleJournal();
+      loadInitialHealth();
+    } else if (journalTab === "rules") loadInitialPolicy();
     else if (journalTab === "controls") {
       if (!readDenied("subscriptions")) loadSubscriptions();
     } else loadVisibleJournal();

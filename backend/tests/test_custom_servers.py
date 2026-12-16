@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from fwrouter_api.adapters.subscription import SubscriptionRefreshResult, SubscriptionRefreshStatus, SubscriptionServer
 from fwrouter_api.db.connection import db_session
@@ -46,6 +47,92 @@ def test_servers_list_excludes_virtual_xray_vpn_auto_by_default(monkeypatch, tmp
     assert explicit_response.status_code == 200
     explicit_servers = explicit_response.json()["data"]["servers"]
     assert any(server["server_id"] == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID for server in explicit_servers)
+
+
+@pytest.fixture
+def catalog_topology_ids(monkeypatch, tmp_path: Path) -> list[tuple[str, ...]]:
+    from fwrouter_api.services import provider_admin_projection, server_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    observed: list[tuple[str, ...]] = []
+
+    def observe_page(ids: list[str]) -> dict[str, dict[str, object]]:
+        observed.append(tuple(ids))
+        return {}
+
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", observe_page)
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _: None)
+    monkeypatch.setattr(
+        provider_admin_projection, "provider_members_by_logical_id", lambda *_args, **_kwargs: {},
+    )
+    return observed
+
+
+def test_server_catalog_ranks_owned_custom_before_limit_and_keeps_filters(
+    catalog_topology_ids: list[tuple[str, ...]],
+) -> None:
+    from fwrouter_api.services.custom_servers import list_servers_api
+    from fwrouter_api.services.server_inventory import (
+        StoredServerInventoryPage,
+        list_servers,
+        list_servers_for_readonly_inventory,
+    )
+
+    ordinary = "custom-https:fixture-nonowner"
+    custom = "fixture:owner-row"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(ordinary, "Alpha"), (custom, "Zulu")],
+        )
+        connection.execute(
+            """
+            INSERT INTO server_custom_https_proxy (server_id, proxy_type, host, port, tls, skip_cert_verify)
+            VALUES (?, 'http', 'fixture.example.test', 8080, 0, 0)
+            """,
+            (custom,),
+        )
+        connection.execute(
+            "INSERT INTO server_preferences (server_id, global_list) VALUES (?, 0)",
+            (custom,),
+        )
+
+    full = list_servers_api(inventory_state="active", limit=2)
+    first = list_servers_api(inventory_state="active", limit=1)
+    filtered = list_servers_api(inventory_state="active", global_list=True, limit=1)
+    assert [row["server_id"] for row in full] == [custom, ordinary]
+    assert [row["kind"] for row in full] == ["custom_https_proxy", "vpn_server"]
+    assert first == full[:1]
+    assert [row["server_id"] for row in filtered] == [ordinary]
+    assert catalog_topology_ids == [(custom, ordinary), (custom,), (ordinary,)]
+
+    assert [row["server_id"] for row in list_servers(inventory_state="active", limit=1)] == [ordinary]
+    readonly = list_servers_for_readonly_inventory(limit=1)
+    assert [row["server_id"] for row in readonly] == [ordinary]
+    assert isinstance(readonly, StoredServerInventoryPage) and readonly.has_more is True
+
+
+def test_server_catalog_limits_by_unicode_name_order_and_deterministic_ties(
+    catalog_topology_ids: list[tuple[str, ...]],
+) -> None:
+    from fwrouter_api.services.custom_servers import list_servers_api
+
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [
+                ("fixture:ya-lower", "я"),
+                ("fixture:ya-z", "Я"),
+                ("fixture:yu", "ю"),
+                ("fixture:ya-a", "Я"),
+            ],
+        )
+
+    expected = ["fixture:yu", "fixture:ya-a", "fixture:ya-z", "fixture:ya-lower"]
+    for limit in range(1, len(expected) + 1):
+        assert [row["server_id"] for row in list_servers_api(limit=limit)] == expected[:limit]
+    assert catalog_topology_ids == [tuple(expected[:limit]) for limit in range(1, len(expected) + 1)]
 
 
 def test_custom_https_proxy_server_appears_in_servers_list_without_password(

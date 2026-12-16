@@ -821,3 +821,42 @@ def test_dataplane_manifest_bounds_heavy_effective_payloads(isolated_host_observ
     assert manifest["subjects"][0]["scoped_runtime"]["state"] == "disabled"
     assert "raw_map" not in manifest["subjects"][0]["scoped_runtime"]
     assert manifest["summary"]["routing"]["desired_mode"] == "direct"
+
+
+@pytest.mark.parametrize("change", ["none", "start", "queued", "missing_lock", "draft"])
+def test_rules_stale_repair_rechecks_running_marker_and_active_job(monkeypatch, tmp_path: Path, change: str) -> None:
+    from fwrouter_api.services import jobs, rules
+    from fwrouter_api.services.rules_state_metadata import _repair_stale_running_rules_state
+    from fwrouter_api.services.rules_state_store import _rules_state_with_updates, get_rules_state
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    old_id = create_job(rules.JOB_TYPE_RULES_FULL_UPDATE, lock_key=rules.LOCK_RULES_APPLY)["job_id"]
+    jobs.mark_job_running(old_id)
+    observed = rules.mark_rules_job_running(job_id=old_id, update_type="full_update")
+    jobs.mark_job_failed(old_id, error_code="JOB_STALE_TIMEOUT", error_message="Expired")
+    original_probe = jobs.find_active_lock_conflict
+    before_repair = {}
+
+    def probe(lock):
+        assert original_probe(lock) is None
+        if change in {"start", "queued", "missing_lock"}:
+            new_lock = None if change == "missing_lock" else rules.LOCK_RULES_APPLY
+            job = create_job(rules.JOB_TYPE_RULES_FULL_UPDATE, lock_key=new_lock)
+            if change == "start":
+                jobs.mark_job_running(job["job_id"])
+                rules.mark_rules_job_running(job_id=job["job_id"], update_type="full_update")
+        elif change == "draft":
+            _rules_state_with_updates(status="pending")
+        before_repair.update(get_rules_state())
+        monkeypatch.setattr(jobs, "cleanup_stale_running_jobs", lambda: pytest.fail("second cleanup"))
+        return None
+
+    monkeypatch.setattr(jobs, "find_active_lock_conflict", probe)
+    result = _repair_stale_running_rules_state(observed)
+    assert get_rules_state() == result
+    if change == "none":
+        assert (result["status"], result["error_code"]) == ("failed", "RULES_JOB_STALE")
+        assert result["last_update_job_id"] == old_id and result["last_failed_at"]
+    else:
+        assert result == before_repair

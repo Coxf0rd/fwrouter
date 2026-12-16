@@ -573,6 +573,104 @@ def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_hist
     assert calls[-2:] == [("delay", "Group A"), ("readback", "Group A")]
 
 
+@pytest.mark.parametrize(("unmeasured_delay", "history_kind"), [
+    pytest.param({"Group B after": 0}, "recent", id="foreign-with-recent-history"),
+    pytest.param({"Group A after": False}, "stale", id="bool-with-stale-history"),
+    pytest.param({"Group A after": 65536}, "unknown", id="range-with-unknown-history"),
+    pytest.param({}, "recent", id="empty-with-recent-history"),
+])
+def test_mihomo_strict_refresh_uses_new_owned_same_value_measurement(
+    monkeypatch, tmp_path: Path, unmeasured_delay, history_kind,
+) -> None:
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_recovery_targets()
+    now = datetime.now(timezone.utc)
+    old_at = (now - timedelta(days=1)).isoformat()
+    recent_at = (now - timedelta(seconds=1)).isoformat()
+    calls = []
+    observed = {}
+
+    class InertClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url, *, headers, params):
+            targets = {
+                "http://adapter.invalid/group/Group%20A/delay": "Group A",
+                "http://adapter.invalid/group/Group%20B/delay": "Group B",
+            }
+            label = targets[url]
+            assert headers == {} and params["timeout"] == 1000
+            calls.append(("delay", label))
+            delays = unmeasured_delay if label == "Group A" else {"Group B after": 0}
+            return mihomo.httpx.Response(200, request=mihomo.httpx.Request("GET", url, params=params), json=delays)
+
+    def readback(label):
+        calls.append(("readback", label))
+        if label == "Group B":
+            members = [
+                {"runtime_identity": "Group B after", "status": "healthy", "checked_at": old_at, "latency_ms": 0},
+                {"runtime_identity": "Group B before", "status": "healthy", "checked_at": old_at, "latency_ms": 24},
+            ]
+        elif history_kind == "unknown":
+            members = [{"runtime_identity": "Group A after", "status": "unknown"}]
+        else:
+            members = [{
+                "runtime_identity": "Group A after", "status": "healthy", "latency_ms": 37,
+                "checked_at": recent_at if history_kind == "recent" else old_at,
+            }]
+        return {
+            "ok": True, "logical_runtime_target": label, "effective_member_runtime_identity": f"{label} after",
+            "observed_at": old_at, "members": members,
+        }
+
+    adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
+    strict_refresh = adapter.request_group_health_refresh
+
+    def capture_refresh(*args, **kwargs):
+        snapshot = strict_refresh(*args, **kwargs)
+        observed[snapshot["logical_runtime_target"]] = snapshot
+        return snapshot
+
+    monkeypatch.setattr(mihomo.httpx, "Client", InertClient)
+    monkeypatch.setattr(adapter, "_headers", lambda: {})
+    monkeypatch.setattr(adapter, "get_logical_group_state", readback)
+    monkeypatch.setattr(adapter, "request_group_health_refresh", capture_refresh)
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: adapter)
+    controller = VpnRuntimeController({"adapter_id": "mihomo", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
+
+    result = controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is False
+    rejected, accepted = result["results"]
+    assert rejected["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
+    assert accepted["ok"] is True and accepted["imported"] == 2
+    assert observed["Group A"]["ok"] is False
+    strict = observed["Group B"]
+    completion = strict["observed_at"]
+    assert datetime.fromisoformat(completion) > datetime.fromisoformat(old_at)
+    assert [(item["runtime_identity"], item["latency_ms"], item["checked_at"]) for item in strict["members"]] == [
+        ("Group B after", 0, completion), ("Group B before", 24, old_at),
+    ]
+    assert calls == [("delay", "Group A"), ("readback", "Group A"), ("delay", "Group B"), ("readback", "Group B")]
+
+    ordinary = adapter.probe_logical_group("Group B", timeout_ms=1000)
+    assert ordinary["ok"] is True
+    assert [(item["latency_ms"], item["checked_at"]) for item in ordinary["members"]] == [
+        (0, old_at), (24, old_at),
+    ]
+    assert calls[-2:] == [("delay", "Group B"), ("readback", "Group B")]
+
+
 def test_runtime_controller_does_not_report_unconfirmed_apply_as_failover(monkeypatch) -> None:
     controller = MihomoVpnRuntimeController(vpn_adapter={"adapter_id": "mihomo", "ready": True})
     state = {"active_target_id": "server-old", "failover_supported": True}
@@ -979,6 +1077,24 @@ def test_external_vpn_modules_allow_disabled_duplicate_and_different_targets(mon
             False, "prior",
             {"ok": True, "selected_server_id": "next", "applied": False},
             "dry_run_only", None, "prior", "next", id="dry-different",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "not_applied", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "not_applied", "prior", "next", id="dry-different-unchanged-active",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "candidate", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "candidate", "prior", "next", id="dry-provider-candidate",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "noop", "noop": True, "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "alias"},
+            "noop", "noop", "prior", "prior", id="dry-explicit-noop",
         ),
     ],
 )

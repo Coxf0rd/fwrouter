@@ -499,15 +499,31 @@ test("read-only views interpret the actual facade projections", async (t) => {
       replies.push(full, json({ ok: true, data: { items, complete: false } }),
         json({ ok: true, data: { items: [client, client], complete: true } }), full,
         modules, json(null, 503), modules);
+      const inventoryTabs = [elements.deviceTabs, elements.settingsClientTabs];
+      const assertUnknownCounts = () => {
+        for (const tabs of inventoryTabs) {
+          assert.match(tabs.innerHTML, /class="seg__count">—</);
+          assert.doesNotMatch(tabs.innerHTML, /class="seg__count">\d+</);
+        }
+      };
+      const assertConfirmedCounts = () => {
+        for (const tabs of inventoryTabs) {
+          assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
+          assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
+          const hostTab = tabs.innerHTML.split("</button>").find((tab) => tab.includes('data-cat="host"'));
+          assert.match(hostTab, /class="seg__count">0</);
+        }
+      };
+      renderDevices();
+      renderDevices(true);
+      assertUnknownCounts();
       const first = loadInitialInventory();
+      assertUnknownCounts();
       assert.equal(loadInitialInventory(), first);
       assert.equal(await first, true);
       assert.equal(loadInitialInventory(), undefined);
       assert.match(admin.innerHTML, /badge green/);
-      for (const tabs of [elements.deviceTabs, elements.settingsClientTabs]) {
-        assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
-        assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
-      }
+      assertConfirmedCounts();
       const egressCells = /<td>(DIRECT|VPN)<\/td>/g;
       assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
       assert.doesNotMatch(admin.innerHTML, /snapshot-egress|<td>(DIRECT|VPN)<\/td>/);
@@ -525,8 +541,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(reads.length, beforeFilter, "Sorting and filtering must not read the API");
 
       const partial = loadInventory();
+      assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null, "Pending inventory is unclassified");
       assert.equal(await partial, false);
+      assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null);
       assert.doesNotMatch(settings.innerHTML, /badge green/);
       filter("deviceActive");
@@ -534,11 +552,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       filter("deviceUnknown");
       assert.match(settings.innerHTML, /LAN-client/);
       assert.equal(await loadInventory(), false);
+      assertUnknownCounts();
       const inventoryRetry = loadInventory();
       assert.doesNotMatch(admin.innerHTML, /badge green/);
       assert.match(elements.inventoryStatus.textContent, /устаревшие/);
       assert.equal(await inventoryRetry, true);
       assert.match(admin.innerHTML, /badge green/);
+      assertConfirmedCounts();
       filter("");
       assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
       filter("module:active");
@@ -1058,6 +1078,24 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
     });
 
+    await t.test("read-only UI leaves out the unsupported external IP section", async (t) => {
+      const { renderEgress } = await import("../static/js/admin/egress.js");
+      const section = { hidden: false };
+      const elements = {
+        refreshEgress: { closest: () => section, toggleAttribute() {}, removeAttribute() {} },
+        egressDirectIp: {}, egressVpnIp: {}, egressStatus: {},
+      };
+      const previousGetById = Object.getOwnPropertyDescriptor(document, "getElementById");
+      t.after(() => {
+        if (previousGetById) Object.defineProperty(document, "getElementById", previousGetById);
+        else delete document.getElementById;
+      });
+      document.getElementById = (id) => elements[id] ?? null;
+
+      renderEgress();
+      assert.equal(section.hidden, true);
+    });
+
     await t.test("a Mihomo observation is not the selected server or proof of a working VPN", async (t) => {
       const { renderServerObservation } = await import("../static/js/admin/server-inventory.js");
       const heading = {}, badge = {}, name = {}, flag = {};
@@ -1091,20 +1129,37 @@ test("read-only views interpret the actual facade projections", async (t) => {
     await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
       const { loadHealth, loadInitialHealth, renderHealth, setupHealth } = await import("../static/js/settings/health.js");
       const { setupRecovery } = await import("../static/js/core/interaction.js");
+      // Keep this synthetic table and selected tab local to the health fixture.
+      const { setupJournal, loadVisibleJournal } = await import("../static/js/settings/journal.js?health-expiry");
       const openDetail = { dataset: { block: "database" }, open: true };
       const elements = {
         healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
         runDiagnostics: {},
         healthComponents: { querySelectorAll: () => [openDetail] },
+        settingsSourceTabs: { querySelector: () => null }, settingsSectionTitle: {},
+        settingsDiagnosticsPane: { hidden: true }, settingsRulesPane: {}, settingsControlsPane: {},
+        adminEventsSearch: { value: "" }, adminEventsLevel: { value: "" },
+        journalReset: {}, journalFilters: {}, journalTableStatus: {}, contextBody: {},
+        adminLogsRefresh: { classList: { toggle() {} }, toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
+        adminEventsList: { after() {}, addEventListener() {}, contains: () => false, setAttribute() {} },
       };
+      const checkedAt = "2026-04-02T10:00:00Z";
+      const deadline = "2026-04-02T10:01:00Z";
+      const nextDeadline = "2026-04-02T10:02:00Z";
+      let now = Date.parse(checkedAt);
+      t.mock.method(Date, "now", () => now);
       let online, retry;
       const timers = new Set();
+      const fixtureDocument = document;
+      const createElement = Object.getOwnPropertyDescriptor(fixtureDocument, "createElement");
       const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
       t.after(() => {
         if (nav) Object.defineProperty(globalThis, "navigator", nav);
         else delete globalThis.navigator;
         delete window.addEventListener;
         delete document.getElementById;
+        if (createElement) Object.defineProperty(fixtureDocument, "createElement", createElement);
+        else delete fixtureDocument.createElement;
         delete document.visibilityState;
         state.locale = "ru";
       });
@@ -1112,12 +1167,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
       document.visibilityState = "visible";
       document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({ remove() {}, addEventListener() {}, contains: () => false });
       t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
       // The VM adapter captured its own request timers. Track only expiry redraws.
       t.mock.method(globalThis, "setTimeout", (fn) => { timers.add(fn); return fn; });
       t.mock.method(globalThis, "clearTimeout", (fn) => timers.delete(fn));
       setupRecovery();
       setupHealth(() => true);
+      setupJournal();
       assert.equal(elements.runDiagnostics.hidden, true);
       assert.equal(elements.runDiagnostics.onclick, undefined);
       const denied = async () => {
@@ -1159,18 +1216,37 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.doesNotMatch(html, /Клиенты и источники/);
       assert.doesNotMatch(html, /badge (green|error)/);
 
-      const snapshot = json({ ok: true, data: {
+      const snapshot = (checkedAt, freshUntil) => json({ ok: true, data: {
         components: { database: {
-          state: "ok", checkedAt: "2000-01-01T00:00:00Z", freshUntil: "2099-01-01T00:00:00Z",
+          state: "ok", checkedAt, freshUntil,
           summary: "retained-summary", issues: [{ name: "retained-issue", reason: "retained-reason" }],
         } },
         technical: "retained-technical",
       } });
-      replies.push(snapshot, json(null, 401), json(null, 503));
+      const reopenAtExpiry = (at, reopen) => {
+        assert.match(elements.healthSummary.textContent, /1 \/ 6/);
+        assert.match(elements.healthComponents.innerHTML, /badge green/);
+        const readsBefore = reads.length;
+        const expiry = [...timers][0];
+        now = Date.parse(at);
+        assert.ok(timers.has(expiry), "The deadline passed before the scheduled redraw ran");
+        reopen();
+        assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+        assert.doesNotMatch(elements.healthComponents.innerHTML, /badge green/);
+        assert.match(elements.healthComponents.innerHTML, /Устаревшие данные|Stale data/);
+        assert.equal(reads.length, readsBefore);
+      };
+      replies.push(snapshot(checkedAt, deadline), json(null, 401), json(null, 503));
       assert.equal(await loadHealth(), true);
       assert.equal(timers.size, 1);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);
       assert.equal(elements.healthTechnical.textContent, "retained-technical");
+      reopenAtExpiry(deadline, () => {
+        elements.settingsSourceTabs.onclick({ target: {
+          closest: () => ({ dataset: { eventTab: "diagnostics" } }),
+        } });
+        assert.equal(elements.settingsDiagnosticsPane.hidden, false);
+      });
       assert.equal(await loadHealth(), false);
       await denied();
       // A manual failure after denial cannot opt the view back into retries.
@@ -1178,12 +1254,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await loadHealth(), false);
       await denied();
 
-      replies.push(snapshot, json(null, 503), json(null, 403));
+      replies.push(snapshot(deadline, nextDeadline), json(null, 503), json(null, 403));
       assert.equal(await loadHealth(), true);
       assert.equal(elements.healthProgress.textContent, "");
       assert.match(elements.healthSummary.textContent, /Snapshot shown.*without running diagnostics/);
       assert.match(elements.healthComponents.innerHTML, /Mihomo runtime/);
       assert.match(elements.healthComponents.innerHTML, /Xray runtime/);
+      // The settings route calls this same hook with Diagnostics retained.
+      reopenAtExpiry(nextDeadline, loadVisibleJournal);
       assert.equal(await loadHealth(), false);
       assert.match(elements.healthProgress.textContent, /stale data/);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);

@@ -249,7 +249,17 @@ def _discovery_fixture(db, monkeypatch):
     monkeypatch.setattr(service, 'time', SimpleNamespace(time=lambda: 110))
     monkeypatch.setattr('fwrouter_api.services.subscription.get_subscription_state', lambda: {})
     monkeypatch.setattr('fwrouter_api.services.provider_recovery.emergency_override', lambda: None)
-    monkeypatch.setattr('fwrouter_api.services.logical_topology.get_logical_topology', lambda _: {'members': [local]})
+    def local_topologies(ids, *, _connection):
+        binding = store.get_binding(_connection, ref)
+        if binding['logical_server_id'] not in ids:
+            return {}
+        # The synthetic 17 ms result belonged to the original material only.
+        member = local if binding['binding_revision'] == revision else {
+            **local, 'status': 'unknown', 'freshness': 'unknown', 'latency_ms': None,
+        }
+        return {binding['logical_server_id']: {'members': [member]}}
+
+    monkeypatch.setattr('fwrouter_api.services.logical_topology.get_logical_topologies', local_topologies)
 
     def project():
         return next(b for b in service.provider_projection()['bindings'] if b['source_ref'] == ref)
@@ -281,6 +291,173 @@ def test_switch_policy_refreshes_warm_settings_without_flushing_health(db, monke
     service.save_provider_configuration(ref, allow_automatic_member_switch=True, **payload)
     assert workspace() is after
     assert not clears and live_probe_cache.peek_readonly_mihomo_health(adapter) is health
+
+
+@pytest.mark.parametrize("failure_on", [1, 2], ids=["before-verification", "after-verification"])
+def test_optional_provider_capture_oserror_preserves_verdict(monkeypatch, failure_on):
+    calls, verified = [], []
+    verdict = {"ok": True, "error_code": None}
+
+    def candidates(*_args):
+        calls.append(True)
+        if len(calls) == failure_on:
+            raise OSError("synthetic lstat failure")
+        return {"source-fixture": (1, "material-fixture")}
+
+    def verify(_prepared):
+        verified.append(True)
+        sources = service._PROVIDER_VERIFIED_SOURCES.get()
+        if sources is not None:
+            sources.add("source-fixture")
+        return verdict
+
+    monkeypatch.setattr(service, "_provider_material_candidates", candidates)
+    monkeypatch.setattr(service, "verify_provider_handoff", verify)
+    with service.collect_provider_applied_receipts(SimpleNamespace(digest="a" * 64, revision=1)) as receipts:
+        assert service.verify_provider_handoff_for_apply({}, operation_id="operation-fixture") is verdict
+    assert verified == [True] and calls == [True] * failure_on and not receipts
+
+
+@pytest.mark.parametrize(
+    ("old_cache_flag", "old_measured"),
+    [(True, False), (False, False), (None, False), (True, True), (None, True)],
+    ids=["cached-or-joined", "passive-loader", "missing-cache-flag", "cached-with-unrelated-observation", "unflagged-measurement"],
+)
+def test_optional_provider_receipt_needs_its_own_uncached_member_measurement(monkeypatch, old_cache_flag, old_measured):
+    from fwrouter_api.services import logical_topology, server_ping, subscription
+
+    urls = [f"https://provider.example.invalid/{label}" for label in ("old", "new")]
+    refs = [subscription._source_id(url) for url in urls]
+    bindings = {
+        ref: {"enabled": True, "source_ref": ref, "provider_id": "stealthsurf",
+              "binding_revision": 7, "logical_server_id": f"logical-{ordinal}",
+              "current_member_id": "901", "current_location_id": "6", "observed_protocol": "hysteria2"}
+        for ordinal, ref in enumerate(refs)
+    }
+    by_id = {binding["logical_server_id"]: binding for binding in bindings.values()}
+    targets = {logical_id: f"Target {logical_id}" for logical_id in by_id}
+    members = {logical_id: f"Member {logical_id}" for logical_id in by_id}
+    state = {target: {"ok": True, "logical_runtime_target": target,
+                      "effective_member_runtime_identity": members[logical_id]}
+             for logical_id, target in targets.items()}
+    runtime = SimpleNamespace(owner=("fixture", "fixture", "incarnation"), operations=SimpleNamespace(
+        get_logical_group_state=state.__getitem__,
+    ))
+    fresh = True
+
+    @contextmanager
+    def session():
+        def exact_member(_query, parameters):
+            assert parameters[1] == service.provider_runtime_member_id(by_id[parameters[0]], "901", "hysteria2")
+            return SimpleNamespace(fetchone=lambda: {"member_runtime_name": members[parameters[0]]})
+
+        yield SimpleNamespace(execute=exact_member)
+
+    def verify_probe(logical_id, **kwargs):
+        assert kwargs["_runtime"] is runtime and kwargs["expected_selection_revision"] == 42
+        ref = by_id[logical_id]["source_ref"]
+        old = ref == refs[0]
+        if (old and old_measured) or (not old and fresh):
+            logical_topology._record_provider_verification_delay(logical_id, targets[logical_id], members[logical_id], 0)
+        flag = old_cache_flag if old else not fresh
+        return {"ok": True, "server_id": logical_id, "runtime_target": targets[logical_id],
+                "runtime_adapter_id": "fixture",
+                "active_member_id": service.provider_runtime_member_id(by_id[logical_id], "901", "hysteria2"),
+                "active_member_runtime_name": members[logical_id], "latency_ms": 0,
+                **({} if flag is None else {"probe_cache_reused": flag})}
+
+    monkeypatch.setattr(service, "db_session", session)
+    monkeypatch.setattr(service.store, "list_bindings", lambda _conn: list(bindings.values()))
+    monkeypatch.setattr(service, "binding_for", bindings.get)
+    monkeypatch.setattr(logical_topology, "get_logical_runtime_name", targets.__getitem__)
+    monkeypatch.setattr(server_ping, "_ping_runtime", lambda _required: runtime)
+    monkeypatch.setattr(server_ping, "_probe_revision", lambda **_kwargs: 42)
+    monkeypatch.setattr(server_ping, "check_server_delay", verify_probe)
+    monkeypatch.setattr(service, "_provider_material_candidates", lambda *_args: {ref: (7, f"same-{ref}") for ref in refs})
+    prepared = {"refresh": {"batch": {"items": [{"ok": True, "url": url} for url in urls]}}}
+    admission = SimpleNamespace(digest="a" * 64, revision=7)
+    expected = {"ok": True, "skipped": False}
+
+    assert service.verify_provider_handoff(prepared) == expected
+    with service.collect_provider_applied_receipts(admission) as receipts:
+        assert service.verify_provider_handoff_for_apply(prepared, operation_id="operation-one") == expected
+        assert [(receipt.source_ref, receipt.binding_revision) for receipt in receipts] == [(refs[1], 7)]
+        fresh = False
+        assert service.verify_provider_handoff_for_apply(prepared, operation_id="operation-two") == expected
+        assert not receipts
+    assert logical_topology._PROVIDER_VERIFICATION_DELAYS.get() is None
+
+
+@pytest.mark.parametrize("fixed", [False, True], ids=["ordinary", "fixed"])
+def test_optional_provider_proof_oserror_preserves_real_pipeline_completion(monkeypatch, fixed):
+    from fwrouter_api.services import subscription_pipeline as pipeline
+
+    digest, revision = "a" * 64, 2
+    promotion = {"ok": True, "digest": digest, "revision": revision}
+    marker = {"status": "verified", "verified_digest": digest, "verified_revision": revision}
+    readback = {"ok": True}
+    admission = SimpleNamespace(
+        digest=digest, revision=revision, refresh_refs={"source-fixture"},
+        fixed=SimpleNamespace(observed={
+            "selection": json.dumps(readback, sort_keys=True),
+            "promotion": json.dumps(promotion, sort_keys=True),
+            "marker": json.dumps(marker, sort_keys=True),
+            "receipt": json.dumps({"ok": True}, sort_keys=True),
+        }) if fixed else None,
+    )
+    writes, failures = [], []
+
+    @contextmanager
+    def unavailable_provider_session():
+        failures.append(True)
+        raise OSError("synthetic chmod failure storing optional receipt")
+        yield
+
+    @contextmanager
+    def readback_session():
+        yield object()
+
+    def completed(prepared, *, inventory_admission):
+        assert inventory_admission is admission
+        assert service.verify_provider_handoff_for_apply(prepared, operation_id="hidden-proof-id") == readback
+        if not fixed:
+            service.record_provider_applied(prepared)  # Existing ordinary applied write is pre-promotion.
+        return {
+            "ok": True, "runtime_verified": True, "outcome": "no_op", "stage": "already_current",
+            "xray_vpn_auto_reconcile": {"status": "success"},
+            "xray_profile_reconcile": {"ok": True, "inventory_generation_promotion": promotion,
+                                       "pre_publication_verification": readback},
+        }
+
+    monkeypatch.setattr("fwrouter_api.adapters.xray_common.xray_writer_guard", lambda **_kw: nullcontext())
+    monkeypatch.setattr("fwrouter_api.adapters.xray_common.xray_writer_guard_is_held", lambda: True)
+    monkeypatch.setattr("fwrouter_api.services.xray_vpn_auto_pending.get_xray_vpn_auto_pending_state", lambda: {"pending": False})
+    monkeypatch.setattr("fwrouter_api.services.bootstrap._has_completed_staged_xray_publication", lambda _profile: True)
+    monkeypatch.setattr("fwrouter_api.db.connection.db_session", readback_session)
+    monkeypatch.setattr(pipeline, "_claim_subscription_inventory_admission", lambda **_kw: admission)
+    monkeypatch.setattr(pipeline, "_bind_refresh_owner", lambda ad, _prepared: ad)
+    monkeypatch.setattr(pipeline, "_apply_prepared_subscription_refresh_under_xray_guard", completed)
+    monkeypatch.setattr(pipeline, "_promote_subscription_inventory_generation", lambda _ad: promotion)
+    monkeypatch.setattr(pipeline, "_subscription_inventory_checkpoint_write_gate", lambda: {"ok": True, "status": "clear"})
+    monkeypatch.setattr(pipeline, "_refresh_refs", lambda _prepared: admission.refresh_refs)
+    monkeypatch.setattr(pipeline, "_refresh_owner_matches", lambda _conn, ad: ad is admission)
+    monkeypatch.setattr(pipeline, "_fixed_receipt", lambda _fixed: {"ok": True})
+    monkeypatch.setattr(pipeline, "_read_subscription_native_generation", lambda _conn: marker)
+    monkeypatch.setattr(pipeline, "_write_applied_refresh_event", lambda _result: None)
+    def verify(_prepared):
+        service._PROVIDER_VERIFIED_SOURCES.get().add("source-fixture")
+        return readback
+
+    monkeypatch.setattr(service, "_provider_material_candidates", lambda *_args: {"source-fixture": (1, "material-fixture")})
+    monkeypatch.setattr(service, "verify_provider_handoff", verify)
+    monkeypatch.setattr(service, "record_provider_applied", lambda _prepared: writes.append(True))
+    monkeypatch.setattr(service, "db_session", unavailable_provider_session)
+
+    result = pipeline.apply_prepared_subscription_refresh({})
+    assert writes == failures == [True]
+    assert (result["ok"], result["runtime_verified"], result["outcome"], result["stage"]) == (True, True, "no_op", "already_current")
+    assert result["inventory_generation_promotion"] == promotion
+    assert "hidden-proof-id" not in json.dumps(result) and "material-fixture" not in json.dumps(result)
 
 
 def test_same_resource_discovery_preserves_applied_health(db, monkeypatch):
@@ -324,7 +501,8 @@ def test_discovery_retires_only_replaced_resource(db, monkeypatch, ids, selected
         store.record_applied(db, ref, revision=revision + 1, member_id=901, protocol='hysteria2', applied_at=107)
         assert project()['members'][0]['local_health'] == 'unknown'
         local['is_active'] = True
-        assert project()['members'][0]['local_health'] == 'healthy'
+        current = next(m for m in project()['members'] if m['current'])
+        assert current['fresh'] and current['local_health'] == 'unknown' and current['latency_ms'] is None
 
 
 def test_discovery_late_selection_conflict_rolls_back(db, monkeypatch):

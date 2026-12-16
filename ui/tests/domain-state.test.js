@@ -167,6 +167,24 @@ assert.strictEqual((routingHtml.match(/settings-domain-row--rule/g) || []).lengt
 assert.doesNotMatch(routingHtml, /Inactive/);
 assert.match(routingHtml, /Unknown/);
 
+for (const [effectiveTotal, manualTotal, expected] of [
+  [0, 12, 0],
+  [undefined, 0, 0],
+  [undefined, 12, 12],
+  [5, 12, 5],
+  [undefined, undefined, 0],
+]) {
+  const html = domainState.renderRoutingPolicyHtml({
+    rulesSummary: {
+      state: { selective_default: "direct" },
+      metadata: [{ ruleset_type: "effective", metadata_json: { effective_counts: { total: effectiveTotal } } }],
+      manual: { effective: { effective_counts: { total: manualTotal } } },
+    },
+  });
+  assert.ok(html.includes('<div class="muted">Rules in active sources: ' + expected + '</div>'));
+  assert.match(html, />unmatched destinations<\/div>\s*<div class="muted">default<\/div>[\s\S]*?<span class="pill">Direct<\/span>/);
+}
+
 // The first render may lack all typed data, or just the late reconciliation.
 assertPolicyHeader({}, "Subjects: Unknown · drift: Unknown", "Unknown");
 const laptop = typedPolicy("subject", "lan:laptop", { intent: { mode: "vpn" }, effective: { mode: "vpn" } });

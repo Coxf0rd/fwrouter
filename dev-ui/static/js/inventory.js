@@ -339,11 +339,12 @@ export function renderDevices(settings = false) {
   const list = rows.filter(
     (row) => current === "all" || row.category === current,
   );
+  const countsKnown = !readDenied("inventory") && (!readOnly || (loaded && !busy && !feedback));
   const tabs = $(settings ? "settingsClientTabs" : "deviceTabs");
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${readDenied("inventory") ? "—" : rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${countsKnown ? rows.filter((r) => k === "all" || r.category === k).length : "—"}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");

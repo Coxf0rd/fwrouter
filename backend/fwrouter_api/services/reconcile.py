@@ -306,6 +306,40 @@ class SubjectReconciler(Reconciler):
             state = "failed"
             reason = "subject_failed"
         elif (
+            (subject.get("subject_type") or subject.get("implementation_kind")) == "lan"
+            and projection_reconcile_reason != "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
+            and state in {"in_sync", "unknown"}
+            and is_active
+        ):
+            observed_state = str(projection_observation.get("state") or "")
+            observed_at = _parse_timestamp(projection_observation.get("observed_at"))
+            now = datetime.now(UTC)
+            runtime_is_stale: bool | None = None
+            if (
+                projection_observation_source in {"database", "database+scoped_runtime"}
+                and observed_at is not None and observed_at <= now
+                and observed_at == _parse_timestamp(subject.get("last_seen_at"))
+            ):
+                # The database may project updated_at, which is not a runtime observation.
+                stale_at = _parse_timestamp(projection_observation.get("stale_after"))
+                stale_at = stale_at or observed_at + timedelta(seconds=STALE_AFTER_SECONDS)
+                runtime_is_stale = projection_observation.get("stale") is True or now > stale_at
+            negative_states = {"missing", "not_configured", "offline", "inactive", "stopped", "exited", "disabled"}
+            if runtime_is_stale is True:
+                state, reason = "stale", "observation_stale"
+            elif desired_mode in ACTIVE_INTENT_MODES and (
+                observed_state in negative_states
+                or (runtime_state not in ACTIVE_OBSERVED_STATES and observed_state not in ACTIVE_OBSERVED_STATES)
+            ):
+                if (
+                    runtime_is_stale is False
+                    and observed_state in negative_states
+                    and projection_observation.get("stale") is False
+                ):
+                    state, reason = "drift", "runtime_missing"
+                else:
+                    state, reason = "unknown", reason or "RUNTIME_NOT_CONFIRMED"
+        elif (
             projection_reconcile_reason != "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
             and state in {"in_sync", "unknown"}
             and is_active

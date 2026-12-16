@@ -1084,6 +1084,139 @@ def test_health_pending_checkpoint_waits_for_guarded_recovery(monkeypatch, tmp_p
         assert checkpoint.read_text() == contents
 
 
+@pytest.mark.parametrize(("scope_lost", "recovery_unconfirmed"), [
+    (True, False), (True, True), (False, False),
+], ids=["stale-unchanged", "stale-recovery-pending", "current-health-failure"])
+def test_late_auto_generation_rejection_preserves_runtime_recovery_facts(monkeypatch, scope_lost, recovery_unconfirmed):
+    from types import SimpleNamespace
+    from fwrouter_api.services import xray_subscription_service as profile_service
+
+    admission = SimpleNamespace(refresh_refs=frozenset({"src:fixture"}), fixed=None)
+    gate_values, recovery_calls, selection_calls, events = [], [], [], []
+    snapshot = {"selection_revision": 7}
+
+    def gate(owner):
+        assert owner is admission
+        allowed = not gate_values or not scope_lost
+        gate_values.append(allowed)
+        return {"ok": allowed, "reason": "internal generation fixture detail"}
+
+    def selector(**kwargs):
+        selection_calls.append(kwargs)
+        return {"ok": False, "error_code": "VPN_AUTO_HEALTH_UNCONFIRMED",
+                "error_message": "VPN Auto health could not be confirmed."}
+
+    def reconcile(*, verification_callback, _inventory_admission):
+        assert _inventory_admission is admission
+        assert gate_values == [True]
+        verification = verification_callback(operation_id="fixture", expected_selection_revision=7)
+        assert verification["ok"] is False
+        return {
+            "ok": False, "stage": "verification", "verification_callback_result": verification,
+            "last_good_retained": not recovery_unconfirmed,
+            "generation_recovery": {"ok": False} if recovery_unconfirmed else None,
+            "promoted": {"promoted": recovery_unconfirmed},
+            "container": {"action": "force_recreate" if recovery_unconfirmed else "none"},
+        }
+
+    monkeypatch.setattr("fwrouter_api.services.xray_runtime_state._module_state", lambda _name: {})
+    monkeypatch.setattr(subscription_pipeline, "_subscription_inventory_generation_gate", gate)
+    monkeypatch.setattr(subscription_pipeline, "_subscription_transition_preflight", lambda: {"ok": True})
+    monkeypatch.setattr(subscription_pipeline, "_maybe_select_vpn_auto_after_refresh", selector)
+    monkeypatch.setattr(subscription_pipeline, "reconcile_mihomo_runtime", reconcile)
+    monkeypatch.setattr(subscription_pipeline, "_reconcile_xray_after_authoritative_inventory_refresh",
+                        lambda *_a, **_kw: pytest.fail("late failure must not publish Xray"))
+    monkeypatch.setattr(profile_service, "_capture_generation_auto_selection", lambda: snapshot)
+    monkeypatch.setattr(profile_service, "_restore_generation_auto_selection",
+                        lambda **_kw: recovery_calls.append("restore") or True)
+    monkeypatch.setattr(profile_service, "_verify_generation_selection_readback",
+                        lambda _snapshot: recovery_calls.append("readback") or {"ok": True})
+    monkeypatch.setattr(subscription_pipeline, "write_operational_log", lambda **kw: events.append(kw))
+    monkeypatch.setattr(subscription_pipeline, "write_technical_log", lambda **_kw: None)
+
+    result = subscription_pipeline._apply_prepared_subscription_refresh_under_xray_guard(
+        {"ok": True, "refresh": {"ok": True, "stage": "inventory_synced"}}, inventory_admission=admission,
+    )
+
+    assert gate_values == [True, not scope_lost]
+    assert selection_calls == ([] if scope_lost else [{"operation_id": "fixture", "expected_selection_revision": 7}])
+    assert recovery_calls == ([] if scope_lost else ["restore", "readback"])
+    assert result["ok"] is False and result["applied"] is False and result["stage"] == "apply_runtime"
+    assert result["completion"] == "PARTIAL/DEGRADED" and result["inventory_synced"] is True
+    assert result["runtime_outcome"] == "unverified" and result["runtime_verified"] is False
+    assert result["reconcile_pending"] is (not scope_lost)
+    assert result["recovery_pending"] is recovery_unconfirmed
+    assert result["last_good_retained"] is (not recovery_unconfirmed)
+    assert result["promoted"] is recovery_unconfirmed and result["container_restarted"] is recovery_unconfirmed
+    if scope_lost:
+        assert result["reconcile"]["verification_callback_result"]["error_code"] == "FIXED_XRAY_ROUTING_SNAPSHOT_STALE"
+        assert result["error"]["code"] == "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED"
+        assert result["error"]["message"] == "Inventory generation could not be confirmed during verification."
+    else:
+        assert result["error"]["code"] == "VPN_AUTO_HEALTH_UNCONFIRMED"
+        assert result["error"]["message"] == "VPN Auto health could not be confirmed."
+    assert result["outcome"] == "partial"
+    assert [event["event_type"] for event in events] == ["subscription_refresh_partial"]
+    assert events[0]["details"]["error_code"] == result["error"]["code"]
+    assert events[0]["details"]["reconcile_pending"] is (not scope_lost)
+    assert events[0]["details"]["recovery_pending"] is recovery_unconfirmed
+    assert "internal generation fixture detail" not in repr((result["error"], events))
+
+
+@pytest.mark.parametrize(("staged", "inventory_synced"), [
+    (True, True), (False, False),
+], ids=["auto-synced", "auto-unconfirmed"])
+def test_auto_refresh_generation_gate_declines_before_runtime_preflight(monkeypatch, staged, inventory_synced):
+    from types import SimpleNamespace
+
+    admission = SimpleNamespace(refresh_refs=frozenset({"src:fixture"}), fixed=None)
+    calls = []
+
+    def module_state(name):
+        calls.append(name)
+        return {"desired_state": "enabled", "lifecycle_mode": "managed" if staged else "external"}
+
+    def gate(candidate):
+        calls.append("gate")
+        assert candidate is admission
+        return {"ok": False, "reason": "internal gate fixture detail"}
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("generation rejection must not reach runtime preflight, selection or apply")
+
+    events, technical = [], []
+    monkeypatch.setattr("fwrouter_api.services.xray_runtime_state._module_state", module_state)
+    monkeypatch.setattr(subscription_pipeline, "_subscription_inventory_generation_gate", gate)
+    for name in ("_subscription_transition_preflight", "_maybe_select_vpn_auto_after_refresh",
+                 "_reconcile_xray_after_authoritative_inventory_refresh", "reconcile_mihomo_runtime"):
+        monkeypatch.setattr(subscription_pipeline, name, unexpected)
+    monkeypatch.setattr(subscription_pipeline, "write_operational_log", lambda **kwargs: events.append(kwargs))
+    monkeypatch.setattr(subscription_pipeline, "write_technical_log", lambda **kwargs: technical.append(kwargs))
+
+    result = subscription_pipeline._apply_prepared_subscription_refresh_under_xray_guard({
+        "ok": True, "refresh": {"ok": True, "stage": "inventory_synced" if inventory_synced else "downloaded"},
+        "promoted": False, "container_restarted": False,
+    }, inventory_admission=admission)
+
+    assert calls == ["xray", "gate"]
+    assert result["ok"] is False and result["stage"] == "preflight"
+    assert result["inventory_synced"] is inventory_synced
+    assert result["runtime_verified"] is False and result["applied"] is False
+    assert result["promoted"] is False and result["container_restarted"] is False
+    assert result["outcome"] == ("partial" if inventory_synced else "failed")
+    assert result["completion"] == ("PARTIAL/DEGRADED" if inventory_synced else "FAILED")
+    assert result["reconcile_pending"] is False and result["recovery_pending"] is False
+    assert result["error_code"] == result["error"]["code"]
+    assert result.get("status") != "pending" and result["runtime_outcome"] == "not_applied"
+    assert result["error_code"] == "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED"
+    assert "Fixed" not in result["error"]["message"]
+    assert technical == []
+    assert [event["event_type"] for event in events] == ["subscription_refresh_" + result["outcome"]]
+    assert events[0]["details"]["reconcile_pending"] is False
+    assert events[0]["details"]["recovery_pending"] is False
+    assert "internal gate fixture detail" not in repr((result, events, technical))
+
+
 def test_refresh_preflight_keeps_current_runtime_when_only_health_is_missing(monkeypatch):
     from fwrouter_api.db.connection import db_session
     from fwrouter_api.services.server_state import ensure_routing_global_state

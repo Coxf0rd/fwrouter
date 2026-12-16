@@ -95,6 +95,59 @@ def test_subject_inventory_sync_preserves_manual_lan_alias(monkeypatch, tmp_path
     assert subject["alias"] == "My phone"
 
 
+def test_only_complete_dhcpv4_snapshots_retire_lan_clients(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import subject_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    leases = tmp_path / "synthetic.leases"
+    monkeypatch.setattr(subject_inventory, "Path", lambda _: leases)
+
+    def sync():
+        return sync_subject_inventory(requested_by="pytest", discover_docker=False)["stale_counts"]
+
+    def active_ids():
+        return {row["subject_id"] for row in list_subjects(subject_type="lan") if row["is_active"]}
+
+    first = "lan:02-00-00-00-00-01"
+    second = "lan:02-00-00-00-00-02"
+    leases.write_bytes(b"0 02:00:00:00:00:01 192.0.2.1 first *\n")
+    sync()
+    assert active_ids() == {first}
+
+    leases.unlink()
+    assert "lan" not in sync()
+    assert active_ids() == {first}
+    leases.mkdir()  # A directory at the lease path makes the read raise OSError.
+    assert "lan" not in sync()
+    assert active_ids() == {first}
+    leases.rmdir()
+
+    valid_lease = b"0 02:00:00:00:00:02 192.0.2.2 second 01:02:00:00:00:02\n"
+    for malformed in (
+        b"truncated\n",
+        b"0 02:00:00:00:00:04 192.0.2.4 incomplete\n",
+        b"0 broken-identity 192.0.2.4 bad-identity *\n",
+        b"0 02:00:00:00:00:04 999.0.2.4 bad-address *\n",
+        b"0 02:00:00:00:00:04 192.0.2.4 bad-client-id not-hex\n",
+        b"0 02:00:00:00:00:04 192.0.2.4 bad-encoding-\xff *\n",
+    ):
+        leases.write_bytes(malformed + valid_lease)
+        assert "lan" not in sync()
+        assert {row["subject_id"] for row in list_subjects(subject_type="lan")} == {first, second}
+        assert active_ids() == {first, second}
+
+    fragment = b"0 02:00:00:00:00:03 192.0.2.3 phantom *"
+    leases.write_bytes(valid_lease + fragment)
+    assert "lan" not in sync()
+    assert {row["subject_id"] for row in list_subjects(subject_type="lan")} == {first, second}
+    assert active_ids() == {first, second}
+
+    leases.write_bytes(b"")
+    assert sync()["lan"] == 2
+    assert active_ids() == set()
+
+
 def test_find_subject_by_ip_uses_direct_active_detail_lookup(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -356,6 +409,67 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     }
     assert {subject["runtime_state"] for subject in subjects} == {"active"}
 
+    lab_before_failure = payloads["lab"]
+    failed_envelope = {
+        "ok": False,
+        "Peer": {
+            "invalid-node": {
+                "ID": "invalid-node",
+                "HostName": "Do not import",
+                "TailscaleIPs": ["192.0.2.99"],
+                "Online": True,
+            }
+        },
+    }
+    assert _FakeScriptResult("tailscale_status", json.dumps(failed_envelope)).ok is True
+    payloads["lab"] = failed_envelope
+    payloads["home"]["ok"] = True
+
+    def scoped_states():
+        return {
+            subject["subject_id"]: subject["runtime_state"]
+            for subject in list_subjects(subject_type="external_network_client")
+        }
+
+    both_active = {"connection-a:shared-node": "active", "connection-b:shared-node": "active"}
+    failed_scope = sync_subject_inventory(
+        requested_by="pytest",
+        discover_docker=False,
+        discover_external_ingress_providers=["tailscale"],
+    )
+    assert scoped_states() == both_active
+    assert failed_scope["synced_counts"]["external_network_client"] == 1
+    assert failed_scope["stale_counts"]["external_network_client"] == 0
+    assert "connection-a" in failed_scope["sources"]
+    assert "connection-b" not in failed_scope["sources"]
+    assert {
+        "source": "tailscale_status",
+        "error_code": "TAILSCALE_STATUS_FAILED",
+        "message": "tailscale_status failed.",
+    } in failed_scope["warnings"]
+
+    # Explicit rows remain writable, but failed scoped attempts can't retire other rows.
+    supplied = [{"connection_id": "connection-a", "node_id": "shared-node", "online": True}]
+    payloads["home"] = failed_envelope
+    mixed = sync_subject_inventory(
+        requested_by="pytest",
+        discover_docker=False,
+        discover_external_ingress_providers=["tailscale"],
+        tailscale_nodes=supplied,
+    )
+    assert mixed["synced_counts"]["external_network_client"] == 1
+    assert "external_network_client" not in mixed["stale_counts"]
+    assert scoped_states() == both_active
+
+    manual_only = sync_subject_inventory(
+        requested_by="pytest",
+        discover_docker=False,
+        tailscale_nodes=supplied,
+    )
+    assert manual_only["stale_counts"]["external_network_client"] == 1
+    assert scoped_states() == {"connection-a:shared-node": "active", "connection-b:shared-node": "inactive"}
+    payloads["lab"] = lab_before_failure
+
     payloads["home"] = {"Peer": {}}
     result = sync_subject_inventory(
         requested_by="pytest",
@@ -367,6 +481,111 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     assert result["stale_counts"]["external_network_client"] == 1
     assert subjects_by_id["connection-a:shared-node"]["runtime_state"] == "inactive"
     assert subjects_by_id["connection-b:shared-node"]["runtime_state"] == "active"
+
+
+def test_scoped_external_inventory_keeps_uncertain_prior_records_and_updates_neighbors(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    for connection_id in ("synthetic-a", "synthetic-b"):
+        upsert_external_connection_record({
+            "connection_id": connection_id,
+            "system_id": connection_id,
+            "label": connection_id,
+            "connection_type": "external_network_source",
+            "runtime_type": "tailscale",
+            "integration_mode": "command_probe",
+            "refresh_mode": "manual",
+            "collector_config": {"script_id": "tailscale_status", "extra_args": [connection_id]},
+        })
+
+    def peer(peer_id, name):
+        return {"ID": peer_id, "HostName": name, "Online": True, "TailscaleIPs": ["192.0.2.24"]}
+
+    initial_a = {
+        "shared": peer("shared", "Prior A"),
+        "bad-online": peer("bad-online", "Prior bad"),
+        "unknown-online": peer("unknown-online", "Prior unknown"),
+        "absent": peer("absent", "Prior absent"),
+        "neighbor": peer("neighbor", "Prior neighbor"),
+    }
+    payloads = {
+        "synthetic-a": {"Peer": initial_a},
+        "synthetic-b": {"Peer": {"shared": peer("shared", "Prior B")}},
+    }
+
+    def fake_run(script_id, extra_args=None):
+        assert script_id == "tailscale_status" and extra_args in (["synthetic-a"], ["synthetic-b"])
+        return _FakeScriptResult(script_id, json.dumps(payloads[extra_args[0]]))
+
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", fake_run)
+
+    def sync(*, include_all=False):
+        return sync_subject_inventory(
+            requested_by="pytest",
+            discover_docker=False,
+            discover_external_ingress_providers=["tailscale"],
+            include_all_external_ingress_peers=include_all,
+        )
+
+    def states():
+        return {
+            subject["subject_id"]: (subject["display_name"], subject["is_active"])
+            for subject in list_subjects(subject_type="external_network_client")
+        }
+
+    sync()
+    prior = states()
+    payloads["synthetic-a"] = {"Peer": [
+        peer("shared", "Conflicting edit"),
+        {"ID": "shared", "Online": False},  # The legacy default filter hides this row.
+        {**peer("bad-online", "Untyped edit"), "Online": "false"},
+        {"ID": "unknown-online", "HostName": "Untyped routed", "through_fwrouter": True},
+        {**peer("bad-id", "Malformed identity"), "ID": {"invalid": "id"}},
+        peer("neighbor", "Updated neighbor"),
+    ]}
+    changed = sync()
+    assert changed["synced_counts"]["external_network_client"] == 2
+    assert changed["stale_counts"]["external_network_client"] == 0
+    assert states() == {**prior, "synthetic-a:neighbor": ("Updated neighbor", True)}
+
+    payloads["synthetic-a"] = {"Peer": {}, "Peers": {"absent": peer("absent", "Secondary alias")}}
+    conflicting_alias = sync()
+    assert conflicting_alias["warnings"] == []
+    assert conflicting_alias["synced_counts"]["external_network_client"] == 1
+    assert conflicting_alias["stale_counts"]["external_network_client"] == 0
+    assert states() == {**prior, "synthetic-a:neighbor": ("Updated neighbor", True)}
+
+    payloads["synthetic-a"] = {"Peer": {"neighbor": peer("neighbor", "Primary alias")}, "Peers": "invalid"}
+    malformed_alias = sync()
+    assert malformed_alias["warnings"] == []
+    assert malformed_alias["synced_counts"]["external_network_client"] == 2
+    assert malformed_alias["stale_counts"]["external_network_client"] == 0
+    assert states() == {**prior, "synthetic-a:neighbor": ("Primary alias", True)}
+
+    payloads["synthetic-a"] = {"Peer": {"dropped": "invalid row", "neighbor": peer("neighbor", "Still confirmed")}}
+    payloads["synthetic-b"] = {"Peer": {}}
+    incomplete = sync(include_all=True)
+    assert incomplete["synced_counts"]["external_network_client"] == 1
+    assert incomplete["stale_counts"]["external_network_client"] == 1
+    assert states() == {
+        **prior,
+        "synthetic-a:neighbor": ("Still confirmed", True),
+        "synthetic-b:shared": ("Prior B", False),
+    }
+
+    payloads["synthetic-a"] = {"Peer": [], "complete": True}
+    payloads["synthetic-b"] = {"Peer": {"shared": peer("shared", "Prior B")}}
+    cleared = sync()
+    assert cleared["synced_counts"]["external_network_client"] == 1
+    assert cleared["stale_counts"]["external_network_client"] == len(initial_a)
+    assert states() == {
+        **{subject_id: (name, False) for subject_id, (name, _) in prior.items()},
+        "synthetic-a:neighbor": ("Still confirmed", False),
+        "synthetic-b:shared": ("Prior B", True),
+    }
 
 
 def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
@@ -402,7 +621,7 @@ def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
         script_calls.append(tag)
         return _FakeScriptResult(script_id, json.dumps({"Peer": {peer_id: peers[tag]}}))
 
-    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: [])
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
     monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", fake_run)
 
     def sync(*, include_all=False):
@@ -734,7 +953,7 @@ def test_subject_inventory_xray_read_failure_does_not_mark_clients_missing(
     _seed_active_xray_subject()
     monkeypatch.setattr(
         "fwrouter_api.services.subject_inventory._discover_lan_records",
-        lambda: [],
+        lambda: ([], True),
     )
 
     def _raise_xray_read_error():
@@ -771,7 +990,7 @@ def test_subject_inventory_successful_empty_xray_discovery_marks_clients_missing
     _seed_active_xray_subject()
     monkeypatch.setattr(
         "fwrouter_api.services.subject_inventory._discover_lan_records",
-        lambda: [],
+        lambda: ([], True),
     )
     monkeypatch.setattr(
         "fwrouter_api.services.subject_inventory.DEFAULT_XRAY_ADAPTER.list_clients",
@@ -803,7 +1022,7 @@ def test_subject_inventory_xray_observations_refresh_only_collection_timestamps(
     initialize_database()
     monkeypatch.setattr(
         "fwrouter_api.services.subject_inventory._discover_lan_records",
-        lambda: [],
+        lambda: ([], True),
     )
     observations = iter((
         "2026-10-19T10:00:01+00:00",

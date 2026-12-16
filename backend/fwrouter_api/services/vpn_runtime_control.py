@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from http.client import HTTPException
 from typing import Any
@@ -13,6 +14,8 @@ from fwrouter_api.services.selector import (
     select_vpn_auto_server,
 )
 from fwrouter_api.services.logical_topology import (
+    _utc_timestamp,
+    capture_provider_observation_scopes,
     get_logical_runtime_name,
     get_logical_topology,
     import_runtime_health_snapshot,
@@ -175,16 +178,23 @@ class VpnRuntimeController:
         if operation is None:
             return {"ok": False, "supported": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED", "reason": reason}
         results: list[dict[str, Any]] = []
-        for logical_server_id, runtime_target in list_recovery_vpn_auto_targets():
+        targets = list_recovery_vpn_auto_targets()
+        try:
+            provider_scopes = capture_provider_observation_scopes([server_id for server_id, target in targets if target is not None])
+        except (OSError, sqlite3.Error):
+            provider_scopes = {}
+        for logical_server_id, runtime_target in targets:
             invalid = {"ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"}
             if runtime_target is None:
                 results.append({**invalid, "logical_server_id": logical_server_id})
                 continue
             try:
+                provider_started_at = _utc_timestamp()
                 snapshot = operation(runtime_target, timeout_ms=timeout_ms)
                 imported = import_runtime_health_snapshot(
                     logical_server_id, snapshot, adapter=self.vpn_adapter,
                     probe_reason=reason, probe_lane="recovery_full_refresh", expected_runtime_target=runtime_target,
+                    provider_scope=provider_scopes.get(logical_server_id), provider_started_at=provider_started_at,
                 ) if isinstance(snapshot, dict) else invalid
                 results.append({**imported, "logical_server_id": logical_server_id})
             except Exception as exc:
@@ -370,6 +380,12 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
             outcome_ok = bool(selector.get("ok"))
         previous_target_id = selector.get("active_before") or state_before.get("active_target_id")
         selected_target_id = selector.get("active_after") or selector.get("selected_server_id")
+        if (
+            not apply and outcome_ok and selector.get("applied") is False
+            and not selector.get("noop") and selection_outcome != "noop"
+        ):
+            # A preview leaves active_after unchanged; it is not the proposed target.
+            selected_target_id = selector.get("selected_server_id") or selected_target_id
         noop = (outcome_ok and selection_outcome == "noop") if apply else (bool(selector.get("noop")) or (
             bool(selector.get("ok"))
             and selected_target_id is not None

@@ -827,6 +827,7 @@ def readonly_monthly_snapshot() -> Iterator[dict[str, Any]]:
     freshness = "unknown"
     if owner is None:
         rows = list_monthly_traffic(source="legacy", limit=500)
+        complete = len(rows) < 500
     else:
         cached = peek_live_probe_cache("traffic.external_monthly." + identity)
         if cached is None:
@@ -862,9 +863,10 @@ def readonly_monthly_snapshot() -> Iterator[dict[str, Any]]:
                 pass  # An optional, malformed coverage claim is not evidence.
         epoch_key = f"{identity}:{epoch}"  # Internal only; the facade exposes an opaque ID.
         rows = monthly_rows_from_snapshot(payload, limit=500)
+        complete = len(rows) == len(payload["traffic_monthly"])
 
     yield {
-        "rows": rows, "complete": len(rows) < 500, "source": source, "period_timezone": "UTC",
+        "rows": rows, "complete": complete, "source": source, "period_timezone": "UTC",
         "sampled_at": sampled_at, "coverage_started_at": coverage_started_at,
         "epoch_key": epoch_key, "freshness": freshness,
     }

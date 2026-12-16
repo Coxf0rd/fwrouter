@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import wraps
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Any, Iterator
 from uuid import uuid4
@@ -17,6 +18,7 @@ from fwrouter_api.services.provider_adapters import provider_adapter, configured
 
 _MATERIAL: ContextVar[dict[str, Any] | None] = ContextVar("provider_material", default=None)
 _PROVIDER_OPERATION_RESERVED: ContextVar[bool] = ContextVar("provider_operation_reserved", default=False)
+_PROVIDER_VERIFIED_SOURCES: ContextVar[set[str] | None] = ContextVar("provider_verified_sources", default=None)
 
 
 @contextmanager
@@ -244,11 +246,16 @@ def _member_available(binding: dict[str, Any], member: dict[str, Any], now: floa
 
 
 def provider_projection() -> dict[str, Any]:
+    from fwrouter_api.services.logical_topology import get_logical_topologies
     from fwrouter_api.services.provider_recovery import _provider_down_evidence_is_fresh, emergency_override
     now = time.time()
     with db_session() as conn:
         bindings = []
-        for binding in store.list_bindings(conn):
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        stored = store.list_bindings(conn)
+        local_topologies = get_logical_topologies([b["logical_server_id"] for b in stored], _connection=conn)
+        for binding in stored:
             members = []
             member_id = binding["current_member_id"]
             protocol = binding["observed_protocol"]
@@ -266,8 +273,7 @@ def provider_projection() -> dict[str, Any]:
                                 "current": in_scope and member["provider_member_id"] == member_id,
                                 "local_health": "unknown", "latency_ms": None,
                                 "switch_eligible": fresh and _member_available(binding, member, now) and member["provider_member_id"] != member_id})
-            from fwrouter_api.services.logical_topology import get_logical_topology
-            topology = get_logical_topology(binding["logical_server_id"])
+            topology = local_topologies.get(binding["logical_server_id"])
             expected = provider_runtime_member_id(binding, binding["current_member_id"], binding["observed_protocol"])
             local = next((m for m in (topology or {}).get("members", []) if m.get("member_id") == expected and m.get("is_active")), None)
             if local and binding["applied_member_id"] == binding["current_member_id"] and binding["applied_protocol"] == binding["observed_protocol"] and binding["applied_revision"] == binding["binding_revision"]:
@@ -993,26 +999,31 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
             and binding.get("observed_at") != handoff["observed_receipt"])
     ):
         return {"ok": False, "error_code": "PROVIDER_MATERIAL_HANDOFF_STALE"}
-    from fwrouter_api.services.logical_topology import get_logical_runtime_name
-    from fwrouter_api.services.runtime_adapters import (
-        RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE,
-        RUNTIME_ROLE_VPN_DATAPLANE,
-        active_runtime_adapter_selection,
-        runtime_adapter_operations,
-    )
-    from fwrouter_api.services.server_ping import check_server_delay
+    from fwrouter_api.services.logical_topology import _PROVIDER_VERIFICATION_DELAYS, get_logical_runtime_name
+    from fwrouter_api.services.runtime_adapters import RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE
+    from fwrouter_api.services.server_ping import _ping_runtime, _probe_revision, check_server_delay
 
     unavailable = {"ok": False, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
     unconfirmed = {"ok": False, "error_code": "PROVIDER_MEMBER_READBACK_UNCONFIRMED"}
     try:
-        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
-        if registration is None or RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE not in registration.capabilities:
+        runtime = _ping_runtime(RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE)
+        if runtime is None or runtime.owner is None:
             return unavailable
-        operations = runtime_adapter_operations(adapter, registration=registration)
+        if handoff.get("runtime_incarnation") is not None and (
+            not runtime.owner[2] or runtime.owner[2] != handoff["runtime_incarnation"]
+        ):
+            return unavailable
+        operations = runtime.operations
         read_group = getattr(operations, "get_logical_group_state", None)
         if not callable(read_group):
             return unavailable
 
+        # The generation may already have advanced selection. Bind both reads
+        # to the current post-selection fence, not the earlier import revision.
+        with db_session() as conn:
+            revision = _probe_revision(connection=conn)
+        if revision is None:
+            return unavailable
         runtime_name = get_logical_runtime_name(binding["logical_server_id"])
         expected = provider_runtime_member_id(binding, handoff["config"]["server_id"], handoff["config"]["protocol"])
         state = read_group(runtime_name)
@@ -1042,8 +1053,34 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
                                (binding["logical_server_id"], expected)).fetchone()
         if row is None or actual != row["member_runtime_name"]:
             return unconfirmed
-        probe = check_server_delay(binding["logical_server_id"], source="provider_validation", checked_by="provider_generation")
-        return {"ok": bool(probe.get("ok")), "error_code": None if probe.get("ok") else "PROVIDER_CONNECTIVITY_UNCONFIRMED"}
+        verified_sources = _PROVIDER_VERIFIED_SOURCES.get()
+        measured: set[int] = set()
+        token = _PROVIDER_VERIFICATION_DELAYS.set(
+            (binding["logical_server_id"], runtime_name, actual, measured),
+        ) if verified_sources is not None else None
+        try:
+            probe = check_server_delay(
+                binding["logical_server_id"], source="provider_validation", checked_by="provider_generation",
+                expected_selection_revision=revision, _runtime=runtime,
+            )
+        finally:
+            if token is not None:
+                _PROVIDER_VERIFICATION_DELAYS.reset(token)
+        if probe.get("ok") is not True or probe.get("stale_observation"):
+            return {"ok": False, "error_code": "PROVIDER_CONNECTIVITY_UNCONFIRMED"}
+        if (
+            probe.get("server_id") != binding["logical_server_id"]
+            or probe.get("runtime_target") != runtime_name
+            or probe.get("runtime_adapter_id") != runtime.owner[0]
+            or probe.get("active_member_id") != expected
+            or probe.get("active_member_runtime_name") != actual
+        ):
+            return unconfirmed
+        latency = probe.get("latency_ms")
+        if (verified_sources is not None and probe.get("probe_cache_reused") is False
+                and type(latency) is int and latency in measured):
+            verified_sources.add(handoff["source_ref"])
+        return {"ok": True, "error_code": None}
     except Exception:
         return unavailable
 
@@ -1087,6 +1124,174 @@ def record_provider_applied(prepared: dict[str, Any]) -> None:
                 store.record_applied(conn, binding["source_ref"], revision=binding["binding_revision"],
                                      member_id=binding["current_member_id"], protocol=binding["observed_protocol"],
                                      expected_binding_revision=binding["binding_revision"])
+
+
+@dataclass(frozen=True)
+class _ProviderAppliedReceipt:
+    operation_id: str
+    generation_digest: str
+    generation_revision: int
+    source_ref: str
+    binding_revision: int
+    material: str
+
+
+_PROVIDER_VERIFIED_APPLY: ContextVar[tuple[str, int, list[_ProviderAppliedReceipt]] | None] = ContextVar(
+    "provider_verified_apply", default=None,
+)
+
+
+@contextmanager
+def collect_provider_applied_receipts(admission: Any) -> Iterator[list[_ProviderAppliedReceipt]]:
+    receipts: list[_ProviderAppliedReceipt] = []
+    digest, revision = getattr(admission, "digest", None), getattr(admission, "revision", None)
+    scope = (digest, revision, receipts) if isinstance(digest, str) and type(revision) is int else None
+    token = _PROVIDER_VERIFIED_APPLY.set(scope)
+    try:
+        yield receipts
+    finally:
+        _PROVIDER_VERIFIED_APPLY.reset(token)
+
+
+def _provider_source_materials(connection: Any, refs: set[str]) -> dict[str, tuple[Any, str]]:
+    from fwrouter_api.services.logical_topology import _json, _provider_material_digest, _provider_material_rows
+
+    bindings = [binding for binding in store.list_bindings(connection) if binding["source_ref"] in refs and binding["enabled"]]
+    rows = _provider_material_rows(connection, list(dict.fromkeys(b["logical_server_id"] for b in bindings)), verified_raw=True)
+    materials = {}
+    for binding in bindings:
+        matches = rows.get(binding["logical_server_id"], [])
+        if len(matches) != 1:
+            continue
+        row = matches[0]
+        material = _provider_material_digest(row)
+        if not material or row["source_ref"] != binding["source_ref"] or not row["source_member"]:
+            continue
+        expected = provider_runtime_member_id(binding, binding["current_member_id"], binding["observed_protocol"])
+        raw = _json(row["raw_json"])
+        if raw.get("_fwrouter_parser_format") != "provider_managed" or raw.get("_fwrouter_server_id") != row["logical_server_id"]:
+            continue
+        topology = raw.get("_fwrouter_topology")
+        endpoints = topology.get("endpoints") if isinstance(topology, dict) else None
+        endpoint = endpoints[0] if isinstance(endpoints, list) and len(endpoints) == 1 else None
+        logical_name = raw.get("_fwrouter_runtime_name") if isinstance(raw, dict) else None
+        if (
+            not isinstance(topology, dict) or topology.get("source_semantic") != "provider_managed"
+            or not isinstance(endpoint, dict) or endpoint.get("identity") != expected or row["member_id"] != expected
+            or not isinstance(endpoint.get("runtime"), dict) or not isinstance(logical_name, str)
+            or row["runtime_name"] != f"{logical_name} :: {expected.removeprefix('sub:')[:12]}"
+        ):
+            continue
+        encoded = json.dumps(endpoint["runtime"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if hashlib.sha256(encoded.encode()).hexdigest() == row["transport_fingerprint"]:
+            materials[row["source_ref"]] = (row, material)
+    return materials
+
+
+def _provider_material_candidates(prepared: dict[str, Any], digest: str, revision: int) -> dict[str, tuple[int, str]]:
+    from fwrouter_api.services.subscription import _read_subscription_native_generation, _source_id
+
+    handoff = _MATERIAL.get()
+    items = ((prepared.get("refresh") or {}).get("batch") or {}).get("items") or []
+    refs = {handoff["source_ref"]} if handoff else {_source_id(item["url"]) for item in items if item.get("ok") and item.get("url")}
+    if not refs:
+        return {}
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        marker = _read_subscription_native_generation(connection)
+        if (marker["status"] not in {"pending", "verified"} or marker["candidate_digest"] != digest
+                or marker["candidate_revision"] != revision or marker["inventory_digest"] != digest):
+            return {}
+        return {
+            ref: (row["binding_revision"], material)
+            for ref, (row, material) in _provider_source_materials(connection, refs).items()
+        }
+
+
+def verify_provider_handoff_for_apply(prepared: dict[str, Any], *, operation_id: str) -> dict[str, Any]:
+    """Collect a private receipt without modifying the verifier's verdict or writing."""
+    scope = _PROVIDER_VERIFIED_APPLY.get()
+    if scope is None:
+        return verify_provider_handoff(prepared)
+    digest, revision, receipts = scope
+    receipts.clear()
+    before = {}
+    if isinstance(operation_id, str) and operation_id.strip():
+        try:
+            before = _provider_material_candidates(prepared, digest, revision)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            pass
+    verified_sources: set[str] = set()
+    token = _PROVIDER_VERIFIED_SOURCES.set(verified_sources if before else None)
+    try:
+        verdict = verify_provider_handoff(prepared)
+    finally:
+        _PROVIDER_VERIFIED_SOURCES.reset(token)
+    if verified_sources and verdict.get("ok") is True and not verdict.get("skipped"):
+        try:
+            after = _provider_material_candidates(prepared, digest, revision)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            return verdict
+        receipts.extend(
+            _ProviderAppliedReceipt(operation_id, digest, revision, ref, binding_revision, material)
+            for ref, (binding_revision, material) in before.items()
+            if ref in verified_sources and after.get(ref) == (binding_revision, material)
+        )
+    return verdict
+
+
+def record_verified_provider_material(receipts: tuple[_ProviderAppliedReceipt, ...], promotion: dict[str, Any]) -> None:
+    """Optional proof on the existing apply owner, never a new application or a success condition."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.services.logical_topology import _PROVIDER_APPLIED_MATERIAL, _json, _provider_applied_row
+    from fwrouter_api.services.subscription import _read_subscription_native_generation
+
+    if not receipts or promotion.get("ok") is not True or not xray_writer_guard_is_held():
+        return
+    digest, revision = promotion.get("digest"), promotion.get("revision")
+    if not isinstance(digest, str) or type(revision) is not int:
+        return
+    if len({receipt.operation_id for receipt in receipts}) != 1 or any(
+        receipt.generation_digest != digest or receipt.generation_revision != revision for receipt in receipts
+    ):
+        return
+    try:
+        with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            marker = _read_subscription_native_generation(connection)
+            if (marker["status"] != "verified" or marker["verified_digest"] != digest
+                    or marker["inventory_digest"] != digest or marker["verified_revision"] != revision):
+                return
+            current = _provider_source_materials(connection, {receipt.source_ref for receipt in receipts})
+            for receipt in receipts:
+                match = current.get(receipt.source_ref)
+                if match is None:
+                    continue
+                row, material = match
+                if (row["binding_revision"] != receipt.binding_revision or material != receipt.material
+                        or not _provider_applied_row(row)):
+                    continue
+                if row["receipt_revision"] == receipt.binding_revision and _json(row["receipt_json"]).get("material") == material:
+                    continue
+                value = json.dumps({
+                    "material": material, "verified_digest": digest, "verified_revision": revision,
+                    "operation_id": receipt.operation_id,
+                }, separators=(",", ":"))
+                now = time.time()
+                updated = connection.execute(
+                    "UPDATE provider_evidence SET binding_revision=?, observed_at=?, safe_json=?, outcome='success' "
+                    "WHERE source_ref=? AND evidence_kind=? AND scope_key='current'",
+                    (receipt.binding_revision, now, value, receipt.source_ref, _PROVIDER_APPLIED_MATERIAL),
+                )
+                if not updated.rowcount:
+                    connection.execute(
+                        "INSERT INTO provider_evidence(source_ref,evidence_kind,scope_key,binding_revision,observed_at,safe_json,outcome) "
+                        "VALUES (?,?,'current',?,?,?,'success')",
+                        (receipt.source_ref, _PROVIDER_APPLIED_MATERIAL, receipt.binding_revision, now, value),
+                    )
+    except (OSError, sqlite3.Error, KeyError, RuntimeError, TypeError, ValueError):
+        # The verified application already completed. Missing evidence is local Health unknown.
+        return
 
 
 def provider_runtime_member_id(binding: dict[str, Any], member_id: Any, protocol: Any) -> str:
