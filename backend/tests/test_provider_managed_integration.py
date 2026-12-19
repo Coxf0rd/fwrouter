@@ -603,12 +603,17 @@ def test_provider_observed_member_and_runtime_applied_member_are_separate(monkey
     assert current["applied_at"] == 200
 
 
-def test_projection_is_backend_safe_and_does_not_expose_resource_or_material(monkeypatch) -> None:
-    conn = _db(monkeypatch)
-    _binding(conn)
-    store.record_discovery(conn, "source-a", 1, 6, "hysteria2", [
-        {"server_id": 901, "ip": "192.0.2.9", "available_slots": 2},
-    ], observed_at=100)
+def test_projection_is_backend_safe_and_does_not_expose_resource_or_material(monkeypatch, tmp_path) -> None:
+    from _test_support import configure_test_state_dir_without_schedulers
+    from fwrouter_api.db.connection import db_session, initialize_database
+
+    configure_test_state_dir_without_schedulers(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as conn:
+        _binding(conn)
+        store.record_discovery(conn, "source-a", 1, 6, "hysteria2", [
+            {"server_id": 901, "ip": "192.0.2.9", "available_slots": 2},
+        ], observed_at=100)
     monkeypatch.setattr(provider_managed.time, "time", lambda: 101)
     monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", lambda: {})
     monkeypatch.setattr("fwrouter_api.services.provider_recovery.emergency_override", lambda: None)

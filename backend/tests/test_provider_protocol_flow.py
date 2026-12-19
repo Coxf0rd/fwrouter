@@ -231,11 +231,17 @@ def test_same_protocol_noop_requires_fresh_local_readback_without_provider_http(
                 "effective_member_runtime_identity": "old-member" if refused else member_runtime_name,
             }
 
-    def check_delay(target, *, source, checked_by):
+    def check_delay(target, *, source, checked_by, expected_selection_revision, _runtime):
         assert (target, source, checked_by) == (logical_id, "provider_validation", "provider_generation")
+        assert expected_selection_revision == server_ping._probe_revision(connection=conn)
+        assert _runtime.owner[0] == "provider-noop-test"
         steps.append("probe")
         publish_newer_test_state()
-        return {"ok": True}
+        return {
+            "ok": True, "server_id": logical_id, "runtime_target": runtime_name,
+            "runtime_adapter_id": _runtime.owner[0], "active_member_id": member_id,
+            "active_member_runtime_name": member_runtime_name,
+        }
 
     @contextmanager
     def writer_guard(*, timeout_seconds):

@@ -2267,6 +2267,9 @@ def check_logical_server_delay(
             and effective
             and (effective.get("fresh") and effective.get("status") == "healthy" if persist_observation else effective_status == "healthy")
         )
+        # A deferred write must describe the new sample. The previous database
+        # row can carry a different error, including on the first failed read.
+        error_sample = (effective or {}) if persist_observation else sampled_effective
         return {
             "ok": ok,
             "logical_server_id": logical_server_id,
@@ -2274,8 +2277,8 @@ def check_logical_server_delay(
             "latency_ms": (effective.get("latency_ms") if persist_observation and effective else sampled_effective.get("latency_ms")) if ok else None,
             "member_id": imported.get("member_id"),
             "member_runtime_name": imported.get("member_runtime_name"),
-            "error_code": None if ok else snapshot.get("error_code") or (effective or {}).get("error_code") or "RUNTIME_LOGICAL_PROBE_FAILED",
-            "error_message": None if ok else snapshot.get("error_message") or (effective or {}).get("error_message"),
+            "error_code": None if ok else snapshot.get("error_code") or error_sample.get("error_code") or "RUNTIME_LOGICAL_PROBE_FAILED",
+            "error_message": None if ok else snapshot.get("error_message") or error_sample.get("error_message"),
             "observation": imported,
             "group_delay": None,
             "probe_backend": "runtime_native",

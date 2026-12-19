@@ -487,7 +487,10 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     assert subjects_by_id["connection-b:shared-node"]["runtime_state"] == "active"
     assert result["sources"]["connection-a"]["complete"] is True
     assert result["sources"]["connection-b"]["complete"] is False
-    assert active_sources() == {"connection-b:shared-node", "connection-b:extra", "connection-b:new"}
+    # A partial update must also retain the previously admitted IP-only neighbor.
+    assert active_sources() == {
+        "connection-b:shared-node", "connection-b:extra", "connection-b:192-0-2-14", "connection-b:new",
+    }
 
     # A connection label does not prove that the corresponding built-in source ran.
     monkeypatch.setattr(

@@ -390,6 +390,7 @@ def test_real_chromium_navigation_locale_and_settings_write(acceptance_stack, re
                 page.wait_for_function("document.documentElement.lang === 'en'", timeout=5000)
 
             page.locator(".seg__btn[data-view='settings']").click()
+            page.locator("#settingsClientsTabConnections").click()
             toggle_system = page.locator("[data-settings-system-toggle]").first
             toggle_system.wait_for(state="visible", timeout=15000)
             system_id = str(toggle_system.get_attribute("data-settings-system-toggle") or "").strip()

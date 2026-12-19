@@ -338,6 +338,7 @@ def test_servers_and_logical_members_endpoints_project_provider_intent_locally(m
 def test_members_get_readvertises_previous_provider_member_without_reactivating_it(
     monkeypatch, tmp_path: Path, isolated_host_observations,
 ) -> None:
+    import json
     from types import SimpleNamespace
 
     from fastapi.testclient import TestClient
@@ -374,11 +375,28 @@ def test_members_get_readvertises_previous_provider_member_without_reactivating_
                 }},
             }])
             store.record_applied(connection, ref, revision=revision, member_id=member, protocol=protocol)
+            # Bind each simulated health sample to its own applied generation.
+            [row] = logical_topology._provider_material_rows(connection, [logical_id])[logical_id]
+            material = logical_topology._provider_material_digest(row)
+            assert material
+            connection.execute(
+                "DELETE FROM provider_evidence WHERE source_ref=? AND evidence_kind=?",
+                (ref, logical_topology._PROVIDER_APPLIED_MATERIAL),
+            )
+            connection.execute(
+                """INSERT INTO provider_evidence
+                   (source_ref, evidence_kind, scope_key, binding_revision, observed_at, safe_json, outcome)
+                   VALUES (?, ?, 'current', ?, unixepoch(), ?, 'success')""",
+                (ref, logical_topology._PROVIDER_APPLIED_MATERIAL, revision, json.dumps({"material": material})),
+            )
+            scope = logical_topology._provider_probe_scopes(connection, [logical_id])[logical_id]
+            assert scope[1] and scope[1][0] == material
+            evidence = logical_topology._private_probe_evidence({}, scope, material)
             connection.execute(
                 """INSERT INTO logical_server_member_health
-                   (logical_server_id, member_id, provider_role, status, latency_ms, checked_at)
-                   VALUES (?, ?, ?, 'healthy', ?, CURRENT_TIMESTAMP)""",
-                (logical_id, identities[member], logical_topology.PROVIDER_ROLE_VPN_DATAPLANE, latency),
+                   (logical_server_id, member_id, provider_role, status, latency_ms, checked_at, evidence_json)
+                   VALUES (?, ?, ?, 'healthy', ?, CURRENT_TIMESTAMP, ?)""",
+                (logical_id, identities[member], logical_topology.PROVIDER_ROLE_VPN_DATAPLANE, latency, json.dumps(evidence)),
             )
         runtime_name = connection.execute(
             "SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=?",

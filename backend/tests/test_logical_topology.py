@@ -1668,18 +1668,20 @@ def test_native_effective_member_controls_persisted_active_and_logical_latency(m
         logical_topology.sync_logical_topology(connection, [server])
     member_a = "Profile :: member-a"
     member_b = "Profile :: member-b"
+    now = datetime.now(timezone.utc)
     runtime = _NativeRuntime(
         {
             "Profile": _snapshot(
                 "Profile",
                 member_b,
                 [
-                    (member_a, "healthy", 9, "2999-01-01T00:00:00+00:00"),
-                    (member_b, "healthy", 143, "2999-01-01T00:00:01+00:00"),
+                    (member_a, "healthy", 9, (now - timedelta(seconds=2)).isoformat()),
+                    (member_b, "healthy", 143, (now - timedelta(seconds=1)).isoformat()),
                 ],
             )
         }
     )
+    runtime.probe_snapshots["Profile"]["observed_at"] = now.isoformat()
     _register_native_runtime(monkeypatch, runtime)
 
     measured = server_ping.check_server_delay("logical-a", update_state=True, checked_by="selector", source="selector")
@@ -2094,8 +2096,9 @@ def test_provider_generation_probe_keeps_automatic_health_and_refresh_admission(
     snapshot = _snapshot(
         "Provider profile",
         "Provider profile :: member-a",
-        [("Provider profile :: member-a", "healthy", 37, "2999-01-01T00:00:00+00:00")],
+        [("Provider profile :: member-a", "healthy", 37, (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat())],
     )
+    snapshot["observed_at"] = snapshot["members"][0]["checked_at"]
     _register_native_runtime(
         monkeypatch,
         _NativeRuntime({"Provider profile": snapshot}, server_targets=["Provider profile"]),
@@ -2136,6 +2139,7 @@ def test_provider_generation_probe_keeps_automatic_health_and_refresh_admission(
     assert active_member["probe_lane"] == "provider_validation"
     assert _subscription_transition_preflight()["ok"] is True
 
+    snapshot["observed_at"] = snapshot["members"][0]["checked_at"] = datetime.now(timezone.utc).isoformat()
     manual = server_ping.check_server_delay(
         "logical-provider",
         update_state=True,

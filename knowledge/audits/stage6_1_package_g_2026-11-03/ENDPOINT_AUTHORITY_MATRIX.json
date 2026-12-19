@@ -1702,7 +1702,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/ui_next.py",
-      "sha256": "1e3dd95c46595c6bc3a10397b86b6c63c8bacb0bed212798c62dcaebf6a941af"
+      "sha256": "69865403354e6c12251f8036d0e7967998edfb98dc91c1d8e067369a6c7390d1"
     },
     {
       "path": "backend/fwrouter_api/routes/watchdog.py",
@@ -1793,12 +1793,12 @@
       "files": [
         {
           "path": "backend/fwrouter_api/routes/ui_next.py",
-          "sha256": "1e3dd95c46595c6bc3a10397b86b6c63c8bacb0bed212798c62dcaebf6a941af"
+          "sha256": "69865403354e6c12251f8036d0e7967998edfb98dc91c1d8e067369a6c7390d1"
         }
       ]
     }
   ],
-  "authority_projection_sha256": "75d44767434e510bda35b2d4461c8cbb4fbac4bf8e8ee587cb338a06f26d28d9",
+  "authority_projection_sha256": "f2ec00629ee7f761601409d1c11fed30e6539ac58782864edd6ca088ddb39412",
   "routes": [
     {
       "order": 0,
@@ -3877,7 +3877,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.ui_next:ui_next_read_resource",
-      "handler_source_sha256": "e335493d073bb2b87269cdbb6e925df4cd17d7edc1225010704b000e94b4ab74",
+      "handler_source_sha256": "0fa65f61a7a96d9279b28c673bc057b3524d29cddff9424ebc1cdc892afc2caf",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3892,7 +3892,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.ui_next:ui_next_client_details",
-      "handler_source_sha256": "a4a2340bcdbe864835bc755252e6ddd14f612641b8df9fa43316124fa1c143b7",
+      "handler_source_sha256": "3b7a5ea53ab3f91a8a02005f1a68755fe38371ba75ec1f044ad769658e0e0321",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
