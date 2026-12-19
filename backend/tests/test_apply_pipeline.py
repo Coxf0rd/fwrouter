@@ -931,13 +931,41 @@ def test_apply_pipeline_writes_candidate_artifacts(
     ]
 
 
+def _capture_classify_hot_swap(monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    observed_nft_payloads: list[str] = []
+
+    class _Completed:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(argv, *, check=False, capture_output=True, text=True):  # noqa: ANN001
+        if argv[:4] == ["ip", "-json", "address", "show"]:
+            completed = _Completed()
+            completed.stdout = "[]"
+            return completed
+        if argv == ["nft", "list", "chain", "inet", "fwrouter_v2", "fwrouter_classify"]:
+            completed = _Completed()
+            completed.stdout = observed_nft_payloads[-1] if observed_nft_payloads else ""
+            return completed
+        assert argv[:2] == ["nft", "-f"]
+        observed_nft_payloads.append(Path(argv[2]).read_text(encoding="utf-8"))
+        assert check is False
+        assert capture_output is True
+        assert text is True
+        return _Completed()
+
+    monkeypatch.setattr(apply_service.subprocess, "run", _fake_run)
+    return observed_nft_payloads
+
+
 def test_apply_pipeline_hot_swaps_global_mode_classify_chain(
     monkeypatch,
     tmp_path: Path,
     isolated_host_observations,
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     initialize_database()
     _enable_vpn_module()
     job = _create_apply_job()
@@ -969,30 +997,7 @@ def test_apply_pipeline_hot_swaps_global_mode_classify_chain(
         "reconcile_dnsmasq_rules",
         lambda: (_ for _ in ()).throw(AssertionError("dnsmasq reconcile must be skipped for classify hot-swap")),
     )
-    observed_nft_payloads: list[str] = []
-
-    class _Completed:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def _fake_run(argv, *, check=False, capture_output=True, text=True):  # noqa: ANN001
-        if argv[:4] == ["ip", "-json", "address", "show"]:
-            completed = _Completed()
-            completed.stdout = "[]"
-            return completed
-        if argv == ["nft", "list", "chain", "inet", "fwrouter_v2", "fwrouter_classify"]:
-            completed = _Completed()
-            completed.stdout = observed_nft_payloads[-1] if observed_nft_payloads else ""
-            return completed
-        assert argv[:2] == ["nft", "-f"]
-        observed_nft_payloads.append(Path(argv[2]).read_text(encoding="utf-8"))
-        assert check is False
-        assert capture_output is True
-        assert text is True
-        return _Completed()
-
-    monkeypatch.setattr(apply_service.subprocess, "run", _fake_run)
+    observed_nft_payloads = _capture_classify_hot_swap(monkeypatch, tmp_path)
 
     result = run_apply_pipeline(
         job_id=str(job["job_id"]),
@@ -3105,7 +3110,7 @@ def test_apply_pipeline_apply_mode_records_selective_ip_only_success(
 
 @pytest.mark.parametrize("case", [
     "verified", "unverified", "mixed", "missing", "malformed", "missing-protection",
-    "repair-verified", "repair-unverified",
+    "repair-verified", "repair-unverified", "swap-verified", "swap-unverified", "missing-table",
 ])
 def test_core_only_selective_promotes_only_verified_direct_policy(
     monkeypatch, tmp_path: Path, isolated_host_observations, case: str,
@@ -3116,15 +3121,19 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
     initialize_database()
     job = _create_apply_job()
     monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
-    # Exercise full-table publication on initial install and owned-table repair.
-    # An already populated table without a repair request selects classify hot-swap.
+    # Exercise both publication paths. Without extractable classify rules,
+    # an initial transition falls back to the full-table adapter.
+    if case in {"verified", "unverified"}:
+        monkeypatch.setattr("fwrouter_api.services.apply_hot_swap._extract_classify_rules", lambda _: [])
     reapply = case.startswith("repair-")
-    previous = "present" if reapply else "missing"
+    swap = case.startswith("swap-")
+    payloads = _capture_classify_hot_swap(monkeypatch, tmp_path) if swap else []
+    table_exists = case != "missing-table"
     fake_runner = _FakeRunner(
         {
-            "dataplane_check": [_success_check_result(table_exists=reapply)],
-            "dataplane_apply": [_success_apply_result(previous)],
-            "dataplane_rollback": [_success_rollback_result(previous)],
+            "dataplane_check": [_success_check_result(table_exists=table_exists)],
+            "dataplane_apply": [_success_apply_result("present")],
+            "dataplane_rollback": [_success_rollback_result("present")],
         }
     )
     monkeypatch.setattr(
@@ -3137,7 +3146,7 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
         apply_service, "probe_live_global_mode",
         lambda: _live_mode_probe("selective", selective_default="direct"),
     )
-    if case in {"unverified", "repair-unverified"}:
+    if case in {"unverified", "repair-unverified", "swap-unverified"}:
         real_enforcement = apply_service.build_applied_runtime_enforcement
 
         def unverified(**kwargs):
@@ -3181,19 +3190,23 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
 
     calls = [name for name, _ in fake_runner.calls]
     applied = Path(result["manifest"]["paths"]["applied_manifest_path"])
-    if case in {"verified", "repair-verified"}:
+    if swap:
+        assert len(payloads) == 1 and "flush chain inet fwrouter_v2 fwrouter_classify" in payloads[0]
+        assert result["dataplane"]["details"]["hot_swap_verify"]["ok"] is True
+    publication = ["dataplane_check"] if swap else ["dataplane_check", "dataplane_apply"]
+    if case in {"verified", "repair-verified", "swap-verified"}:
         assert result["ok"] and result["traffic_enforcement_guaranteed"]
         assert result["enforcement_level"] == "global_selective_enforced"
         assert applied.exists()
-        assert calls == ["dataplane_check", "dataplane_apply"]
+        assert calls == publication
     else:
         assert not result["ok"] and not applied.exists()
-        if case in {"mixed", "missing", "malformed", "missing-protection"}:
+        if case in {"mixed", "missing", "malformed", "missing-protection", "missing-table"}:
             assert result["dataplane"]["error_code"] == "CORE_ONLY_SELECTIVE_NOT_READY"
             assert calls == ["dataplane_check"]
         else:
             assert result["dataplane"]["error_code"] == "CORE_ONLY_SELECTIVE_VERIFY_FAILED"
-            assert calls == ["dataplane_check", "dataplane_apply", "dataplane_rollback"]
+            assert calls == publication + ["dataplane_rollback"]
 
 
 def test_apply_pipeline_apply_mode_records_selective_domain_aware_success(

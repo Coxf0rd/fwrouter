@@ -2647,7 +2647,7 @@ def command_run(args: argparse.Namespace) -> int:
     blocked: list[str] = []
     node_status: dict[str, str] = {}
     executions: list[dict[str, Any]] = []
-    adapter_failure_frames = []
+    failure_locations: list[str] = []
     failure_diagnostics: list[dict[str, Any]] = []
     installer_progress = None
     try:
@@ -2834,10 +2834,6 @@ def command_run(args: argparse.Namespace) -> int:
                     validate_authorized_node_skips(manifest, observed, authorized_skip_reasons,
                                                    required_paths={path})
             elif adapter == "node-tap":
-                if code and path == "dev-ui/tests/adapter.test.mjs":
-                    # Retain frame locations only, including failures before the bounded output tail.
-                    frames = re.findall(r"adapter\.test\.mjs:(\d+:\d+)", output)
-                    adapter_failure_frames = frames[:32]
                 observed = node_status_from_tap(output, path, require_observed=True)
                 authorized_skip_reasons = {}
             else:
@@ -2866,6 +2862,13 @@ def command_run(args: argparse.Namespace) -> int:
             if adapter == "pytest-nodeid":
                 _attach_sqlite_wal_sample(executions[-1], plugin_result)
             if status != "passed":
+                # Keep locations from the entire captured output, even when a large
+                # assertion diff pushes the failing frame out of the log tail.
+                if shard_group and adapter in {"node-tap", "pytest-nodeid"} and len(failure_locations) < 16:
+                    pattern = re.escape(Path(path).name) + r":([0-9]{1,7})(?::[0-9]+)?(?=[:)\s])"
+                    lines = list(dict.fromkeys(re.findall(pattern, output)))[:24]
+                    if lines:
+                        failure_locations.append(f"{path} lines {', '.join(lines)}")
                 blocked.append(f"{path}: command or test result failed/was incomplete")
                 if len(failure_diagnostics) < 64:
                     failure_diagnostics.append({
@@ -2894,9 +2897,10 @@ def command_run(args: argparse.Namespace) -> int:
             if args.output:
                 atomic_json(Path(args.output), report)
             print_json(report)
-            if adapter_failure_frames:
+            if failure_locations:
                 sys.stdout.flush()
-                print("Adapter failure locations:", adapter_failure_frames, file=sys.stderr)
+                for location in failure_locations:
+                    print("Failure location:", location, file=sys.stderr)
             if installer_progress is not None:
                 try:
                     sys.stdout.flush()

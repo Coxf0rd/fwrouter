@@ -101,7 +101,10 @@ const currentText = () =>
     : !has("getInventory")
       ? l("API инвентаря не подключён", "Inventory API is not connected")
       : busy
-        ? l("Загрузка инвентаря…", "Loading inventory…")
+        ? l("Загрузка инвентаря…", "Loading inventory…") +
+          (readOnly && loaded && feedback
+            ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+            : "")
         : feedback || (!loaded ? na() : "");
 function deviceEditable(row) {
   return (
