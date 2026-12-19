@@ -363,6 +363,29 @@
     };
   }
 
+  const settingsProviderEvidenceStarts = new WeakMap();
+
+  async function fetchSettingsWorkspace() {
+    // Stamp only the actual request; cache hits and cloned evidence get no new budget.
+    const started = window.performance?.now?.();
+    const response = await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const bindings = response?.workspace?.subscription?.provider_managed?.bindings;
+    if (Number.isFinite(started) && Array.isArray(bindings)) {
+      for (const binding of bindings) {
+        const evidence = binding?.provider_evidence;
+        if (evidence && typeof evidence === "object") {
+          const previous = settingsProviderEvidenceStarts.get(evidence);
+          settingsProviderEvidenceStarts.set(evidence, Math.min(previous ?? started, started));
+        }
+      }
+    }
+    return response;
+  }
+
+  function settingsProviderEvidenceStart(evidence) {
+    return settingsProviderEvidenceStarts.get(evidence);
+  }
+
   const FwrouterDataStore = {
     getWhoami(options) {
       const opts = options || {};
@@ -398,7 +421,7 @@
       return readCached(
         "settingsWorkspace",
         DATA_STORE_TTL_MS.settingsWorkspace,
-        () => fetchApiV2("/ui/settings/workspace", { cache: "no-store" }),
+        fetchSettingsWorkspace,
         opts
       );
     },
@@ -626,6 +649,8 @@
   window.FwrouterUI = {
     fetchJson,
     fetchApiV2,
+    fetchSettingsWorkspace,
+    settingsProviderEvidenceStart,
     actionMessage,
     apiErrorMessage,
     translateBackendMessage,

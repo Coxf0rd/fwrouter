@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
 from fwrouter_api.jobs.manager import get_default_job_manager
@@ -18,6 +18,7 @@ from fwrouter_api.services.subscription_refresh_job import (
     register_subscription_refresh_handler,
 )
 from fwrouter_api.services.subscription import (
+    DELETE_JOB_ID,
     compact_subscription_metadata,
     get_subscription_state,
     refresh_subscription_inventory_batch,
@@ -425,13 +426,25 @@ def set_subscription_vpn_auto_exclusive_endpoint(
     summary="Delete a saved subscription source",
     description="Queues source deletion and the related inventory/runtime reconciliation. The response includes a job_id; deletion is not complete until that job finishes successfully.",
 )
-def delete_subscription_source_endpoint(source_ref: str) -> ApiResponse:
+def delete_subscription_source_endpoint(
+    source_ref: str, resume_job_id: Annotated[list[str] | None, Query()] = None,
+) -> ApiResponse:
     if re.fullmatch(r"src:[0-9a-f]{64}", source_ref or "") is None:
         return ApiResponse(
             ok=False,
             data={"accepted": False, "operation": SUBSCRIPTION_SOURCE_DELETE_OPERATION},
             error={"code": "SUBSCRIPTION_SOURCE_REF_INVALID", "message": "Subscription source reference is invalid."},
         )
+    inputs = {"source_ref": source_ref}
+    if resume_job_id is not None:
+        # Keep duplicate parameters visible. Never downgrade a bad resume to a fresh deletion.
+        if len(resume_job_id) != 1 or not DELETE_JOB_ID.fullmatch(resume_job_id[0]):
+            return ApiResponse(
+                ok=False,
+                data={"accepted": False, "operation": SUBSCRIPTION_SOURCE_DELETE_OPERATION},
+                error={"code": "SUBSCRIPTION_DELETE_RESUME_INVALID", "message": "Expected one deletion job ID."},
+            )
+        inputs["resume_job_id"] = resume_job_id[0]
     manager = get_default_job_manager()
     register_subscription_refresh_handler(manager)
     try:
@@ -439,7 +452,7 @@ def delete_subscription_source_endpoint(source_ref: str) -> ApiResponse:
             SUBSCRIPTION_SOURCE_DELETE_OPERATION,
             lock_key=SUBSCRIPTION_REFRESH_LOCK_KEY,
             requested_by="api.subscription.source.delete",
-            input_data={"source_ref": source_ref},
+            input_data=inputs,
         )
         job = manager.start_job(job["job_id"]) or job
     except JobLockConflictError:

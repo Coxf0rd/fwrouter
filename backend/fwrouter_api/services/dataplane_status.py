@@ -5,7 +5,7 @@ import re
 import subprocess
 from typing import Any
 
-from fwrouter_api.adapters.mihomo import MihomoHealth
+from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.core_bypass import get_core_bypass_state
@@ -17,6 +17,7 @@ from fwrouter_api.services.dataplane_global import (
 )
 from fwrouter_api.services.dataplane_live import applied_nft_markers_match_live, probe_live_global_mode
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
+from fwrouter_api.services.runtime_adapters import vpn_runtime_not_configured
 from fwrouter_api.services.servers import get_routing_global_state
 
 DATAPLANE_CAPABILITY_NFT_OWNED_TABLE = "nft_owned_table"
@@ -422,10 +423,26 @@ def _build_runtime_enforcement_state_uncached(
             effective_rules_artifact = ((applied_manifest.get("extra") or {}).get("rules_effective"))
             if not isinstance(effective_rules_artifact, dict):
                 effective_rules_artifact = read_effective_rules_artifact()
+            status_health = mihomo_health
+            if (
+                live_payload is None and status_health is None
+                and routing.get("desired_mode") == routing.get("applied_mode") == "direct"
+                and routing.get("apply_state") == "clean"
+                and live_mode_probe.get("ok") is True
+                and live_mode_probe.get("mode") == "direct"
+                # A manifest fallback is not current durable intent.
+                and get_routing_global_state(expire_ttl=False) == routing
+                and vpn_runtime_not_configured(routing) is True
+            ):
+                status_health = MihomoHealth(
+                    runtime_state=MihomoRuntimeState.NOT_CONFIGURED,
+                    message="VPN runtime is not configured.",
+                    details={},
+                )
             live_preflight = build_global_preflight(
                 routing=routing,
                 check_details=resolved_live_payload,
-                mihomo_health=mihomo_health,
+                mihomo_health=status_health,
                 effective_rules_artifact=(
                     effective_rules_artifact
                     if isinstance(effective_rules_artifact, dict)

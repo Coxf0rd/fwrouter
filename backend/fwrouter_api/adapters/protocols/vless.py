@@ -218,10 +218,23 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     tls_settings = stream.get("tlsSettings")
     if tls_settings and security != "tls":
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_security", "tlsSettings"),))
+    tls = tls_settings if isinstance(tls_settings, dict) else {}
+    if tls.get("allowInsecure") is not None and not isinstance(tls["allowInsecure"], bool):
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),)
+        )
     settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
     vnext = settings.get("vnext") if isinstance(settings.get("vnext"), list) else []
+    if len(vnext) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.vnext"),)
+        )
     target = vnext[0] if vnext and isinstance(vnext[0], dict) else {}
     users = target.get("users") if isinstance(target.get("users"), list) else []
+    if len(users) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.vnext.users"),)
+        )
     user = users[0] if users and isinstance(users[0], dict) else {}
     network = str(stream.get("network") or "tcp")
     proxy: dict[str, Any] = {
@@ -242,12 +255,9 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     if security:
         proxy["security"] = security
         proxy["tls"] = security in {"tls", "reality"}
-    tls = tls_settings if isinstance(tls_settings, dict) else {}
     if tls:
         proxy["servername"] = tls.get("serverName") or proxy.get("servername")
         if tls.get("allowInsecure") is not None:
-            if not isinstance(tls["allowInsecure"], bool):
-                return ProtocolHookResult(True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),))
             proxy["skip-cert-verify"] = tls["allowInsecure"]
         if isinstance(tls.get("alpn"), list):
             proxy["alpn"] = tls["alpn"]

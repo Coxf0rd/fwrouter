@@ -7,14 +7,20 @@ import {
   invalid,
   errorText,
   requireComplete,
+  observationTime,
+  observationWindow,
+  redrawOnExpiry,
   readOnly,
+  readDenied,
+  recordRead,
 } from "../core/backend.js";
 import { state, save } from "../core/state.js";
 import { touch, announce, notify } from "../core/activity.js";
 import { createTable, clipped } from "../core/table.js";
 import { modes, servers } from "../demo/data.js";
-import { stamp } from "../core/format.js";
+import { na, stamp } from "../core/format.js";
 
+let expiryTimer;
 let snapshot = null,
   reading = false,
   running = null,
@@ -91,14 +97,25 @@ function demoSnapshot() {
   };
 }
 const view = () => (api ? snapshot : demoSnapshot());
-const sourceNames = (r) =>
-  [
+function sourceNames(r) {
+  if (readOnly)
+    return !stale && id(r.providerName) ? [l("Поставщик: ", "Provider: ") + r.providerName] : [];
+  return [
     ...(Array.isArray(r.sourceNames) && r.sourceNames.length
       ? r.sourceNames
       : [r.sourceName]),
     r.providerName,
   ].filter(id);
+}
+export function serverStatus(row, failedRead = false, now = Date.now()) {
+  if (row.present === false) return "removed";
+  if (failedRead || observationWindow(row.check, now) !== "current")
+    return "unknown";
+  return ["available", "unavailable", "failed"].includes(row.check.state)
+    ? row.check.state : "unknown";
+}
 const checkState = (r) => {
+  if (readOnly) return serverStatus(r, stale);
   if (r.present === false) return "removed";
   const ts = Date.parse(r.check?.freshUntil);
   if (Number.isFinite(ts) && ts <= Date.now()) return "stale";
@@ -111,7 +128,7 @@ const checks = {
   failed: ["Ошибка проверки", "Check failed", "error"],
   stale: ["Устарело", "Stale", "warn"],
   removed: ["Нет в источнике", "Missing from source", "neutral"],
-  unknown: ["—", "—", "neutral"],
+  unknown: readOnly ? ["Неизвестно", "Unknown", "neutral"] : ["—", "—", "neutral"],
 };
 const rowCheckState = (r) => checkState({ ...r, check: displayedCheck(r) });
 const checkTitle = (r) => l(...checks[rowCheckState(r)]);
@@ -130,7 +147,7 @@ function pingOperation() {
 function displayedCheck(r) {
   return pingOperation()?.checks?.get(r.id) ?? r.check;
 }
-const latencyOf = (r) => {
+export const latencyOf = (r) => {
   const c = displayedCheck(r);
   return r.present !== false &&
     ["available", "stale"].includes(checkState({ ...r, check: c }))
@@ -155,7 +172,7 @@ function pingCell(r) {
   const processing =
     !!(op?.pingIds.has(r.id) && !op.checks.has(r.id)) || status === "checking";
   const level =
-    stale || status === "stale"
+    (!readOnly && stale) || status === "stale"
       ? "stale"
       : status === "available"
         ? "available"
@@ -163,7 +180,17 @@ function pingCell(r) {
           ? "unavailable"
           : "unknown";
   const val = processing ? rawLatency(r.check) : latencyOf(r);
-  const label = val === null ? "—" : `${Math.round(val)} ${l("мс", "ms")}`;
+  const milliseconds = (n) => Math.round(n) + l(" мс", " ms");
+  const label = readOnly ? l(...checks[status]) : val === null ? "—" : milliseconds(val);
+  const checked = observationTime(c?.checkedAt) <= Date.now();
+  // A dated sample without an expiry is history, not current availability.
+  const cached = readOnly && !stale && r.present === true && status === "unknown" &&
+    checked && ["available", "unavailable", "failed"].includes(c?.state) &&
+    (c.freshUntil == null || observationWindow(c) === "expired");
+  const previous = cached && c.state === "available" ? rawLatency(c) : null;
+  const measurement = readOnly && status === "available"
+    ? val === null ? na() : milliseconds(val)
+    : previous === null ? "" : l("Ранее: ", "Previously: ") + milliseconds(previous);
   const caption = [
     processing
       ? pingJob && !pingRunning
@@ -172,9 +199,13 @@ function pingCell(r) {
       : null,
     status === "unknown"
       ? l("Доступность неизвестна", "Availability unknown")
-      : checkTitle(r),
+      : l(...checks[status]),
+    measurement,
     stale && status !== "stale" ? l("Данные устарели", "Stale data") : null,
-    l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt),
+    !readOnly || checked
+      ? l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt)
+      : null,
+    cached ? l("В кэше: ", "Cached: ") + l(...checks[c.state]) : null,
     c?.reason,
     processing && val !== null
       ? l("Предыдущее измерение", "Previous measurement")
@@ -182,7 +213,8 @@ function pingCell(r) {
   ]
     .filter(Boolean)
     .join(" · ");
-  return `<span class="ping-reading signal-${level}${processing ? " ping-previous" : ""}" tabindex="0" role="img" title="${esc(caption)}" aria-label="${esc(caption + " · " + label)}">${processing ? spinner(pingLabel()) : `<svg class="server-signal" viewBox="0 0 16 16" aria-hidden="true">${signalPaths[level]}</svg>`}<span aria-hidden="true">${label}</span></span>`;
+  const detail = measurement ? `<small class="tool-row-caption">${measurement}</small>` : "";
+  return `<span class="ping-reading signal-${level}${processing ? " ping-previous" : ""}" tabindex="0" role="img" title="${esc(caption)}" aria-label="${esc(readOnly ? caption : caption + " · " + label)}">${processing ? spinner(pingLabel()) : `<svg class="server-signal" viewBox="0 0 16 16" aria-hidden="true">${signalPaths[level]}</svg>`}<span aria-hidden="true">${label}${detail}</span></span>`;
 }
 function updatePingProgress(operation, response) {
   if (operation?.method !== "checkServers" || !response?.progress) return;
@@ -223,7 +255,7 @@ function updatePingProgress(operation, response) {
   renderServerInventory();
 }
 const priorityOf = (r) =>
-  Number.isSafeInteger(r?.auto?.priority) && r.present !== false
+  !(readOnly && stale) && Number.isSafeInteger(r?.auto?.priority) && r.present !== false
     ? r.auto.priority
     : null;
 function hostSelection(s) {
@@ -248,6 +280,10 @@ function hasAuto() {
 }
 function autoReason(s) {
   const sel = hostSelection(s);
+  if (readOnly)
+    return sel.autoAvailable === false
+      ? l("Для VPN-auto в списке нет подтверждённых кандидатов.", "No confirmed VPN-auto candidates in the snapshot.")
+      : null;
   return sel.autoAvailable === false
     ? sel.autoReason ||
         l("VPN-auto сейчас недоступен.", "VPN-auto is currently unavailable.")
@@ -258,39 +294,58 @@ function autoReason(s) {
         )
       : null;
 }
-function renderGlobal(s) {
-  const mode = routeMode(s?.routing?.mode),
-    local = mode ? modes[mode] : null,
-    active = s?.items.find((r) => r.id === s.activeServerId),
-    sel = hostSelection(s);
-  $("modeTitle").textContent = local
-    ? l(local[0], local[1])
-    : l("Режим неизвестен", "Mode unknown");
-  $("modeHelp").textContent = local
-    ? l(local[2], local[3])
-    : l(
-        "Нет подтверждённого состояния маршрутизации.",
-        "No confirmed routing state.",
-      );
+export function renderServerObservation(s, failedRead) {
+  // The read-only facade observes the default Mihomo cache, not the selected VPN adapter.
+  const vpn = readOnly && (failedRead || !["VPN", "SELECTIVE", "GLOBAL"].includes(s?.routing?.mode))
+    ? null : s?.routing?.vpnState;
+  const activeId = s?.activeServerId;
+  const active = !readOnly || (vpn === "up" && id(activeId))
+    ? s?.items.find((r) => r.id === activeId && (!readOnly || r.present === true)) : undefined;
   $("adminServerCurrent").textContent =
-    active?.name ??
-    (s?.activeServerId ? l("Нет в инвентаре", "Not in inventory") : "—");
+    active?.name ?? (!readOnly && activeId ? l("Нет в инвентаре", "Not in inventory") : "—");
   $("activeFlag").hidden = !flags.includes(active?.countryCode);
   $("activeFlag").className =
     "flag " + (flags.includes(active?.countryCode) ? active.countryCode : "");
-  const vpn = s?.routing?.vpnState;
-  $("adminVpnState").textContent =
-    vpn === "up"
+  const badge = $("adminVpnState");
+  if (readOnly) {
+    document.querySelector("[data-t=activeServer]").textContent =
+      l("Сервер по прошлому наблюдению Mihomo", "Previously observed Mihomo server");
+    badge.textContent = vpn === "up"
+      ? l("Ранее Mihomo был запущен (кэш)", "Mihomo was running earlier (cached)")
+      : vpn === "down" ? l("Ранее: ошибка Mihomo (кэш)", "Earlier Mihomo error (cached)")
+        : l("Неизвестно", "Unknown");
+    badge.className = "badge neutral";
+  } else {
+    badge.textContent = vpn === "up"
       ? l("VPN активен", "VPN active")
-      : vpn === "down"
-        ? l("VPN не активен", "VPN inactive")
+      : vpn === "down" ? l("VPN не активен", "VPN inactive")
         : l("Состояние VPN неизвестно", "VPN status unknown");
-  $("adminVpnState").className =
-    "badge " + (vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
+    badge.className = "badge " + (vpn === "up" ? "green" : vpn === "down" ? "warn" : "neutral");
+  }
+  return active;
+}
+function renderGlobal(s) {
+  const mode = readOnly && s?.routing?.mode === "GLOBAL"
+    ? "GLOBAL" : routeMode(s?.routing?.mode),
+    local = mode === "GLOBAL" ? ["Global", "Global"] : mode ? modes[mode] : null,
+    active = renderServerObservation(s, stale),
+    sel = hostSelection(s),
+    choice = modeLabel(sel.mode);
+  $("modeTitle").textContent = local
+    ? l(local[0], local[1])
+    : l("Режим неизвестен", "Mode unknown");
+  $("modeHelp").textContent = !local
+    ? l("Нет подтверждённого состояния маршрутизации.", "No confirmed routing state.")
+    : readOnly
+      ? l("Заданный режим. Применение не подтверждено.",
+          "Configured mode. Runtime application is unconfirmed.")
+      : l(local[2], local[3]);
   $("activeServerSource").textContent =
-    [modeLabel(sel.mode), ...(active ? sourceNames(active).slice(0, 1) : [])]
-      .filter(Boolean)
-      .join(" · ") ||
+    (readOnly
+      ? choice && l("Выбор по снимку: ", "Selection in snapshot: ") + choice
+      : [choice, ...(active ? sourceNames(active).slice(0, 1) : [])]
+          .filter(Boolean)
+          .join(" · ")) ||
     l("Источник выбора не подтверждён", "Selection source unconfirmed");
   $("adminSelectiveInline").hidden = $("modeDivider").hidden =
     mode !== "SELECTIVE";
@@ -307,7 +362,8 @@ function renderGlobal(s) {
   document.querySelectorAll("[data-mode]").forEach((b) => {
     const active = b.dataset.mode === mode;
     b.classList.toggle("is-active", active);
-    b.setAttribute("aria-pressed", active);
+    if (readOnly && !mode) b.removeAttribute("aria-pressed");
+    else b.setAttribute("aria-pressed", active);
     setBusy(
       b,
       currentOperation()?.method === "setRoutingSettings" &&
@@ -348,7 +404,29 @@ function autoReasonForRow(r) {
             : "")
   );
 }
+// Eligibility is not a ping result or evidence of an active connection.
+function autoStatus(r) {
+  const { enabled, eligible } = r.auto ?? {};
+  if (stale || r.present !== true || typeof enabled !== "boolean" ||
+      typeof eligible !== "boolean" || (eligible && (!enabled || snapshot?.selection?.autoAvailable === false)))
+    return "unknown";
+  return eligible ? "candidate" : enabled ? "excluded" : "off";
+}
+function autoStatusLabel(status) {
+  switch (status) {
+    case "candidate": return l("Кандидат", "Candidate");
+    case "excluded": return l("Включено, не кандидат", "Enabled, not a candidate");
+    case "off": return l("Выключено", "Off");
+    default: return l("Неизвестно", "Unknown");
+  }
+}
+const autoLabel = (r) => autoStatusLabel(autoStatus(r));
+function snapshotTarget(r, sel) {
+  return !stale && r?.present === true && r.id === sel.targetServerId &&
+    (sel.mode === "manual" || (sel.mode === "auto" && autoStatus(r) === "candidate"));
+}
 function autoCell(r, key) {
+  if (readOnly) return autoLabel(r);
   const enabled = r.auto?.enabled === true,
     op = currentOperation(),
     applying = op?.kind === "participation" && op.rowId === r.id;
@@ -370,6 +448,7 @@ function allowPriority(r) {
   );
 }
 function priorityCell(r) {
+  if (readOnly) return priorityOf(r) ?? "—";
   const saving =
     currentOperation()?.kind === "priority" &&
     currentOperation()?.rowId === r.id;
@@ -390,8 +469,8 @@ function rowHtml(r) {
   const s = view(),
     sel = hostSelection(s),
     key = esc(r.id),
-    active = r.id === s?.activeServerId,
-    target = r.id === sel.targetServerId;
+    active = !readOnly && r.id === s?.activeServerId,
+    target = readOnly ? snapshotTarget(r, sel) : r.id === sel.targetServerId;
   const local = currentOperation()?.intent,
     remote = selectionInFlight(s),
     waiting =
@@ -406,28 +485,32 @@ function rowHtml(r) {
       )
     : (r.selectReason ??
       l("Ручной выбор недоступен", "Manual selection unavailable"));
+  const serverAttrs = readOnly
+    ? 'class="id-cell"'
+    : `class="server-select" role="button" aria-disabled="${!eligible}" tabindex="0" data-server-trigger="${key}" data-focus-key="server:${key}" title="${esc(hint)}" aria-label="${esc(r.name + " · " + hint)}"`;
   return `<tr data-row-id="${key}" ${active ? 'class="is-current-server"' : ""} ${waiting ? 'aria-busy="true"' : ""}>
- <td><span class="server-select" role="button" aria-disabled="${!eligible}" tabindex="0" data-server-trigger="${key}" data-focus-key="server:${key}" title="${esc(hint)}" aria-label="${esc(r.name + " · " + hint)}">${flag(r.countryCode)}<strong>${clipped(r.name)}</strong>${waiting ? spinner(l("Ожидает применения", "Pending application")) : ""}</span><div class="tool-row-caption">${clipped(sourceNames(r).join(" · "))}</div><div class="server-row-badges">${active ? `<span class="badge green">${l("Текущий", "Current")}</span>` : ""}${(target || (active && sel.targetServerId === undefined)) && modeLabel(sel.mode) ? `<span class="badge neutral">${modeLabel(sel.mode)}</span>` : ""}</div></td>
+ <td><span ${serverAttrs}>${flag(r.countryCode)}<strong>${clipped(r.name)}</strong>${waiting ? spinner(l("Ожидает применения", "Pending application")) : ""}</span><div class="tool-row-caption">${clipped(sourceNames(r).join(" · "))}</div><div class="server-row-badges">${active ? `<span class="badge green">${l("Текущий", "Current")}</span>` : ""}${(target || (active && sel.targetServerId === undefined)) && modeLabel(sel.mode) ? `<span class="badge neutral">${modeLabel(sel.mode)}</span>` : ""}</div></td>
  <td class="table-number mono">${pingCell(r)}</td><td class="server-auto-cell">${autoCell(r, key)}</td><td class="table-number ${r.auto?.enabled === false ? "priority-muted" : ""}">${priorityCell(r)}</td></tr>`;
 }
+export const availabilityColumn = {
+  key: "latency",
+  label: () => readOnly ? l("Доступность", "Availability") : t("latency"),
+  sort: readOnly ? checkTitle : latencyOf,
+  type: readOnly ? "text" : "number",
+  numeric: !readOnly,
+};
 const serverTable = createTable({
   id: "autoServerTable",
   label: () => l("VPN-серверы", "VPN servers"),
   columns: [
     { key: "server", label: () => t("server"), sort: (r) => r.name },
-    {
-      key: "latency",
-      label: () => t("latency"),
-      sort: latencyOf,
-      type: "number",
-      numeric: true,
-    },
+    availabilityColumn,
     {
       key: "auto",
-      label: () => l("Авто", "Auto"),
-      sort: (r) =>
+      label: () => readOnly ? l("Авто по снимку", "Auto in snapshot") : l("Авто", "Auto"),
+      sort: readOnly ? autoLabel : (r) =>
         typeof r.auto?.enabled === "boolean" ? Number(r.auto.enabled) : null,
-      type: "number",
+      type: readOnly ? "text" : "number",
     },
     {
       key: "priority",
@@ -449,21 +532,34 @@ const serverTable = createTable({
   filters: [
     {
       key: "availability",
-      label: () => l("Все состояния", "All statuses"),
+      label: () => readOnly ? l("Доступность: все", "Availability: all") : l("Все состояния", "All statuses"),
       options: () =>
-        Object.entries(checks).map(([k, [ru, en]]) => [
-          k,
-          k === "unknown" ? l("Нет данных", "No data") : l(ru, en),
-        ]),
+        Object.entries(checks)
+          .filter(([k]) => !readOnly || !["checking", "stale"].includes(k))
+          .map(([k, [ru, en]]) => [
+            k,
+            k === "unknown"
+              ? readOnly ? l("Доступность неизвестна", "Availability unknown") : l("Нет данных", "No data")
+              : l(ru, en),
+          ]),
       test: (r, k) => rowCheckState(r) === k,
     },
+    ...(readOnly ? [{
+      key: "auto",
+      label: () => l("VPN-auto по снимку: все", "VPN-auto in snapshot: all"),
+      options: () => ["candidate", "excluded", "off", "unknown"].map((status) => [
+        status,
+        status === "unknown" ? l("VPN-auto: неизвестно", "VPN-auto: unknown") : autoStatusLabel(status),
+      ]),
+      test: (r, status) => autoStatus(r) === status,
+    }] : []),
   ],
   onRender: ({ total, count }) => {
     $("serverCount").textContent =
       (api && !snapshot
         ? "—"
         : `${count}${count === total ? "" : ` / ${total}`} ${l("в списке", "listed")}`) +
-      (view()?.vpnAuto?.status ? ` · ${view().vpnAuto.status}` : "");
+      (!readOnly && view()?.vpnAuto?.status ? ` · ${view().vpnAuto.status}` : "");
   },
 });
 function selectionNote(s) {
@@ -471,6 +567,11 @@ function selectionNote(s) {
     target = s?.items.find((r) => r.id === sel.targetServerId),
     mode = targetMode(sel.mode);
   if (!s) return "";
+  if (readOnly)
+    return snapshotTarget(target, sel)
+      ? l("Цель по снимку: ", "Target in snapshot: ") + target.name +
+        l(". Подключение не подтверждено.", ". Connection unconfirmed.")
+      : l("Цель не подтверждена.", "Target unconfirmed.");
   if (mode === null)
     return l(
       "Источник выбора не подтверждён backend.",
@@ -506,7 +607,8 @@ function selectionNote(s) {
   return "";
 }
 export function renderServerInventory() {
-  const s = view(),
+  const inventory = view(),
+    s = readOnly && stale ? null : inventory,
     sel = hostSelection(s),
     mode = targetMode(sel.mode),
     auto = $("serverAutoReturn"),
@@ -521,6 +623,11 @@ export function renderServerInventory() {
   $("admin-autolist").toggleAttribute("data-config-paused", !!job && !running);
   renderGlobal(s);
   $("demoAutoParams").hidden = !!api;
+  if (readOnly) {
+    const link = $("serverAdminLink");
+    link.hidden = !s;
+    link.textContent = l("Открыть VPN-auto в основном интерфейсе ↗", "Open VPN-auto in the main UI ↗");
+  }
   const scope = s?.vpnAuto?.scope;
   $("serverScope").textContent =
     (scope?.kind === "subscription"
@@ -529,21 +636,24 @@ export function renderServerInventory() {
         ? l("Все источники", "All sources")
         : l("Охват неизвестен", "Scope unknown")) +
     (!api ? ` · ${l("Демо", "Demo")}` : "");
-  auto.classList.toggle("is-auto-active", mode === "auto");
+  auto.classList.toggle("is-auto-active", mode === "auto" && !readOnly);
   setBusy(auto, !!autoWaiting);
-  auto.setAttribute("aria-pressed", mode === "auto");
+  if (readOnly && !mode) auto.removeAttribute("aria-pressed");
+  else auto.setAttribute("aria-pressed", mode === "auto");
   const autoDisabled =
     readOnly || !!reminder || mode === "auto" || busy() || stale || !s || !!remote;
   auto.setAttribute("aria-disabled", autoDisabled);
   auto.disabled = autoDisabled;
   auto.title =
     reminder ??
-    (mode === "auto"
-      ? l("Выбором управляет VPN-auto", "VPN-auto controls selection")
-      : l("Вернуть управление VPN-auto", "Return control to VPN-auto"));
+    (readOnly
+      ? l("Выбор сервера доступен только для чтения", "Server selection is read-only")
+      : mode === "auto"
+        ? l("Выбором управляет VPN-auto", "VPN-auto controls selection")
+        : l("Вернуть управление VPN-auto", "Return control to VPN-auto"));
   $("serverAutoText").textContent =
     mode === "auto"
-      ? l("Авто активно", "Auto active")
+      ? readOnly ? l("Задан автовыбор", "Auto configured") : l("Авто активно", "Auto active")
       : l("VPN-auto", "VPN-auto");
   $("serverFeedback").textContent = [
     !api
@@ -554,7 +664,9 @@ export function renderServerInventory() {
             "The server inventory API is not connected.",
           )
         : reading
-          ? l("Чтение серверов…", "Loading servers…")
+          ? readOnly && stale
+            ? l("Чтение серверов… Данные устарели.", "Loading servers… Stale data.")
+            : l("Чтение серверов…", "Loading servers…")
           : feedback,
     remote && !op
       ? l(
@@ -614,8 +726,13 @@ export function renderServerInventory() {
       icon(presentation) + '<span class="ping-button-text">Ping</span>';
   }
 
+  if (readOnly) {
+    clearTimeout(expiryTimer);
+    if (s && !stale)
+      expiryTimer = redrawOnExpiry(s.items.map((row) => row.check), renderServerInventory);
+  }
   serverTable.update({
-    rows: s?.items ?? [],
+    rows: inventory?.items ?? [],
     phase: reading
       ? "loading"
       : loadError
@@ -652,7 +769,7 @@ async function readSnapshot() {
     );
   if (Number.isSafeInteger(result.revision)) revision = result.revision;
   snapshot = result;
-  reportRead("servers", null, loadServerInventory);
+  recordRead("servers", null, loadServerInventory);
   stale = false;
   loadError = false;
   for (const key of priorityDrafts.keys())
@@ -669,8 +786,15 @@ export async function loadServerInventory() {
     await read();
     return true;
   } catch (e) {
-    reportRead("servers", e, loadServerInventory);
     loadError = true;
+    if (recordRead("servers", e, loadServerInventory)) {
+      snapshot = null;
+      revision = null;
+      stale = false;
+      if (e?.status === 401 || e?.status === 403) serverTable.clearSearch();
+      feedback = l("Сведения о серверах недоступны.", "Server data unavailable.");
+      return false;
+    }
     stale = !!snapshot;
     feedback =
       l("Не удалось обновить серверы: ", "Could not refresh servers: ") +
@@ -685,7 +809,7 @@ export async function loadServerInventory() {
   }
 }
 export function loadInitialServers() {
-  if (!snapshot && !busy()) loadServerInventory();
+  if (!snapshot && !busy() && !readDenied("servers")) loadServerInventory();
 }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function resultState(result) {

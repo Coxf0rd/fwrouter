@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -15,7 +16,7 @@ import textwrap
 import unittest
 import zipfile
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -86,8 +87,8 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(216, len(plan["selected_files"]))
-            self.assertEqual(217, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(218, len(plan["selected_files"]))
+            self.assertEqual(219, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -164,7 +165,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(217, len(self.manifest["test_files"]))
+        self.assertEqual(219, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
@@ -570,6 +571,160 @@ class GateContractTests(unittest.TestCase):
             root_relative + "::test_contract[param]"])
         self.assertEqual("tests/uncollected.py::test_case",
                          gate_plugin._exact_repo_nodeid("tests/uncollected.py::test_case"))
+
+    def test_sqlite_wal_diagnostic_requires_exact_pass_and_valid_numeric_sample(self) -> None:
+        path = "backend/tests/test_database_backup.py"
+        node = path + "::test_schema27_wal_jobs_snapshot_visibility"
+        key = "sqlite_wal_v1"
+        sample = [4096, 4152, 4152, 150, 300, 1, 0, 1]
+        props = [(key, sample)]
+        plugin = gate_plugin
+        self.addCleanup(plugin.pytest_sessionstart, None)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "nodes.json"
+
+            def project(status="passed", suite=path):
+                result = gate.node_report_from_plugin(report, 1048576)
+                execution = {"status": status, "path": suite}
+                gate._attach_sqlite_wal_sample(execution, result)
+                return execution.get(key)
+
+            def emit(properties, exact=node, failed=False):
+                session = SimpleNamespace(items=[SimpleNamespace(nodeid=exact, path=gate.ROOT / path)])
+                plugin.pytest_sessionstart(session)
+                plugin.pytest_collection_finish(session)
+                plugin.pytest_runtest_logstart(exact, (path, 0, "test"))
+                for phase in ("call", "teardown"):
+                    error = failed and phase == "teardown"
+                    plugin.pytest_runtest_logreport(SimpleNamespace(
+                        nodeid=exact, when=phase, passed=not error, failed=error, skipped=False,
+                        user_properties=properties,
+                    ))
+                with mock.patch.dict(os.environ, {"FWROUTER_GATE_NODE_REPORT": str(report)}):
+                    plugin.pytest_sessionfinish(session, int(failed))
+
+            emit(props)
+            self.assertEqual(project(), {
+                "page_bytes": 4096, "wal_before_bytes": 4152, "wal_after_bytes": 4152,
+                "list_jobs_median_us": 150, "list_jobs_max_us": 300,
+                "plan_scans": 1, "plan_searches": 0, "plan_temp_sorts": 1,
+            })
+            self.assertIsNone(project(status="failed"))
+            self.assertIsNone(project(suite="backend/tests/test_other.py"))
+            payload = json.loads(report.read_text())
+            for bad in (sample[:-1], [True] + sample[1:], [2**31] + sample[1:],
+                        [5000] + sample[1:], sample[:3] + [501] + sample[4:]):
+                payload["node_executions"][node][key] = bad
+                report.write_text(json.dumps(payload))
+                self.assertIsNone(project())
+            payload["node_executions"][node]["call_report_count"] = 2
+            report.write_text(json.dumps(payload))
+            with self.assertRaises(gate.GateError):
+                project()
+            for properties, exact, failed in (([], node, False), (props * 2, node, False),
+                                             (props, node + "_other", False), (props, node, True),
+                                             ([(key, ["raw"] + sample[1:])], node, False)):
+                emit(properties, exact, failed)
+                self.assertIsNone(project())
+                self.assertNotIn('"raw"', report.read_text())
+
+    def test_installer_progress_tracks_phases_not_outcomes_or_parameters(self) -> None:
+        path = "installer/tests/test_local_deployment.py"
+        item = SimpleNamespace(nodeid="test_local_deployment.py::test_example[secret::value]", path=gate.ROOT / path)
+        exact = path + "::test_example[secret::value]"
+        digest = hashlib.sha256(exact.encode()).hexdigest()[:12]
+        session = SimpleNamespace(items=[item])
+        self.addCleanup(gate_plugin.pytest_sessionstart, session)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
+            "FWROUTER_GATE_NODE_REPORT": str(Path(temp) / "nodes.json"),
+            "FWROUTER_GATE_INSTALLER_DEADLINE_MS": "400000",
+        }), mock.patch.object(gate_plugin, "time") as clock:
+            clock.monotonic.side_effect = [100, 101, 103, 106, 110]
+
+            def progress():
+                return gate._installer_timeout_progress(Path(temp), 300)
+
+            gate_plugin.pytest_sessionstart(session)
+            self.assertIn("phase=collection", progress())
+            gate_plugin.pytest_collection_finish(session)
+            gate_plugin.pytest_runtest_setup(item)
+            self.assertIn("phase=setup phase_ms=299000", progress())
+            gate_plugin.pytest_runtest_call(item)
+            self.assertIn("phase=call phase_ms=297000", progress())
+            gate_plugin.pytest_runtest_teardown(item)
+            self.assertIn("completed=0 phase=teardown phase_ms=294000", progress())
+            gate_plugin.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=item.nodeid, when="teardown", failed=True, skipped=False))
+            self.assertEqual(f"node=1/1 name=test_example id_sha256={digest} completed=1 phase=between "
+                             "phase_ms=290000 setup_ms=2000 call_ms=3000 teardown_ms=4000 longest=1:teardown:4000ms",
+                             progress())
+            self.assertEqual("failed", gate_plugin._NODE_STATUSES[exact])
+            self.assertNotIn(b"secret", (Path(temp) / "installer.progress").read_bytes())
+            self.assertFalse((Path(temp) / "nodes.json").exists())
+
+    def test_installer_progress_rejects_missing_unsafe_or_malformed_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "installer.progress"
+            valid = b"setup test_example 0123456789ab 1 1 0 3000 0 0 0 0 - 0"
+
+            def unavailable():
+                self.assertEqual("progress unavailable", gate._installer_timeout_progress(path.parent, 300))
+
+            unavailable()
+            for content in (b"", b"x" * 513, b"\xff", valid + b"\nsecret", valid.replace(b"1 1", b"2 1"),
+                            valid.replace(b"example", b"example[secret]"), valid.replace(b"3000", b"300001")):
+                path.write_bytes(content)
+                path.chmod(0o600)
+                unavailable()
+            path.write_bytes(valid)
+            self.assertIn("phase=setup", gate._installer_timeout_progress(path.parent, 300))
+            target = path.rename(path.with_suffix(".other"))
+            path.symlink_to(target)
+            unavailable()
+            path.unlink()
+            os.mkfifo(path, mode=0o600)
+            unavailable()
+
+    def test_installer_timeout_diagnostic_is_separate_from_shard_evidence(self) -> None:
+        deployment = "installer/tests/test_local_deployment.py"
+        for path, code in ((deployment, 124), (deployment, 1), (deployment, 0),
+                           ("installer/tests/test_host_publication.py", 124)):
+            row = next(item for item in self.manifest["test_files"] if item["path"] == path)
+            plan = {"source_commit": "a" * 40, "plan_digest": "b" * 64, "include_native": False,
+                    "manifest_digest": gate.canonical_digest(self.manifest), "selected_files": [path],
+                    "required_levels": [row["primary_level"]]}
+            with self.subTest(path=path, code=code), tempfile.TemporaryDirectory() as temp:
+                plan_path = Path(temp) / "plan.json"
+                plan_path.write_text(json.dumps(plan))
+                args = SimpleNamespace(manifest=gate.MANIFEST, plan=plan_path, manual_full_suite=False,
+                                       manual_subset=False, include_native=False, output=None,
+                                       shard_group="installer-startup")
+                output, errors = StringIO(), StringIO()
+
+                def runner(*args, env, **kwargs):
+                    self.assertEqual(path == deployment, "FWROUTER_GATE_INSTALLER_DEADLINE_MS" in env)
+                    snapshot = Path(env["FWROUTER_GATE_NODE_REPORT"]).with_name("installer.progress")
+                    snapshot.write_bytes(b"call test_example 0123456789ab 2 3 1 8000 1000 500 100 900 setup 1")
+                    snapshot.chmod(0o600)
+                    return code, "secret", False
+
+                with mock.patch.object(gate, "ensure_plan"), \
+                     mock.patch.object(gate, "run_process", side_effect=runner), \
+                     redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(1, gate.command_run(args))  # No authoritative node report, even for code 0.
+                report = json.loads(output.getvalue())
+                self.assertEqual("failed", report["status"])
+                self.assertEqual([], report["executed_node_ids"])
+                self.assertEqual(code, report["executions"][0]["exit_code"])
+                self.assertEqual(0, report["executions"][0]["node_count"])
+                self.assertNotIn("secret", output.getvalue())
+                self.assertNotIn("test_example", output.getvalue())
+                if path == deployment and code == 124:
+                    self.assertEqual(1, len(errors.getvalue().splitlines()))
+                    self.assertIn("Installer timeout: node=2/3 name=test_example", errors.getvalue())
+                    self.assertNotIn("secret", errors.getvalue())
+                else:
+                    self.assertEqual("", errors.getvalue())
 
     def test_installer_fixture_cleanup_rejects_symlink_without_touching_target(self) -> None:
         source = (gate.ROOT / "installer/test-install.sh").read_text(encoding="utf-8")
@@ -2474,6 +2629,65 @@ class GateContractTests(unittest.TestCase):
         code, _, _ = gate.run_process([__import__("sys").executable, "-c", child_code], 0.2, 4096)
         self.assertEqual(124, code)
         self.assertLess(gate.time.monotonic() - start, 3)
+
+    def test_runner_enforces_shutdown_deadlines_without_empty_output_queue(self) -> None:
+        for timeout, block_size, stop_code, capped, first_stop in (
+            (2, 24, 124, True, 2),   # Output exceeds the cap after timeout.
+            (20, 24, 125, True, 3),  # Output exceeds the cap before timeout.
+            (2, 1, 124, False, 2),   # Timeout alone with continuing output.
+        ):
+            with self.subTest(timeout=timeout, block_size=block_size):
+                output_limit = 64
+                blocks: list[bytes] = []
+                terminations: list[tuple[int, bool]] = []
+                proc = SimpleNamespace(stdout=mock.Mock(), wait=mock.Mock(return_value=-9))
+
+                def receive(*, timeout):
+                    self.assertLess(len(blocks), 12, "runner kept draining after its shutdown deadline")
+                    block = bytes([ord("a") + len(blocks)]) * block_size
+                    blocks.append(block)
+                    return block
+
+                def terminate(target, force=False):
+                    self.assertIs(target, proc)
+                    terminations.append((len(blocks), force))
+
+                with (
+                    mock.patch.object(gate, "os", SimpleNamespace(name="posix")),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: len(blocks))),
+                    mock.patch.object(gate.queue, "Queue", return_value=SimpleNamespace(get=receive)),
+                    mock.patch.object(gate.subprocess, "Popen", return_value=proc),
+                    mock.patch.object(gate.threading, "Thread"),
+                    mock.patch.object(gate, "_terminate_process_group", side_effect=terminate),
+                ):
+                    code, output, exceeded = gate.run_process(["synthetic-runner"], timeout, output_limit)
+
+                self.assertEqual(stop_code, code)
+                self.assertIs(exceeded, capped)
+                self.assertEqual([(first_stop, False), (first_stop + 5, True), (first_stop + 7, True)], terminations)
+                self.assertLessEqual(len(output.encode()), output_limit)
+                if capped:
+                    self.assertIn("\n...[bounded output omitted]...\n", output)
+                    self.assertTrue(output.startswith(blocks[0][:1].decode()))
+                    self.assertTrue(output.endswith(blocks[-1][-1:].decode()))
+                else:
+                    self.assertEqual(b"".join(blocks).decode(), output)
+
+                with (
+                    mock.patch.object(gate, "validate_python_paths"),
+                    mock.patch.object(gate, "ruff_executable", return_value=("synthetic-ruff", None)),
+                    mock.patch.object(gate, "clean_test_environment", return_value={}),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: 0)),
+                    mock.patch.object(gate, "run_process", return_value=(code, output, exceeded)),
+                ):
+                    for check, scope in (
+                        (gate.check_ruff_paths, ""),
+                        (gate.check_ruff_paths_batched, "aggregate "),
+                    ):
+                        problems = check(["synthetic.py"], Path("synthetic"), rules="F821", label="F821")
+                        expected = scope + ("30 second timeout" if stop_code == 124 else "output bound")
+                        self.assertEqual(1, len(problems))
+                        self.assertIn(expected, problems[0])
 
     def test_clean_runner_environment_drops_inherited_secrets_and_test_selection_overrides(self) -> None:
         import os

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 from _test_support import database_table_diff, database_table_snapshot
 
@@ -111,3 +112,51 @@ def test_reconcile_cli_check_prints_read_only_summary(monkeypatch, capsys) -> No
     assert "  2 checked" in output
     assert "  1 stale" in output
     assert "Routing:" in output
+
+
+@pytest.mark.parametrize(
+    ("subject_states", "inventory_incomplete", "status", "details"),
+    [
+        ((), False, "OK", ()),
+        (("unknown",), False, "UNKNOWN", ("subjects_unknown=1",)),
+        ((), True, "UNKNOWN", ("stale=1", "subject_inventory=incomplete")),
+        (("drift", "unknown"), False, "DRIFT", ("drift=1", "subjects_unknown=1")),
+        (("stale",), True, "DRIFT", ("stale=2", "subject_inventory=incomplete")),
+        (("failed",), True, "DRIFT", ("failed=1", "subject_inventory=incomplete")),
+    ],
+)
+def test_reconcile_cli_check_distinguishes_incomplete_subject_evidence(
+    monkeypatch, capsys, subject_states, inventory_incomplete, status, details,
+) -> None:
+    results = [
+        ReconcileResult(entity_type="routing", entity_id="global", reconcile_state="in_sync"),
+        ReconcileResult(entity_type="watchdog", entity_id="watchdog", reconcile_state="unknown"),
+        *(
+            ReconcileResult(
+                entity_type="subject",
+                entity_id=f"synthetic:{index}",
+                intent_state={"is_active": True},
+                reconcile_state=state,
+                reason="EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED" if state == "unknown" else None,
+            )
+            for index, state in enumerate(subject_states)
+        ),
+    ]
+    if inventory_incomplete:
+        results.append(ReconcileResult(
+            entity_type="subject_inventory",
+            entity_id="subjects",
+            reconcile_state="stale",
+            reason="SUBJECT_INVENTORY_INCOMPLETE",
+        ))
+    response = ReconcileResponse(entities=results, summary=_summarize(results))
+    monkeypatch.setattr(cli, "build_reconcile_response", lambda: response)
+
+    assert cli.main(["reconcile", "check"]) == (0 if status == "OK" else 1)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"SYSTEM {status}"
+    assert ("Summary:" in lines) is (status != "OK")
+    if status == "UNKNOWN":
+        assert not any(line.startswith("  drift=") for line in lines)
+    for detail in details:
+        assert f"  {detail}" in lines

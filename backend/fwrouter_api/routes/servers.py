@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Literal
 
 from fwrouter_api.schemas import ApiResponse
@@ -81,12 +81,41 @@ class CustomHttpsProxyServerRequest(BaseModel):
     requested_by: str | None = "api"
 
 
+class ExpectedServerPreferences(BaseModel, strict=True, extra="forbid"):
+    vpn_auto: bool | None = None
+    vpn_auto_priority: int | None = Field(default=None, ge=-1, le=5)
+    vpn_auto_priority_origin: Literal["manual", "auto", "legacy"] | None = None
+    global_list: bool | None = None
+
+
 class UpdateServerPreferencesRequest(BaseModel):
+    expected_preferences: ExpectedServerPreferences | None = None
     vpn_auto: bool | None = None
     vpn_auto_priority: int | None = Field(default=None, ge=-1, le=5)
     global_list: bool | None = None
     reconcile_mihomo: bool = True
     requested_by: str | None = "api"
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_protected_patch(cls, values: object) -> object:
+        if not isinstance(values, dict) or "expected_preferences" not in values:
+            return values  # Legacy clients retain the original coercion and echo rules.
+        expected = values["expected_preferences"]
+        fields = set(values)
+        if fields - cls.model_fields.keys() or not isinstance(expected, dict):
+            raise ValueError("Invalid protected preferences request.")
+        for key in ("vpn_auto", "global_list", "reconcile_mihomo"):
+            if key in values and type(values[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean.")
+        if "vpn_auto_priority" in values and type(values["vpn_auto_priority"]) is not int:
+            raise ValueError("vpn_auto_priority must be an integer.")
+        required = fields & {"global_list"}
+        if fields & {"vpn_auto", "vpn_auto_priority"}:
+            required.update(("vpn_auto", "vpn_auto_priority", "vpn_auto_priority_origin"))
+        if not required or set(expected) != required or None in expected.values():
+            raise ValueError("Expected preferences must cover exactly the edited groups.")
+        return values
 
 
 class ReplaceVpnAutoServersRequest(BaseModel):
@@ -224,6 +253,10 @@ def update_server_preferences_endpoint(
         vpn_auto=request.vpn_auto,
         vpn_auto_priority=request.vpn_auto_priority,
         global_list=request.global_list,
+        expected_preferences=(
+            request.expected_preferences.model_dump(exclude_unset=True)
+            if request.expected_preferences is not None else None
+        ),
         reconcile_mihomo=request.reconcile_mihomo,
         requested_by=request.requested_by or "api",
     )

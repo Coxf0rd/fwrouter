@@ -283,6 +283,18 @@ def _insert_vpn_counter_snapshot(
         )
 
 
+def test_watchdog_timestamp_parsing_for_failure_state_and_traffic_signal() -> None:
+    from fwrouter_api.services import watchdog_traffic_signal as signal
+
+    for parse in (watchdog_service._parse_timestamp, signal._parse_timestamp):
+        assert parse(None) is None
+        assert parse("") is None
+        assert parse("invalid") is None
+        assert parse("2026-07-01T12:00:00").isoformat() == "2026-07-01T12:00:00+00:00"
+        assert parse("2026-07-01T12:00:00Z").isoformat() == "2026-07-01T12:00:00+00:00"
+        assert parse("2026-07-01T12:00:00+03:00").isoformat() == "2026-07-01T12:00:00+03:00"
+
+
 def test_detect_recent_vpn_traffic_attempts_uses_whole_selected_batch(monkeypatch, tmp_path):
     from fwrouter_api.services import watchdog_traffic_signal as signal
 
@@ -1366,6 +1378,335 @@ def test_watchdog_auto_check_marks_module_degraded_on_fail_open(monkeypatch, tmp
     assert module is not None
     assert module["runtime_state"] == "degraded"
     assert module["error_code"] == "WATCHDOG_FAIL_OPEN_DIRECT_RECOMMENDED"
+
+
+def test_manual_watchdog_requires_confirmation_before_runtime(monkeypatch) -> None:
+    from fwrouter_api.routes.watchdog import VpnWatchdogCheckRequest, check_vpn_watchdog_endpoint
+
+    monkeypatch.setattr(
+        watchdog_service, "_active_watchdog_vpn_adapter",
+        lambda: pytest.fail("Unconfirmed switch reached runtime selection"),
+    )
+    response = check_vpn_watchdog_endpoint(VpnWatchdogCheckRequest(allow_switch=True))
+
+    assert response.ok is False
+    assert response.data == {}
+    assert response.error["code"] == "WATCHDOG_SWITCH_CONFIRMATION_REQUIRED"
+
+
+@pytest.mark.parametrize("case", [
+    "managed", "managed-unavailable", "external-idle", "external-passive",
+    "external-incomplete", "external-read-error", "external-selector", "external-manual-alias", "external-disabled",
+    "external-empty-state", "external-nonobject", "external-refused", "external-missing-target",
+    "external-bad-ok-type", "external-conflicting-mode", "external-conflicting-target", "external-bad-alias",
+])
+def test_manual_watchdog_runtime_authority(monkeypatch, tmp_path: Path, case: str) -> None:
+    from contextlib import nullcontext
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.routes.watchdog import VpnWatchdogCheckRequest, check_vpn_watchdog_endpoint
+    from fwrouter_api.services import (
+        external_vpn, modules, runtime_adapters, selector, vpn_runtime_control,
+    )
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(selector, "_traffic_collector_installed", lambda: False)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", lambda module: True)
+    initialize_database()
+    _set_global_vpn_auto("db-target")
+    external = case.startswith("external-")
+    state_bodies = {
+        "external-selector": b'{"active_target_id":"edge-target","selection_mode":"auto"}',
+        "external-manual-alias": b'{"active":" Edge-Target ","mode":" MANUAL "}',
+        "external-disabled": b'{"mode":"none","active_target_id":null}',
+        "external-empty-state": b'{}',
+        "external-nonobject": b'[]',
+        "external-refused": b'{"ok":false,"mode":"auto","active":"untrusted-fallback"}',
+        "external-missing-target": b'{"mode":"auto"}',
+        "external-bad-ok-type": b'{"ok":1,"mode":"auto","active":"untrusted-fallback"}',
+        "external-conflicting-mode": b'{"selection_mode":"auto","mode":"manual","active":"untrusted-fallback"}',
+        "external-conflicting-target": b'{"mode":"auto","active_target_id":"A","active":"a"}',
+        "external-bad-alias": b'{"mode":"auto","active_target_id":[],"active":"untrusted-fallback"}',
+    }
+    selector_api = case == "external-read-error" or case in state_bodies
+    mode = {"external-selector": "auto", "external-manual-alias": "manual", "external-disabled": "none"}.get(case)
+    state_url = "https://watchdog.invalid/state"
+    if external:
+        endpoints = {
+            "tcp_redir_port": "16080", "udp_tproxy_port": "16081", "selector_state_url": state_url,
+        }
+        if case != "external-incomplete":
+            endpoints["selector_failover_url"] = "https://watchdog.invalid/failover"
+        upsert_external_connection_record({
+            "connection_id": "edge-a", "system_id": "edge-a", "label": "Edge A",
+            "connection_type": "external_vpn_module", "replacement_target": "mihomo",
+            "runtime_type": "provider-a", "location": "host", "endpoints": endpoints,
+            "capabilities": {"supports_selector_api": selector_api or case == "external-incomplete"},
+        })
+
+    reads = []
+    probes = []
+
+    def read_state(request, *, timeout):
+        assert selector_api and not reads
+        assert request.get_method() == "GET" and request.full_url == state_url
+        reads.append(request.full_url)
+        if case == "external-read-error":
+            raise OSError("Synthetic state read failed")
+        body = state_bodies[case]
+        return nullcontext(SimpleNamespace(status=200, read=lambda limit: body[:limit]))
+
+    def health():
+        if external:
+            pytest.fail("External VPN must not consult Mihomo health")
+        if case == "managed-unavailable":
+            return MihomoHealth(runtime_state=MihomoRuntimeState.NOT_CONFIGURED)
+        return MihomoHealth(runtime_state=MihomoRuntimeState.RUNNING, active_server_id="db-target")
+
+    def probe(*, server_id, update_state, **kwargs):
+        probes.append((server_id, update_state))
+        return {"ok": True, "status": "success", "server_id": server_id}
+
+    monkeypatch.setattr(runtime_adapters, "DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(
+        health=health, runtime_incarnation=lambda: "test-runtime",
+    ))
+    monkeypatch.setattr(vpn_runtime_control, "urlopen", read_state)
+    monkeypatch.setattr(vpn_runtime_control, "check_server_delay", probe)
+    monkeypatch.setattr(
+        vpn_runtime_control, "select_vpn_auto_server",
+        lambda **kwargs: pytest.fail("Manual check must not switch in this scenario"),
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    response = check_vpn_watchdog_endpoint(VpnWatchdogCheckRequest(
+        traffic_attempts_observed=case != "external-idle",
+        allow_switch=True, confirm_switch=True, update_ping_state=False,
+    ))
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+    result = response.data["watchdog"]
+    adapter, runtime = result["vpn_adapter"], result["vpn_runtime"]
+    observer_available = mode in {"auto", "manual"}
+    unavailable = case == "managed-unavailable" or (selector_api and not observer_available)
+    assert response.error is None
+    assert response.ok is result["ok"] is (not unavailable)
+    assert adapter["adapter_id"] == ("external_vpn_module" if external else "mihomo")
+    assert adapter["lifecycle_mode"] == ("external" if external else "managed")
+    assert adapter["ready"] is True and runtime["ready"] is (not unavailable)
+    assert runtime["probe_supported"] is (not external)
+    assert runtime["failover_supported"] is (not external or selector_api)
+    if external:
+        assert adapter["source"]["connection_id"] == "edge-a"
+        target = {"external-selector": "edge-target", "external-manual-alias": "Edge-Target"}.get(case)
+        assert runtime["active_target_valid"] is observer_available
+        assert runtime["selection_mode"] == (mode or "unknown")
+        assert runtime["selector_state"] == (
+            {"selection_mode": mode, "active_target_id": target} if mode else None
+        )
+        assert runtime["path_key"] == f"external_vpn_module:external:edge-a:{target or 'none'}"
+        assert result["active_server_id"] == (target if selector_api else "edge-a")
+        if selector_api and not observer_available and mode != "none":
+            assert runtime["error_message"] == "External selector state is unavailable or invalid."
+    else:
+        assert runtime["selector_state"]["mihomo_runtime_state"] == (
+            "not_configured" if unavailable else "running"
+        )
+        target = "db-target"
+        assert result["active_server_id"] == target
+    assert runtime["active_target_id"] == target
+    assert reads == ([state_url] if selector_api else [])
+    assert probes == ([("db-target", False)] if case == "managed" else [])
+    assert result["selector"] is None
+    assert result["action"] == ("deferred" if observer_available else "none")
+    assert result["allow_switch"] is (not external or unavailable)
+    check = result["active_check"]
+    if unavailable:
+        assert result["status"] == "runtime_unavailable" and check is None
+        assert result["error_code"] == "WATCHDOG_RUNTIME_UNAVAILABLE"
+    elif case == "managed":
+        assert result["status"] == "healthy" and check["status"] == "success"
+    elif case == "external-idle":
+        assert result["status"] == "no_failure_no_traffic" and check is None
+    elif observer_available:
+        assert result["status"] == "selection_deferred" and "error_code" not in result
+        assert check["status"] == "probe_unavailable"
+        assert check["error_code"] == "WATCHDOG_PROBE_UNAVAILABLE"
+    else:
+        assert result["status"] == "external_runtime_active"
+        assert check["status"] == "external_runtime_ready"
+
+
+@pytest.fixture
+def external_selector_exchange(monkeypatch):
+    from contextlib import nullcontext
+    from fwrouter_api.services import vpn_runtime_control
+
+    base_url = "https://selector-receipt.invalid"
+    adapter = {
+        "adapter_id": "external_vpn_module", "lifecycle_mode": "external", "ready": True,
+        "source": {
+            "system_id": "fixture-connection", "capabilities": {"supports_selector_api": True},
+            "endpoints": {"selector_state_url": f"{base_url}/state", "selector_failover_url": f"{base_url}/failover"},
+        },
+    }
+
+    def setup(steps, *, apply=True):
+        remaining = list(steps)
+
+        def fake_open(request, *, timeout):
+            assert remaining, "unexpected external selector request"
+            method, response = remaining.pop(0)
+            assert request.get_method() == method
+            assert request.full_url == f"{base_url}/{'state' if method == 'GET' else 'failover'}"
+            assert timeout == (2.0 if method == "GET" else 5.0)
+            if method == "POST":
+                assert json.loads(request.data) == {
+                    "apply": apply, "reason": "watchdog_failover:receipt-fixture", "requested_by": "fwrouter_watchdog",
+                    "exclude_target_id": "edge-A", "candidate_limit": 3, "timeout_ms": 4000,
+                }
+            else:
+                assert request.data is None
+            if isinstance(response, Exception):
+                raise response
+            body = response if isinstance(response, bytes) else json.dumps(
+                {**response, "message": "synthetic-private-external-message"},
+            ).encode()
+
+            def read(limit):
+                assert limit == 64 * 1024 + 1
+                return body[:limit]
+
+            return nullcontext(SimpleNamespace(status=200, read=read))
+
+        monkeypatch.setattr(vpn_runtime_control, "urlopen", fake_open)
+        return vpn_runtime_control.get_vpn_runtime_controller(adapter), remaining
+
+    return setup
+
+
+@pytest.mark.parametrize("case", ["manual", "disabled", "invalid", "http-exception", "recursive-json"])
+def test_external_selector_failover_requires_ready_automatic_state(external_selector_exchange, case):
+    from http.client import IncompleteRead
+
+    state = {
+        "manual": {"mode": "manual", "active": "edge-A"},
+        "disabled": {"mode": "none"},
+        "invalid": {"mode": "auto"},
+        "http-exception": IncompleteRead(b"synthetic-private-http-data"),
+        "recursive-json": b"[" * 2000 + b"]" * 2000,
+    }[case]
+    controller, remaining = external_selector_exchange([("GET", state)])
+
+    result = controller.failover(
+        apply=True, reason="receipt-fixture", update_ping_state=False, candidate_limit=3, timeout_ms=4000,
+    )
+
+    assert result["ok"] is False and result["applied"] is False and result["action"] == "none"
+    assert result["error_code"] == "WATCHDOG_EXTERNAL_FAILOVER_FAILED"
+    assert result["runtime_state"]["ready"] is (case == "manual")
+    assert result["runtime_state"]["active_target_id"] == ("edge-A" if case == "manual" else None)
+    if case == "disabled":
+        assert result["runtime_state"]["selector_state"] == {"selection_mode": "none", "active_target_id": None}
+    assert remaining == []
+    assert "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("apply", "receipt", "readback", "action"), [
+    (True, b"", None, "none"),
+    (True, b"[]", None, "none"),
+    (True, {"applied": True, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": False, "applied": True, "noop": True, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": True, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": True, "applied": 1, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": True, "applied": False, "noop": "true", "active_after": "edge-A"}, None, "none"),
+    (True, {"ok": True, "applied": True, "noop": True, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": True, "applied": False, "noop": True}, None, "none"),
+    (False, {"ok": True, "applied": True, "active_after": "edge-B"}, None, "none"),
+    (True, {"ok": True, "applied": True, "active_after": "edge-B"}, {"mode": "auto", "active": "edge-A"}, "none"),
+    (True, {"ok": True, "applied": True, "active_after": "edge-B"}, {"mode": "manual", "active": "edge-B"}, "none"),
+    (True, {"ok": True, "applied": True, "active_after": "edge-B"}, {"ok": False}, "none"),
+    (False, {"ok": True, "applied": False, "selected_target_id": "edge-B"}, {"mode": "auto", "active": "edge-B"}, "none"),
+    (False, {"ok": True, "applied": False, "selected_target_id": "edge-B", "active_after": "edge-A"},
+     {"mode": "auto", "active": "edge-A"}, "dry_run_only"),
+    (True, {"ok": True, "applied": False, "target_id": "edge-A"}, {"mode": "auto", "active": "edge-A"}, "noop"),
+    (True, {"ok": True, "applied": False, "noop": True, "active_after": "edge-A", "noop_reason": "synthetic-private"},
+     {"mode": "auto", "active": "edge-A"}, "noop"),
+    (True, {"ok": True, "applied": True, "active_after": "edge-B"},
+     {"ok": True, "selection_mode": "auto", "active_target_id": "edge-B"}, "external_vpn_failover"),
+], ids=[
+    "empty-body", "nonobject", "missing-ok", "explicit-denial", "missing-applied", "applied-type", "noop-type", "contradictory-noop",
+    "noop-without-target", "preview-claims-apply", "wrong-readback", "manual-readback", "invalid-readback",
+    "preview-observed-change", "preview", "implicit-noop", "explicit-noop", "confirmed-apply",
+])
+def test_external_selector_failover_requires_confirmed_outcome(
+    external_selector_exchange, apply, receipt, readback, action,
+):
+    steps = [("GET", {"mode": " AUTO ", "active_server_id": " edge-A "}), ("POST", receipt)]
+    if readback is not None:
+        steps.append(("GET", readback))
+    controller, remaining = external_selector_exchange(steps, apply=apply)
+
+    result = controller.failover(
+        apply=apply, reason="receipt-fixture", update_ping_state=False, candidate_limit=3, timeout_ms=4000,
+    )
+
+    assert remaining == []
+    assert result["ok"] is (action != "none")
+    assert result["applied"] is (action == "external_vpn_failover")
+    assert result["action"] == action
+    assert "request" not in result and "synthetic-private" not in json.dumps(result)
+    if action == "none":
+        assert result["error_code"] == "WATCHDOG_EXTERNAL_FAILOVER_FAILED"
+        assert "selector" not in result
+    else:
+        assert result["previous_target_id"] == "edge-A"
+        assert result["selected_target_id"] == ("edge-A" if action == "noop" else "edge-B")
+        assert result["noop"] is (action == "noop")
+        assert result["selector"] == {
+            "ok": True, "applied": result["applied"], "noop": result["noop"], "selected_target_id": result["selected_target_id"],
+        }
+
+
+@pytest.mark.parametrize(("fields", "expected_candidate"), [
+    ({"target_id": "edge-B", "active_after": "edge-A"}, "edge-B"),
+    ({"selected_target_id": "edge-B", "active_after": "edge-C"}, None),
+    ({"target_id": "edge-A", "active_after": "edge-A", "noop": True}, "edge-A"),
+    ({"active_after": "edge-B"}, "edge-B"),
+    ({"selected_target_id": "edge-B", "target_id": "edge-C"}, None),
+    ({"target_id": "edge-B", "active_after": "edge-A", "noop": True}, None),
+], ids=[
+    "legacy-candidate-with-readback", "conflicting-after", "same-target-with-noop",
+    "legacy-active-after-only", "conflicting-candidate-aliases", "noop-for-different-candidate",
+])
+def test_external_selector_preview_keeps_candidate_separate_from_readback(
+    external_selector_exchange, fields, expected_candidate,
+):
+    before = {"mode": "auto", "active": "edge-A"}
+    steps = [("GET", before), ("POST", {"ok": True, "applied": False, **fields})]
+    if expected_candidate is not None:
+        steps.append(("GET", before))
+    controller, remaining = external_selector_exchange(steps, apply=False)
+
+    result = controller.failover(
+        apply=False, reason="receipt-fixture", update_ping_state=False, candidate_limit=3, timeout_ms=4000,
+    )
+
+    assert remaining == []
+    assert result["applied"] is False
+    assert result["runtime_state"]["active_target_id"] == "edge-A"
+    if expected_candidate is None:
+        assert result["ok"] is False and result["action"] == "none"
+        assert result["error_code"] == "WATCHDOG_EXTERNAL_FAILOVER_FAILED" and "selector" not in result
+    else:
+        assert result["ok"] is True and result["action"] == "dry_run_only"
+        assert result["noop"] is False and result["noop_reason"] is None
+        assert result["previous_target_id"] == "edge-A" and result["selected_target_id"] == expected_candidate
+        assert result["selector"] == {
+            "ok": True, "applied": False, "noop": False, "selected_target_id": expected_candidate,
+        }
 
 
 def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_path: Path) -> None:

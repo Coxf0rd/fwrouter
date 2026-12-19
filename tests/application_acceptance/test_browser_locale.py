@@ -6,9 +6,11 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -388,6 +390,7 @@ def test_real_chromium_navigation_locale_and_settings_write(acceptance_stack, re
                 page.wait_for_function("document.documentElement.lang === 'en'", timeout=5000)
 
             page.locator(".seg__btn[data-view='settings']").click()
+            page.locator("#settingsClientsTabConnections").click()
             toggle_system = page.locator("[data-settings-system-toggle]").first
             toggle_system.wait_for(state="visible", timeout=15000)
             system_id = str(toggle_system.get_attribute("data-settings-system-toggle") or "").strip()
@@ -410,6 +413,62 @@ def test_real_chromium_navigation_locale_and_settings_write(acceptance_stack, re
             from fwrouter_api.services.ui_display_settings_store import _load_display_settings_raw
             stored = _load_display_settings_raw()
             assert stored.get("system_visibility", {}).get(system_id) is after_visibility
+
+            rules_url = browser_origin + "/api/v2/rules/"
+            writes = []
+
+            def observe_rules_write(req):
+                if req.url.startswith(rules_url) and req.method not in {"GET", "HEAD", "OPTIONS"}:
+                    writes.append((req.method, urllib.parse.urlsplit(req.url).path))
+
+            def draft_snapshot(response, *, present):
+                assert response.status == 200
+                payload = response.json()
+                ok = payload["ok"]
+                assert ok is True
+                rules = payload["data"]["rules"]
+                manual = rules["manual"]
+                has_draft, text = manual["draft_present"], manual["draft_text"]
+                assert has_draft is present
+                assert text == ("" if present else None)
+                version = manual["draft_version"]
+                assert len(version) == 64 and all(c in "0123456789abcdef" for c in version)
+                return version, manual["active_text"], rules["state"]["last_apply_job_id"]
+
+            def reload_draft(*, present):
+                page.locator("#rulesReload:enabled").wait_for(timeout=10000)
+                with page.expect_response(
+                    lambda r: r.url == rules_url + "summary" and r.request.method == "GET", timeout=10000,
+                ) as read:
+                    page.locator("#rulesReload").click()
+                snapshot = draft_snapshot(read.value, present=present)
+                page.locator("#rulesReload:enabled").wait_for(timeout=10000)
+                assert page.locator("#rulesText").input_value() == ""
+                assert page.locator("#rulesSave").is_enabled() is (not present)
+                assert page.locator("#rulesRefresh").is_enabled() is present
+                label = "The saved draft is empty." if present else "No saved draft."
+                assert page.locator("#rulesDraftInfo").inner_text().startswith(label)
+                return snapshot
+
+            page.on("request", observe_rules_write)
+            page.locator("#settingsSourceTabs [data-log-source=rules]").click()
+            page.locator("details.settings-rules-editor > summary").click()
+            # Finish the tab's automatic read before observing the explicit Reload.
+            page.locator("#rulesSave:enabled").wait_for(timeout=10000)
+            initial = reload_draft(present=False)
+            with page.expect_response(
+                lambda r: r.url == rules_url + "manual" and r.request.method == "POST", timeout=10000,
+            ) as save:
+                page.locator("#rulesSave").click()
+            expected = {"text": "", "expected_draft_version": initial[0], "requested_by": "ui"}
+            assert save.value.request.post_data_json == expected
+            saved = draft_snapshot(save.value, present=True)
+            assert saved[0] != initial[0] and saved[1:] == initial[1:]
+            # Save performs its own readback. Apply is enabled only once that action settles.
+            page.locator("#rulesRefresh:enabled").wait_for(timeout=10000)
+            reloaded = reload_draft(present=True)
+            assert reloaded == saved
+            assert writes == [("POST", "/api/v2/rules/manual")]
 
             assert not page_errors, page_errors
             browser.close()
@@ -521,10 +580,40 @@ def test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_can
                 runtime_before = json.loads(response.read(256 * 1024))
             runtime_targets_before = sorted(str(item) for item in runtime_before.get("all", []))
 
-            page.locator(".seg__btn[data-view='admin']").click()
-            provider_candidate = page.locator(f'[data-auto-candidate="{logical_id}"]')
-            ordinary_candidate = page.locator(f'[data-auto-candidate="{ordinary_id}"]')
-            ordinary_candidate.wait_for(state="visible", timeout=15000)
+            # First Admin visit after Settings. Include background API GETs observed in this window.
+            started = api_gets = None
+
+            def count_get(req):
+                nonlocal api_gets
+                try:
+                    if api_gets is not None and req.method == "GET" and req.url.startswith(browser_origin + "/api/v2/"):
+                        api_gets += 1
+                except Exception:
+                    api_gets = None
+
+            admin = page.locator(".seg__btn[data-view='admin']")
+            with suppress(Exception):
+                page.on("request", count_get)
+                started = time.monotonic_ns()
+                api_gets = 0
+            try:
+                admin.click()
+                provider_candidate = page.locator(f'[data-auto-candidate="{logical_id}"]')
+                ordinary_candidate = page.locator(f'[data-auto-candidate="{ordinary_id}"]')
+                ordinary_candidate.wait_for(state="visible", timeout=15000)
+            finally:
+                observed, api_gets = api_gets, None
+                finished = None
+                with suppress(Exception):
+                    finished = time.monotonic_ns()
+                with suppress(Exception):
+                    page.remove_listener("request", count_get)
+            if started is not None and finished is not None and observed is not None:
+                with suppress(Exception):
+                    rows = page.locator("[data-auto-server-row]").count()
+                    values = [(finished - started) // 1_000_000, observed, rows]
+                    if all(type(n) is int and 0 <= n < 2**31 for n in values):
+                        record_property("admin_autolist_v1", json.dumps(values, separators=(",", ":")))
             assert provider_candidate.is_checked(), logical_id
             assert ordinary_candidate.is_checked() and ordinary_candidate.is_enabled(), ordinary_id
             with page.expect_response(

@@ -4,7 +4,11 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
+
 from fwrouter_api.adapters.protocol_integration import integration_for_proxy
+from fwrouter_api.adapters.provider_base import ProviderError
+from fwrouter_api.adapters.stealthsurf_protocols import parse_material
 from fwrouter_api.adapters.subscription import SubscriptionRefreshStatus, parse_subscription_payload
 
 
@@ -75,6 +79,57 @@ def test_json_profiles_dispatch_per_profile_and_keep_mixed_supported_profiles() 
     assert result.metadata["unsupported_count"] == 1
     assert "fixture-password" not in repr(result.metadata)
 
+    grouped = parse_subscription_payload(json.dumps({
+        "remarks": "mixed logical profile",
+        "outbounds": [profile["outbounds"][0] for profile in profiles],
+    }))
+    assert grouped.status == SubscriptionRefreshStatus.SUCCESS
+    assert len(grouped.servers) == 1
+    assert grouped.metadata["internal_endpoint_count"] == 3
+    assert grouped.metadata["unsupported_count"] == 1
+    topology = grouped.servers[0].raw["_fwrouter_topology"]
+    assert [endpoint["protocol"] for endpoint in topology["endpoints"]] == ["vless", "trojan", "ss"]
+    assert topology["unsupported"] == [
+        {"index": 4, "category": "unsupported", "reason": "unsupported_protocol:vmess"},
+    ]
+
+
+def test_compound_known_json_outbound_rejects_whole_source_without_exposing_material() -> None:
+    first = {"address": "first.example", "port": 443, "password": "fixture-first-password"}
+    second = {"address": "second.example", "port": 443, "password": "fixture-second-password"}
+    valid = {
+        "protocol": "trojan",
+        "settings": {"servers": [first]},
+        "streamSettings": {"security": "tls"},
+    }
+    compound = {**valid, "settings": {"servers": [first, second]}}
+    result = parse_subscription_payload(json.dumps({"outbounds": [valid, compound]}))
+
+    assert result.status == SubscriptionRefreshStatus.FAILED
+    assert result.error_code == "SUBSCRIPTION_PROTOCOL_ENTRY_INVALID"
+    assert result.servers == []
+    assert result.metadata["parsed_count"] == 1
+    assert result.metadata["protocol_validation_failure_count"] == 1
+    assert result.metadata["entry_diagnostics"][-1] == {
+        "index": 2,
+        "category": "protocol_validation_failure",
+        "reason": "unsupported_option",
+        "field": "settings.servers",
+    }
+    assert "fixture-first-password" not in repr(result)
+    assert "fixture-second-password" not in repr(result)
+
+    # The single-endpoint provider consumer uses the same JSON parser and
+    # must not silently use its scalar URI instead of the configured JSON.
+    assert parse_material("trojan", {"xray_config": json.dumps({"outbounds": [valid]})}).ok
+    with pytest.raises(ProviderError) as error:
+        parse_material("trojan", {
+            "xray_config": json.dumps({"outbounds": [compound]}),
+            "connection_url": "trojan://fixture-uri-password@first.example:443?security=tls",
+        })
+    assert error.value.code == "PROVIDER_PROTOCOL_VALIDATION_FAILED"
+    assert "fixture-" not in str(error.value)
+
 
 def test_invalid_entry_uses_existing_source_failure_diagnostics_without_exposing_material() -> None:
     payload = "\n".join(
@@ -96,8 +151,6 @@ def test_invalid_entry_uses_existing_source_failure_diagnostics_without_exposing
 
 
 def test_provider_managed_and_ordinary_inputs_share_the_same_family_normalization() -> None:
-    from fwrouter_api.adapters.stealthsurf_protocols import parse_material
-
     uri = "hysteria2://fixture-password@hy2.example:8443?sni=front.example#node"
     ordinary = parse_subscription_payload(uri)
     provider = parse_material("hysteria2", {

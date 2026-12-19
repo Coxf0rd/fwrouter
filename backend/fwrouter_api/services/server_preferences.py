@@ -22,7 +22,7 @@ GLOBAL_FIXED_SERVER_TTL_HOURS = 24
 
 
 from fwrouter_api.services.server_global_selection import _validate_global_fixed_server
-from fwrouter_api.services.server_inventory import get_server, list_servers
+from fwrouter_api.services.server_inventory import list_servers
 
 
 def _unique_server_ids(server_ids: list[str]) -> list[str]:
@@ -139,12 +139,76 @@ def _configured_auto_intent_is_editable(connection: Any, server_id: str) -> bool
     return provider_root is None
 
 
+_AUTO_FIELDS = ("vpn_auto", "vpn_auto_priority", "vpn_auto_priority_origin")
+_PREFERENCE_FIELDS = (*_AUTO_FIELDS, "global_list")
+
+
+def _preference_snapshot(connection: Any, server_id: str) -> dict[str, Any]:
+    """Read one authorized target, including only public manual ping fields."""
+    row = connection.execute(
+        """SELECT s.server_id, s.server_name, s.provider_name, s.inventory_state,
+                  p.vpn_auto, p.vpn_auto_priority, p.vpn_auto_priority_origin,
+                  p.global_list, p.remembered_until, p.manually_deleted_at,
+                  ps.manual_status, ps.manual_ping_ms, ps.manual_checked_at,
+                  ps.manual_checked_by, ps.manual_error_code, ps.manual_error_message
+           FROM servers s
+           LEFT JOIN server_preferences p ON p.server_id = s.server_id
+           LEFT JOIN server_ping_state ps ON ps.server_id = s.server_id
+           WHERE s.server_id = ?""",
+        (server_id,),
+    ).fetchone()
+    return {
+        "server_id": row["server_id"],
+        "server_name": row["server_name"],
+        "provider_name": row["provider_name"],
+        "inventory_state": row["inventory_state"],
+        "preferences": {
+            "vpn_auto": bool(row["vpn_auto"]),
+            "vpn_auto_priority": int(row["vpn_auto_priority"] or 0),
+            "vpn_auto_priority_origin": row["vpn_auto_priority_origin"] or "legacy",
+            "global_list": bool(row["global_list"]) if row["global_list"] is not None else True,
+            "remembered_until": row["remembered_until"],
+            "manually_deleted_at": row["manually_deleted_at"],
+        },
+        "ping": {
+            "status": row["manual_status"] or "unknown",
+            "last_ping_ms": row["manual_ping_ms"],
+            "checked_at": row["manual_checked_at"],
+            "checked_by": row["manual_checked_by"],
+            "error_code": row["manual_error_code"],
+            "error_message": row["manual_error_message"],
+        },
+    }
+
+
+def _auto_postimage(
+    base: dict[str, Any], enabled: bool | None, priority: int | None, *, legacy: bool,
+) -> dict[str, Any]:
+    auto = base["vpn_auto"]
+    number = base["vpn_auto_priority"]
+    origin = base["vpn_auto_priority_origin"]
+    # Older clients echoed the unedited priority with their membership toggle.
+    echo = legacy and enabled is not None and priority == number
+    if priority is not None and not echo:
+        number, origin = priority, "manual"
+    elif enabled is True and not auto and number == 0 and origin != "manual":
+        number, origin = 1, "auto"
+    elif enabled is False and number == 1 and origin == "auto":
+        number = 0
+    return {
+        "vpn_auto": auto if enabled is None else enabled,
+        "vpn_auto_priority": number,
+        "vpn_auto_priority_origin": origin,
+    }
+
+
 def update_server_preferences(
     server_id: str,
     *,
     vpn_auto: bool | None = None,
     vpn_auto_priority: int | None = None,
     global_list: bool | None = None,
+    expected_preferences: dict[str, Any] | None = None,
     reconcile_mihomo: bool = True,
     reconcile_after_preferences: Any = None,
     requested_by: str = "api",
@@ -156,225 +220,98 @@ def update_server_preferences(
     """
 
     normalized_server_id = str(server_id or "").strip()
+
+    def rejected(error_code: str, error_message: str, **details: Any) -> dict[str, Any]:
+        return {
+            "ok": False, "changed": False, "changed_fields": [],
+            "server_id": normalized_server_id, "requested_by": requested_by,
+            "server": None, "mihomo_reconcile": None,
+            "error_code": error_code, "error_message": error_message, **details,
+        }
+
     if not normalized_server_id:
-        return {
-            "ok": False,
-            "changed": False,
-            "error_code": "SERVER_ID_EMPTY",
-            "error_message": "Server id is empty.",
-            "server": None,
-            "mihomo_reconcile": None,
-        }
-
-    if vpn_auto is None and vpn_auto_priority is None and global_list is None:
-        return {
-            "ok": False,
-            "changed": False,
-            "error_code": "SERVER_PREFERENCES_EMPTY",
-            "error_message": "Provide at least one of: vpn_auto, vpn_auto_priority, global_list.",
-            "server": get_server(normalized_server_id),
-            "mihomo_reconcile": None,
-        }
-
-    validation = _validate_global_fixed_server(normalized_server_id)
-    if not validation["ok"]:
-        return {
-            "ok": False,
-            "changed": False,
-            "error_code": validation["error_code"],
-            "error_message": validation["error_message"],
-            "server": validation["server"],
-            "mihomo_reconcile": None,
-        }
-
-    current_server = get_server(normalized_server_id)
-    current_preferences = (current_server or {}).get("preferences") or {}
-
-    assignments: list[str] = []
-    params: list[Any] = []
-    changed_fields: list[str] = []
-
-    priority_ok = True
-    normalized_priority: int | None = None
-    priority_error: str | None = None
-    priority_is_echo = False
+        return rejected("SERVER_ID_EMPTY", "Server id is empty.")
+    auto_requested = vpn_auto is not None or vpn_auto_priority is not None
+    if not auto_requested and global_list is None:
+        return rejected("SERVER_PREFERENCES_EMPTY", "Provide at least one preference.")
     if vpn_auto_priority is not None:
-        priority_ok, normalized_priority, priority_error = _normalize_vpn_auto_priority(vpn_auto_priority)
-        if not priority_ok or normalized_priority is None:
-            return {
-                "ok": False,
-                "changed": False,
-                "error_code": "VPN_AUTO_PRIORITY_INVALID",
-                "error_message": priority_error or "vpn_auto_priority must be between -1 and 5.",
-                "server": _preference_server_summary(current_server),
-                "mihomo_reconcile": None,
-            }
-        priority_is_echo = (
-            vpn_auto is not None
-            and int(current_preferences.get("vpn_auto_priority") or 0) == normalized_priority
-        )
+        valid, _, error = _normalize_vpn_auto_priority(vpn_auto_priority)
+        if not valid:
+            return rejected("VPN_AUTO_PRIORITY_INVALID", error or "Invalid priority.")
 
-    explicit_priority_change = normalized_priority is not None and not priority_is_echo
-    wants_auto_change = vpn_auto is not None and bool(current_preferences.get("vpn_auto")) != bool(vpn_auto)
-    wants_priority_change = (
-        normalized_priority is not None
-        and int(current_preferences.get("vpn_auto_priority") or 0) != normalized_priority
-    )
-    if wants_auto_change or wants_priority_change:
-        with db_session() as connection:
-            if not _configured_auto_intent_is_editable(connection, normalized_server_id):
-                return {
-                    "ok": False,
-                    "changed": False,
-                    "error_code": "VPN_AUTO_EXCLUSIVE_SOURCE",
-                    "error_message": "This server is outside the active exclusive vpn-auto source.",
-                    "server": _preference_server_summary(current_server),
-                    "mihomo_reconcile": None,
-                }
-
-    if vpn_auto is not None:
-        new_vpn_auto = bool(vpn_auto)
-        if bool(current_preferences.get("vpn_auto")) != new_vpn_auto:
-            assignments.append("vpn_auto = ?")
-            params.append(1 if new_vpn_auto else 0)
-            changed_fields.append("vpn_auto")
-        if (
-            new_vpn_auto
-            and not bool(current_preferences.get("vpn_auto"))
-            and not explicit_priority_change
-            and int(current_preferences.get("vpn_auto_priority") or 0) == 0
-            and str(current_preferences.get("vpn_auto_priority_origin") or "legacy") != "manual"
-        ):
-            assignments.append("vpn_auto_priority = ?")
-            params.append(1)
-            changed_fields.append("vpn_auto_priority")
-            assignments.append("vpn_auto_priority_origin = ?")
-            params.append("auto")
-            changed_fields.append("vpn_auto_priority_origin")
-        if (
-            not new_vpn_auto
-            and not explicit_priority_change
-            and int(current_preferences.get("vpn_auto_priority") or 0) == 1
-            and str(current_preferences.get("vpn_auto_priority_origin") or "legacy") == "auto"
-        ):
-            assignments.append("vpn_auto_priority = ?")
-            params.append(0)
-            changed_fields.append("vpn_auto_priority")
-
-    if explicit_priority_change:
-        if int(current_preferences.get("vpn_auto_priority") or 0) != normalized_priority:
-            assignments.append("vpn_auto_priority = ?")
-            params.append(normalized_priority)
-            changed_fields.append("vpn_auto_priority")
-        if str(current_preferences.get("vpn_auto_priority_origin") or "legacy") != "manual":
-            assignments.append("vpn_auto_priority_origin = ?")
-            params.append("manual")
-            changed_fields.append("vpn_auto_priority_origin")
-
-    if global_list is not None:
-        new_global_list = bool(global_list)
-        if bool(current_preferences.get("global_list", True)) != new_global_list:
-            assignments.append("global_list = ?")
-            params.append(1 if new_global_list else 0)
-            changed_fields.append("global_list")
-
-    if not changed_fields:
-        return {
-            "ok": True,
-            "changed": False,
-            "changed_fields": [],
-            "requested_by": requested_by,
-            "server_id": normalized_server_id,
-            "server": _preference_server_summary(current_server),
-            "mihomo_reconcile": None,
-            "error_code": None,
-            "error_message": None,
-        }
-
-    assignments.append("updated_at = CURRENT_TIMESTAMP")
+    protected = expected_preferences is not None
+    if protected:
+        required = set(_AUTO_FIELDS) if auto_requested else set()
+        if global_list is not None:
+            required.add("global_list")
+        if (not isinstance(expected_preferences, dict) or set(expected_preferences) != required
+                or any(value is not None and type(value) is not bool for value in (vpn_auto, global_list))
+                or any(type(expected_preferences[k]) is not bool for k in required & {"global_list", "vpn_auto"})
+                or (auto_requested and (
+                    not _normalize_vpn_auto_priority(expected_preferences["vpn_auto_priority"])[0]
+                    or expected_preferences["vpn_auto_priority_origin"] not in ("manual", "auto", "legacy")
+                ))):
+            return rejected("SERVER_PREFERENCES_EXPECTED_INVALID", "Invalid preference precondition.")
 
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:
         from fwrouter_api.services.vpn_auto_selection_state import (
             advance_selection_revision, selection_pool_signature,
         )
+        connection.execute("BEGIN IMMEDIATE")
+        target_error = _preference_target_error(connection, normalized_server_id)
+        if target_error:
+            return rejected(**target_error)
+        server = _preference_snapshot(connection, normalized_server_id)
+        previous_value = {key: server["preferences"][key] for key in _PREFERENCE_FIELDS}
+        base = expected_preferences if protected else previous_value
+        groups = []
+        if auto_requested:
+            groups.append(("vpn_auto", _auto_postimage(base, vpn_auto, vpn_auto_priority, legacy=not protected)))
+        if global_list is not None:
+            groups.append(("global_list", {"global_list": global_list}))
+
+        # Check each independent group before the first write. A complete match
+        # of its intended result is idempotent, including the priority origin.
+        changes = {}
+        for group, target in groups:
+            actual = {key: previous_value[key] for key in target}
+            if actual == target:
+                continue
+            if any(actual[key] != base[key] for key in target):
+                return rejected(
+                    "SERVER_PREFERENCES_CONFLICT", "The edited preference group changed.",
+                    conflict_group=group, server=server,
+                )
+            changes.update({key: value for key, value in target.items() if actual[key] != value})
+
+        if not changes:
+            return {
+                "ok": True, "changed": False, "changed_fields": [],
+                "requested_by": requested_by, "server_id": normalized_server_id,
+                "server": server, "mihomo_reconcile": None, "error_code": None, "error_message": None,
+            }
         if _fixed_workflow_pending(connection):
-            return {
-                "ok": False,
-                "changed": False,
-                "changed_fields": [],
-                "requested_by": requested_by,
-                "server_id": normalized_server_id,
-                "server": _preference_server_summary(current_server),
-                "mihomo_reconcile": None,
-                "error_code": "FIXED_WORKFLOW_PENDING",
-                "error_message": "Server preferences are locked by the active fixed-server workflow.",
-            }
-        current_target_error = _preference_target_error(connection, normalized_server_id)
-        if current_target_error is not None:
-            return {
-                "ok": False,
-                "changed": False,
-                **current_target_error,
-                "server": _preference_server_summary(current_server),
-                "mihomo_reconcile": None,
-            }
-        if ((wants_auto_change or wants_priority_change)
-                and not _configured_auto_intent_is_editable(connection, normalized_server_id)):
-            return {
-                "ok": False,
-                "changed": False,
-                "error_code": "VPN_AUTO_EXCLUSIVE_SOURCE",
-                "error_message": "This server is outside the active exclusive vpn-auto source.",
-                "server": _preference_server_summary(current_server),
-                "mihomo_reconcile": None,
-            }
+            return rejected("FIXED_WORKFLOW_PENDING",
+                            "Server preferences are locked by the active fixed-server workflow.", server=server)
+        auto_changed = any(key in changes for key in _AUTO_FIELDS)
+        if auto_changed and not _configured_auto_intent_is_editable(connection, normalized_server_id):
+            return rejected("VPN_AUTO_EXCLUSIVE_SOURCE",
+                            "This server is outside the active exclusive vpn-auto source.", server=server)
+
         pool_before = selection_pool_signature(connection)
-        xray_identity_input_changed = wants_auto_change or wants_priority_change
-        xray_eligible_ids_before = (
-            _eligible_vpn_auto_server_ids(connection)
-            if xray_identity_input_changed
-            else None
-        )
-        persisted = connection.execute(
-            """
-            SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list
-            FROM server_preferences
-            WHERE server_id = ?
-            """,
-            (normalized_server_id,),
-        ).fetchone()
-        previous_value = {
-            "vpn_auto": bool(persisted["vpn_auto"]) if persisted else False,
-            "vpn_auto_priority": int(persisted["vpn_auto_priority"] or 0) if persisted else 0,
-            "vpn_auto_priority_origin": str(persisted["vpn_auto_priority_origin"] or "legacy") if persisted else "legacy",
-            "global_list": bool(persisted["global_list"]) if persisted else True,
-        }
+        xray_eligible_ids_before = _eligible_vpn_auto_server_ids(connection) if auto_changed else None
+        changed_fields = [key for key in _PREFERENCE_FIELDS if key in changes]
+        assignments = ", ".join(f"{key} = ?" for key in changed_fields)
         connection.execute(
             "INSERT OR IGNORE INTO server_preferences (server_id) VALUES (?)",
             (normalized_server_id,),
         )
         connection.execute(
-            f"""
-            UPDATE server_preferences
-            SET {", ".join(assignments)}
-            WHERE server_id = ?
-            """,
-            (*params, normalized_server_id),
+            f"UPDATE server_preferences SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE server_id = ?",
+            (*[changes[key] for key in changed_fields], normalized_server_id),
         )
-        updated = connection.execute(
-            """
-            SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list
-            FROM server_preferences
-            WHERE server_id = ?
-            """,
-            (normalized_server_id,),
-        ).fetchone()
-        new_value = {
-            "vpn_auto": bool(updated["vpn_auto"]),
-            "vpn_auto_priority": int(updated["vpn_auto_priority"] or 0),
-            "vpn_auto_priority_origin": str(updated["vpn_auto_priority_origin"] or "legacy"),
-            "global_list": bool(updated["global_list"]),
-        }
+        server = _preference_snapshot(connection, normalized_server_id)
+        new_value = {key: server["preferences"][key] for key in _PREFERENCE_FIELDS}
         if previous_value != new_value:
             write_audit_event(
                 actor=requested_by,
@@ -402,7 +339,6 @@ def update_server_preferences(
 
             mark_xray_vpn_auto_pending(connection, trigger="server_preferences")
 
-    server = get_server(normalized_server_id)
     eligibility_changed = effective_pool_changed
     membership_or_eligibility_changed = eligibility_changed or "global_list" in changed_fields
     reconcile_callback = reconcile_after_preferences or _reconcile_mihomo_after_server_preferences
@@ -430,7 +366,7 @@ def update_server_preferences(
             "changed_fields": changed_fields,
             "requested_by": requested_by,
             "server_id": normalized_server_id,
-            "server": _preference_server_summary(server),
+            "server": server,
             "mihomo_reconcile": mihomo_reconcile,
             "auto_select": auto_select,
             "xray_vpn_auto_reconcile": xray_pending,
@@ -444,7 +380,7 @@ def update_server_preferences(
         "changed_fields": changed_fields,
         "requested_by": requested_by,
         "server_id": normalized_server_id,
-        "server": _preference_server_summary(server),
+        "server": server,
         "mihomo_reconcile": mihomo_reconcile,
         "auto_select": auto_select,
         "xray_vpn_auto_reconcile": xray_pending,

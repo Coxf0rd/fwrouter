@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
-from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from fwrouter_api.services.selector import (
@@ -13,11 +14,18 @@ from fwrouter_api.services.selector import (
     select_vpn_auto_server,
 )
 from fwrouter_api.services.logical_topology import (
+    _utc_timestamp,
+    capture_provider_observation_scopes,
     get_logical_runtime_name,
     get_logical_topology,
     import_runtime_health_snapshot,
+    list_recovery_vpn_auto_targets,
 )
-from fwrouter_api.services.runtime_adapters import runtime_adapter_operations
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
+    RUNTIME_CAPABILITY_MEMBER_RESELECT,
+    runtime_adapter_operations,
+)
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.server_ping import check_server_delay
 
@@ -114,6 +122,23 @@ class VpnRuntimeController:
             "probe": None,
         }
 
+    def _recovery_operation(self, capability: str, method: str) -> Any:
+        if "capabilities" in self.vpn_adapter:
+            declared = self.vpn_adapter["capabilities"]
+            if (
+                not isinstance(declared, (list, tuple, set, frozenset))
+                or any(not isinstance(item, str) for item in declared)
+                or capability not in declared
+            ):
+                return None
+        elif (
+            str(self.vpn_adapter.get("lifecycle_mode") or "").strip().lower() == "managed"
+            or str(self.vpn_adapter.get("adapter_id") or "").strip().lower() == "mihomo"
+        ):
+            return None
+        operation = getattr(runtime_adapter_operations(self.vpn_adapter), method, None)
+        return operation if callable(operation) else None
+
     def request_member_reselection(
         self,
         *,
@@ -121,57 +146,57 @@ class VpnRuntimeController:
         exclude_member_runtime_identity: str | None = None,
         reason: str = "watchdog_recovery",
     ) -> dict[str, Any]:
+        unsupported = {"ok": False, "supported": False, "error_code": "RUNTIME_MEMBER_RESELECT_UNSUPPORTED", "reason": reason}
+        operation = self._recovery_operation(RUNTIME_CAPABILITY_MEMBER_RESELECT, "request_member_reselection")
+        if operation is None:
+            return unsupported
         target = str(logical_server_id or self.get_state().get("active_target_id") or "").strip()
-        operations = runtime_adapter_operations(self.vpn_adapter)
-        if not target or not callable(getattr(operations, "request_member_reselection", None)):
-            return {"ok": False, "supported": False, "error_code": "RUNTIME_MEMBER_RESELECT_UNSUPPORTED", "reason": reason}
+        if not target:
+            return unsupported
         runtime_target = get_logical_runtime_name(target)
+        owned = {"supported": True, "logical_server_id": target, "logical_runtime_target": runtime_target}
+        failed = {"ok": False, "error_code": "RUNTIME_MEMBER_RESELECT_FAILED", **owned}
         try:
-            result = operations.request_member_reselection(
-                runtime_target,
-                exclude_member_runtime_identity=exclude_member_runtime_identity,
-            )
+            result = operation(runtime_target, exclude_member_runtime_identity=exclude_member_runtime_identity)
         except Exception as exc:
-            return {"ok": False, "supported": True, "error_code": "RUNTIME_MEMBER_RESELECT_FAILED", "error_message": str(exc), "logical_server_id": target}
-        return {"supported": True, "logical_server_id": target, **(result if isinstance(result, dict) else {"ok": bool(result)})}
+            return {**failed, "error_message": str(exc)}
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            return failed
+        if result["ok"]:
+            active = result.get("active_member_runtime_identity")
+            previous = result.get("previous_member_runtime_identity")
+            if (
+                result.get("logical_runtime_target") != runtime_target
+                or not isinstance(active, str) or not active.strip() or active == exclude_member_runtime_identity
+                or (previous is not None and (not isinstance(previous, str) or not previous.strip() or previous == active))
+            ):
+                return failed
+        return {**result, **owned}
 
     def full_health_refresh(self, *, timeout_ms: int, reason: str = "watchdog_recovery") -> dict[str, Any]:
-        operations = runtime_adapter_operations(self.vpn_adapter)
-        if not callable(getattr(operations, "request_group_health_refresh", None)):
+        operation = self._recovery_operation(RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH, "request_group_health_refresh")
+        if operation is None:
             return {"ok": False, "supported": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED", "reason": reason}
-        with db_session() as connection:
-            rows = connection.execute(
-                """
-                SELECT DISTINCT m.logical_server_id
-                FROM logical_server_members m
-                JOIN servers s ON s.server_id = m.logical_server_id
-                JOIN server_preferences sp ON sp.server_id = s.server_id
-                WHERE m.is_active = 1
-                  AND s.inventory_state = 'active'
-                  AND sp.vpn_auto = 1
-                ORDER BY m.logical_server_id
-                """
-            ).fetchall()
         results: list[dict[str, Any]] = []
-        for row in rows:
-            logical_server_id = str(row["logical_server_id"])
-            runtime_target = get_logical_runtime_name(logical_server_id)
+        targets = list_recovery_vpn_auto_targets()
+        try:
+            provider_scopes = capture_provider_observation_scopes([server_id for server_id, target in targets if target is not None])
+        except (OSError, sqlite3.Error):
+            provider_scopes = {}
+        for logical_server_id, runtime_target in targets:
+            invalid = {"ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"}
+            if runtime_target is None:
+                results.append({**invalid, "logical_server_id": logical_server_id})
+                continue
             try:
-                snapshot = operations.request_group_health_refresh(
-                    runtime_target,
-                    timeout_ms=timeout_ms,
-                )
-                if isinstance(snapshot, dict):
-                    imported = import_runtime_health_snapshot(
-                        logical_server_id,
-                        snapshot,
-                        adapter=self.vpn_adapter,
-                        probe_reason=reason,
-                        probe_lane="recovery_full_refresh",
-                    )
-                    results.append({"logical_server_id": logical_server_id, **imported})
-                else:
-                    results.append({"logical_server_id": logical_server_id, "ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"})
+                provider_started_at = _utc_timestamp()
+                snapshot = operation(runtime_target, timeout_ms=timeout_ms)
+                imported = import_runtime_health_snapshot(
+                    logical_server_id, snapshot, adapter=self.vpn_adapter,
+                    probe_reason=reason, probe_lane="recovery_full_refresh", expected_runtime_target=runtime_target,
+                    provider_scope=provider_scopes.get(logical_server_id), provider_started_at=provider_started_at,
+                ) if isinstance(snapshot, dict) else invalid
+                results.append({**imported, "logical_server_id": logical_server_id})
             except Exception as exc:
                 results.append({"logical_server_id": logical_server_id, "ok": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_FAILED", "error_message": str(exc)})
         return {
@@ -329,6 +354,18 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
             origin="watchdog",
             **self.selection_fence_args(),
         )
+        return self._selection_result(
+            selector=selector, state_before=state_before, apply=apply, reason=reason,
+        )
+
+    def _selection_result(
+        self,
+        *,
+        selector: dict[str, Any],
+        state_before: dict[str, Any],
+        apply: bool,
+        reason: str,
+    ) -> dict[str, Any]:
         selection_outcome = str(selector.get("selection_outcome") or "").strip().lower()
         if selection_outcome == "deferred":
             return {"ok": False, "deferred": True, "applied": False, "action": "deferred",
@@ -343,6 +380,12 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
             outcome_ok = bool(selector.get("ok"))
         previous_target_id = selector.get("active_before") or state_before.get("active_target_id")
         selected_target_id = selector.get("active_after") or selector.get("selected_server_id")
+        if (
+            not apply and outcome_ok and selector.get("applied") is False
+            and not selector.get("noop") and selection_outcome != "noop"
+        ):
+            # A preview leaves active_after unchanged; it is not the proposed target.
+            selected_target_id = selector.get("selected_server_id") or selected_target_id
         noop = (outcome_ok and selection_outcome == "noop") if apply else (bool(selector.get("noop")) or (
             bool(selector.get("ok"))
             and selected_target_id is not None
@@ -386,40 +429,27 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
             origin="watchdog",
             **self.selection_fence_args(),
         )
-        selection_outcome = str(selector.get("selection_outcome") or "").strip().lower()
-        if selection_outcome == "deferred":
-            return {"ok": False, "deferred": True, "applied": False, "action": "deferred",
-                    "selection_outcome": "deferred", "error_code": selector.get("error_code"),
-                    "selector": selector, "runtime_state": state}
-        if apply:
-            outcome_ok = bool(selector.get("ok")) and (
-                (selection_outcome == "selected" and selector.get("applied") is True)
-                or (selection_outcome == "noop" and selector.get("applied") is False)
-            )
-        else:
-            outcome_ok = bool(selector.get("ok"))
-        previous_target_id = selector.get("active_before") or state.get("active_target_id")
-        selected_target_id = selector.get("active_after") or selector.get("selected_server_id")
-        noop = (outcome_ok and selection_outcome == "noop") if apply else (bool(selector.get("noop")) or (
-            bool(selector.get("ok"))
-            and selected_target_id is not None
-            and previous_target_id is not None
-            and str(selected_target_id) == str(previous_target_id)
-            and not bool(selector.get("applied"))
-        ))
-        return {
-            "ok": outcome_ok,
-            "applied": False if noop or not outcome_ok else bool(selector.get("applied")),
-            "action": "noop" if noop else ("switch_vpn_auto" if apply and outcome_ok else ("none" if apply else "dry_run_only")),
-            "selection_outcome": selection_outcome or ("noop" if noop else None),
-            "noop": noop,
-            "noop_reason": selector.get("noop_reason") if noop else None,
-            "reason": reason,
-            "previous_target_id": previous_target_id,
-            "selected_target_id": selected_target_id,
-            "selector": selector,
-            "runtime_state": self.get_state(),
-        }
+        return self._selection_result(
+            selector=selector, state_before=state, apply=apply, reason=reason,
+        )
+
+
+def _selector_alias(
+    payload: dict[str, Any], *keys: str, fold_case: bool = False, allow_null: bool = False,
+) -> str | None:
+    result = None
+    for key in keys:
+        if key not in payload or (allow_null and payload[key] is None):
+            continue
+        value = payload[key]
+        if not isinstance(value, str) or not (value := value.strip()):
+            raise ValueError("Invalid selector field.")
+        if fold_case:
+            value = value.lower()
+        if result is not None and value != result:
+            raise ValueError("Conflicting selector fields.")
+        result = value
+    return result
 
 
 class ExternalVpnRuntimeController(VpnRuntimeController):
@@ -484,37 +514,33 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
         return loaded if isinstance(loaded, dict) else {}
 
     def get_state(self) -> dict[str, Any]:
-        source = self._source()
-        active_target_id = str(source.get("system_id") or "").strip() or None
+        active_target_id = None
         selection_mode = "unknown"
         selector_state = None
         error_message = None
-        if self._selector_supported():
+        supported = self._selector_supported()
+        if supported:
             try:
-                selector_state = self._read_selector_state()
-            except (OSError, URLError, ValueError, json.JSONDecodeError) as exc:
-                error_message = str(exc)
-            if isinstance(selector_state, dict):
-                active_target_id = (
-                    str(
-                        selector_state.get("active_target_id")
-                        or selector_state.get("active_server_id")
-                        or selector_state.get("active")
-                        or active_target_id
-                        or ""
-                    ).strip()
-                    or None
+                payload = self._read_selector_state()
+                if payload is None or ("ok" in payload and payload["ok"] is not True):
+                    raise ValueError("Invalid selector state.")
+                mode = _selector_alias(payload, "selection_mode", "mode", fold_case=True)
+                target = _selector_alias(
+                    payload, "active_target_id", "active_server_id", "active", allow_null=mode == "none",
                 )
-                raw_mode = str(selector_state.get("selection_mode") or selector_state.get("mode") or "").strip().lower()
-                if raw_mode in {"auto", "manual", "none"}:
-                    selection_mode = raw_mode
+                if mode not in {"auto", "manual", "none"} or (target is None) != (mode == "none"):
+                    raise ValueError("Incomplete selector state.")
+                selection_mode, active_target_id = mode, target
+                selector_state = {"selection_mode": mode, "active_target_id": target}
+            except (OSError, ValueError, HTTPException, RecursionError):
+                error_message = "External selector state is unavailable or invalid."
         return {
             "path_key": self._path_key(active_target_id=active_target_id),
-            "ready": bool(self.vpn_adapter.get("ready")) and (error_message is None or not self._selector_supported()),
+            "ready": bool(self.vpn_adapter.get("ready")) and (not supported or selection_mode in {"auto", "manual"}),
             "selection_mode": selection_mode,
             "active_target_id": active_target_id,
-            "active_target_valid": bool(active_target_id),
-            "failover_supported": self._selector_supported(),
+            "active_target_valid": active_target_id is not None,
+            "failover_supported": supported,
             "initial_select_supported": False,
             "probe_supported": False,
             "adapter": self.vpn_adapter,
@@ -532,7 +558,7 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
         timeout_ms: int,
     ) -> dict[str, Any]:
         state = self.get_state()
-        if not bool(state.get("failover_supported")):
+        if not state["failover_supported"]:
             return super().failover(
                 apply=apply,
                 reason=reason,
@@ -540,51 +566,72 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
                 candidate_limit=candidate_limit,
                 timeout_ms=timeout_ms,
             )
-        payload = {
-            "apply": bool(apply),
-            "reason": f"watchdog_failover:{reason}",
-            "requested_by": "fwrouter_watchdog",
-            "exclude_target_id": state.get("active_target_id"),
-            "candidate_limit": candidate_limit,
-            "timeout_ms": timeout_ms,
-        }
-        try:
-            response = self._post_selector_failover(payload)
-        except (OSError, URLError, ValueError, json.JSONDecodeError) as exc:
+
+        def unconfirmed(runtime_state: dict[str, Any]) -> dict[str, Any]:
             return {
                 "ok": False,
                 "applied": False,
                 "action": "none",
                 "reason": reason,
                 "error_code": "WATCHDOG_EXTERNAL_FAILOVER_FAILED",
-                "error_message": str(exc),
-                "request": payload,
-                "runtime_state": state,
+                "error_message": "External selector did not confirm failover.",
+                "runtime_state": runtime_state,
             }
-        ok = bool(response.get("ok", True))
-        selected_target_id = (
-            str(response.get("selected_target_id") or response.get("active_after") or response.get("target_id") or "").strip()
-            or None
-        )
-        noop = bool(response.get("noop")) or (
-            ok
-            and selected_target_id is not None
-            and state.get("active_target_id") is not None
-            and str(selected_target_id) == str(state.get("active_target_id"))
-            and not bool(response.get("applied"))
-        )
+
+        if not state["ready"] or state["selection_mode"] != "auto":
+            return unconfirmed(state)
+        before = state["active_target_id"]
+        payload = {
+            "apply": bool(apply),
+            "reason": f"watchdog_failover:{reason}",
+            "requested_by": "fwrouter_watchdog",
+            "exclude_target_id": before,
+            "candidate_limit": candidate_limit,
+            "timeout_ms": timeout_ms,
+        }
+        try:
+            response = self._post_selector_failover(payload)
+            applied, explicit_noop = response.get("applied"), response.get("noop", False)
+            if response.get("ok") is not True or type(applied) is not bool or type(explicit_noop) is not bool:
+                return unconfirmed(state)
+            candidate = _selector_alias(response, "selected_target_id", "target_id")
+            acknowledged_after = _selector_alias(response, "active_after")
+            selected = candidate or acknowledged_after
+            if selected is None:
+                return unconfirmed(state)
+            if apply:
+                if acknowledged_after is not None and acknowledged_after != selected:
+                    return unconfirmed(state)
+                noop = explicit_noop or ("noop" not in response and not applied and selected == before)
+                if (noop and (applied or selected != before)) or (not noop and (not applied or selected == before)):
+                    return unconfirmed(state)
+            else:
+                # A preview reports a candidate, not an applied change or no-op.
+                if (
+                    applied or (explicit_noop and selected != before)
+                    or (candidate is not None and acknowledged_after is not None and acknowledged_after != before)
+                ):
+                    return unconfirmed(state)
+                noop = False
+        except (OSError, ValueError, HTTPException, RecursionError):
+            return unconfirmed(state)
+
+        after = self.get_state()
+        expected = selected if apply else before
+        if not after["ready"] or after["selection_mode"] != "auto" or after["active_target_id"] != expected:
+            return unconfirmed(after)
+
         return {
-            "ok": ok,
-            "applied": False if noop else bool(response.get("applied") or (apply and ok)),
+            "ok": True,
+            "applied": applied,
             "action": "noop" if noop else ("external_vpn_failover" if apply else "dry_run_only"),
             "noop": noop,
-            "noop_reason": str(response.get("noop_reason") or "selected_target_already_active") if noop else None,
+            "noop_reason": "selected_target_already_active" if noop else None,
             "reason": reason,
-            "previous_target_id": state.get("active_target_id"),
-            "selected_target_id": selected_target_id,
-            "selector": response,
-            "request": payload,
-            "runtime_state": self.get_state(),
+            "previous_target_id": before,
+            "selected_target_id": selected,
+            "selector": {"ok": True, "applied": applied, "noop": noop, "selected_target_id": selected},
+            "runtime_state": after,
         }
 
 

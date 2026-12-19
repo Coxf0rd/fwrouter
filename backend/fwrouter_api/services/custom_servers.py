@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 from typing import Any
 
 from fwrouter_api.adapters.xray_common import xray_writer_guard
@@ -153,28 +154,25 @@ def _fetch_custom_https_proxy_rows() -> dict[str, dict[str, Any]]:
     return {str(row["server_id"]): dict(row) for row in rows}
 
 
-def _server_name_exists(server_name: str, *, exclude_server_id: str | None = None) -> bool:
-    with db_session() as connection:
-        if exclude_server_id:
-            row = connection.execute(
-                """
-                SELECT 1
-                FROM servers
-                WHERE server_name = ?
-                  AND server_id <> ?
-                """,
-                (server_name, exclude_server_id),
-            ).fetchone()
-        else:
-            row = connection.execute(
-                """
-                SELECT 1
-                FROM servers
-                WHERE server_name = ?
-                """,
-                (server_name,),
-            ).fetchone()
-    return row is not None
+def _custom_server_name_conflict(
+    connection: sqlite3.Connection, server_name: str, *, exclude_server_id: str | None = None,
+) -> dict[str, str] | None:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM servers
+        WHERE server_name = ?
+          AND (? IS NULL OR server_id <> ?)
+        LIMIT 1
+        """,
+        (server_name, exclude_server_id, exclude_server_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "error_code": "CUSTOM_SERVER_NAME_ALREADY_EXISTS",
+        "error_message": f"Server name already exists: {server_name}",
+    }
 
 
 def _validate_custom_https_proxy_input(
@@ -183,7 +181,6 @@ def _validate_custom_https_proxy_input(
     proxy_type: str,
     host: str,
     port: int,
-    exclude_server_id: str | None = None,
 ) -> dict[str, Any]:
     normalized_name = server_name.strip()
     normalized_proxy_type = str(proxy_type or "http").strip().lower()
@@ -211,12 +208,6 @@ def _validate_custom_https_proxy_input(
             "ok": False,
             "error_code": "CUSTOM_SERVER_PROXY_TYPE_INVALID",
             "error_message": "Custom proxy type must be 'http' or 'socks5'.",
-        }
-    if _server_name_exists(normalized_name, exclude_server_id=exclude_server_id):
-        return {
-            "ok": False,
-            "error_code": "CUSTOM_SERVER_NAME_ALREADY_EXISTS",
-            "error_message": f"Server name already exists: {normalized_name}",
         }
     return {
         "ok": True,
@@ -304,15 +295,17 @@ def list_servers_api(
     include_provider_legacy: bool = False,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
+    safe_limit = max(1, min(limit, 1000))
     servers = [
         enrich_server_with_custom_metadata(server)
         for server in list_servers(
             inventory_state=inventory_state,
             vpn_auto=vpn_auto,
             global_list=global_list,
-            limit=limit,
+            limit=safe_limit,
             observe_runtime=True,
             include_provider_legacy=include_provider_legacy,
+            catalog_order=True,
         )
     ]
     from fwrouter_api.services.provider_admin_projection import provider_members_by_logical_id
@@ -320,16 +313,27 @@ def list_servers_api(
 
     provider_groups = provider_members_by_logical_id()
     servers_by_id = {str(item.get("server_id") or ""): item for item in servers}
-    for logical_id, provider_members in provider_groups.items():
+    candidates = []
+    for logical_id in provider_groups:
         existing = servers_by_id.get(logical_id)
         if existing is not None:
             existing["provider_admin_group"] = True
             existing["provider_group_label"] = "Provider vpn"
-            continue
-        if inventory_state not in (None, "active"):
-            continue
-        if vpn_auto is True or global_list is True:
-            continue
+        elif inventory_state in (None, "active") and vpn_auto is not True and global_list is not True:
+            candidates.append(logical_id)
+
+    if candidates:
+        # A filtered or truncated real row must not reappear as an active provider group.
+        with db_session() as connection:
+            real_ids = {row["server_id"] for row in connection.execute(
+                "SELECT server_id FROM servers WHERE server_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(candidates),),
+            )}
+        candidates = [logical_id for logical_id in candidates if logical_id not in real_ids]
+
+    # All synthetic groups share a sort key. Later ones cannot survive the final limit.
+    for logical_id in candidates[:safe_limit]:
+        provider_members = provider_groups[logical_id]
         topology = get_runtime_logical_topology(logical_id) or {}
         health = topology.get("health") if isinstance(topology.get("health"), dict) else {}
         servers.append({
@@ -380,12 +384,13 @@ def list_servers_api(
             str(item.get("server_name") or "").lower(),
         )
     )
+    servers = servers[:safe_limit]
     if (
         include_virtual_xray_vpn_auto
         and (inventory_state is None or inventory_state == "active")
         and (vpn_auto is None or vpn_auto)
         and (global_list is None or global_list)
-        and len(servers) < max(1, limit)
+        and len(servers) < safe_limit
     ):
         servers.append(build_virtual_xray_vpn_auto_server())
     return servers
@@ -529,6 +534,9 @@ def create_custom_https_proxy_server(
 
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        name_conflict = _custom_server_name_conflict(connection, validation["server_name"])
+        if name_conflict is not None:
+            return {"ok": False, "server": None, **name_conflict}
         selection_fence = _selection_pool_fence_start(connection)
         connection.execute(
             """
@@ -659,7 +667,6 @@ def update_custom_https_proxy_server(
         proxy_type=proxy_type,
         host=host,
         port=port,
-        exclude_server_id=server_id,
     )
     if not validation["ok"]:
         return {
@@ -693,84 +700,96 @@ def update_custom_https_proxy_server(
 
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        selection_fence = _selection_pool_fence_start(connection)
-        current_preferences = connection.execute(
-            """
-            SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list
-            FROM server_preferences
-            WHERE server_id = ?
-            """,
-            (server_id,),
-        ).fetchone()
-        connection.execute(
-            """
-            UPDATE servers
-            SET
-                server_name = ?,
-                provider_name = ?,
-                raw_json = ?,
-                inventory_state = 'active',
-                missing_since = NULL,
-                updated_at = CURRENT_TIMESTAMP,
-                last_seen_at = CURRENT_TIMESTAMP
-            WHERE server_id = ?
-            """,
-            (
-                validation["server_name"],
-                CUSTOM_HTTPS_PROXY_PROVIDER,
-                _json_dumps(sanitized_raw),
-                server_id,
-            ),
+        name_conflict = _custom_server_name_conflict(
+            connection, validation["server_name"], exclude_server_id=server_id,
         )
-        connection.execute(
-            """
-            UPDATE server_preferences
-            SET
-                vpn_auto = ?,
-                vpn_auto_priority = CASE WHEN ? = 1 THEN -1 ELSE vpn_auto_priority END,
-                vpn_auto_priority_origin = CASE WHEN ? = 1 THEN 'manual' ELSE COALESCE(vpn_auto_priority_origin, 'legacy') END,
-                global_list = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE server_id = ?
-            """,
-            (
-                1 if vpn_auto else 0,
-                1 if vpn_auto else 0,
-                1 if vpn_auto else 0,
-                1 if global_list else 0,
-                server_id,
-            ),
-        )
-        connection.execute(
-            """
-            UPDATE server_custom_https_proxy
-            SET
-                host = ?,
-                proxy_type = ?,
-                port = ?,
-                username = ?,
-                password = ?,
-                tls = ?,
-                sni = ?,
-                skip_cert_verify = ?,
-                path = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE server_id = ?
-            """,
-            (
-                validation["host"],
-                validation["proxy_type"],
-                validation["port"],
-                (username or "").strip() or None,
-                (password or "").strip() or None,
-                1 if tls else 0,
-                (sni or "").strip() or None,
-                1 if skip_cert_verify else 0,
-                (path or "").strip() or None,
-                server_id,
-            ),
-        )
-        _selection_pool_fence_finish(connection, selection_fence)
+        if name_conflict is None:
+            selection_fence = _selection_pool_fence_start(connection)
+            current_preferences = connection.execute(
+                """
+                SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list
+                FROM server_preferences
+                WHERE server_id = ?
+                """,
+                (server_id,),
+            ).fetchone()
+            connection.execute(
+                """
+                UPDATE servers
+                SET
+                    server_name = ?,
+                    provider_name = ?,
+                    raw_json = ?,
+                    inventory_state = 'active',
+                    missing_since = NULL,
+                    updated_at = CURRENT_TIMESTAMP,
+                    last_seen_at = CURRENT_TIMESTAMP
+                WHERE server_id = ?
+                """,
+                (
+                    validation["server_name"],
+                    CUSTOM_HTTPS_PROXY_PROVIDER,
+                    _json_dumps(sanitized_raw),
+                    server_id,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE server_preferences
+                SET
+                    vpn_auto = ?,
+                    vpn_auto_priority = CASE WHEN ? = 1 THEN -1 ELSE vpn_auto_priority END,
+                    vpn_auto_priority_origin = CASE WHEN ? = 1 THEN 'manual' ELSE COALESCE(vpn_auto_priority_origin, 'legacy') END,
+                    global_list = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE server_id = ?
+                """,
+                (
+                    1 if vpn_auto else 0,
+                    1 if vpn_auto else 0,
+                    1 if vpn_auto else 0,
+                    1 if global_list else 0,
+                    server_id,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE server_custom_https_proxy
+                SET
+                    host = ?,
+                    proxy_type = ?,
+                    port = ?,
+                    username = ?,
+                    password = ?,
+                    tls = ?,
+                    sni = ?,
+                    skip_cert_verify = ?,
+                    path = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE server_id = ?
+                """,
+                (
+                    validation["host"],
+                    validation["proxy_type"],
+                    validation["port"],
+                    (username or "").strip() or None,
+                    (password or "").strip() or None,
+                    1 if tls else 0,
+                    (sni or "").strip() or None,
+                    1 if skip_cert_verify else 0,
+                    (path or "").strip() or None,
+                    server_id,
+                ),
+            )
+            _selection_pool_fence_finish(connection, selection_fence)
+
+    if name_conflict is not None:
+        return {
+            "ok": False,
+            "requested_by": requested_by,
+            "server": get_server_api(server_id),
+            **name_conflict,
+        }
 
     mihomo_reconcile = _reconcile_custom_proxy_runtime(
         enabled=bool(vpn_auto)

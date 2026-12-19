@@ -33,6 +33,65 @@
 - shell scripts in `/opt/fwrouter-api/scripts/`
 - shell scripts in `/usr/local/libexec/fwrouter/`
 
+`fwrouter status` reads API and SQLite health through `GET /api/v2/health`.
+It does not check VPN traffic, internet connectivity, or the installed release.
+`fwrouter modules list` reads `GET /api/v2/modules` and prints only module
+name, desired state, lifecycle mode, runtime state, and installation flag.
+
+`fwrouter routing show` reads `GET /api/v2/state/routing`. It reports desired,
+applied, and observed live modes separately, along with execution, observation,
+reconcile state, and any emergency DIRECT override. Missing persisted intent or
+unavailable live readback is shown as `null`, not DIRECT. Only a flag indicates
+a recorded apply error; IDs, error text and underlying details are not printed.
+
+`fwrouter events summary` reads one recent operational sample (up to 10) from
+`GET /api/v2/events/recent?type=operational&limit=10&view=summary`. It prints the
+number of returned records and counts for debug, info, warning and error. The
+counts are not journal totals or a health verdict. It does not print individual records.
+
+`fwrouter rules show` reads `GET /api/v2/state/rules` and prints only intent state,
+selective default, execution, observation and reconcile state. The selective
+default is `null` when rules are not configured. An `in_sync` projection does
+not verify live enforcement. The local API may carry extra details in either
+response; these commands do not echo or save them.
+
+`fwrouter clients summary` makes one `GET /api/v2/state/subjects?limit=10&include_legacy=false`.
+The API returns a sample of up to 10 non-deleted subjects before the CLI classifies
+them. The command reports the sample size, how many were recognized as clients,
+how many had an unrecognized type, and counts by API projection state for clients
+only. Host, Docker and router Core subjects are not clients. This is not a full
+client inventory or a network diagnosis. A successful read does not prove that a
+client is online or that its traffic is routed. The bounded API response can
+contain identities and other client details in memory; the command prints only
+aggregate counts and does not save the response.
+
+Use this command once, not for polling. It is not fully passive: on a cache miss
+the API can run its usual Tailscale, Mihomo and dataplane probes, including active
+DNS queries for already configured rules that can populate runtime sets.
+
+`fwrouter status --diagnostics` makes one `GET /api/v2/diagnose?view=summary`.
+It prints only `ok`, the reported overall `status`, and the six section statuses:
+database, subjects, routing, VPN, connections, and watchdog. It exits 0 only
+when the overall status is healthy and no section reports failed, degraded, or
+unknown. A warning permits exit 0 only if the API explicitly marks it as having
+no overall impact. Inactive and disabled sections are not failures by themselves.
+The CLI does not recalculate the overall status from the six sections.
+
+Use this summary for a one-off check, not polling. The API still performs SQLite
+integrity and foreign-key checks and reads its usual observations, but omits event
+history. The trusted local response can contain labels and other diagnostic
+details in memory; the CLI neither prints nor saves them. Plain `fwrouter status`
+remains the lighter API/SQLite check. The host command `fwrouter diagnose [--json]`
+keeps its existing behavior.
+
+These read commands print JSON. Transport or response errors exit 1 with a safe
+error code. They use the existing trusted local API on loopback with no
+credentials, proxy, redirects, or direct database access. The client caps the
+response at 64 KiB with a 5-second socket timeout, not a wall-clock deadline.
+Loopback does not authenticate an individual caller. A valid routing
+readback, even if `in_sync`, is not native proof or verification of VPN egress.
+A module state is a report from the API, not an instruction to install or change a module.
+
 ## Important Operational Endpoints
 
 - `GET /api/v2/health`
@@ -64,6 +123,9 @@
   - actual download/parse/persist/Mihomo apply work runs in the existing jobs framework
   - poll `GET /api/v2/jobs/{job_id}`; success is reported only after Mihomo runtime reconcile/verification succeeds
 - `DELETE /api/v2/subscription/sources/{source_ref}` removes one saved source by its stable `src:` SHA-256 reference from the redacted subscription registry. It queues `subscription_source_delete` under the subscription-refresh lock; poll the returned job. Fixed-current and auto-without-alternative preflights reject before intent mutation. A failed apply reports partial deletion with reconciliation pending while retaining the last verified runtime/public generation. Source URLs and credentials are excluded from the delete job input/result and subscription public projections.
+  - **Resume only on a trusted host running a version known to support resume.** Older versions may ignore the query and perform a fresh deletion. Keep `data.job_id`. If lost, identify the exact attempt via `GET /api/v2/jobs?job_type=subscription_source_delete&status=failed&limit=200`. This recent window does not prove ownership. Both job GETs trigger stale-job cleanup.
+  - Check `GET /api/v2/jobs/{job_id}`: use the exact `data.job.input.source_ref`. Require `data.job.status=failed` and either `data.job.error_code=JOB_STALE_TIMEOUT` (not `JOB_STALE_QUEUE_TIMEOUT`) or all three under `data.job.result`: `source.deleted=true`, `reconcile_pending=true`, `runtime_verified=false`.
+  - Append exactly one `?resume_job_id=<lowercase UUID4>` to that DELETE using the interrupted job ID. `accepted` means queued only; poll the **new** job ID. The server requires the matching pending owner and a clear checkpoint. On ambiguity, conflict or rejection, stop. Never fall back to a plain DELETE.
 - `POST /api/v2/xray/reload`
 - `GET /api/v2/xray` includes a read-only `data.xray.vpn_auto_reconcile` pending-state DTO (`revision`, `pending`, `status`, `due_at`, `trigger`, timestamps, retry/error metadata, `applied_revision`, and `attempt_count`).
 - `POST /api/v2/xray/vpn-auto/reconcile` records an immediate expected revision and queues the existing JobManager reconcile; poll the returned job. It does not report success until the claimed revision completes final runtime/public-profile verification.
@@ -99,7 +161,7 @@ If external attribution is incomplete, the backend returns `MANAGEMENT_ATTRIBUTI
 - Typed events require a non-empty `event_code` alongside category, severity, component, schema version, and correlation context. Legacy writers and stored rows remain readable through an explicitly marked `event_type` compatibility code; no database migration is required. API error responses use stable codes and safe messages, while SQLite exception text and local filesystem paths remain internal.
 - Event UI titles resolve by event code, then structured reason/error code. Legacy text translation remains available only for events marked as compatibility projections. Core event ownership covers health, routing, recovery, lifecycle, and configuration; future Mihomo, Xray, and Tailscale event codes belong to their module namespaces.
 - Terminology: `latency` is a measured duration; `probe` is the operation that gathers evidence; `health` is the interpreted outcome; `status` is the current projected state. A logical server is the user selection, a member is one concrete endpoint; `external client` is an ingress identity, while module/node identifiers remain machine-level names.
-- `fwrouter reconcile check` uses the same read-only reconcile service and prints a short operational summary (`SYSTEM OK` or drift/stale/failed counts).
+- `fwrouter reconcile check` prints the shared read-only summary. `SYSTEM DRIFT` (exit `1`) takes precedence for drift, failures, or stale evidence other than the incomplete-inventory marker. Otherwise, unknown subject state or incomplete inventory yields `SYSTEM UNKNOWN` (exit `1`); with neither, the check reports `SYSTEM OK` (exit `0`). `subject_inventory=incomplete` contributes one `stale` entry without indicating stale device evidence.
 - `fwrouter diagnose` uses the same diagnostic report and prints a human-readable summary; `fwrouter diagnose --json` returns the same object as `GET /api/v2/diagnose`.
 - `/api/v2/ui/whoami` returns the current LAN/external ingress subject by IP with `effective_state`, making it the lightweight source for `mode_source` and `effective_mode` in user UI.
 - `DELETE /api/v2/subjects/{subject_id}/mode` clears a user mode override and returns the client to global mode inheritance; it does not change manual VPN server selection.

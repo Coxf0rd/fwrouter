@@ -24,6 +24,7 @@ from fwrouter_api.services.state_projection import (
     build_vpn_state_projection,
     build_watchdog_state_projection,
     build_xray_state_projection,
+    subject_projection_covers,
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
 from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
@@ -295,29 +296,61 @@ class SubjectReconciler(Reconciler):
         projection_reconcile_reason = (projection.get("reconcile") or {}).get("reason_code")
         projection_state = (projection.get("projection") or {}).get("state")
         projection_observation = projection.get("observation") if isinstance(projection.get("observation"), dict) else {}
-        projection_observation_source = str(projection_observation.get("source") or "")
+        observation_source = str(projection_observation.get("source") or "").strip()
+        external_observation = observation_source.startswith("external_source_observation")
         desired_mode = str(subject.get("desired_mode") or "global")
         runtime_state = str(subject.get("runtime_state") or "not_configured")
         apply_state = str(subject.get("apply_state") or "clean")
         is_active = bool(subject.get("is_active"))
         state = _state_from_projection(projection_reconcile, projection_state)
         reason = projection_reconcile_reason or (projection.get("reason") or {}).get("code")
+        if projection_reconcile == "legacy_ambiguous":
+            state = "unknown"
         if apply_state == "failed" or runtime_state == "failed":
             state = "failed"
             reason = "subject_failed"
+        elif projection_reconcile == "failed" or projection_state == "failed":
+            state = "failed"
         elif (
-            projection_reconcile_reason != "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
+            not external_observation
+            and projection_reconcile_reason != "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
             and state in {"in_sync", "unknown"}
             and is_active
-            and desired_mode in ACTIVE_INTENT_MODES
-            and runtime_state not in ACTIVE_OBSERVED_STATES
         ):
-            state = "drift"
-            reason = "runtime_missing"
-        elif state in {"in_sync", "unknown"} and is_active and _is_stale(subject.get("last_seen_at") or subject.get("updated_at")):
-            if not projection_observation_source.startswith("external_source_observation"):
+            observed_state = str(projection_observation.get("state") or "")
+            observed_at = _parse_timestamp(projection_observation.get("observed_at"))
+            stale_after = _parse_timestamp(projection_observation.get("stale_after"))
+            now = datetime.now(UTC)
+            stale = projection_observation.get("stale") is True or (
+                now > stale_after if stale_after is not None
+                else observed_at is not None and now - observed_at > timedelta(seconds=STALE_AFTER_SECONDS)
+            )
+            negative_states = {"missing", "not_configured", "offline", "inactive", "stopped", "exited", "disabled"}
+            # An inventory row's updated_at is not a runtime observation.
+            has_runtime_stamp = (
+                observed_at is not None and observed_at <= now
+                and (
+                    observation_source not in {"database", "database+scoped_runtime"}
+                    or _parse_timestamp(subject.get("last_seen_at")) == observed_at
+                )
+            )
+            if observation_source and has_runtime_stamp and stale:
                 state = "stale"
                 reason = "observation_stale"
+            elif desired_mode in ACTIVE_INTENT_MODES and (
+                observed_state in negative_states
+                or (runtime_state in negative_states and observed_state not in ACTIVE_OBSERVED_STATES)
+            ):
+                if (
+                    observation_source and has_runtime_stamp
+                    and observed_state in negative_states
+                    and projection_observation.get("stale") is False
+                ):
+                    state = "drift"
+                    reason = "runtime_missing"
+                else:
+                    state = "unknown"
+                    reason = reason or "RUNTIME_NOT_CONFIRMED"
         return ReconcileResult(
             entity_type="subject",
             entity_id=subject_id,
@@ -333,8 +366,10 @@ class SubjectReconciler(Reconciler):
             },
             observed_state={
                 "source": projection_observation.get("source") or "database.subjects+runtime_activity",
-                "runtime_state": projection_observation.get("state") or runtime_state,
-                "last_seen_at": projection_observation.get("observed_at") or subject.get("last_seen_at"),
+                "runtime_state": projection_observation.get("state") or ("unknown" if external_observation else runtime_state),
+                "last_seen_at": projection_observation.get("observed_at") or (
+                    None if external_observation else subject.get("last_seen_at")
+                ),
             },
             projection_state=projection,
             reconcile_state=state,
@@ -723,7 +758,7 @@ def _projection_index(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {
         str(item.get("entity", {}).get("id")): item
         for item in items
-        if isinstance(item, dict)
+        if isinstance(item, dict) and isinstance(item.get("entity"), dict)
     }
 
 
@@ -747,7 +782,7 @@ def build_reconcile_response(*, snapshot: StateSnapshot | None = None) -> Reconc
     module_projection = snapshot.projection("modules", lambda snap: _call_projection_loader(build_module_state_projection, snapshot=snap))
     subject_projection = snapshot.projection(
         "subjects",
-        lambda snap: _call_projection_loader(build_subject_state_projection, snapshot=snap, limit=1000),
+        lambda snap: _call_projection_loader(build_subject_state_projection, snapshot=snap),
     )
     xray_projection = snapshot.projection("xray", lambda snap: _call_projection_loader(build_xray_state_projection, snapshot=snap))
     routing_projection = snapshot.projection("routing", lambda snap: _call_projection_loader(build_routing_state_projection, snapshot=snap))
@@ -755,11 +790,25 @@ def build_reconcile_response(*, snapshot: StateSnapshot | None = None) -> Reconc
     watchdog_projection = snapshot.projection("watchdog", lambda snap: _call_projection_loader(build_watchdog_state_projection, snapshot=snap))
     results: list[ReconcileResult] = []
     module_reconciler = ModuleReconciler(projection_index=_projection_index(module_projection.get("items", [])))
-    subject_reconciler = SubjectReconciler(projection_index=_projection_index(subject_projection.get("items", [])))
+    if not isinstance(subject_projection, dict):
+        subject_projection = {}
+    subject_items = subject_projection.get("items")
+    subject_reconciler = SubjectReconciler(
+        projection_index=_projection_index(subject_items if isinstance(subject_items, list) else []),
+    )
     for module in snapshot.modules():
         results.append(module_reconciler.check(module))
-    for subject in snapshot.active_subjects():
+    subjects = snapshot.active_subjects()
+    for subject in subjects:
         results.append(subject_reconciler.check(subject))
+    if not subject_projection_covers(subject_projection, [str(subject["subject_id"]) for subject in subjects]):
+        # Keep the integer counters factual, without inventing a drifted device.
+        results.append(ReconcileResult(
+            entity_type="subject_inventory",
+            entity_id="subjects",
+            reconcile_state="stale",
+            reason="SUBJECT_INVENTORY_INCOMPLETE",
+        ))
     for reconciler in (
         XrayReconciler(snapshot=snapshot, projection=xray_projection.get("xray") or {}),
         RoutingReconciler(snapshot=snapshot, projection=routing_projection.get("routing") or {}),

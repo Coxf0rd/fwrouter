@@ -233,6 +233,7 @@ EXECUTION_PROFILES = {"qualified-child-process", "hosted-isolated-compose",
                       KERNEL_DATAPLANE_EXECUTION_PROFILE, PACKET_EXECUTION_PROFILE}
 TEST_FILE_GLOBS = (
     "backend/tests/test_*.py",
+    "dev-ui/lab/test_*.py",
     "ui/tests/*.test.js",
     "installer/tests/test_*.py",
     "installer/test-install.sh",
@@ -1046,31 +1047,31 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
     output_tail = bytearray()
     seen = 0
     exceeded = False
-    timed_out = False
+    stop_code: int | None = None
     deadline = time.monotonic() + timeout
     finished = False
-    termination_sent = False
     force_attempts = 0
     while not finished:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 and not termination_sent:
-            timed_out = True
-            _terminate_process_group(proc)
-            termination_sent = True
-            deadline = time.monotonic() + 5
-        try:
-            block = chunks.get(timeout=0.05 if remaining > 0 else 0.2)
-        except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
-                finished = True
-            elif termination_sent and (timed_out or exceeded) and time.monotonic() > deadline:
+        if remaining <= 0:
+            # Enforce the grace periods even while output is still arriving.
+            if stop_code is None:
+                stop_code = 124
+                _terminate_process_group(proc)
+                deadline = time.monotonic() + 5
+            else:
                 _terminate_process_group(proc, force=True)
                 force_attempts += 1
                 if force_attempts >= 2:
                     if proc.stdout:
                         proc.stdout.close()
-                    finished = True
+                    break
                 deadline = time.monotonic() + 2
+        try:
+            block = chunks.get(timeout=0.05 if remaining > 0 else 0.2)
+        except queue.Empty:
+            if proc.poll() is not None and not thread.is_alive():
+                finished = True
             continue
         if block is None:
             finished = proc.poll() is not None
@@ -1084,10 +1085,10 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
             output.extend(block[: output_limit - len(output)])
         if seen > output_limit and not exceeded:
             exceeded = True
-            _terminate_process_group(proc)
-            termination_sent = True
-            timed_out = False
-            deadline = time.monotonic() + 5
+            if stop_code is None:
+                stop_code = 125
+                _terminate_process_group(proc)
+                deadline = time.monotonic() + 5
     try:
         returncode = proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
@@ -1098,7 +1099,7 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
         proc.stdout.close()
     except OSError:
         pass
-    code = 124 if timed_out else (125 if exceeded else returncode)
+    code = stop_code if stop_code is not None else returncode
     if exceeded:
         marker = b"\n...[bounded output omitted]...\n"
         if output_limit <= len(marker):
@@ -1628,6 +1629,50 @@ def create_suite_root(owned: Path, suite_id: str) -> tuple[Path, Path]:
     return root, reports
 
 
+def _installer_timeout_progress(reports: Path, timeout: int) -> str:
+    """Untrusted optional sidecar. Never read child output or infer node outcomes."""
+    unavailable = "progress unavailable"
+    try:
+        directory = os.open(reports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open("installer.progress", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size > 512):
+                return unavailable
+            data = os.read(fd, 513)
+        finally:
+            os.close(fd)
+        if len(data) != info.st_size:
+            return unavailable
+        fields = data.decode("ascii").split(" ")
+        phase, name, digest = fields[:3]
+        if any(not field.isdecimal() for field in fields[3:11] + fields[12:]):
+            return unavailable
+        ordinal, total, completed, remaining, setup, call, teardown, peak = map(int, fields[3:11])
+        peak_phase, peak_node = fields[11:]
+        peak_node = int(peak_node)
+    except (OSError, ValueError):
+        return unavailable
+    totals = {"setup": setup, "call": call, "teardown": teardown}
+    if (sum(totals.values()) + remaining > timeout * 1000 or ordinal > total or total > 10000
+            or peak_node > ordinal or (peak == 0 and (peak_phase != "-" or peak_node or any(totals.values())))
+            or (peak > 0 and (not peak_node or peak > totals.get(peak_phase, -1)))):
+        return unavailable
+    if phase == "collection":
+        if name != "-" or digest != "-" or total or completed or peak:
+            return unavailable
+    elif (phase not in (*totals, "between") or ordinal != completed + int(phase != "between") or not ordinal
+          or not re.fullmatch(r"test_[a-zA-Z0-9_]{1,180}", name) or not re.fullmatch(r"[a-f0-9]{12}", digest)):
+        return unavailable
+    return (f"node={ordinal}/{total} name={name} id_sha256={digest} completed={completed} "
+            f"phase={phase} phase_ms={remaining} setup_ms={setup} call_ms={call} teardown_ms={teardown} "
+            f"longest={peak_node}:{peak_phase}:{peak}ms")
+
+
 def environment_evidence(env: dict[str, str]) -> dict[str, str]:
     """Record tool versions without inheriting credentials or retaining output."""
     try:
@@ -1683,7 +1728,33 @@ def node_report_from_plugin(path: Path, max_bytes: int) -> dict[str, Any]:
             if not isinstance(evidence, dict) or row.get("skip_reason") != evidence.get("pytest_reason"):
                 raise GateError("pytest exact-node report skip text differs from its reviewed policy")
     validate_authorized_node_skips(load_manifest(), statuses, authorized_skips)
-    return {"node_status": statuses, "authorized_skip_reasons": authorized_skips}
+    result = {"node_status": statuses, "authorized_skip_reasons": authorized_skips}
+    node = "backend/tests/test_database_backup.py::test_schema27_wal_jobs_snapshot_visibility"
+    if statuses.get(node) == "passed":
+        sample = executions[node].get("sqlite_wal_v1")
+        if (isinstance(sample, list) and len(sample) == 8
+                and all(type(value) is int and 0 <= value < 2**31 for value in sample)):
+            result["sqlite_wal_v1"] = sample
+    return result
+
+
+def _attach_sqlite_wal_sample(execution: dict[str, Any], result: dict[str, Any]) -> None:
+    """Optional numeric observation, never qualification evidence or a timing gate."""
+    if execution["path"] != "backend/tests/test_database_backup.py" or execution["status"] != "passed":
+        return
+    sample = result.get("sqlite_wal_v1")
+    if sample is None:
+        return
+    page, before, after, median, maximum, scans, searches, sorts = sample
+    if (not 512 <= page <= 65536 or page & (page - 1) or median > maximum
+            or not 1 <= scans + searches <= 64 or sorts > 64
+            or any(size <= 32 or (size - 32) % (page + 24) for size in (before, after))):
+        return
+    execution["sqlite_wal_v1"] = {
+        "page_bytes": page, "wal_before_bytes": before, "wal_after_bytes": after,
+        "list_jobs_median_us": median, "list_jobs_max_us": maximum,
+        "plan_scans": scans, "plan_searches": searches, "plan_temp_sorts": sorts,
+    }
 
 
 def node_status_from_plugin(path: Path, max_bytes: int) -> dict[str, str]:
@@ -1911,6 +1982,8 @@ def check_ruff_paths(paths: list[str], owned: Path, *, rules: str, label: str) -
          "--no-cache", "--", *paths],
         30, MAX_RUFF_OUTPUT_BYTES, cwd=ROOT, env=clean_test_environment(owned),
     )
+    if code == 124:
+        return [f"Ruff {label} check exceeded the 30 second timeout"]
     if truncated:
         return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte output bound"]
     if code:
@@ -1952,10 +2025,10 @@ def check_ruff_paths_batched(paths: list[str], owned: Path, *, rules: str, label
             remaining_seconds, remaining_output, cwd=ROOT, env=env,
         )
         output_used += len(output.encode("utf-8"))
-        if truncated or output_used > MAX_RUFF_OUTPUT_BYTES:
-            return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte aggregate output bound"]
         if code == 124:
             return [f"Ruff {label} checks exceeded the aggregate 30 second timeout"]
+        if truncated or output_used > MAX_RUFF_OUTPUT_BYTES:
+            return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte aggregate output bound"]
         if code not in (0, 1):
             detail = output.strip()[:2048]
             return [f"Ruff {label} check failed" + (f": {detail}" if detail else "")]
@@ -2574,7 +2647,9 @@ def command_run(args: argparse.Namespace) -> int:
     blocked: list[str] = []
     node_status: dict[str, str] = {}
     executions: list[dict[str, Any]] = []
+    failure_locations: list[str] = []
     failure_diagnostics: list[dict[str, Any]] = []
+    installer_progress = None
     try:
         l0_owned = shard_group is None or shard_group == ROUTINE_SHARD_GROUPS[0]
         if l0_owned:
@@ -2735,8 +2810,15 @@ def command_run(args: argparse.Namespace) -> int:
                 continue
             max_output = row["max_output_bytes"]
             suite_started = time.monotonic()
+            trace_installer = (shard_group == "installer-startup" and adapter == "pytest-nodeid"
+                               and path == "installer/tests/test_local_deployment.py")
+            if trace_installer:
+                deadline_ms = int((suite_started + row["timeout_seconds"]) * 1000)
+                suite_env["FWROUTER_GATE_INSTALLER_DEADLINE_MS"] = str(deadline_ms)
             code, output, truncated = run_process(argv, row["timeout_seconds"], max_output, cwd=cwd, env=suite_env)
             suite_elapsed = round(time.monotonic() - suite_started, 3)
+            if trace_installer and code == 124:
+                installer_progress = _installer_timeout_progress(reports_root, row["timeout_seconds"])
             node_report_size = (
                 node_report_path.stat().st_size
                 if node_report_path is not None and node_report_path.exists() else 0
@@ -2777,7 +2859,16 @@ def command_run(args: argparse.Namespace) -> int:
                                "fixture_identity": row["fixture_identity"],
                                "fixture_identity_sha256": hashlib.sha256(row["fixture_identity"].encode()).hexdigest(),
                                "fixture_owner": row["fixture_owner"], "command": argv})
+            if adapter == "pytest-nodeid":
+                _attach_sqlite_wal_sample(executions[-1], plugin_result)
             if status != "passed":
+                # Keep locations from the entire captured output, even when a large
+                # assertion diff pushes the failing frame out of the log tail.
+                if shard_group and adapter in {"node-tap", "pytest-nodeid"} and len(failure_locations) < 16:
+                    pattern = re.escape(Path(path).name) + r":([0-9]{1,7})(?::[0-9]+)?(?=[:)\s])"
+                    lines = list(dict.fromkeys(re.findall(pattern, output)))[:24]
+                    if lines:
+                        failure_locations.append(f"{path} lines {', '.join(lines)}")
                 blocked.append(f"{path}: command or test result failed/was incomplete")
                 if len(failure_diagnostics) < 64:
                     failure_diagnostics.append({
@@ -2806,6 +2897,16 @@ def command_run(args: argparse.Namespace) -> int:
             if args.output:
                 atomic_json(Path(args.output), report)
             print_json(report)
+            if failure_locations:
+                sys.stdout.flush()
+                for location in failure_locations:
+                    print("Failure location:", location, file=sys.stderr)
+            if installer_progress is not None:
+                try:
+                    sys.stdout.flush()
+                    print("Installer timeout:", installer_progress, file=sys.stderr, flush=True)
+                except OSError:
+                    pass  # This is not part of the shard report.
             return 0 if report["status"] == "passed" else 1
         result = {
             "schema_version": 1,

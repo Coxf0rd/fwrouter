@@ -137,7 +137,7 @@ def _seed_user_override(subject_id: str, *, override_mode: str, ttl_hours: int) 
             VALUES (
                 ?,
                 ?,
-                datetime('now', '+' || ? || ' hours'),
+                datetime('now', ?),
                 'pytest'
             )
             ON CONFLICT(subject_id) DO UPDATE SET
@@ -146,7 +146,7 @@ def _seed_user_override(subject_id: str, *, override_mode: str, ttl_hours: int) 
                 created_by = excluded.created_by,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (subject_id, override_mode, ttl_hours),
+            (subject_id, override_mode, f"{ttl_hours:+d} hours"),
         )
 
 
@@ -163,7 +163,7 @@ def _seed_server_override(subject_id: str, *, server_id: str, ttl_hours: int) ->
             VALUES (
                 ?,
                 ?,
-                datetime('now', '+' || ? || ' hours'),
+                datetime('now', ?),
                 'pending'
             )
             ON CONFLICT(subject_id) DO UPDATE SET
@@ -172,8 +172,85 @@ def _seed_server_override(subject_id: str, *, server_id: str, ttl_hours: int) ->
                 apply_state = 'pending',
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (subject_id, server_id, ttl_hours),
+            (subject_id, server_id, f"{ttl_hours:+d} hours"),
         )
+
+
+def test_effective_summaries_follow_emergency_direct_and_reentry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from fwrouter_api.services import provider_recovery, scoped_egress, subject_policy
+
+    subjects = [
+        {"subject_id": key, "subject_type": kind, "desired_mode": mode, "is_active": True}
+        for key, kind, mode in (
+            ("user", "lan", "global"),
+            ("selective", "lan", "selective"),
+            ("forced", "xray", "enabled"),
+            ("direct", "lan", "direct"),
+            ("disabled", "lan", "disabled"),
+            ("core", "fwrouter", "direct"),
+        )
+    ]
+    routing = {
+        "desired_mode": "selective", "selective_default": "direct", "server_mode": "auto",
+        "desired_fixed_server_id": None, "applied_fixed_server_id": None, "active_auto_server_id": "auto-a",
+    }
+    inputs = {"runtime_enforcement": {"supported_modes": {"vpn": True}}, "bypass_state": {"enabled": False}}
+    emergency = Mock(return_value=None)
+    monkeypatch.setattr(provider_recovery, "emergency_override", emergency)
+    monkeypatch.setattr(subject_policy, "_routing_snapshot", lambda: routing)
+    monkeypatch.setattr(subject_policy, "list_subjects", lambda **kwargs: subjects)
+    monkeypatch.setattr(subject_policy, "_load_active_user_overrides", lambda ids: {"user": {"override_mode": "vpn"}})
+    overrides = {"user": {"selected_server_id": "user-a"}, "selective": {"selected_server_id": "selective-a"}}
+    monkeypatch.setattr(subject_policy, "_load_active_server_overrides", lambda ids: overrides)
+    monkeypatch.setattr(scoped_egress, "_load_explicit_client_runtime_bindings", lambda *args: {})
+
+    def snapshot():
+        emergency.reset_mock()
+        summaries = subject_policy.list_subjects_effective_summaries(**inputs)
+        emergency.assert_called_once_with()
+        full = subject_policy.list_subjects_with_effective_state(**inputs)
+        states = {item["subject_id"]: item["effective_state"] for item in summaries}
+        for item in full:
+            short = states[item["subject_id"]]
+            assert short == {key: item["effective_state"][key] for key in short}
+        return states
+
+    before = snapshot()
+    assert before["user"]["effective_mode"] == "vpn"
+    assert before["user"]["mode_source"] == "user_override"
+    assert before["user"]["vpn_target_id"] == "user-a"
+    assert before["selective"]["capture_mode"] == "selective"
+    assert before["selective"]["selected_server_id"] == "selective-a"
+    assert before["forced"]["effective_mode"] == "forced_vpn"
+    assert before["forced"]["selected_server_id"] == "auto-a"
+    assert before["forced"]["vpn_target_id"] == "vpn-global"
+
+    emergency.return_value = {"provider_managed": True, "emergency_direct": True}
+    during = snapshot()
+    for key in ("user", "selective", "forced"):
+        state = during[key]
+        assert state["effective_mode"] == state["capture_mode"] == state["dataplane_path"] == "direct"
+        assert state["mode_source"] == state["capture_mode_source"] == "emergency_direct"
+        assert state["selected_server_id"] is None
+        assert state["vpn_target_id"] is None
+        assert state["vpn_target_source"] is None
+        assert state["selected_server_source"] == "direct"
+    for key in ("user", "selective"):
+        assert during[key]["scoped_runtime"]["status"] == "pending_not_vpn_path"
+    assert during["core"]["selected_server_source"] == "fwrouter_direct_safe"
+    assert during["direct"]["mode_source"] == "admin_locked"
+    assert during["disabled"]["dataplane_path"] == "blocked"
+    for key in ("core", "disabled", "direct"):
+        assert during[key] == before[key]
+
+    emergency.return_value = None
+    assert snapshot() == before
+    subjects.clear()
+    emergency.reset_mock()
+    assert subject_policy.list_subjects_effective_summaries(**inputs) == []
+    emergency.assert_not_called()
 
 
 def test_selective_default_is_capture_fallback_only(monkeypatch, tmp_path: Path) -> None:
@@ -474,6 +551,18 @@ def test_expired_user_mode_override_is_ignored(monkeypatch, tmp_path: Path) -> N
     _seed_subject("lan-user-expired", desired_mode="global")
     _seed_routing_state(desired_mode="direct")
     _seed_user_override("lan-user-expired", override_mode="vpn", ttl_hours=-1)
+    with db_session() as connection:
+        row = connection.execute(
+            """
+            SELECT override_until, datetime(override_until) < CURRENT_TIMESTAMP AS expired
+            FROM subject_user_overrides
+            WHERE subject_id = ?
+            """,
+            ("lan-user-expired",),
+        ).fetchone()
+    assert row is not None
+    assert row["override_until"]
+    assert row["expired"] == 1
 
     monkeypatch.setattr(
         "fwrouter_api.services.subject_policy._default_subject_runtime_enforcement",
@@ -494,6 +583,18 @@ def test_expired_subject_server_override_is_ignored(monkeypatch, tmp_path: Path)
     _seed_routing_state(desired_mode="vpn")
     _seed_server("server-old")
     _seed_server_override("lan-server-expired", server_id="server-old", ttl_hours=-1)
+    with db_session() as connection:
+        row = connection.execute(
+            """
+            SELECT selected_until, datetime(selected_until) < CURRENT_TIMESTAMP AS expired
+            FROM subject_server_overrides
+            WHERE subject_id = ?
+            """,
+            ("lan-server-expired",),
+        ).fetchone()
+    assert row is not None
+    assert row["selected_until"]
+    assert row["expired"] == 1
 
     monkeypatch.setattr(
         "fwrouter_api.services.subject_policy._default_subject_runtime_enforcement",

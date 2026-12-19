@@ -2835,6 +2835,123 @@ def test_subscription_refresh_does_not_select_when_server_mode_fixed(monkeypatch
     assert called["value"] is False
 
 
+def test_subscription_delete_http_resumes_failed_generation_in_new_job(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+
+    _configure_env(monkeypatch, tmp_path)
+    root = (tmp_path / "state").resolve()
+    assert get_settings().paths.state_dir.resolve() == root
+    assert get_settings().paths.run_dir.resolve().is_relative_to(root)
+    assert get_db_path().resolve().is_relative_to(root)
+    initialize_database()
+    ensure_routing_global_state()
+    url, other = "https://one.example/sub", "https://two.example/sub"
+    adapter = _FakeSubscriptionAdapterByUrl({
+        url: _success_refresh_result("alpha"),
+        other: _success_refresh_result("beta"),
+    })
+    monkeypatch.setattr(subscription_adapter_module, "DEFAULT_SUBSCRIPTION_ADAPTER", adapter)
+    assert refresh_subscription_inventory_batch([url, other])["ok"] is True
+    imported = list(adapter.calls)
+    with subscription_service.db_session() as connection:
+        assert connection.execute(
+            "SELECT active_auto_server_id FROM routing_global_state WHERE id=1"
+        ).fetchone()[0] is None
+
+    # Keep route registration, SQLite job lifecycle and owner transfer real, without a worker thread.
+    manager = JobManager()
+    started = []
+    monkeypatch.setattr(subscription_route, "get_default_job_manager", lambda: manager)
+    monkeypatch.setattr(manager, "start_job", started.append)
+    attempts = []
+
+    def simulate_apply(refresh):
+        attempts.append((refresh["_delete_job_id"], refresh["_delete_generation"]))
+        if len(attempts) == 1:
+            return {"ok": False, "stage": "apply_runtime"}
+        assert attempts == [(first, generation), (second, generation)]
+        # Simulate the runtime receipt only; promote the saved generation in the isolated DB.
+        with xray_writer_guard():
+            admission = subscription_service._claim_subscription_inventory_admission()
+            admission = subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            promotion = subscription_service._commit_inventory_promotion(admission, None)
+        return {"ok": True, "runtime_verified": True, "inventory_generation_promotion": promotion}
+
+    monkeypatch.setattr(subscription_refresh_job, "apply_subscription_import_result", simulate_apply)
+    client = _client()
+
+    def response_data(response):
+        assert response.status_code == 200
+        assert url not in response.text and other not in response.text
+        body = response.json()
+        assert body["ok"] is True
+        return body["data"]
+
+    def registry_refs():
+        state = response_data(client.get("/api/v2/subscription"))["subscription"]
+        assert state["url_saved"] is True and "url" not in state
+        items = state["metadata"]["subscriptions"]["items"]
+        assert all("url" not in item for item in items)
+        return [item["source_ref"] for item in items]
+
+    ref, remaining = registry_refs()
+    assert (ref, remaining) == (subscription_service._source_id(url), subscription_service._source_id(other))
+    endpoint = f"/api/v2/subscription/sources/{ref}"
+    source = {"source_ref": ref, "deleted": True}
+    queued = response_data(client.delete(endpoint))
+    first = queued["job_id"]
+    assert queued["accepted"] is True and started == [first]
+    manager.run_job(first)
+    failed = response_data(client.get(f"/api/v2/jobs/{first}"))
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "SUBSCRIPTION_SOURCE_DELETE_APPLY_FAILED"
+    assert failed["job"]["input"] == {"source_ref": ref}
+    result = failed["job"]["result"]
+    assert result["source"] == source and result["stage"] == "apply_runtime"
+    assert result["reconcile_pending"] is True and result["runtime_verified"] is False
+    assert registry_refs() == [remaining]
+    with subscription_service.db_session() as connection:
+        pending = subscription_service._read_subscription_native_generation(connection)
+    assert pending["status"] == "pending" and pending["delete_owner"]["job_id"] == first
+    generation = (pending["candidate_digest"], pending["candidate_revision"])
+    assert attempts == [(first, generation)]
+
+    operation = subscription_refresh_job.SUBSCRIPTION_SOURCE_DELETE_OPERATION
+    assert [job["job_id"] for job in manager.list_jobs(job_type=operation)] == [first]
+    duplicate = client.delete(endpoint, params=[("resume_job_id", first)] * 2)
+    assert duplicate.status_code == 200
+    assert url not in duplicate.text and other not in duplicate.text
+    rejected = duplicate.json()
+    assert rejected["ok"] is False and rejected["data"]["accepted"] is False
+    assert rejected["error"]["code"] == "SUBSCRIPTION_DELETE_RESUME_INVALID"
+    assert started == [first]
+    assert [job["job_id"] for job in manager.list_jobs(job_type=operation)] == [first]
+
+    resumed = response_data(client.delete(endpoint, params={"resume_job_id": first}))
+    second = resumed["job_id"]
+    assert resumed["accepted"] is True and second != first and started == [first, second]
+    manager.run_job(second)
+    done = response_data(client.get(f"/api/v2/jobs/{second}"))
+    assert done["status"] == "success" and done["error"] is None
+    assert done["job"]["input"] == {"source_ref": ref, "resume_job_id": first}
+    result = done["job"]["result"]
+    assert result["source"] == source and result["stage"] == "verify"
+    assert result["reconcile_pending"] is False and result["runtime_verified"] is True
+    assert result["selection"] is None
+    assert attempts == [(first, generation), (second, generation)]
+    assert registry_refs() == [remaining] and adapter.calls == imported
+    assert response_data(client.get(f"/api/v2/jobs/{first}")) == failed
+    with subscription_service.db_session() as connection:
+        final = subscription_service._read_subscription_native_generation(connection)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM operational_logs WHERE event_type='subscription.source_delete_requested'"
+        ).fetchone()[0] == 1
+    assert final["status"] == "verified" and "delete_owner" not in final
+    assert (final["verified_digest"], final["verified_revision"]) == generation
+
+
 def test_subscription_get_endpoint_redacts_url(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

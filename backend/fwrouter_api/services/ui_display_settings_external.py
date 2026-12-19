@@ -31,7 +31,7 @@ from fwrouter_api.services.ui_client_list_settings import merge_external_visibil
 
 def preview_custom_external_connection(payload: dict[str, Any], *, connection_id: str | None = None) -> dict[str, Any]:
     item = _normalize_external_connection_input(payload, connection_id=connection_id, existing=None, partial=False)
-    return _external_connection_response(item)
+    return _external_connection_response(item, observe_active=False)
 
 
 def _generate_external_connection_id(payload: dict[str, Any]) -> str:
@@ -112,7 +112,7 @@ def delete_custom_external_connection(connection_id: str) -> dict[str, Any]:
     return {"display_settings": _normalized_display_settings_for_response(saved)}
 
 
-def _external_connection_response(item: dict[str, Any]) -> dict[str, Any]:
+def _external_connection_response(item: dict[str, Any], *, observe_active: bool = True) -> dict[str, Any]:
     enriched = dict(item)
     identity = external_connection_identity(enriched)
     enriched["identity"] = identity
@@ -120,7 +120,7 @@ def _external_connection_response(item: dict[str, Any]) -> dict[str, Any]:
     enriched["requested_by"] = identity["requested_by"]
     enriched["collector"] = identity["collector"]
     enriched["api_guide"] = _external_connection_guide(enriched)
-    enriched["readiness"] = _external_connection_readiness(enriched)
+    enriched["readiness"] = _external_connection_readiness(enriched, observe_active=observe_active)
     return {
         "external_connection": enriched,
         "contract": enriched.get("api_guide"),
@@ -316,17 +316,6 @@ def external_connection_contract(connection_id: str) -> dict[str, Any] | None:
     if not normalized:
         return None
     system = get_external_connection(normalized)
-    if system:
-        item = dict(system)
-    else:
-        item = None
-    if not item:
+    if not system:
         return None
-    identity = external_connection_identity(item)
-    item["identity"] = identity
-    item["external_system_id"] = identity["external_system_id"]
-    item["requested_by"] = identity["requested_by"]
-    item["collector"] = identity["collector"]
-    item["api_guide"] = _external_connection_guide(item)
-    item["readiness"] = _external_connection_readiness(item)
-    return item
+    return _external_connection_response(system)["external_connection"]

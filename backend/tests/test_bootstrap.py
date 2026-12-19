@@ -364,11 +364,11 @@ def test_bootstrap_does_not_mutate_or_run_recovery_for_integrity_invalid_databas
     path = get_db_path()
     assert initialize_database()["ok"] is True
     with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
             "INSERT INTO jobs(job_id, job_type, status, input_json) "
             "VALUES ('pending-before-bootstrap', 'test', 'running', '{}')"
         )
-        connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
             "INSERT INTO subscription_profile_snapshots(token, nodes_json) "
             "VALUES ('missing-client', '[]')"
@@ -1353,6 +1353,189 @@ def test_startup_live_recovery_defers_non_direct_mode_until_vpn_dataplane_ready(
     assert recovery["recovered"] is False
     assert recovery["recovery_skipped"] is True
     assert recovery["recovery_skip_reason"] == "startup_vpn_dataplane_not_ready"
+
+
+@pytest.mark.parametrize(
+    ("entry", "case", "reason", "steps"),
+    [
+        ("live", "direct", None, ()),
+        ("intended", "direct", None, ()),
+        ("live", "absent", "adapter_not_ready", ("select",)),
+        ("intended", "disabled", "adapter_not_ready", ("select",)),
+        ("intended", "lookup-error", "adapter_lookup_failed", ("select",)),
+        ("live", "factory-error", "adapter_operations_lookup_failed", ("select", "factory")),
+        ("live", "declared-no-ops", "adapter_health_probe_unavailable", ("select", "factory")),
+        ("intended", "noncallable", "adapter_health_probe_unavailable", ("select", "factory", "health-get")),
+        ("live", "getter-error", "adapter_health_probe_failed", ("select", "factory", "health-get")),
+        ("intended", "call-error", "adapter_health_probe_failed", ("select", "factory", "health-get", "health")),
+        ("live", "readback-error", "adapter_health_probe_failed", ("select", "factory", "health-get", "health")),
+        ("intended", "stopped", "adapter_runtime_not_running", ("select", "factory", "health-get", "health")),
+        ("live", "running", "adapter_runtime_running", ("select", "factory", "health-get", "health")),
+        ("intended", "external", "adapter_ready_without_health_probe", ("select", "factory")),
+        ("intended", "undeclared-with-ops", "adapter_health_probe_unavailable", ("select", "factory")),
+    ],
+    ids=[
+        "live-direct", "intended-direct", "live-absent", "intended-disabled", "intended-lookup-error",
+        "live-factory-error", "live-declared-no-ops", "intended-noncallable", "live-getter-error",
+        "intended-call-error", "live-readback-error", "intended-stopped", "live-running", "intended-external",
+        "intended-undeclared-with-ops",
+    ],
+)
+def test_startup_recovery_requires_adapter_health_authority(monkeypatch, tmp_path: Path, entry, case, reason, steps) -> None:
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.services import external_vpn, modules, runtime_adapters
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    initialize_database()
+    ensure_routing_global_state()
+    mode = "direct" if case == "direct" else "selective"
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE routing_global_state SET desired_mode=?, applied_mode=?, apply_state='clean' WHERE id=1",
+            (mode, mode),
+        )
+        connection.execute("DELETE FROM modules WHERE module_name='vpn'")
+        if case != "absent":
+            connection.execute(
+                "INSERT INTO modules (module_name, lifecycle_mode, desired_state, runtime_state) "
+                "VALUES ('vpn', 'managed', ?, 'stopped')",
+                ("disabled" if case == "disabled" else "enabled",),
+            )
+        before = dict(connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone())
+
+    tcp_ports = []
+
+    def tcp_ready(port):
+        tcp_ports.append(port)
+        return port == 16080
+
+    monkeypatch.setattr(external_vpn, "_tcp_port_ready", tcp_ready)
+    external = case in {"external", "undeclared-with-ops"}
+    if external:
+        upsert_external_connection_record({
+            "connection_id": "startup-edge", "system_id": "startup-edge", "label": "Startup Edge",
+            "connection_type": "external_vpn_module", "replacement_target": "mihomo", "location": "host",
+            "endpoints": {"tcp_redir_port": "16080", "udp_tproxy_port": "16081"},
+        })
+
+    journal, roles, selected, handed_off = [], [], [], []
+    real_selection = runtime_adapters.active_runtime_adapter_selection
+    real_operations = runtime_adapters.runtime_adapter_operations
+    fault = "synthetic internal diagnostic"
+
+    class BrokenHealth:
+        @property
+        def runtime_state(self):
+            raise RuntimeError(fault)
+
+    def read_health():
+        journal.append("health")
+        if case == "call-error":
+            raise RuntimeError(fault)
+        if case == "readback-error":
+            return BrokenHealth()
+        return MihomoHealth(runtime_state=MihomoRuntimeState.STOPPED if case == "stopped" else MihomoRuntimeState.RUNNING)
+
+    class Operations:
+        @property
+        def health(self):
+            journal.append("health-get")
+            if case == "getter-error":
+                raise RuntimeError(fault)
+            return "not-callable" if case == "noncallable" else read_health
+
+    def choose(role):
+        journal.append("select")
+        roles.append(role)
+        if case == "lookup-error":
+            raise RuntimeError(fault)
+        choice = real_selection(role)
+        selected.append(choice)
+        return choice
+
+    def operations_for(adapter, *, registration=None):
+        journal.append("factory")
+        handed_off.append((adapter, registration))
+        if case == "factory-error":
+            raise RuntimeError(fault)
+        if case == "external":
+            return real_operations(adapter, registration=registration)
+        return None if case == "declared-no-ops" else Operations()
+
+    monkeypatch.setattr(runtime_adapters, "active_runtime_adapter_selection", choose)
+    monkeypatch.setattr(runtime_adapters, "runtime_adapter_operations", operations_for)
+    monkeypatch.setattr(
+        bootstrap, "_read_startup_dataplane_payload", lambda: {"ok": False, "table_exists": False, "required_chains": {}},
+    )
+    monkeypatch.setattr(bootstrap, "probe_live_global_mode", lambda: {
+        "ok": True, "table_exists": True, "mode": "vpn" if mode == "direct" else "direct", "selective_default": "direct",
+    })
+    ticks = iter((0.0, 0.5, 30.0))
+    sleeps, applied, logs = [], [], []
+    monkeypatch.setattr(bootstrap, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleeps.append))
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **log: logs.append(log["event_type"]))
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
+        lambda mode, *, requested_by: applied.append((mode, requested_by)) or {"ok": True},
+    )
+
+    if entry == "live":
+        recovery = recover_startup_live_routing_from_persisted_mode()
+        action, prefix = "recovered", "recovery"
+    else:
+        recovery = bootstrap.recover_startup_intended_routing()
+        action, prefix = "reapplied", "reapply"
+    readiness = recovery.get("vpn_dataplane_readiness")
+    admitted = case in {"running", "external"}
+    deferred = mode != "direct" and not admitted
+    expected_apply = []
+    if admitted:
+        expected_apply = [(mode, "startup-intended-recovery")]
+    elif mode == "direct" and entry == "live":
+        expected_apply = [("direct", "startup-direct-recovery")]
+
+    assert recovery[action] is bool(expected_apply)
+    assert applied == expected_apply
+    assert journal == list(steps) * (2 if deferred else 1)
+    assert roles == [runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE] * journal.count("select")
+    assert sleeps == ([0.5] if deferred else [])
+    assert logs == (
+        ["startup_live_routing_recovery_deferred" if deferred else "startup_live_routing_recovered"] if entry == "live"
+        else ["startup_intended_routing_reapplied"] if admitted else []
+    )
+    assert set(tcp_ports) == ({16080} if external else set())
+    if "factory" in steps:
+        assert len(handed_off) == len(selected)
+        for (adapter, registration), (selected_adapter, selected_registration) in zip(handed_off, selected):
+            assert adapter is selected_adapter and registration is selected_registration and registration is not None
+    if mode == "direct":
+        if entry == "live":
+            assert readiness == {"ready": True, "skipped": True, "reason": "mode_does_not_require_vpn_dataplane"}
+        else:
+            assert readiness is None
+        assert recovery[f"{prefix}_required"] is (entry == "live")
+    else:
+        assert readiness["ready"] is admitted and readiness["attempts"] == (2 if deferred else 1)
+        probe = readiness["probe"]
+        assert probe["reason"] == reason
+        if external:
+            assert probe["adapter"]["adapter_id"] == "external_vpn_module"
+            assert probe["runtime_state"] is None
+        if deferred:
+            assert readiness["reason"] == "vpn_dataplane_not_ready_before_timeout"
+            if case == "stopped":
+                assert probe["runtime_state"] == "stopped"
+                assert probe["message"] == ""
+            else:
+                assert probe["message"] is None
+            assert recovery[f"{prefix}_skipped"] is True and "recovery" not in recovery
+            assert recovery[f"{prefix}_skip_reason"] == "startup_vpn_dataplane_not_ready"
+            assert recovery[f"{prefix}_required"] is (entry == "live")
+
+    with db_session() as connection:
+        assert dict(connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()) == before
 
 
 def test_startup_live_recovery_legacy_alias_keeps_behavior(monkeypatch, tmp_path: Path) -> None:

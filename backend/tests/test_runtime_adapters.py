@@ -1,16 +1,22 @@
+import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
+
+import pytest
 
 from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
 from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE,
     RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE_MANY,
     RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE,
+    RUNTIME_CAPABILITY_MEMBER_RESELECT,
     RUNTIME_ROLE_VPN_DATAPLANE,
     RuntimeAdapterRegistration,
     active_runtime_adapter,
@@ -165,6 +171,8 @@ def test_managed_vpn_runtime_declares_logical_health_operations(monkeypatch, tmp
         RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE,
         RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY,
         RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE,
+        RUNTIME_CAPABILITY_MEMBER_RESELECT,
+        RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
     }.issubset(set(adapter["capabilities"]))
     assert callable(operations.get_logical_group_state)
     assert callable(operations.get_logical_groups_state)
@@ -215,6 +223,471 @@ def test_runtime_health_refresh_is_scoped_to_vpn_auto_servers(monkeypatch, tmp_p
 
     assert result["logical_servers"] == 1
     assert calls == ["auto-server"]
+
+
+@pytest.mark.parametrize(
+    ("declaration", "operation"),
+    [
+        (declaration, operation)
+        for declaration in ("absent", "null", "malformed", "mixed", "noncallable")
+        for operation in ("member", "refresh")
+    ]
+    + [("missing-managed-lifecycle", "refresh"), ("missing-mihomo-identity", "member")],
+)
+def test_runtime_recovery_operations_require_declared_capability(monkeypatch, operation, declaration) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    capability = RUNTIME_CAPABILITY_MEMBER_RESELECT if operation == "member" else RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH
+    capabilities = {
+        "absent": [], "null": None, "malformed": capability, "mixed": [capability, None], "noncallable": [capability],
+    }
+    if declaration == "missing-managed-lifecycle":
+        descriptor = {"adapter_id": "test", "lifecycle_mode": " Managed "}
+    elif declaration == "missing-mihomo-identity":
+        descriptor = {"adapter_id": " MiHoMo "}
+    else:
+        descriptor = {"adapter_id": "test", "capabilities": capabilities[declaration]}
+    controller = VpnRuntimeController(descriptor)
+    resolutions = []
+
+    def never():
+        pytest.fail("undeclared recovery must not read state or invoke a runtime operation")
+
+    class Operations:
+        request_member_reselection = request_group_health_refresh = None if declaration == "noncallable" else staticmethod(never)
+
+    def factory(adapter):
+        resolutions.append(adapter)
+        return Operations()
+
+    monkeypatch.setattr(controller, "get_state", never)
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", factory)
+    result = controller.request_member_reselection() if operation == "member" else controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is False and result["supported"] is False
+    assert result["error_code"] == (
+        "RUNTIME_MEMBER_RESELECT_UNSUPPORTED" if operation == "member" else "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED"
+    )
+    assert resolutions == ([controller.vpn_adapter] if declaration == "noncallable" else [])
+
+
+@pytest.mark.parametrize("case", [
+    "confirmed", "before-missing-now", "before-coerced-now", "before-unowned-now", "before-missing-record",
+    "singleton", "no-alternate", "after-missing-now", "after-wrong-group", "after-different-member",
+    "after-outside-roster", "after-missing-record",
+])
+def test_runtime_member_reselection_requires_matching_native_readback(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('logical-choice', 'Group Owned')")
+    group = {"type": "Fallback", "now": "peer-a", "all": ["peer-a", "peer-b"]}
+    before = {"Group Owned": dict(group), "peer-a": {}, "peer-b": {}, "123": {}}
+    after = {**before, "Group Owned": {**group, "now": "peer-b"}}
+    if case == "before-missing-now":
+        before["Group Owned"].pop("now")
+    elif case == "before-coerced-now":
+        before["Group Owned"].update(now=123, all=["123", "peer-b"])
+    elif case == "before-unowned-now":
+        before["Group Owned"]["now"] = "alien"
+    elif case == "before-missing-record":
+        before.pop("peer-a")
+    elif case == "no-alternate":
+        before["Group Owned"]["all"] = ["peer-a"]
+    elif case == "singleton":
+        before["Group Owned"] = {"type": "Socks5"}
+    elif case == "after-missing-now":
+        after["Group Owned"].pop("now")
+    elif case == "after-wrong-group":
+        after["Group Elsewhere"] = after.pop("Group Owned")
+    elif case == "after-different-member":
+        after["Group Owned"]["now"] = "peer-a"
+    elif case == "after-outside-roster":
+        after["Group Owned"]["all"] = ["peer-a"]
+    elif case == "after-missing-record":
+        after.pop("peer-b")
+
+    journal = []
+    adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
+
+    def read_proxies():
+        step = before if not journal else after
+        journal.append("read")
+        return step
+
+    monkeypatch.setattr(adapter, "_proxies", read_proxies)
+    monkeypatch.setattr(adapter, "_put_json", lambda path, payload: journal.append((path, payload)))
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: adapter)
+    controller = VpnRuntimeController({"adapter_id": "mihomo", "capabilities": [RUNTIME_CAPABILITY_MEMBER_RESELECT]})
+    result = controller.request_member_reselection(logical_server_id="logical-choice", exclude_member_runtime_identity="peer-a")
+
+    assert result["logical_server_id"] == "logical-choice" and result["logical_runtime_target"] == "Group Owned"
+    assert result["supported"] is True and result["ok"] is (case == "confirmed")
+    writes = case == "confirmed" or case.startswith("after-")
+    assert journal == (["read", ("/proxies/Group%20Owned", {"name": "peer-b"}), "read"] if writes else ["read"])
+    if case == "confirmed":
+        assert result["active_member_runtime_identity"] == "peer-b"
+    else:
+        assert "active_member_runtime_identity" not in result
+        assert result["error_code"] == (
+            "NO_ALTERNATE_MEMBER" if case in {"no-alternate", "singleton"} else "MEMBER_RESELECTION_FAILED"
+        )
+
+
+@pytest.mark.parametrize("case", [
+    "confirmed", "null-previous", "truthy", "wrong-target", "missing-member", "malformed-previous",
+    "blank-previous", "same-member", "excluded-member", "typed-refusal",
+])
+def test_runtime_member_reselection_binds_generic_receipt(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('logical-choice', 'Group Owned')")
+    receipt = {
+        "ok": True, "logical_runtime_target": "Group Owned", "active_member_runtime_identity": "new-member",
+        "previous_member_runtime_identity": "old-member",
+    }
+    if case == "null-previous":
+        receipt["previous_member_runtime_identity"] = None
+    elif case == "truthy":
+        receipt["ok"] = 1
+    elif case == "wrong-target":
+        receipt["logical_runtime_target"] = "Group Elsewhere"
+    elif case == "missing-member":
+        receipt.pop("active_member_runtime_identity")
+    elif case == "malformed-previous":
+        receipt["previous_member_runtime_identity"] = 1
+    elif case == "blank-previous":
+        receipt["previous_member_runtime_identity"] = " "
+    elif case == "same-member":
+        receipt["previous_member_runtime_identity"] = "new-member"
+    elif case == "excluded-member":
+        receipt["active_member_runtime_identity"] = "excluded"
+    elif case == "typed-refusal":
+        receipt = {"ok": False, "supported": False, "logical_server_id": "other", "logical_runtime_target": "Group Elsewhere",
+                   "error_code": "NO_ALTERNATE_MEMBER"}
+
+    calls = []
+
+    class Operations:
+        def request_member_reselection(self, target, *, exclude_member_runtime_identity):
+            calls.append((target, exclude_member_runtime_identity))
+            return receipt
+
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
+    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_MEMBER_RESELECT]})
+    result = controller.request_member_reselection(
+        logical_server_id="logical-choice", exclude_member_runtime_identity="excluded",
+    )
+    assert calls == [("Group Owned", "excluded")]
+    accepted = case in {"confirmed", "null-previous"}
+    assert result["ok"] is accepted and result["supported"] is True
+    assert (result["logical_server_id"], result["logical_runtime_target"]) == ("logical-choice", "Group Owned")
+    if accepted:
+        assert result["active_member_runtime_identity"] == "new-member"
+        assert result["previous_member_runtime_identity"] == receipt["previous_member_runtime_identity"]
+        assert "error_code" not in result
+    else:
+        assert "active_member_runtime_identity" not in result
+        assert result["error_code"] == ("NO_ALTERNATE_MEMBER" if case == "typed-refusal" else "RUNTIME_MEMBER_RESELECT_FAILED")
+
+
+def _seed_recovery_targets():
+    with db_session() as connection:
+        for logical_id, name in (("alpha", "Group A"), ("beta", "Group B")):
+            connection.execute("INSERT INTO servers (server_id, server_name) VALUES (?, ?)", (logical_id, name))
+            connection.execute("INSERT INTO server_preferences (server_id, vpn_auto) VALUES (?, 1)", (logical_id,))
+            connection.execute(
+                """INSERT INTO logical_server_topology (logical_server_id, topology_kind, selection_policy, active_member_id)
+                   VALUES (?, 'structured_profile', 'fallback', ?)""", (logical_id, f"{logical_id}-before"),
+            )
+            connection.executemany(
+                """INSERT INTO logical_server_members (logical_server_id, member_id, member_runtime_name,
+                       member_config_json, transport_fingerprint, member_order, is_active)
+                   VALUES (?, ?, ?, '{}', 'synthetic', ?, 1)""",
+                [(logical_id, f"{logical_id}-{suffix}", f"{name} {suffix}", index)
+                 for index, suffix in enumerate(("before", "after"))],
+            )
+
+
+def _recovery_evidence():
+    with db_session() as connection:
+        return {
+            "group": {(row["logical_server_id"], row["provider_role"]): row["outcome"] for row in connection.execute(
+                "SELECT logical_server_id, provider_role, outcome FROM logical_server_group_probe_outcome",
+            )},
+            "member": {
+                (row["logical_server_id"], row["member_id"], row["provider_role"]): (row["status"], row["latency_ms"])
+                for row in connection.execute(
+                    "SELECT logical_server_id, member_id, provider_role, status, latency_ms FROM logical_server_member_health",
+                )
+            },
+            "active": {row["logical_server_id"]: row["active_member_id"] for row in connection.execute(
+                "SELECT logical_server_id, active_member_id FROM logical_server_topology",
+            )},
+            "events": {json.loads(row["details_json"]).get("logical_server_id") for row in connection.execute(
+                """SELECT details_json FROM operational_logs WHERE event_type IN
+                   ('logical_group_probe_transition', 'logical_member_health_transition', 'logical_effective_member_changed')""",
+            )},
+        }
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-target", "missing-target", "wrong-member", "truthy-status", "bound-failure", "bound-partial",
+    "failed-success-outcome", "success-refusal-outcome", "success-error-code", "invalid-outcome",
+    "ambiguous-alias", "late-alias", "duplicate-active-name", "target-drift",
+    "bool-latency", "out-of-range-latency", "invalid-member-time", "future-member-time",
+    "invalid-group-time", "future-group-time", "stale-checked-group-time", "stale-observed-group-time",
+    "invalid-secondary-group-time", "future-secondary-group-time", "history-only", "unknown-only", "all-failed",
+])
+def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_observation(monkeypatch, tmp_path: Path, case) -> None:
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_recovery_targets()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    checked_at = now.isoformat()
+    history = now - timedelta(hours=1)
+    future = (now + timedelta(hours=1)).isoformat()
+    calls = []
+    if case in {"ambiguous-alias", "duplicate-active-name"}:
+        with db_session() as connection:
+            if case == "ambiguous-alias":
+                connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('outside-vpn-auto', 'Group A')")
+            else:
+                connection.execute(
+                    "UPDATE logical_server_members SET member_runtime_name = 'Group A after' WHERE member_id = 'alpha-before'",
+                )
+
+    class Operations:
+        def request_group_health_refresh(self, target, *, timeout_ms):
+            calls.append(target)
+            assert timeout_ms == 1000
+            effective = f"{target} after"
+            snapshot = {
+                "ok": True, "logical_runtime_target": target, "effective_member_runtime_identity": effective,
+                "observed_at": checked_at, "members": [
+                    {"runtime_identity": effective, "status": "healthy", "latency_ms": 0, "checked_at": checked_at},
+                ],
+            }
+            if target == "Group B":
+                snapshot.update(checked_at=checked_at, observed_at=history.isoformat())
+                snapshot["members"].append({
+                    "runtime_identity": "Group B before", "status": "healthy", "latency_ms": 24,
+                    "checked_at": history.isoformat(),
+                })
+            if target == "Group A":
+                if case == "wrong-target":
+                    snapshot["logical_runtime_target"] = "Group B"
+                elif case == "missing-target":
+                    snapshot.pop("logical_runtime_target")
+                elif case == "wrong-member":
+                    snapshot["members"][0]["runtime_identity"] = "Group B after"
+                elif case == "truthy-status":
+                    snapshot["ok"] = 1
+                elif case == "bound-failure":
+                    snapshot.update(ok=False, members=[], effective_member_runtime_identity=None,
+                                    probe_outcome="timeout", error_code="RUNTIME_LOGICAL_GROUP_PROBE_FAILED")
+                elif case == "bound-partial":
+                    snapshot.update(ok=False, probe_outcome="transport_error", error_code="PARTIAL_HEALTH_OBSERVATION")
+                    snapshot["members"][0].update(status="failed", latency_ms=None)
+                elif case == "failed-success-outcome":
+                    snapshot.update(ok=False, probe_outcome="success")
+                elif case == "success-refusal-outcome":
+                    snapshot["probe_outcome"] = "timeout"
+                elif case == "success-error-code":
+                    snapshot.update(probe_outcome="success", error_code="RUNTIME_LOGICAL_GROUP_PROBE_FAILED")
+                elif case == "invalid-outcome":
+                    snapshot.update(ok=False, probe_outcome="other")
+                elif case in {"bool-latency", "out-of-range-latency"}:
+                    snapshot["members"][0]["latency_ms"] = False if case == "bool-latency" else 65536
+                elif case in {"invalid-member-time", "future-member-time"}:
+                    snapshot["members"][0]["checked_at"] = "not-a-timestamp" if case == "invalid-member-time" else future
+                elif case == "invalid-group-time":
+                    snapshot["observed_at"] = "not-a-timestamp"
+                elif case == "future-group-time":
+                    snapshot["checked_at"] = future
+                elif case == "stale-checked-group-time":
+                    snapshot["checked_at"] = history.isoformat()
+                elif case == "stale-observed-group-time":
+                    snapshot["observed_at"] = history.isoformat()
+                elif case == "invalid-secondary-group-time":
+                    snapshot.update(checked_at=checked_at, observed_at=[])
+                elif case == "future-secondary-group-time":
+                    snapshot.update(checked_at=checked_at, observed_at=future)
+                elif case == "history-only":
+                    snapshot["members"][0]["checked_at"] = history.isoformat()
+                    snapshot["members"].append({
+                        "runtime_identity": "Group A before", "status": "failed", "latency_ms": None,
+                        "checked_at": history.isoformat(),
+                    })
+                elif case == "unknown-only":
+                    snapshot["members"][0].update(status="unknown", latency_ms=None, checked_at=None)
+                elif case == "all-failed":
+                    snapshot["members"][0].update(status="failed", latency_ms=None)
+                    snapshot["members"].append({
+                        "runtime_identity": "Group A before", "status": "failed", "latency_ms": None,
+                        "checked_at": checked_at,
+                    })
+                elif case == "late-alias":
+                    with db_session() as connection:
+                        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('late-owner', 'Group A')")
+                elif case == "target-drift":
+                    with db_session() as connection:
+                        connection.execute("UPDATE servers SET server_name='Renamed' WHERE server_id='alpha'")
+            return snapshot
+
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
+    controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
+    result = controller.full_health_refresh(timeout_ms=1000)
+    all_failed = case == "all-failed"
+    assert result["supported"] is True and result["ok"] is all_failed and result["logical_servers"] == 2
+    first, second = result["results"]
+    assert (first["logical_server_id"], second["logical_server_id"]) == ("alpha", "beta")
+    assert first["ok"] is all_failed and second["ok"] is True and second["imported"] == 2
+    assert calls == (["Group B"] if case == "ambiguous-alias" else ["Group A", "Group B"])
+    evidence = _recovery_evidence()
+    assert evidence["active"] == {"alpha": "alpha-after" if all_failed else "alpha-before", "beta": "beta-after"}
+    role = RUNTIME_ROLE_VPN_DATAPLANE
+    groups = {("beta", role): "success"}
+    members = {("beta", "beta-after", role): ("healthy", 0), ("beta", "beta-before", role): ("healthy", 24)}
+    events = {"beta"}
+    if all_failed:
+        assert first["imported"] == 2
+        groups[("alpha", role)] = "success"
+        members[("alpha", "alpha-after", role)] = ("failed", None)
+        members[("alpha", "alpha-before", role)] = ("failed", None)
+        events.add("alpha")
+    elif case in {"bound-failure", "bound-partial"}:
+        assert first["member_id"] is None and first["member_runtime_name"] is None
+        groups[("alpha", role)] = "timeout" if case == "bound-failure" else "transport_error"
+        events.add("alpha")
+        if case == "bound-partial":
+            members[("alpha", "alpha-after", role)] = ("failed", None)
+    else:
+        assert first["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
+    assert evidence["group"] == groups and evidence["member"] == members and evidence["events"] == events
+    with db_session() as connection:
+        persisted_history = connection.execute(
+            """SELECT checked_at FROM logical_server_member_health
+               WHERE logical_server_id = ? AND member_id = ? AND provider_role = ?""",
+            ("beta", "beta-before", role),
+        ).fetchone()
+        persisted_group = connection.execute(
+            """SELECT checked_at FROM logical_server_group_probe_outcome
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", role),
+        ).fetchone()
+    assert persisted_history["checked_at"] == history.strftime("%Y-%m-%d %H:%M:%S")
+    assert persisted_group["checked_at"] == now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param([0], id="non-object"),
+    pytest.param({}, id="empty"),
+    pytest.param({"Group B after": 0}, id="foreign-member"),
+    pytest.param({"Group A after": False, "other": 19}, id="bool-and-foreign"),
+    pytest.param({"Group A after": "37"}, id="string"),
+    pytest.param({"Group A after": -1}, id="negative"),
+    pytest.param({"Group A after": 65536}, id="out-of-range"),
+])
+def test_runtime_recovery_refresh_rejects_unmeasured_response_despite_fresh_history(monkeypatch, tmp_path: Path, payload) -> None:
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import vpn_runtime_control
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_recovery_targets()
+    calls = []
+    old_history = datetime.now(timezone.utc) - timedelta(days=1)
+
+    class InertClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url, *, headers, params):
+            assert url in {"http://adapter.invalid/group/Group%20A/delay", "http://adapter.invalid/group/Group%20B/delay"}
+            assert headers == {} and params["timeout"] == 1000
+            label = "Group A" if "Group%20A" in url else "Group B"
+            calls.append(("delay", label))
+            request = mihomo.httpx.Request("GET", url, params=params)
+            return mihomo.httpx.Response(200, request=request, json=payload if label == "Group A" else {"Group B after": 0})
+
+    def readback(label):
+        calls.append(("readback", label))
+        beta = label == "Group B"
+        history = (old_history if beta else datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        members = [
+            {"runtime_identity": f"{label} after", "status": "healthy", "checked_at": history,
+             "latency_ms": 0 if beta else 37},
+        ]
+        if beta:
+            members.append({
+                "runtime_identity": "Group B before", "status": "healthy", "checked_at": history, "latency_ms": 24,
+            })
+        return {
+            "ok": True, "logical_runtime_target": label, "effective_member_runtime_identity": f"{label} after",
+            "observed_at": history, "members": members,
+        }
+
+    adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
+    monkeypatch.setattr(mihomo.httpx, "Client", InertClient)
+    monkeypatch.setattr(adapter, "_headers", lambda: {})
+    monkeypatch.setattr(adapter, "get_logical_group_state", readback)
+    monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: adapter)
+    controller = VpnRuntimeController({"adapter_id": "mihomo", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
+
+    result = controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is False and result["results"][0]["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
+    assert result["results"][1]["ok"] is True and result["results"][1]["imported"] == 2
+    expected = [("delay", "Group A")]
+    if isinstance(payload, dict):
+        expected.append(("readback", "Group A"))
+    assert calls == [*expected, ("delay", "Group B"), ("readback", "Group B")]
+    assert _recovery_evidence() == {
+        "group": {("beta", RUNTIME_ROLE_VPN_DATAPLANE): "success"},
+        "member": {
+            ("beta", "beta-after", RUNTIME_ROLE_VPN_DATAPLANE): ("healthy", 0),
+            ("beta", "beta-before", RUNTIME_ROLE_VPN_DATAPLANE): ("healthy", 24),
+        },
+        "active": {"alpha": "alpha-before", "beta": "beta-after"}, "events": {"beta"},
+    }
+    with db_session() as connection:
+        member_times = dict(connection.execute(
+            """SELECT member_id, checked_at FROM logical_server_member_health
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", RUNTIME_ROLE_VPN_DATAPLANE),
+        ))
+        group_time = connection.execute(
+            """SELECT checked_at FROM logical_server_group_probe_outcome
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", RUNTIME_ROLE_VPN_DATAPLANE),
+        ).fetchone()["checked_at"]
+    old_time = old_history.strftime("%Y-%m-%d %H:%M:%S")
+    assert group_time > old_time
+    assert member_times == {"beta-after": group_time, "beta-before": old_time}
+
+    legacy_same_value = adapter.probe_logical_group("Group B", timeout_ms=1000)
+    assert legacy_same_value["ok"] is True
+    assert [(item["latency_ms"], item["checked_at"]) for item in legacy_same_value["members"]] == [
+        (0, old_history.isoformat()), (24, old_history.isoformat()),
+    ]
+    assert calls[-2:] == [("delay", "Group B"), ("readback", "Group B")]
+
+    legacy = adapter.probe_logical_group("Group A", timeout_ms=1000)
+    assert legacy["ok"] is True and legacy["members"][0]["latency_ms"] == 37
+    assert calls[-2:] == [("delay", "Group A"), ("readback", "Group A")]
 
 
 def test_runtime_controller_does_not_report_unconfirmed_apply_as_failover(monkeypatch) -> None:
@@ -368,6 +841,8 @@ def test_runtime_registry_resolves_active_adapter_by_role(monkeypatch) -> None:
 
 
 def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None:
+    from dataclasses import replace
+
     from fwrouter_api.services import runtime_adapters
 
     monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
@@ -407,6 +882,56 @@ def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None
     )
 
     assert active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)["adapter_id"] == "runtime-b"
+
+    registry = runtime_adapters._RUNTIME_ADAPTER_REGISTRY
+    prior_a, prior_b = registry
+    calls = []
+    operations = object()
+
+    def resolve_a():
+        calls.append("resolver")
+        return {"lifecycle_mode": "external", "ready": True, "source": {"kind": "replacement"}}
+
+    def operations_for_a(adapter):
+        assert adapter["source"] == {"kind": "replacement"}
+        calls.append("factory")
+        return operations
+
+    replacement = replace(
+        prior_a,
+        role=f" {RUNTIME_ROLE_VPN_DATAPLANE.upper()} ",
+        adapter_id=" Runtime-A ",
+        priority=75,
+        capabilities=frozenset({f" {RUNTIME_CAPABILITY_HEALTH.upper()} "}),
+        replacement_targets=frozenset({" Replacement-VPN "}),
+        resolver=resolve_a,
+        operations_factory=operations_for_a,
+    )
+    register_runtime_adapter(replacement)
+
+    assert runtime_adapters._RUNTIME_ADAPTER_REGISTRY is registry
+    assert len(registry) == 2 and registry[0] is prior_b and registry[1] is not prior_a
+    assert calls == []
+    adapter, selected = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert selected is registry[1]
+    assert adapter["role"] == RUNTIME_ROLE_VPN_DATAPLANE
+    assert adapter["adapter_id"] == "runtime-a" and adapter["registry_priority"] == 75
+    assert adapter["capabilities"] == [RUNTIME_CAPABILITY_HEALTH]
+    assert runtime_role_for_replacement_target("replacement-vpn") == RUNTIME_ROLE_VPN_DATAPLANE
+    assert calls == ["resolver"]
+    assert runtime_adapter_operations(adapter, registration=selected) is operations
+    assert calls == ["resolver", "factory"]
+
+    with pytest.raises(ValueError):
+        register_runtime_adapter(replace(replacement, priority="not-an-integer"))
+
+    assert runtime_adapters._RUNTIME_ADAPTER_REGISTRY is registry
+    assert len(registry) == 2 and registry[0] is prior_b and registry[1] is selected
+    assert calls == ["resolver", "factory"]
+    active_after, selected_after = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert active_after == adapter and selected_after is selected
+    assert runtime_adapter_operations(active_after, registration=selected_after) is operations
+    assert calls == ["resolver", "factory", "resolver", "factory"]
 
 
 def test_runtime_adapter_exposes_external_explicit_client_replacement(monkeypatch, tmp_path: Path) -> None:
@@ -529,3 +1054,504 @@ def test_external_vpn_modules_allow_disabled_duplicate_and_different_targets(mon
     assert disabled_duplicate["connection_id"] == "connection-b"
     assert disabled_duplicate["enabled"] is False
     assert different_target["connection_id"] == "connection-c"
+
+
+@pytest.mark.parametrize("entry", ["failover", "initial_select"])
+@pytest.mark.parametrize(
+    "apply, active, reply, action, outcome, previous, selected",
+    [
+        pytest.param(
+            True, None,
+            {"ok": False, "selection_outcome": " Deferred ", "error_code": "VPN_AUTO_SELECTION_STALE"},
+            "deferred", "deferred", None, None, id="deferred-without-fence",
+        ),
+        pytest.param(
+            True, "before-state",
+            {"ok": True, "selection_outcome": " Selected ", "applied": True,
+             "active_before": "prior", "active_after": "actual", "selected_server_id": "candidate"},
+            "switch_vpn_auto", "selected", "prior", "actual", id="selected-priority",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "noop", "applied": False,
+             "selected_server_id": "prior", "noop_reason": "already-active"},
+            "noop", "noop", "prior", "prior", id="noop-fallback",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "selected", "applied": 1, "active_after": "next"},
+            "none", "selected", "prior", "next", id="one-is-not-true",
+        ),
+        pytest.param(
+            True, "prior",
+            {"ok": True, "selection_outcome": "noop", "applied": 0, "active_after": "prior"},
+            "none", "noop", "prior", "prior", id="zero-is-not-false",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selected_server_id": "prior", "applied": False},
+            "noop", "noop", "prior", "prior", id="dry-same",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selected_server_id": "next", "applied": False},
+            "dry_run_only", None, "prior", "next", id="dry-different",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "not_applied", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "not_applied", "prior", "next", id="dry-different-unchanged-active",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "candidate", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "candidate", "prior", "next", id="dry-provider-candidate",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "noop", "noop": True, "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "alias"},
+            "noop", "noop", "prior", "prior", id="dry-explicit-noop",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": False, "selection_outcome": "not_applied", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": None},
+            "dry_run_only", "not_applied", "prior", "prior", id="dry-no-candidate",
+        ),
+    ],
+)
+def test_mihomo_watchdog_selection_contract(
+    monkeypatch, entry, apply, active, reply, action, outcome, previous, selected,
+):
+    from fwrouter_api.services import vpn_runtime_control as runtime
+
+    controller = runtime.MihomoVpnRuntimeController(vpn_adapter={"adapter_id": "mihomo"})
+    if action == "deferred":
+        fence = {"expected_selection_revision": -1, "expected_active_server_id": None}
+    else:
+        controller.selection_revision_snapshot = 17
+        controller.selection_active_snapshot = "db-at-capture"
+        controller.selection_runtime_target_snapshot = "target-at-capture"
+        controller.selection_runtime_target_snapshot_valid = False
+        fence = {
+            "expected_selection_revision": 17,
+            "expected_active_server_id": "db-at-capture",
+            "expected_runtime_target": "target-at-capture",
+            "expected_runtime_target_valid": False,
+        }
+
+    before = {"active_target_id": active}
+    after = {"active_target_id": "readback"}
+    states = iter((before, after))
+    events = []
+    raw = dict(reply)
+
+    def get_state():
+        events.append("get_state")
+        return next(states)
+
+    def select(**kwargs):
+        events.append("selector")
+        assert kwargs == {
+            "apply": apply,
+            "reason": f"watchdog_{entry}:signal",
+            "check_on_demand": True,
+            "update_ping_state": not apply,
+            "on_demand_limit": 7,
+            "timeout_ms": 830,
+            "exclude_active": entry == "failover" or active is not None,
+            "post_check": True,
+            "origin": "watchdog",
+            **fence,
+        }
+        for key in ("apply", "check_on_demand", "update_ping_state", "exclude_active", "post_check"):
+            assert type(kwargs[key]) is bool
+        if "expected_runtime_target_valid" in fence:
+            assert kwargs["expected_runtime_target_valid"] is False
+        return raw
+
+    monkeypatch.setattr(controller, "get_state", get_state)
+    monkeypatch.setattr(runtime, "select_vpn_auto_server", select)
+    result = getattr(controller, entry)(
+        apply=apply, reason="signal", update_ping_state=not apply, candidate_limit=7, timeout_ms=830,
+    )
+
+    assert before == {"active_target_id": active} and after == {"active_target_id": "readback"}
+    assert result["selector"] is raw
+    assert raw == reply
+    if "applied" in reply:
+        assert type(raw["applied"]) is type(reply["applied"])
+    if action == "deferred":
+        assert events == ["get_state", "selector"]
+        assert result == {
+            "ok": False, "deferred": True, "applied": False, "action": "deferred",
+            "selection_outcome": "deferred", "error_code": "VPN_AUTO_SELECTION_STALE",
+            "selector": reply, "runtime_state": before,
+        }
+        assert result["ok"] is False and result["deferred"] is True and result["applied"] is False
+        assert result["runtime_state"] is before
+        return
+
+    assert events == ["get_state", "selector", "get_state"]
+    assert result["runtime_state"] is after
+    expected_ok = action != "none" if apply else reply["ok"]
+    assert result["ok"] is expected_ok
+    assert result["applied"] is (action == "switch_vpn_auto")
+    assert result["noop"] is (action == "noop")
+    assert result == {
+        "ok": expected_ok, "applied": action == "switch_vpn_auto",
+        "action": action, "selection_outcome": outcome, "noop": action == "noop",
+        "noop_reason": reply.get("noop_reason"), "reason": "signal",
+        "previous_target_id": previous, "selected_target_id": selected,
+        "selector": reply, "runtime_state": after,
+    }
+
+
+def test_external_owner_resolution_keeps_replacement_targets_separate(monkeypatch):
+    from fwrouter_api.services import external_connections_registry, external_vpn
+
+    def row(connection_id, system_id, target, tcp, udp=None, **extra):
+        endpoints = {"tcp_redir_port": tcp, **extra}
+        if udp is not None:
+            endpoints["udp_tproxy_port"] = udp
+        return {
+            "connection_type": "external_vpn_module",
+            "connection_id": connection_id,
+            "system_id": system_id,
+            "replacement_target": target,
+            "endpoints": endpoints,
+        }
+
+    other = row("Link.Other", "Node.Other", "synthetic", 14001, 14002)
+    records = [
+        row("Link.Hidden", "Node.Visible", "mihomo", 11001, 11002),
+        row("Link.Partial", "Node.Partial", "synthetic", 12001),
+        # A blank target on a record is a legacy Mihomo replacement only.
+        row(
+            "Link.Main", "Node.Main", "", 13001, 13002,
+            full_tcp_redir_port=13003, full_udp_tproxy_port=13004,
+        ),
+        other,
+        row("Link.Later", "Node.Later", "mihomo", 15001, 15002),
+    ]
+    cache = {}
+    lookups = []
+    probes = []
+
+    def registry(*, enabled_only):
+        assert enabled_only is True
+        return records
+
+    def ready(module):
+        assert "healthcheck_url" not in module["endpoints"]
+        probes.append(module["redir_port"])
+        return True
+
+    def cached(key, *, ttl_seconds, loader):
+        lookups.append((key, ttl_seconds))
+        if key not in cache:
+            cache[key] = loader()
+        return cache[key]
+
+    monkeypatch.setattr(external_connections_registry, "list_external_connections", registry)
+    settings = {"system_visibility": {"link-hidden": False}}
+    monkeypatch.setattr(external_vpn, "_load_display_settings", lambda: settings)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", ready)
+    monkeypatch.setattr(external_vpn, "get_live_probe_cache", cached)
+
+    def owner(module):
+        return (
+            module["connection_id"], module["system_id"], module["replacement_target"],
+            module["redir_port"], module["tproxy_port"],
+            module["full_vpn_redir_port"], module["full_vpn_tproxy_port"],
+        )
+
+    resolve = external_vpn.active_external_vpn_module_for_replacement_target
+    assert resolve("  ") is None
+    assert owner(resolve(" Synthetic ")) == (
+        "link-other", "node-other", "synthetic", 14001, 14002, 14001, 14002,
+    )
+    main = ("link-main", "node-main", "mihomo", 13001, 13002, 13003, 13004)
+    assert owner(resolve(" Mihomo ")) == main
+    skip = external_vpn.external_vpn_mihomo_reconcile_skip()
+    assert skip["skipped"] is True
+    assert skip["reconcile_action"] == "none"
+    assert skip["reconcile_reason"] == "external_vpn_module_owns_vpn_egress"
+    assert owner(skip["external_vpn_module"]) == main
+
+    records = [other]
+    cache.clear()
+    assert external_vpn.external_vpn_mihomo_reconcile_skip() is None
+    assert probes == [14001, 13001]
+    assert lookups == [
+        ("external_vpn.active_module.synthetic", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+        ("external_vpn.active_module.mihomo", 2.0),
+    ]
+
+
+def test_external_runtime_ownership_preserves_connection_and_role_boundaries(monkeypatch) -> None:
+    from fwrouter_api.services import external_connections_registry, external_vpn, runtime_adapters
+
+    vpn_key, explicit_key = "link-vpn01", "link-xray01"
+    vpn, explicit = [
+        {
+            "connection_type": "external_vpn_module",
+            "system_id": "Shared.Edge",
+            "connection_id": connection_id,
+            "replacement_target": target,
+            "endpoints": endpoints,
+        }
+        for connection_id, target, endpoints in (
+            (" Link...VPN+01 ", "mihomo", {"tcp_redir_port": 16080, "udp_tproxy_port": 16081}),
+            ("Link:Xray+01", "xray", {"controller_url": "https://example.invalid/controller"}),
+        )
+    ]
+
+    def registry(*, enabled_only):
+        assert enabled_only is True
+        return [vpn, explicit]
+
+    def ready(module):
+        assert module["connection_id"] == vpn_key
+        return True
+
+    visibility = {"shared-edge": False}
+    for owner in (external_vpn, runtime_adapters):
+        monkeypatch.setattr(owner, "_load_display_settings", lambda: {"system_visibility": visibility})
+        monkeypatch.setattr(owner, "get_live_probe_cache", lambda key, *, ttl_seconds, loader: loader())
+    monkeypatch.setattr(external_connections_registry, "list_external_connections", registry)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", ready)
+    monkeypatch.setattr(runtime_adapters, "get_module_state", lambda module_name: None)
+
+    def owners():
+        return active_vpn_dataplane_adapter(), active_explicit_client_runtime_adapter()
+
+    def expect_managed(adapter, module):
+        assert adapter["adapter_id"] == module
+        assert adapter["lifecycle_mode"] == "managed"
+        assert adapter["ready"] is False
+
+    dataplane, clients = owners()
+    assert dataplane["adapter_id"] == "external_vpn_module"
+    assert clients["adapter_id"] == "external_explicit_client_runtime"
+    assert dataplane["role"] == RUNTIME_ROLE_VPN_DATAPLANE
+    assert clients["role"] == runtime_adapters.RUNTIME_ROLE_EXPLICIT_CLIENT
+    assert dataplane["capabilities"] == [runtime_adapters.RUNTIME_CAPABILITY_TRANSPARENT_PROXY]
+    assert clients["capabilities"] == [runtime_adapters.RUNTIME_CAPABILITY_EXPLICIT_CLIENTS]
+    assert dataplane["source"]["connection_id"] == vpn_key
+    assert clients["source"]["connection_id"] == explicit_key
+    assert dataplane["contour"]["redir_port"] == 16080
+    assert dataplane["contour"]["tproxy_port"] == 16081
+    assert clients["contour"] is None
+    for adapter in (dataplane, clients):
+        assert adapter["source"]["system_id"] == "shared-edge"
+        assert adapter["lifecycle_mode"] == "external"
+        assert adapter["ready"] is True
+        assert runtime_adapter_operations(adapter) is None
+
+    visibility[vpn_key] = False
+    dataplane, clients = owners()
+    expect_managed(dataplane, "mihomo")
+    assert clients["source"]["connection_id"] == explicit_key
+
+    del visibility[vpn_key]
+    visibility[explicit_key] = False
+    dataplane, clients = owners()
+    assert dataplane["source"]["connection_id"] == vpn_key
+    expect_managed(clients, "xray")
+
+    del visibility[explicit_key]
+    explicit["endpoints"] = dict(vpn["endpoints"])
+    expect_managed(active_explicit_client_runtime_adapter(), "xray")
+    explicit["endpoints"] = {"healthcheck_url": "https://example.invalid/health"}
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == explicit_key
+
+    # Legacy stored values are read differently by the two resolvers.
+    visibility.update({vpn_key: 0, explicit_key: 0})
+    dataplane, clients = owners()
+    assert dataplane["source"]["connection_id"] == vpn_key
+    expect_managed(clients, "xray")
+
+
+_MIHOMO_OWNER_KEY = "external_vpn.active_module.mihomo"
+_XRAY_OWNER_KEY = "runtime_adapters.external_explicit_client_runtime"
+
+
+def _freshness_fixture(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import apply_orchestrator_handler_common, external_vpn, live_probe_cache
+    from fwrouter_api.services import modules
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(live_probe_cache, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", lambda module: True)
+    managed = {"managed_reconcile": True}
+    monkeypatch.setattr(
+        apply_orchestrator_handler_common, "reconcile_mihomo_runtime", lambda **kwargs: managed,
+    )
+
+    def reconcile():
+        return apply_orchestrator_handler_common._reconcile_vpn_runtime_for_apply({}, job_id="pytest")
+
+    return reconcile, managed, live_probe_cache
+
+
+def _external_row_for_freshness(target: str) -> dict:
+    return {
+        "connection_id": "external-owner",
+        "system_id": "external-runtime",
+        "label": "Synthetic external owner",
+        "connection_type": "external_vpn_module",
+        "runtime_type": "generic",
+        "replacement_target": target,
+        "endpoints": (
+            {"controller_url": "http://127.0.0.1:18080/api"}
+            if target == "xray" else {"tcp_redir_port": "16080", "udp_tproxy_port": "16081"}
+        ),
+    }
+
+
+def test_external_owner_cache_follows_committed_registry_changes(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import events, external_connections_registry as registry
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    neighbor_key = "external_vpn.active_module.mihomo-other"
+    neighbor = cache.get_live_probe_cache(neighbor_key, ttl_seconds=2.0, loader=lambda: {"other": True})
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    mihomo = _external_row_for_freshness("")
+    assert registry.upsert_external_connection_record(mihomo)["replacement_target"] == ""
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    cached_mihomo = peek(_MIHOMO_OWNER_KEY)
+    assert cached_mihomo is not None and cached_mihomo[0]["tproxy_port"] == 16081
+
+    registry.upsert_external_connection_record(mihomo)
+    registry.mark_external_connection_seen("external-owner")
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_mihomo[0]
+
+    xray = _external_row_for_freshness("xray")
+
+    def fail_audit(**kwargs):
+        raise RuntimeError("synthetic audit failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(events, "write_audit_event", fail_audit)
+        with pytest.raises(RuntimeError, match="synthetic audit failure"):
+            registry.upsert_external_connection_record(xray)
+    assert registry.get_external_connection("external-owner")["replacement_target"] == ""
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_mihomo[0]
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    registry.upsert_external_connection_record(xray)
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+
+    registry.upsert_external_connection_record({**xray, "enabled": False})
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    registry.upsert_external_connection_record(xray)
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "external_explicit_client_runtime"
+    assert registry.delete_external_connection_record("external-owner") is True
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(neighbor_key)[0] is neighbor
+
+
+@pytest.mark.parametrize("legacy_zero", [False, True], ids=["visibility", "legacy-zero"])
+def test_mihomo_owner_cache_follows_committed_visibility(monkeypatch, tmp_path: Path, legacy_zero):
+    from fwrouter_api.services import external_connections_registry as registry
+    from fwrouter_api.services import ui_client_list_settings as settings
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    registry.upsert_external_connection_record(_external_row_for_freshness("mihomo"))
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    if legacy_zero:
+        with db_session() as connection:
+            connection.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (settings.SETTINGS_KEY, '{"system_visibility":{"external-owner":0}}'),
+            )
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    cached_owner = peek(_MIHOMO_OWNER_KEY)[0]
+
+    def forbid_registry_read(*args, **kwargs):
+        pytest.fail("unrelated visibility settings must not query the registry")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "_list_external_connections", forbid_registry_read)
+        settings.save_display_settings_delta(
+            {"hidden_subject_ids": ["other-subject"]}, update_fields={"hidden_subject_ids"},
+        )
+    assert peek(_MIHOMO_OWNER_KEY)[0] is cached_owner
+
+    if legacy_zero:
+        hidden = {"system_visibility": {"external-owner": False}}
+        result = settings.save_display_settings_delta(hidden, update_fields=set(hidden))
+        assert result["changed"] is False
+        assert peek(_MIHOMO_OWNER_KEY)[0] is cached_owner
+        with_sibling = {**hidden, "show_internal_vless": True}
+        result = settings.save_display_settings_delta(with_sibling, update_fields=set(with_sibling))
+    else:
+        result = settings.save_visibility_update(
+            "system_visibility", {"system_id": "external-owner", "visible": False}, {"external-owner"},
+        )
+    assert result["changed"] is True
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert reconcile() is managed
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    settings.merge_external_visibility_delta({"external-owner": True})
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)  # setdefault preserves an explicit hide
+    if legacy_zero:
+        settings.merge_external_visibility_delta({"external-owner": None})
+    else:
+        settings.save_visibility_update(
+            "system_visibility", {"system_id": "external-owner", "visible": True}, {"external-owner"},
+        )
+    assert peek(_MIHOMO_OWNER_KEY) is None
+    assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+
+def test_xray_owner_cache_follows_committed_visibility(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import ui_client_list_settings as settings
+
+    reconcile, managed, cache = _freshness_fixture(monkeypatch, tmp_path)
+    peek = cache.peek_live_probe_cache_with_expiry
+    upsert_external_connection_record(_external_row_for_freshness("xray"))
+    assert reconcile() is managed
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+
+    settings.save_visibility_update(
+        "system_visibility", {"system_id": "external-owner", "visible": False}, {"external-owner"},
+    )
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["adapter_id"] == "xray"
+    assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
+
+    settings.save_visibility_update(
+        "system_visibility", {"system_id": "external-owner", "visible": True}, {"external-owner"},
+    )
+    assert peek(_XRAY_OWNER_KEY) is None
+    assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
+    assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)

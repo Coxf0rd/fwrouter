@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import hashlib
 import httpx
-from datetime import datetime, timezone
+from contextlib import nullcontext
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.runtime_adapters import (
@@ -24,6 +27,15 @@ from fwrouter_api.services.events import safe_human_label
 
 PROVIDER_ROLE_VPN_DATAPLANE = "vpn_dataplane"
 DEFAULT_STALE_TTL_SECONDS = 1800
+_PROVIDER_APPLIED_MATERIAL = "private_provider_applied_material"
+_PROVIDER_WITNESS = "provider_material_witness"
+_PROVIDER_RUNTIME_SCOPE = "provider_runtime_material_scope"
+_ProviderHealthOwner = tuple[str, float]
+_ProviderObservationScope = tuple[str, _ProviderHealthOwner | None]
+# Scoped to one synchronous Provider verifier call, not stored with the ping.
+_PROVIDER_VERIFICATION_DELAYS: ContextVar[tuple[str, str, str, set[int]] | None] = ContextVar(
+    "provider_verification_delays", default=None,
+)
 
 
 def _runtime_context() -> tuple[dict[str, Any], Any | None, set[str]]:
@@ -43,19 +55,33 @@ def _runtime_group_state_available(
     )
 
 
+def _runtime_group_probe_available(
+    operations: Any | None,
+    capabilities: set[str],
+) -> bool:
+    return (
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
+        and callable(getattr(operations, "probe_logical_group", None))
+    )
+
+
+def _runtime_member_probe_available(
+    operations: Any | None,
+    capabilities: set[str],
+) -> bool:
+    return (
+        RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
+        and callable(getattr(operations, "probe_logical_member", None))
+    )
+
+
 def _native_health_available(
     operations: Any | None,
     capabilities: set[str],
 ) -> bool:
     return _runtime_group_state_available(operations, capabilities) and (
-        (
-            RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-            and callable(getattr(operations, "probe_logical_group", None))
-        )
-        or (
-            RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-            and callable(getattr(operations, "probe_logical_member", None))
-        )
+        _runtime_group_probe_available(operations, capabilities)
+        or _runtime_member_probe_available(operations, capabilities)
     )
 
 
@@ -118,16 +144,35 @@ def _probe_error_code(exc: Exception, prefix: str) -> str:
     return f"{prefix}_TRANSPORT_ERROR"
 
 
-def _persist_group_probe_outcome(connection: Any, logical_server_id: str, snapshot: dict[str, Any], adapter: dict[str, Any]) -> None:
-    outcome = str(snapshot.get("probe_outcome") or _probe_outcome(snapshot.get("error_code"), snapshot.get("error_message"), ok=bool(snapshot.get("ok"))))
-    if outcome not in {"success", "timeout", "transport_error", "runtime_missing"}:
-        outcome = "transport_error"
+def _group_probe_outcome(snapshot: dict[str, Any]) -> str:
+    outcome = str(snapshot.get("probe_outcome") or _probe_outcome(
+        snapshot.get("error_code"), snapshot.get("error_message"), ok=bool(snapshot.get("ok")),
+    ))
+    return outcome if outcome in {"success", "timeout", "transport_error", "runtime_missing"} else "transport_error"
+
+
+def _persist_group_probe_outcome(
+    connection: Any, logical_server_id: str, snapshot: dict[str, Any], adapter: dict[str, Any],
+    *, provider_scope: _ProviderObservationScope | None = None, provider_witness: str | None = None,
+) -> None:
+    outcome = _group_probe_outcome(snapshot)
     checked_at = _canonical_timestamp(snapshot.get("checked_at") or snapshot.get("observed_at")) or _utc_timestamp()
     previous_row = connection.execute(
-        "SELECT outcome, checked_at FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
+        "SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome "
+        "WHERE logical_server_id = ? AND provider_role = ?",
         (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
     ).fetchone()
     previous = str(previous_row["outcome"]) if previous_row is not None else None
+    evidence = {"adapter_id": adapter.get("adapter_id"), "evidence_source": snapshot.get("evidence_source") or "runtime_native",
+                "logical_runtime_target": snapshot.get("logical_runtime_target")}
+    previous_evidence = None
+    if previous_row and (previous, previous_row["checked_at"], previous_row["error_code"], previous_row["error_message"]) == (
+        outcome, checked_at, snapshot.get("error_code"), snapshot.get("error_message"),
+    ):
+        old = _json(previous_row["evidence_json"])
+        if all(old.get(key) == value for key, value in evidence.items()):
+            previous_evidence = previous_row["evidence_json"]
+    evidence = _private_probe_evidence(evidence, provider_scope, provider_witness, previous_evidence)
     connection.execute(
         """INSERT INTO logical_server_group_probe_outcome
         (logical_server_id, provider_role, outcome, checked_at, error_code, error_message, evidence_json)
@@ -136,7 +181,8 @@ def _persist_group_probe_outcome(connection: Any, logical_server_id: str, snapsh
         checked_at=excluded.checked_at, error_code=excluded.error_code, error_message=excluded.error_message,
         evidence_json=excluded.evidence_json
         WHERE excluded.checked_at >= logical_server_group_probe_outcome.checked_at""",
-        (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE, outcome, checked_at, snapshot.get("error_code"), snapshot.get("error_message"), json.dumps({"adapter_id": adapter.get("adapter_id"), "evidence_source": snapshot.get("evidence_source") or "runtime_native", "logical_runtime_target": snapshot.get("logical_runtime_target")}, ensure_ascii=False)),
+        (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE, outcome, checked_at, snapshot.get("error_code"),
+         snapshot.get("error_message"), json.dumps(evidence, ensure_ascii=False)),
     )
     current_row = connection.execute(
         "SELECT outcome, checked_at FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
@@ -183,16 +229,6 @@ def sync_logical_topology(connection: Any, servers: list[Any]) -> None:
         kind = "structured_profile" if topology.get("kind") == "logical_profile" else "concrete_single"
         source_semantic = str(topology.get("source_semantic") or "unspecified")
         policy = "source_defined" if kind == "structured_profile" and source_semantic != "unspecified" else ("fallback" if kind == "structured_profile" and len(endpoints) > 1 else "single")
-        connection.execute(
-            """
-            INSERT INTO logical_server_topology (logical_server_id, topology_kind, selection_policy, source_metadata_json)
-            VALUES (?, ?, ?, json(?))
-            ON CONFLICT(logical_server_id) DO UPDATE SET topology_kind = excluded.topology_kind,
-              selection_policy = excluded.selection_policy, source_metadata_json = excluded.source_metadata_json,
-              last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            """,
-            (logical_server_id, kind, policy, json.dumps({"parser_topology": True, "source_semantic": source_semantic, "runtime_policy": topology.get("runtime_policy") or policy}, ensure_ascii=False)),
-        )
         members: list[tuple[str, str, dict[str, Any], int]] = []
         logical_name = str(raw.get("_fwrouter_runtime_name") or raw.get("name") or logical_server_id)
         for index, endpoint in enumerate(endpoints):
@@ -202,9 +238,54 @@ def sync_logical_topology(connection: Any, servers: list[Any]) -> None:
             members.append((member_id, f"{logical_name} :: {member_id.removeprefix('sub:')[:12] or index + 1}", endpoint["runtime"], index))
         if not members:
             members.append((logical_server_id, logical_name, raw, 0))
+        encoded_members = [
+            (member_id, runtime_name, json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":")), order)
+            for member_id, runtime_name, config, order in members
+        ]
+        metadata = {"parser_topology": True, "source_semantic": source_semantic, "runtime_policy": topology.get("runtime_policy") or policy}
+        if source_semantic == "provider_managed" and len(encoded_members) == 1 and len(endpoints) == 1:
+            member_id, runtime_name, encoded, _ = encoded_members[0]
+            fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+            metadata["_provider_material"] = {
+                "signature": _material_signature(member_id, runtime_name, fingerprint),
+                "incarnation": uuid4().hex,
+                "ordinal": 1,
+            }
+        connection.execute(
+            """
+            INSERT INTO logical_server_topology (logical_server_id, topology_kind, selection_policy, source_metadata_json)
+            VALUES (?, ?, ?, json(?))
+            ON CONFLICT(logical_server_id) DO UPDATE SET topology_kind = excluded.topology_kind,
+              selection_policy = excluded.selection_policy,
+              source_metadata_json = CASE
+                WHEN json_type(excluded.source_metadata_json, '$._provider_material') IS NOT 'object'
+                  THEN excluded.source_metadata_json
+                WHEN NOT COALESCE(json_valid(logical_server_topology.source_metadata_json), 0)
+                  THEN excluded.source_metadata_json
+                WHEN json_type(logical_server_topology.source_metadata_json, '$._provider_material.incarnation') IS NOT 'text'
+                  OR length(json_extract(logical_server_topology.source_metadata_json, '$._provider_material.incarnation')) != 32
+                  OR json_extract(logical_server_topology.source_metadata_json, '$._provider_material.incarnation') GLOB '*[^0-9a-f]*'
+                  OR json_type(logical_server_topology.source_metadata_json, '$._provider_material.ordinal') IS NOT 'integer'
+                  OR json_extract(logical_server_topology.source_metadata_json, '$._provider_material.ordinal') < 1
+                  THEN excluded.source_metadata_json
+                WHEN json_extract(logical_server_topology.source_metadata_json, '$._provider_material.signature')
+                    = json_extract(excluded.source_metadata_json, '$._provider_material.signature')
+                  THEN json_set(excluded.source_metadata_json, '$._provider_material',
+                    json_extract(logical_server_topology.source_metadata_json, '$._provider_material'))
+                WHEN json_extract(logical_server_topology.source_metadata_json, '$._provider_material.ordinal') = 9223372036854775807
+                  THEN excluded.source_metadata_json
+                ELSE json_set(excluded.source_metadata_json,
+                    '$._provider_material.incarnation',
+                    json_extract(logical_server_topology.source_metadata_json, '$._provider_material.incarnation'),
+                    '$._provider_material.ordinal',
+                    json_extract(logical_server_topology.source_metadata_json, '$._provider_material.ordinal') + 1)
+              END,
+              last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            """,
+            (logical_server_id, kind, policy, json.dumps(metadata, ensure_ascii=False)),
+        )
         member_ids = {member[0] for member in members}
-        for member_id, runtime_name, config, member_order in members:
-            encoded = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        for member_id, runtime_name, encoded, member_order in encoded_members:
             connection.execute(
                 """
                 INSERT INTO logical_server_members (logical_server_id, member_id, member_runtime_name, member_config_json, transport_fingerprint, member_order, is_active)
@@ -227,6 +308,243 @@ def _json(value: Any) -> dict[str, Any]:
     except (TypeError, json.JSONDecodeError):
         return {}
     return result if isinstance(result, dict) else {}
+
+
+def _material_signature(member_id: str, runtime_name: str, fingerprint: str) -> str:
+    return hashlib.sha256(json.dumps([member_id, runtime_name, fingerprint], separators=(",", ":")).encode()).hexdigest()
+
+
+def _provider_material_digest(row: Any) -> str | None:
+    metadata = _json(row["source_metadata_json"])
+    stamp = metadata.get("_provider_material")
+    if (
+        metadata.get("source_semantic") != "provider_managed"
+        or not isinstance(stamp, dict)
+        or not isinstance(stamp.get("incarnation"), str)
+        or len(stamp["incarnation"]) != 32
+        or any(c not in "0123456789abcdef" for c in stamp["incarnation"])
+        or type(stamp.get("ordinal")) is not int
+        or stamp["ordinal"] < 1
+        or not all(row[name] for name in ("source_ref", "resource_id", "current_member_id", "observed_protocol",
+                                          "member_id", "runtime_name", "transport_fingerprint"))
+        or not row["enabled"]
+        or row["inventory_state"] != "active"
+        or row["observed_protocol"] != row["protocol"]
+        or stamp.get("signature") != _material_signature(row["member_id"], row["runtime_name"], row["transport_fingerprint"])
+    ):
+        return None
+    data = (
+        row["logical_server_id"], row["source_ref"], row["provider_id"], row["resource_id"], row["binding_revision"],
+        row["current_member_id"], row["current_location_id"], row["observed_protocol"], stamp,
+    )
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _provider_material_rows(connection: Any, ids: list[str], *, verified_raw: bool = False) -> dict[str, list[Any]]:
+    if not ids:
+        return {}
+    slots = ", ".join("?" for _ in ids)
+    raw = (
+        ", s.raw_json, EXISTS(SELECT 1 FROM subscription_server_memberships membership "
+        "WHERE membership.source_id = b.source_ref AND membership.server_id = s.server_id "
+        "AND membership.is_active = 1) AS source_member"
+        if verified_raw else ""
+    )
+    rows = connection.execute(
+        f"""SELECT t.logical_server_id, t.source_metadata_json, s.inventory_state, b.source_ref, b.provider_id,
+                    b.enabled, b.resource_id, b.binding_revision, b.protocol, b.current_member_id,
+                    b.current_location_id, b.observed_protocol, b.applied_member_id, b.applied_protocol,
+                    b.applied_revision, m.member_id, m.member_runtime_name AS runtime_name,
+                    m.transport_fingerprint, p.binding_revision AS receipt_revision, p.safe_json AS receipt_json,
+                    p.observed_at AS receipt_observed_at
+                    {raw}
+             FROM logical_server_topology t
+             JOIN servers s ON s.server_id = t.logical_server_id
+             LEFT JOIN provider_bindings b ON b.logical_server_id = t.logical_server_id
+             LEFT JOIN logical_server_members m ON m.logical_server_id = t.logical_server_id AND m.is_active = 1
+             LEFT JOIN provider_evidence p ON p.source_ref = b.source_ref
+               AND p.evidence_kind = ? AND p.scope_key = 'current' AND p.outcome = 'success'
+             WHERE t.logical_server_id IN ({slots})
+               AND CASE
+                 WHEN b.source_ref IS NOT NULL THEN 1
+                 WHEN (CASE WHEN json_valid(t.source_metadata_json)
+                       THEN json_extract(t.source_metadata_json, '$.source_semantic') END) = 'provider_managed' THEN 1
+                 WHEN json_valid(s.raw_json) THEN json_extract(s.raw_json, '$._fwrouter_parser_format') = 'provider_managed'
+                 ELSE 0
+               END""",
+        (_PROVIDER_APPLIED_MATERIAL, *ids),
+    )
+    result: dict[str, list[Any]] = {}
+    for row in rows:
+        result.setdefault(row["logical_server_id"], []).append(row)
+    return result
+
+
+def _provider_applied_row(row: Any) -> bool:
+    return (
+        row["applied_revision"] == row["binding_revision"]
+        and row["applied_member_id"] == row["current_member_id"]
+        and row["applied_protocol"] == row["observed_protocol"]
+    )
+
+
+def _provider_probe_scopes(connection: Any, ids: list[str]) -> dict[str, _ProviderObservationScope]:
+    """Runtime ownership is independent of the optional receipt for displayed Health."""
+    scopes: dict[str, _ProviderObservationScope] = {}
+    now = datetime.now(timezone.utc).timestamp()
+    for logical_id, rows in _provider_material_rows(connection, ids).items():
+        identity = sorted({
+            json.dumps([
+                row["source_ref"], row["provider_id"], row["resource_id"], row["binding_revision"], row["enabled"],
+                row["current_member_id"], row["current_location_id"], row["observed_protocol"], row["inventory_state"],
+                row["member_id"], row["runtime_name"], row["transport_fingerprint"],
+                _json(row["source_metadata_json"]).get("_provider_material"),
+            ], sort_keys=True, separators=(",", ":"))
+            for row in rows
+        })
+        structural = hashlib.sha256(json.dumps([logical_id, identity], separators=(",", ":")).encode()).hexdigest()
+        owner = None
+        if len(rows) == 1:
+            row = rows[0]
+            material = _provider_material_digest(row)
+            if (material and _provider_applied_row(row) and row["receipt_revision"] == row["binding_revision"]
+                    and _json(row["receipt_json"]).get("material") == material
+                    and type(row["receipt_observed_at"]) in (int, float) and 0 < row["receipt_observed_at"] <= now):
+                owner = (material, float(row["receipt_observed_at"]))
+        scopes[logical_id] = (structural, owner)
+    return scopes
+
+
+def _provider_health_owners(connection: Any, ids: list[str]) -> dict[str, _ProviderHealthOwner]:
+    # Missing ID: not provider-managed; empty digest: receipt not proved.
+    return {logical_id: scope[1] or ("", 0.0) for logical_id, scope in _provider_probe_scopes(connection, ids).items()}
+
+
+def _provider_runtime_token(scope: _ProviderObservationScope | None) -> str | None:
+    return scope[0] if scope is not None else None
+
+
+def _provider_local_owner(
+    captured: _ProviderObservationScope | None, current: _ProviderObservationScope | None,
+) -> _ProviderHealthOwner | None:
+    return current[1] if captured is not None and current is not None and captured == current else None
+
+
+def _provider_observation_matches(captured: _ProviderObservationScope | None, current: _ProviderObservationScope | None) -> bool:
+    return _provider_runtime_token(captured) == _provider_runtime_token(current)
+
+
+def _private_probe_evidence(
+    evidence: dict[str, Any], scope: _ProviderObservationScope | None, witness: str | None,
+    previous_evidence: Any = None,
+) -> dict[str, Any]:
+    out = {k: v for k, v in evidence.items() if k not in {_PROVIDER_WITNESS, _PROVIDER_RUNTIME_SCOPE}}
+    if scope is not None:
+        out[_PROVIDER_RUNTIME_SCOPE] = scope[0]
+        if (witness is None and scope[1] is not None
+                and _provider_runtime_sample_visible(previous_evidence, scope)
+                and _provider_sample_visible(previous_evidence, scope[1])):
+            # Repeated readback of the identical sample keeps existing evidence.
+            witness = scope[1][0]
+        if witness:
+            out[_PROVIDER_WITNESS] = witness
+    return out
+
+
+def _provider_runtime_sample_visible(evidence_json: Any, scope: _ProviderObservationScope | None) -> bool:
+    bound = _json(evidence_json).get(_PROVIDER_RUNTIME_SCOPE)
+    # A legacy operational sample does not prove a material transition; a bound
+    # sample does. Missing optional Health proof is not an operational failure.
+    return bound is None or bound == _provider_runtime_token(scope)
+
+
+def _provider_material_token(owner: _ProviderHealthOwner | None) -> str | None:
+    return owner[0] if owner is not None else None
+
+
+def _provider_sample_visible(evidence_json: Any, owner: _ProviderHealthOwner | str | None) -> bool:
+    token = _provider_material_token(owner) if isinstance(owner, tuple) else owner
+    return token is None or bool(token and _json(evidence_json).get(_PROVIDER_WITNESS) == token)
+
+
+def _provider_checked_at(value: Any, owner: _ProviderHealthOwner) -> str | None:
+    # Preserve timestamp precision for the ownership floor. The DB timestamp
+    # remains second-precision for the existing R4 readback contract.
+    now = datetime.now(timezone.utc)
+    stamped = _native_bulk_timestamp(value, now=now)
+    if stamped is None:
+        return None
+    precise = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if precise.tzinfo is None:
+        precise = precise.replace(tzinfo=timezone.utc)
+    return stamped if precise.timestamp() >= owner[1] else None
+
+
+def _provider_sample_attributable(item: dict[str, Any], owner: _ProviderHealthOwner, started_at: str) -> bool:
+    status, latency = item.get("status"), item.get("latency_ms")
+    if not isinstance(status, str) or status not in {"healthy", "failed"}:
+        return False
+    checked_at = _provider_checked_at(item.get("_provider_checked_at", item.get("checked_at")), owner)
+    return bool(checked_at and checked_at >= started_at
+                and (status == "failed" and latency is None or type(latency) is int and 0 <= latency <= 65535))
+
+
+def _provider_fallback_sample_typed(ok: Any, latency: Any) -> bool:
+    return type(ok) is bool and (
+        (ok is False and latency is None) or (type(latency) is int and 0 <= latency <= 65535)
+    )
+
+
+def _provider_fallback_witness(
+    captured: _ProviderObservationScope | None, current: _ProviderObservationScope | None, *, typed: bool,
+) -> str | None:
+    # Empty explicitly suppresses reuse of a previous witness for an untyped input.
+    return _provider_material_token(_provider_local_owner(captured, current)) if typed else ""
+
+
+def _record_provider_verification_delay(logical_id: str, target: str, member: str, latency: Any) -> None:
+    scope = _PROVIDER_VERIFICATION_DELAYS.get()
+    if scope is not None and scope[:3] == (logical_id, target, member) and _provider_fallback_sample_typed(True, latency):
+        scope[3].add(latency)
+
+
+def _record_provider_verification_snapshot(
+    logical_id: str, target: str, member: str, snapshot: Any, started_at: datetime,
+) -> None:
+    scope = _PROVIDER_VERIFICATION_DELAYS.get()
+    if (scope is None or scope[:3] != (logical_id, target, member) or not isinstance(snapshot, dict)
+            or snapshot.get("ok") is not True or snapshot.get("logical_runtime_target") != target
+            or snapshot.get("effective_member_runtime_identity") != member):
+        return
+    members = snapshot.get("members")
+    if not isinstance(members, list):
+        return
+    matched = [item for item in members if isinstance(item, dict) and item.get("runtime_identity") == member]
+    if len(matched) != 1 or matched[0].get("status") != "healthy":
+        return
+    raw_checked_at = matched[0].get("checked_at")
+    if not isinstance(raw_checked_at, str):
+        return
+    try:
+        checked_at = datetime.fromisoformat(raw_checked_at.replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            return
+        checked_at = checked_at.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return
+    # The canonical seconds remain suitable for stored health but do not
+    # prove that a member measurement happened after this particular call began.
+    if started_at <= checked_at <= datetime.now(timezone.utc):
+        _record_provider_verification_delay(logical_id, target, member, matched[0].get("latency_ms"))
+
+
+def _without_member_health(row: Any) -> Any:
+    return {**dict(row), "status": None, "latency_ms": None, "checked_at": None, "is_stale": False,
+            "error_code": None, "error_message": None, "evidence_json": None}
+
+
+def _provider_member_health(row: Any, owner: _ProviderHealthOwner | None) -> Any:
+    return row if _provider_sample_visible(row["evidence_json"], owner) else _without_member_health(row)
 
 
 def _member_status(row: Any) -> str:
@@ -265,25 +583,23 @@ def _health_diagnostics(members: list[dict[str, Any]], probe: Any | None) -> dic
                 "checked_at": probe["checked_at"],
                 "error_code": probe["error_code"],
                 "error_message": probe["error_message"],
-                "evidence": _json(probe["evidence_json"]),
+                "evidence": {k: v for k, v in _json(probe["evidence_json"]).items()
+                             if k not in {_PROVIDER_WITNESS, _PROVIDER_RUNTIME_SCOPE}},
             }
             if probe is not None else None
         ),
     }
 
 
+_LOGICAL_RUNTIME_NAME = """COALESCE(
+    json_extract(s.raw_json, '$._fwrouter_runtime_name'),
+    json_extract(s.raw_json, '$.name'), s.server_name, s.server_id
+)"""
+
+
 def _logical_runtime_name(connection: Any, logical_server_id: str) -> str:
     row = connection.execute(
-        """
-        SELECT COALESCE(
-            json_extract(s.raw_json, '$._fwrouter_runtime_name'),
-            json_extract(s.raw_json, '$.name'),
-            s.server_name,
-            s.server_id
-        ) AS runtime_name
-        FROM servers s
-        WHERE s.server_id = ?
-        """,
+        f"SELECT {_LOGICAL_RUNTIME_NAME} AS runtime_name FROM servers s WHERE s.server_id = ?",
         (logical_server_id,),
     ).fetchone()
     if row is None:
@@ -291,10 +607,134 @@ def _logical_runtime_name(connection: Any, logical_server_id: str) -> str:
     return str(row["runtime_name"] or logical_server_id)
 
 
+_ACTIVE_LOGICAL_RUNTIME_TARGETS = f"""
+    SELECT t.logical_server_id, t.active_member_id, {_LOGICAL_RUNTIME_NAME} AS target
+    FROM logical_server_topology t JOIN servers s ON s.server_id = t.logical_server_id
+    WHERE s.inventory_state = 'active'
+"""
+
+
+def _unique_active_targets(connection: Any, targets: list[str], *, logical_only: bool = True) -> set[str]:
+    if not targets:
+        return set()
+    slots = ", ".join("?" for _ in targets)
+    owners = (
+        _ACTIVE_LOGICAL_RUNTIME_TARGETS if logical_only
+        else f"SELECT {_LOGICAL_RUNTIME_NAME} AS target FROM servers s WHERE s.inventory_state = 'active'"
+    )
+    return {row["target"] for row in connection.execute(
+        f"SELECT target FROM ({owners}) WHERE target IN ({slots}) GROUP BY target HAVING COUNT(*) = 1",
+        targets,
+    )}
+
+
+def _recovery_auto_targets(connection: Any, logical_server_id: str | None = None) -> list:
+    return connection.execute(
+        f"""SELECT DISTINCT m.logical_server_id, {_LOGICAL_RUNTIME_NAME} AS target
+            FROM logical_server_members m
+            JOIN servers s ON s.server_id = m.logical_server_id
+            JOIN server_preferences sp ON sp.server_id = s.server_id
+            WHERE m.is_active = 1 AND s.inventory_state = 'active' AND sp.vpn_auto = 1
+              {"AND m.logical_server_id = ?" if logical_server_id is not None else ""}
+            ORDER BY m.logical_server_id""",
+        () if logical_server_id is None else (logical_server_id,),
+    ).fetchall()
+
+
+def list_recovery_vpn_auto_targets() -> list[tuple[str, str | None]]:
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        rows = _recovery_auto_targets(connection)
+        targets = list(dict.fromkeys(row["target"] for row in rows if isinstance(row["target"], str) and row["target"]))
+        unique = _unique_active_targets(connection, targets, logical_only=False)
+    return [(row["logical_server_id"], row["target"] if row["target"] in unique else None) for row in rows]
+
+
+def _native_bulk_owners(connection: Any, ids: list[str]) -> dict[str, tuple]:
+    """Read only the active alias, roster and canonical effective member."""
+    slots = ", ".join("?" for _ in ids)
+    requested = connection.execute(
+        f"{_ACTIVE_LOGICAL_RUNTIME_TARGETS} AND t.logical_server_id IN ({slots})", ids,
+    ).fetchall()
+    unique = _unique_active_targets(
+        connection, sorted({row["target"] for row in requested if row["target"]}), logical_only=False,
+    )
+    if not unique:
+        return {}
+    roster: dict[str, list[tuple[str, str, str]]] = {item: [] for item in ids}
+    usable: dict[str, str] = {}
+    for row in connection.execute(
+        f"""SELECT m.logical_server_id, m.member_id, m.member_runtime_name, m.transport_fingerprint,
+              h.status = 'healthy' AND (h.checked_at IS NULL OR h.checked_at > datetime('now', ?)) AS usable
+            FROM logical_server_members m
+            LEFT JOIN logical_server_member_health h ON h.logical_server_id = m.logical_server_id
+              AND h.member_id = m.member_id AND h.provider_role = ?
+            WHERE m.is_active = 1 AND m.logical_server_id IN ({slots})
+            ORDER BY m.member_order, m.member_id""",
+        (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", PROVIDER_ROLE_VPN_DATAPLANE, *ids),
+    ):
+        logical_id = row["logical_server_id"]
+        roster[logical_id].append((row["member_id"], row["member_runtime_name"], row["transport_fingerprint"]))
+        if row["usable"]:
+            usable.setdefault(logical_id, row["member_id"])
+    result = {}
+    for row in requested:
+        logical_id = row["logical_server_id"]
+        members = roster[logical_id]
+        if row["target"] in unique and members and len({name for _, name, _ in members if name}) == len(members):
+            result[logical_id] = (
+                str(row["target"]), tuple(sorted(members)), row["active_member_id"] or usable.get(logical_id),
+            )
+    return result
+
+
+_NATIVE_AUTO_BULK = "native_auto_bulk"
+
+
+def _native_bulk_runtime_owner(adapter: dict[str, Any], incarnation: str) -> tuple[str, str, str]:
+    source = adapter.get("source")
+    owner = (source.get("connection_id") or source.get("module")) if isinstance(source, dict) else None
+    return (str(adapter.get("adapter_id") or "unknown"), str(owner or ""), incarnation)
+
+
+def _native_bulk_timestamp(value: Any, *, now: datetime) -> str | None:
+    if not isinstance(value, str) or ("T" not in value and " " not in value):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        utc = (timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp).astimezone(timezone.utc)
+        return utc.strftime("%Y-%m-%d %H:%M:%S") if utc <= now else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _native_bulk_fresh(checked_at: str, now: datetime) -> bool:
+    cutoff = now - timedelta(seconds=DEFAULT_STALE_TTL_SECONDS)
+    return cutoff.strftime("%Y-%m-%d %H:%M:%S") < checked_at <= now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _native_probe_error_fields_valid(value: dict[str, Any]) -> bool:
+    return all(value.get(key) is None or isinstance(value[key], str) for key in ("error_code", "error_message"))
+
+
+def _active_direct_target_ids(connection: Any, logical_ids: list[str]) -> set[str]:
+    slots = ", ".join("?" for _ in logical_ids)
+    return {row["server_id"] for row in connection.execute(
+        f"""SELECT s.server_id FROM servers s WHERE s.inventory_state = 'active' AND s.server_id IN ({slots})
+            AND NOT EXISTS (SELECT 1 FROM logical_server_topology t WHERE t.logical_server_id = s.server_id)""",
+        logical_ids,
+    )}
+
+
 def get_logical_runtime_name(logical_server_id: str) -> str:
     """Return the provider-neutral runtime target for a logical server."""
     with db_session() as connection:
         return _logical_runtime_name(connection, logical_server_id)
+
+
+def capture_provider_observation_scopes(logical_server_ids: list[str]) -> dict[str, _ProviderObservationScope]:
+    with db_session() as connection:
+        return _provider_probe_scopes(connection, logical_server_ids)
 
 
 def import_runtime_health_snapshot(
@@ -304,6 +744,9 @@ def import_runtime_health_snapshot(
     adapter: dict[str, Any],
     probe_reason: str = "runtime_health_refresh",
     probe_lane: str = "recovery",
+    expected_runtime_target: str | None = None,
+    provider_scope: _ProviderObservationScope | None = None,
+    provider_started_at: str | None = None,
 ) -> dict[str, Any]:
     """Persist an adapter health snapshot through the canonical health store."""
     return _import_runtime_snapshot(
@@ -313,6 +756,9 @@ def import_runtime_health_snapshot(
         probe_reason=probe_reason,
         probe_lane=probe_lane,
         record_probe_outcome=True,
+        recovery_target=expected_runtime_target,
+        provider_scope=provider_scope,
+        provider_started_at=provider_started_at,
     )
 
 
@@ -327,17 +773,28 @@ def _persist_member_health(
     error_message: str | None,
     evidence: dict[str, Any],
     checked_at: str | None = None,
+    provider_scope: _ProviderObservationScope | None = None,
+    provider_witness: str | None = None,
 ) -> None:
     checked_at_value = _canonical_timestamp(checked_at)
     previous_row = connection.execute(
-        """SELECT status, CASE WHEN checked_at IS NOT NULL AND checked_at <= datetime('now', ?) THEN 1 ELSE 0 END AS is_stale
+        """SELECT status, latency_ms, checked_at, error_code, error_message, evidence_json
         FROM logical_server_member_health WHERE logical_server_id = ? AND member_id = ? AND provider_role = ?""",
-        (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", logical_server_id, member_id, PROVIDER_ROLE_VPN_DATAPLANE),
+        (logical_server_id, member_id, PROVIDER_ROLE_VPN_DATAPLANE),
     ).fetchone()
     # Event transition identity uses persisted raw status, not TTL-projected
     # stale status. A healthy/failed sample aging past the TTL is not itself a
     # new member transition and must not create repeat events on every poll.
     previous_status = str(previous_row["status"] or "unknown") if previous_row is not None else None
+    previous_evidence = None
+    if previous_row and checked_at_value is not None and type(previous_row["latency_ms"]) is type(latency_ms) and (
+        previous_row["status"], previous_row["latency_ms"], previous_row["checked_at"],
+        previous_row["error_code"], previous_row["error_message"],
+    ) == (status, latency_ms, checked_at_value, error_code, error_message):
+        old = _json(previous_row["evidence_json"])
+        if old.get("adapter_id") == evidence.get("adapter_id"):
+            previous_evidence = previous_row["evidence_json"]
+    private_evidence = _private_probe_evidence(evidence, provider_scope, provider_witness, previous_evidence)
     connection.execute(
         """
         INSERT INTO logical_server_member_health (logical_server_id, member_id, provider_role, status, latency_ms, checked_at, error_code, error_message, evidence_json, consecutive_failures)
@@ -362,7 +819,7 @@ def _persist_member_health(
             checked_at_value,
             error_code,
             error_message,
-            json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+            json.dumps(private_evidence, ensure_ascii=False, sort_keys=True),
             1 if status == "failed" else 0,
         ),
     )
@@ -434,6 +891,141 @@ def _runtime_snapshot(
     return adapter, snapshot if isinstance(snapshot, dict) else None
 
 
+def _revalidate_native_bulk(
+    connection: Any, logical_id: str, pending: dict[str, Any], snapshot: dict[str, Any],
+    observations: list[dict[str, Any]], owner: tuple, *, provider_scope: _ProviderObservationScope | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]] | None:
+    now = datetime.now(timezone.utc)
+    if (
+        owner[:2] != pending["owner"][:2]
+        or not _native_bulk_fresh(pending["checked_at"], now) or not _native_bulk_fresh(snapshot["checked_at"], now)
+    ):
+        return None
+    target, roster, current = owner
+    if target != snapshot["logical_runtime_target"]:
+        return None
+    by_runtime = {name: {"member_id": member_id} for member_id, name, _ in roster}
+    sampled = by_runtime.get(snapshot.get("effective_member_runtime_identity"), {}).get("member_id")
+    if current != pending["owner"][2] and (sampled is None or current != sampled):
+        return None
+
+    selected = connection.execute(
+        """SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome
+           WHERE logical_server_id = ? AND provider_role = ?""",
+        (logical_id, PROVIDER_ROLE_VPN_DATAPLANE),
+    ).fetchone()
+    group_time = snapshot["checked_at"]
+    equal = selected is not None and str(selected["checked_at"]) == group_time
+    if selected is not None and (str(selected["checked_at"]) > group_time or equal and (
+        (selected["outcome"], selected["error_code"], selected["error_message"])
+        != (_group_probe_outcome(snapshot), snapshot.get("error_code"), snapshot.get("error_message"))
+        or sampled is not None and current != sampled
+        or not _provider_runtime_sample_visible(selected["evidence_json"], provider_scope)
+    )):
+        return None
+    seen = {row["member_id"]: row for row in connection.execute(
+        """SELECT member_id, checked_at, status, latency_ms, error_code, error_message, evidence_json
+           FROM logical_server_member_health WHERE logical_server_id = ? AND provider_role = ?""",
+        (logical_id, PROVIDER_ROLE_VPN_DATAPLANE),
+    )}
+    fresh = []
+    for item in observations:
+        checked_at = item.get("checked_at")
+        if _native_bulk_timestamp(checked_at, now=now) is None and checked_at is not None:
+            return None
+        if not checked_at or not _native_bulk_fresh(checked_at, now):
+            continue
+        member_id = by_runtime[item["runtime_identity"]]["member_id"]
+        old = seen.get(member_id)
+        stored_at = str(old["checked_at"] or "") if old else ""
+        if stored_at > checked_at:
+            if member_id == sampled:
+                return None
+            continue
+        if stored_at == checked_at:
+            if (not _provider_runtime_sample_visible(old["evidence_json"], provider_scope)
+                    or any(old[field] != item.get(field) for field in ("status", "latency_ms", "error_code", "error_message"))):
+                return None
+            continue
+        fresh.append(item)
+    if equal and fresh:
+        return None
+
+    return {"active_member_id": current, "reused": equal}, by_runtime, fresh
+
+
+def _recovery_snapshot_topology(
+    connection: Any, logical_server_id: str, expected_target: str, snapshot: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]] | None:
+    if (
+        snapshot.get("logical_runtime_target") != expected_target
+        or type(snapshot.get("ok")) is not bool
+        or snapshot.get("error_code") == "RUNTIME_INVALID_HEALTH_REFRESH"
+        or not _native_probe_error_fields_valid(snapshot)
+    ):
+        return None
+    allowed_outcomes = ("success",) if snapshot["ok"] else ("timeout", "transport_error", "runtime_missing")
+    if (
+        ("probe_outcome" in snapshot and snapshot["probe_outcome"] not in allowed_outcomes)
+        or (snapshot["ok"] and (snapshot.get("error_code") or "").strip())
+    ):
+        return None
+    now = datetime.now(timezone.utc)
+    group_at = None
+    for key in ("checked_at", "observed_at"):
+        value = snapshot.get(key)
+        if value is None:
+            continue
+        timestamp = _native_bulk_timestamp(value, now=now)
+        if timestamp is None:
+            return None
+        group_at = group_at or timestamp
+    if snapshot["ok"] and (group_at is None or not _native_bulk_fresh(group_at, now)):
+        return None
+    rows = _recovery_auto_targets(connection, logical_server_id)
+    if (
+        not rows or rows[0]["target"] != expected_target
+        or expected_target not in _unique_active_targets(connection, [expected_target], logical_only=False)
+    ):
+        return None
+    topology = _read_logical_topology(connection, logical_server_id)
+    if topology is None:
+        return None
+    active = [member for member in topology["members"] if member["is_active"]]
+    by_runtime = {member["runtime_name"]: member for member in active if member["runtime_name"]}
+    members = snapshot.get("members")
+    effective = snapshot.get("effective_member_runtime_identity")
+    if (
+        not by_runtime or len(by_runtime) != len(active) or not isinstance(members, list)
+        or (effective is not None and (not isinstance(effective, str) or effective not in by_runtime))
+    ):
+        return None
+    seen: set[str] = set()
+    has_fresh_observation = False
+    for member in members:
+        identity = member.get("runtime_identity") if isinstance(member, dict) else None
+        if not isinstance(identity, str) or identity not in by_runtime or identity in seen:
+            return None
+        if not _native_probe_error_fields_valid(member):
+            return None
+        status = str(member.get("status") or "unknown").strip().lower()
+        observed = status in {"healthy", "failed"}
+        delay = member.get("latency_ms")
+        checked_at = member.get("checked_at")
+        if (status == "healthy" or delay is not None) and (type(delay) is not int or not 0 <= delay <= 65535):
+            return None
+        if observed or checked_at is not None:
+            sampled_at = _native_bulk_timestamp(checked_at, now=now)
+            if sampled_at is None:
+                return None
+            if observed and _native_bulk_fresh(sampled_at, now):
+                has_fresh_observation = True
+        seen.add(identity)
+    if snapshot["ok"] and not has_fresh_observation:
+        return None
+    return topology, by_runtime
+
+
 def _import_runtime_snapshot(
     logical_server_id: str,
     snapshot: dict[str, Any],
@@ -445,28 +1037,65 @@ def _import_runtime_snapshot(
     record_probe_outcome: bool = False,
     effective_only: bool = False,
     expected_selection_revision: int | None = None,
+    native_bulk: dict[str, Any] | None = None,
+    bulk_connection: Any | None = None,
+    bulk_owner: tuple | None = None,
+    validate_only: bool = False,
+    recovery_target: str | None = None,
+    provider_scope: _ProviderObservationScope | None = None,
+    provider_started_at: str | None = None,
+    bulk_provider_scope: _ProviderObservationScope | None = None,
 ) -> dict[str, Any]:
-    topology = get_logical_topology(logical_server_id)
+    strict_recovery = recovery_target is not None
+    topology = get_logical_topology(logical_server_id) if native_bulk is None and not strict_recovery else {}
     if topology is None:
         return {"ok": False, "error_code": "LOGICAL_SERVER_NOT_FOUND"}
     by_runtime = {
         str(member["runtime_name"]): member
-        for member in topology["members"]
+        for member in topology.get("members", [])
         if member["is_active"]
     }
     effective_runtime = str(snapshot.get("effective_member_runtime_identity") or "").strip()
     effective_member = by_runtime.get(effective_runtime)
     imported = 0
-    observations = [item for item in snapshot.get("members") or [] if isinstance(item, dict)]
+    observations = [] if strict_recovery else [item for item in snapshot.get("members") or [] if isinstance(item, dict)]
     if effective_only:
         observations = [item for item in observations if str(item.get("runtime_identity") or "") == effective_runtime]
-    with db_session() as connection:
-        if expected_selection_revision is not None:
+    with (nullcontext(bulk_connection) if bulk_connection is not None else db_session()) as connection:
+        if bulk_connection is None and (strict_recovery or expected_selection_revision is not None or provider_scope is not None):
+            connection.execute("BEGIN IMMEDIATE")
+        current_scope = (bulk_provider_scope if native_bulk is not None
+                         else _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id))
+        publish_observation = _provider_observation_matches(provider_scope, current_scope)
+        if not publish_observation and not strict_recovery:
+            return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        local_owner = _provider_local_owner(provider_scope, current_scope)
+        if recovery_target is not None:
+            bound = _recovery_snapshot_topology(connection, logical_server_id, recovery_target, snapshot)
+            if bound is None:
+                return {"ok": False, "error_code": "RUNTIME_INVALID_HEALTH_REFRESH"}
+            topology, by_runtime = bound
+            observations = snapshot["members"]
+            effective_runtime = (snapshot.get("effective_member_runtime_identity") or "") if snapshot["ok"] else ""
+            effective_member = by_runtime.get(effective_runtime)
+        if native_bulk is None and expected_selection_revision is not None:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
-            connection.execute("BEGIN IMMEDIATE")
             if read_selection_revision(connection) != expected_selection_revision:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        if native_bulk is not None:
+            if bulk_connection is None or bulk_owner is None:
+                return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+            checked = _revalidate_native_bulk(
+                connection, logical_server_id, native_bulk, snapshot, observations, bulk_owner, provider_scope=current_scope,
+            )
+            if checked is None:
+                return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+            topology, by_runtime, observations = checked
+            effective_member = by_runtime.get(effective_runtime)
+            if validate_only or topology["reused"]:
+                return {"accepted": True, "reused": topology["reused"]}
+        elif expected_selection_revision is not None:
             current_members = connection.execute(
                 "SELECT member_id, member_runtime_name FROM logical_server_members WHERE logical_server_id = ? AND is_active = 1",
                 (logical_server_id,),
@@ -478,19 +1107,37 @@ def _import_runtime_snapshot(
                 if str(item.get("runtime_identity") or "")
             ):
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
-            if record_probe_outcome:
+            if record_probe_outcome and publish_observation:
                 seen = connection.execute(
-                    "SELECT checked_at FROM logical_server_group_probe_outcome "
+                    "SELECT checked_at, evidence_json FROM logical_server_group_probe_outcome "
                     "WHERE logical_server_id = ? AND provider_role = ?",
                     (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
                 ).fetchone()
                 sampled_at = _canonical_timestamp(snapshot.get("checked_at") or snapshot.get("observed_at"))
                 if seen and sampled_at and str(seen["checked_at"]) >= sampled_at:
+                    if not _provider_runtime_sample_visible(seen["evidence_json"], current_scope):
+                        return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
                     return {"ok": True, "reused": True}
-        if record_probe_outcome:
-            _persist_group_probe_outcome(connection, logical_server_id, snapshot, adapter)
-        for observation in observations:
-            runtime_identity = str(observation.get("runtime_identity") or "").strip()
+
+        def witnessed(item: dict[str, Any]) -> str | None:
+            if (local_owner is not None and provider_started_at is not None
+                    and _provider_sample_attributable(item, local_owner, provider_started_at)):
+                return local_owner[0]
+            return None
+
+        if record_probe_outcome and publish_observation:
+            group_witness = next((
+                token for item in observations
+                if str(item.get("runtime_identity") or "").strip() in by_runtime and (token := witnessed(item)) is not None
+            ), None)
+            if snapshot.get("ok") is False and local_owner is not None and provider_started_at is not None:
+                stamp = _provider_checked_at(snapshot.get("checked_at") or snapshot.get("observed_at"), local_owner)
+                if stamp is not None and stamp >= provider_started_at:
+                    group_witness = local_owner[0]
+            _persist_group_probe_outcome(connection, logical_server_id, snapshot, adapter, provider_scope=current_scope,
+                                         provider_witness=group_witness)
+        for observation in observations if publish_observation else ():
+            runtime_identity = observation["runtime_identity"] if strict_recovery else str(observation.get("runtime_identity") or "").strip()
             member = by_runtime.get(runtime_identity)
             if member is None:
                 continue
@@ -509,6 +1156,8 @@ def _import_runtime_snapshot(
                 error_code=observation.get("error_code"),
                 error_message=observation.get("error_message"),
                 checked_at=checked_at,
+                provider_scope=current_scope,
+                provider_witness=witnessed(observation),
                 evidence={
                     "adapter_id": adapter.get("adapter_id"),
                     "provider_role": PROVIDER_ROLE_VPN_DATAPLANE,
@@ -522,13 +1171,14 @@ def _import_runtime_snapshot(
                 },
             )
             imported += 1
-        if update_active and effective_member is not None:
+        if update_active and effective_member is not None and publish_observation:
             previous_member_id = str(topology.get("active_member_id") or "") or None
             new_member_id = str(effective_member["member_id"])
-            connection.execute(
-                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
-                (new_member_id, logical_server_id),
-            )
+            if native_bulk is None or previous_member_id != new_member_id:
+                connection.execute(
+                    "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
+                    (new_member_id, logical_server_id),
+                )
             if previous_member_id != new_member_id:
                 write_operational_log_in_connection(
                     connection,
@@ -560,7 +1210,47 @@ def _import_runtime_snapshot(
         "imported": imported,
         "error_code": snapshot.get("error_code"),
         "error_message": snapshot.get("error_message"),
+        **({"accepted": True} if native_bulk is not None else {}),
     }
+
+
+def _accept_native_bulk_observations(
+    samples: dict[str, tuple[str, dict[str, Any]]], *, runtime_owner: tuple[str, str, str] | None,
+    revision: int | None, validate_only: bool,
+) -> dict[str, dict[str, Any]]:
+    """One alias lookup and one SQLite snapshot for the whole publication."""
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    if type(revision) is not int or runtime_owner is None or not runtime_owner[2]:
+        return {}
+    bound = {
+        server_id: pending for server_id, (target, pending) in samples.items()
+        if pending.get("kind") == _NATIVE_AUTO_BULK and pending.get("runtime") == runtime_owner
+        and pending.get("revision") == revision and isinstance(pending.get("snapshot"), dict)
+        and pending["snapshot"]["logical_runtime_target"] == target
+    }
+    if not bound:
+        return {}
+    with db_session() as connection:
+        connection.execute("BEGIN" if validate_only else "BEGIN IMMEDIATE")
+        try:
+            if read_selection_revision(connection) != revision:
+                return {}
+        except ValueError:
+            return {}
+        owners = _native_bulk_owners(connection, list(bound))
+        current_provider_scopes = _provider_probe_scopes(connection, list(owners))
+        receipts = {
+            server_id: _import_runtime_snapshot(
+                server_id, pending["snapshot"], adapter={"adapter_id": runtime_owner[0]},
+                probe_reason=pending["reason"], probe_lane=pending["lane"], record_probe_outcome=True,
+                native_bulk=pending, bulk_connection=connection, bulk_owner=owners[server_id],
+                validate_only=validate_only, provider_scope=pending.get("provider_scope"),
+                provider_started_at=pending.get("provider_started_at"), bulk_provider_scope=current_provider_scopes.get(server_id),
+            )
+            for server_id, pending in bound.items() if server_id in owners
+        }
+    return receipts
 
 
 def persist_logical_server_probe_result(
@@ -582,15 +1272,22 @@ def persist_logical_server_probe_result(
             probe_lane=probe_lane,
             record_probe_outcome=True,
             expected_selection_revision=expected_selection_revision,
+            provider_scope=pending.get("provider_scope"),
+            provider_started_at=pending.get("provider_started_at"),
         )
     if str(pending.get("kind") or "") != "member_health":
         return {"ok": False, "error_code": "LOGICAL_PROBE_RESULT_UNAVAILABLE"}
 
     with db_session() as connection:
+        provider_scope = pending.get("provider_scope")
+        if expected_selection_revision is not None or provider_scope is not None:
+            connection.execute("BEGIN IMMEDIATE")
+        current_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
+        if not _provider_observation_matches(provider_scope, current_scope):
+            return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
         if expected_selection_revision is not None:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
-            connection.execute("BEGIN IMMEDIATE")
             if read_selection_revision(connection) != expected_selection_revision:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
         member = connection.execute(
@@ -599,73 +1296,146 @@ def persist_logical_server_probe_result(
         ).fetchone()
         if member is None or str(member["member_runtime_name"]) != str(pending.get("member_runtime_name")):
             return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
+        topology = _read_logical_topology(connection, logical_server_id)
+        if topology is None:
+            return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
+        current = topology["active_member_id"]
+        sampled = str(pending["member_id"])
+        stale = {"ok": False, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        observation = pending["effective_observation"]
+        observation_adapter_id = observation.get("runtime_adapter_id")
+        if pending["evidence"].get("adapter_id") != adapter_id or (
+            observation_adapter_id != adapter_id
+            and (observation_adapter_id is not None or observation["source"] != "single_member")
+        ):
+            return stale
+        if current not in (pending["baseline_member_id"], sampled):
+            return stale
+
         seen = connection.execute(
-            "SELECT checked_at FROM logical_server_member_health "
+            "SELECT checked_at, status, latency_ms, error_code, error_message, evidence_json FROM logical_server_member_health "
             "WHERE logical_server_id = ? AND member_id = ? AND provider_role = ?",
-            (logical_server_id, pending["member_id"], PROVIDER_ROLE_VPN_DATAPLANE),
+            (logical_server_id, sampled, PROVIDER_ROLE_VPN_DATAPLANE),
         ).fetchone()
-        sampled_at = _canonical_timestamp(pending.get("checked_at"))
-        if seen and sampled_at and str(seen["checked_at"] or "") >= sampled_at:
-            return {"ok": True, "reused": True}
+        sampled_at = _canonical_timestamp(pending["checked_at"])
+        if seen and sampled_at:
+            seen_at = str(seen["checked_at"] or "")
+            if seen_at > sampled_at:
+                return stale
+            if seen_at == sampled_at:
+                # The store has second precision. Equal time alone does not identify a retry.
+                if current != sampled or not _provider_runtime_sample_visible(seen["evidence_json"], current_scope) or any(
+                    seen[field] != pending[field] for field in ("status", "latency_ms", "error_code", "error_message")
+                ):
+                    return stale
+                return {"ok": True, "reused": True}
+
+        changed = current != sampled
+        if changed or pending["status"] == "healthy":
+            connection.execute(
+                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
+                (sampled, logical_server_id),
+            )
+        if changed:
+            write_operational_log_in_connection(
+                connection,
+                event_type="logical_effective_member_changed",
+                message="Effective logical member changed.",
+                level="info",
+                component="health-runtime",
+                details={
+                    "event_code": "HEALTH_EFFECTIVE_MEMBER_CHANGED",
+                    "operation": "effective_member_observation",
+                    "outcome": "changed",
+                    "logical_server_id": logical_server_id,
+                    "old_member_id": current,
+                    "member_id": sampled,
+                    "new_member_id": sampled,
+                    **({} if observation["source"] == "single_member" else {"adapter_id": observation["runtime_adapter_id"]}),
+                    "evidence_source": observation["source"],
+                    "checked_at": observation["observed_at"],
+                },
+            )
         _persist_member_health(
             connection,
             logical_server_id=logical_server_id,
-            member_id=str(pending["member_id"]),
-            status=str(pending.get("status") or "unknown"),
-            latency_ms=pending.get("latency_ms"),
-            error_code=pending.get("error_code"),
-            error_message=pending.get("error_message"),
-            evidence={
-                "adapter_id": adapter_id,
-                "provider_role": PROVIDER_ROLE_VPN_DATAPLANE,
-                "evidence_source": pending.get("evidence_source") or "local_fallback",
-                "probe_reason": probe_reason,
-                "probe_lane": probe_lane,
-                "runtime_name": pending.get("member_runtime_name"),
-            },
-            checked_at=pending.get("checked_at"),
+            member_id=sampled,
+            status=pending["status"],
+            latency_ms=pending["latency_ms"],
+            error_code=pending["error_code"],
+            error_message=pending["error_message"],
+            evidence=pending["evidence"],
+            checked_at=sampled_at,
+            provider_scope=current_scope,
+            provider_witness=_provider_fallback_witness(
+                provider_scope, current_scope, typed=pending.get("provider_fallback_typed") is True,
+            ),
         )
-        if pending.get("status") == "healthy":
-            connection.execute(
-                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
-                (str(pending["member_id"]), logical_server_id),
-            )
-    return {"ok": True, "member_id": str(pending["member_id"])}
+    return {"ok": True, "member_id": sampled}
+
+
+def _get_operational_topology(logical_server_id: str) -> dict[str, Any] | None:
+    with db_session() as connection:
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
+        return _read_logical_topology(connection, logical_server_id)
 
 
 def get_logical_topology(logical_server_id: str) -> dict[str, Any] | None:
     with db_session() as connection:
-        topology = connection.execute(
-            "SELECT logical_server_id, topology_kind, selection_policy, active_member_id FROM logical_server_topology WHERE logical_server_id = ?",
-            (logical_server_id,),
-        ).fetchone()
-        if topology is None:
-            return None
-        group_probe = connection.execute(
-            "SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
-            (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
-        ).fetchone()
-        members = connection.execute(
-            """
-            SELECT m.member_id, m.member_runtime_name, m.member_order, m.is_active,
-                   h.status, h.latency_ms, h.checked_at, h.error_code, h.error_message, h.evidence_json,
-                   CASE
-                     WHEN h.checked_at IS NOT NULL AND h.checked_at <= datetime('now', ?) THEN 1
-                     ELSE 0
-                   END AS is_stale
-            FROM logical_server_members m
-            LEFT JOIN logical_server_member_health h
-              ON h.logical_server_id = m.logical_server_id
-             AND h.member_id = m.member_id
-             AND h.provider_role = ?
-            WHERE m.logical_server_id = ?
-            ORDER BY m.member_order, m.member_id
-            """,
-            (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", PROVIDER_ROLE_VPN_DATAPLANE, logical_server_id),
-        ).fetchall()
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
+        return _read_logical_topology(connection, logical_server_id, present_health=True)
+
+
+def _read_logical_topology(
+    connection: Any, logical_server_id: str, *, present_health: bool = False,
+) -> dict[str, Any] | None:
+    """R4 uses the internal view; the public view also requires the optional Health receipt."""
+    topology = connection.execute(
+        "SELECT logical_server_id, topology_kind, selection_policy, active_member_id FROM logical_server_topology WHERE logical_server_id = ?",
+        (logical_server_id,),
+    ).fetchone()
+    if topology is None:
+        return None
+    group_probe = connection.execute(
+        "SELECT outcome, checked_at, error_code, error_message, evidence_json FROM logical_server_group_probe_outcome WHERE logical_server_id = ? AND provider_role = ?",
+        (logical_server_id, PROVIDER_ROLE_VPN_DATAPLANE),
+    ).fetchone()
+    members = connection.execute(
+        """
+        SELECT m.member_id, m.member_runtime_name, m.member_order, m.is_active,
+               h.status, h.latency_ms, h.checked_at, h.error_code, h.error_message, h.evidence_json,
+               CASE
+                 WHEN h.checked_at IS NOT NULL AND h.checked_at <= datetime('now', ?) THEN 1
+                 ELSE 0
+               END AS is_stale
+        FROM logical_server_members m
+        LEFT JOIN logical_server_member_health h
+          ON h.logical_server_id = m.logical_server_id
+         AND h.member_id = m.member_id
+         AND h.provider_role = ?
+        WHERE m.logical_server_id = ?
+        ORDER BY m.member_order, m.member_id
+        """,
+        (f"-{DEFAULT_STALE_TTL_SECONDS} seconds", PROVIDER_ROLE_VPN_DATAPLANE, logical_server_id),
+    ).fetchall()
+    active_member_id = topology["active_member_id"] or next(
+        (row["member_id"] for row in members if row["is_active"] and _member_status(row) == "healthy"), None,
+    )
+    scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
+    if present_health:
+        owner = (scope[1] or ("", 0.0)) if scope is not None else None
+        members = [_provider_member_health(row, owner) for row in members]
+        if group_probe is not None and not _provider_sample_visible(group_probe["evidence_json"], owner):
+            group_probe = None
+    else:
+        members = [row if _provider_runtime_sample_visible(row["evidence_json"], scope)
+                   else _without_member_health(row) for row in members]
+        if group_probe is not None and not _provider_runtime_sample_visible(group_probe["evidence_json"], scope):
+            group_probe = None
     active = [row for row in members if bool(row["is_active"])]
     usable = [row for row in active if _member_status(row) == "healthy"]
-    active_member_id = topology["active_member_id"] or (usable[0]["member_id"] if usable else None)
     status = "usable" if usable else ("unavailable" if active and all(_member_status(row) == "failed" for row in active) else "unknown")
     projected_members = [
             {
@@ -811,12 +1581,17 @@ def _merge_provider_members(
         )
 
 
-def get_logical_topologies(logical_server_ids: list[str]) -> dict[str, dict[str, Any]]:
+def get_logical_topologies(
+    logical_server_ids: list[str], *, _connection: Any = None,
+) -> dict[str, dict[str, Any]]:
     ids = list(dict.fromkeys(str(item) for item in logical_server_ids if str(item).strip()))
     if not ids:
         return {}
     placeholders = ", ".join("?" for _ in ids)
-    with db_session() as connection:
+    with (nullcontext(_connection) if _connection is not None else db_session()) as connection:
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
+        owners = _provider_health_owners(connection, ids)
         topology_rows = connection.execute(
             f"SELECT logical_server_id, topology_kind, selection_policy, active_member_id "
             f"FROM logical_server_topology WHERE logical_server_id IN ({placeholders})",
@@ -842,16 +1617,21 @@ def get_logical_topologies(logical_server_ids: list[str]) -> dict[str, dict[str,
             (PROVIDER_ROLE_VPN_DATAPLANE, *ids),
         ).fetchall()
     members_by_id: dict[str, list[Any]] = {item: [] for item in ids}
+    stored_usable: dict[str, str] = {}
     for row in member_rows:
-        members_by_id.setdefault(str(row["logical_server_id"]), []).append(row)
-    probes_by_id = {str(row["logical_server_id"]): row for row in probe_rows}
+        logical_id = str(row["logical_server_id"])
+        if row["is_active"] and _member_status(row) == "healthy":
+            stored_usable.setdefault(logical_id, row["member_id"])
+        members_by_id.setdefault(logical_id, []).append(_provider_member_health(row, owners.get(logical_id)))
+    probes_by_id = {str(row["logical_server_id"]): row for row in probe_rows
+                    if _provider_sample_visible(row["evidence_json"], owners.get(str(row["logical_server_id"])))}
     result: dict[str, dict[str, Any]] = {}
     for row in topology_rows:
         server_id = str(row["logical_server_id"])
         members = members_by_id.get(server_id, [])
         active = [member for member in members if bool(member["is_active"])]
         usable = [member for member in active if _member_status(member) == "healthy"]
-        active_member_id = row["active_member_id"] or (usable[0]["member_id"] if usable else None)
+        active_member_id = row["active_member_id"] or stored_usable.get(server_id)
         status = "usable" if usable else ("unavailable" if active and all(_member_status(member) == "failed" for member in active) else "unknown")
         result[server_id] = {
             "logical_server_id": server_id,
@@ -1084,7 +1864,10 @@ def get_runtime_logical_topologies(logical_server_ids: list[str]) -> dict[str, d
     return result
 
 
-def observe_active_member(logical_server_id: str, *, update_state: bool = True) -> dict[str, Any]:
+def observe_active_member(
+    logical_server_id: str, *, update_state: bool = True,
+    _bound_runtime: tuple[dict[str, Any], Any, tuple[str, str, str]] | None = None,
+) -> dict[str, Any]:
     topology = get_logical_topology(logical_server_id)
     if topology is None:
         return {"ok": False, "logical_server_id": logical_server_id, "error_code": "LOGICAL_SERVER_NOT_FOUND"}
@@ -1123,7 +1906,11 @@ def observe_active_member(logical_server_id: str, *, update_state: bool = True) 
             "runtime_name": member["runtime_name"],
             "source": "single_member",
         }
-    adapter, operations, capabilities = _runtime_context()
+    if _bound_runtime is None:
+        adapter, operations, capabilities = _runtime_context()
+    else:
+        adapter, operations, _ = _bound_runtime
+        capabilities = set(adapter.get("capabilities") or ())
     with db_session() as connection:
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
     if _runtime_group_state_available(operations, capabilities):
@@ -1229,6 +2016,7 @@ def observe_effective_members() -> dict[str, Any]:
                 """
             ).fetchall()
         ]
+        provider_scopes = _provider_probe_scopes(connection, [logical_id for logical_id, _ in logical_rows])
     results: list[dict[str, Any]] = []
     adapter, operations, capabilities = _runtime_context()
     if (
@@ -1272,6 +2060,7 @@ def observe_effective_members() -> dict[str, Any]:
                     adapter=adapter,
                     probe_reason="background_observation",
                     probe_lane="background",
+                    provider_scope=provider_scopes.get(logical_server_id),
                 )
             )
     else:
@@ -1285,6 +2074,7 @@ def observe_effective_members() -> dict[str, Any]:
                         adapter=item_adapter,
                         probe_reason="background_observation",
                         probe_lane="background",
+                        provider_scope=provider_scopes.get(logical_server_id),
                     )
                 )
             else:
@@ -1337,6 +2127,7 @@ def observe_active_paths() -> dict[str, Any]:
     for logical_server_id in logical_ids:
         with db_session() as connection:
             runtime_name = _logical_runtime_name(connection, logical_server_id)
+            provider_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
         try:
             snapshot = operations.get_active_member_state(runtime_name) if callable(getattr(operations, "get_active_member_state", None)) else operations.get_logical_group_state(runtime_name)
         except Exception as exc:
@@ -1353,6 +2144,7 @@ def observe_active_paths() -> dict[str, Any]:
                 probe_reason="active_observation",
                 probe_lane="active",
                 effective_only=True,
+                provider_scope=provider_scope,
             )
         )
     return {
@@ -1371,31 +2163,35 @@ def check_logical_server_delay(
     probe_lane: str = "manual",
     persist_observation: bool = True,
     expected_selection_revision: int | None = None,
+    _direct_fallback_only: bool = False,
+    _bound_runtime: tuple[dict[str, Any], Any, tuple[str, str, str]] | None = None,
 ) -> dict[str, Any]:
     topology = get_logical_topology(logical_server_id)
     if topology is None:
         return {"ok": False, "logical_server_id": logical_server_id, "error_code": "LOGICAL_SERVER_NOT_FOUND"}
+    if _direct_fallback_only:
+        return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TOPOLOGY_CHANGED"}
     active_members = [member for member in topology["members"] if member["is_active"]]
-    adapter, operations, capabilities = _runtime_context()
+    if _bound_runtime is None:
+        adapter, operations, capabilities = _runtime_context()
+    else:
+        adapter, operations, _ = _bound_runtime
+        capabilities = set(adapter.get("capabilities") or ())
     with db_session() as connection:
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
+        provider_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
     if _native_health_available(operations, capabilities):
+        provider_started_at = None
         try:
-            if (
-                len(active_members) > 1
-                and RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_group", None))
-            ):
+            if len(active_members) > 1 and _runtime_group_probe_available(operations, capabilities):
+                provider_started_at = _utc_timestamp()
                 snapshot = operations.probe_logical_group(
                     logical_runtime_name,
                     test_url=test_url,
                     timeout_ms=timeout_ms,
                 )
-            elif (
-                RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_member", None))
-            ):
-                observation = observe_active_member(logical_server_id, update_state=False)
+            elif _runtime_member_probe_available(operations, capabilities):
+                observation = observe_active_member(logical_server_id, update_state=False, _bound_runtime=_bound_runtime)
                 if not observation.get("ok"):
                     return {
                         "ok": False,
@@ -1408,12 +2204,22 @@ def check_logical_server_delay(
                         "error_message": observation.get("error_message"),
                         "observation": observation,
                     }
+                provider_started_at = _utc_timestamp()
+                member_runtime_name = str(observation["member_runtime_name"])
+                verification_started_at = (
+                    datetime.now(timezone.utc)
+                    if len(active_members) == 1 and _PROVIDER_VERIFICATION_DELAYS.get() is not None else None
+                )
                 snapshot = operations.probe_logical_member(
                     logical_runtime_name,
-                    str(observation["member_runtime_name"]),
+                    member_runtime_name,
                     test_url=test_url,
                     timeout_ms=timeout_ms,
                 )
+                if verification_started_at is not None:
+                    _record_provider_verification_snapshot(
+                        logical_server_id, logical_runtime_name, member_runtime_name, snapshot, verification_started_at,
+                    )
             else:
                 snapshot = operations.get_logical_group_state(logical_runtime_name)
         except Exception as exc:
@@ -1428,8 +2234,9 @@ def check_logical_server_delay(
                 probe_reason=probe_reason, probe_lane=probe_lane,
                 record_probe_outcome=True,
                 expected_selection_revision=expected_selection_revision,
+                provider_scope=provider_scope, provider_started_at=provider_started_at,
             )
-            refreshed = get_logical_topology(logical_server_id)
+            refreshed = _get_operational_topology(logical_server_id)
             effective = next(
                 (member for member in (refreshed or {}).get("members", [])
                  if member.get("member_id") == imported.get("member_id") and member.get("is_active")),
@@ -1460,6 +2267,9 @@ def check_logical_server_delay(
             and effective
             and (effective.get("fresh") and effective.get("status") == "healthy" if persist_observation else effective_status == "healthy")
         )
+        # A deferred write must describe the new sample. The previous database
+        # row can carry a different error, including on the first failed read.
+        error_sample = (effective or {}) if persist_observation else sampled_effective
         return {
             "ok": ok,
             "logical_server_id": logical_server_id,
@@ -1467,13 +2277,17 @@ def check_logical_server_delay(
             "latency_ms": (effective.get("latency_ms") if persist_observation and effective else sampled_effective.get("latency_ms")) if ok else None,
             "member_id": imported.get("member_id"),
             "member_runtime_name": imported.get("member_runtime_name"),
-            "error_code": None if ok else snapshot.get("error_code") or (effective or {}).get("error_code") or "RUNTIME_LOGICAL_PROBE_FAILED",
-            "error_message": None if ok else snapshot.get("error_message") or (effective or {}).get("error_message"),
+            "error_code": None if ok else snapshot.get("error_code") or error_sample.get("error_code") or "RUNTIME_LOGICAL_PROBE_FAILED",
+            "error_message": None if ok else snapshot.get("error_message") or error_sample.get("error_message"),
             "observation": imported,
             "group_delay": None,
             "probe_backend": "runtime_native",
             "runtime_adapter_id": adapter.get("adapter_id"),
-            "pending_observation": {"kind": "runtime_snapshot", "snapshot": snapshot} if not persist_observation else None,
+            "pending_observation": {
+                "kind": "runtime_snapshot", "snapshot": snapshot,
+                **({"provider_scope": provider_scope, "provider_started_at": provider_started_at}
+                   if provider_scope is not None else {}),
+            } if not persist_observation else None,
         }
     if not callable(getattr(operations, "check_delay", None)):
         return {
@@ -1489,7 +2303,7 @@ def check_logical_server_delay(
     group_delay = None
     if len(active_members) > 1:
         group_delay = operations.check_delay(logical_runtime_name, test_url=test_url, timeout_ms=timeout_ms)
-    observation = observe_active_member(logical_server_id, update_state=True)
+    observation = observe_active_member(logical_server_id, update_state=persist_observation, _bound_runtime=_bound_runtime)
     if not observation.get("ok"):
         return {
             "ok": False,
@@ -1503,7 +2317,13 @@ def check_logical_server_delay(
             "observation": observation,
         }
     member_runtime_name = str(observation["member_runtime_name"])
+    observed_at = observation.get("observed_at")
+    if not persist_observation and observation["source"] == "single_member":
+        observed_at = _utc_timestamp()
     result = operations.check_delay(member_runtime_name, test_url=test_url, timeout_ms=timeout_ms)
+    typed_provider_sample = provider_scope is not None and _provider_fallback_sample_typed(result.ok, result.delay_ms)
+    if typed_provider_sample and result.ok is True and len(active_members) == 1:
+        _record_provider_verification_delay(logical_server_id, logical_runtime_name, member_runtime_name, result.delay_ms)
     status = "healthy" if result.ok else "failed"
     evidence = {
         "provider_role": PROVIDER_ROLE_VPN_DATAPLANE,
@@ -1516,24 +2336,55 @@ def check_logical_server_delay(
     }
     if group_delay is not None:
         evidence["group_delay"] = group_delay.to_dict()
-    with db_session() as connection:
-        _persist_member_health(
-            connection,
-            logical_server_id=logical_server_id,
-            member_id=str(observation["member_id"]),
-            status=status,
-            latency_ms=result.delay_ms,
-            error_code=result.error_code,
-            error_message=result.error_message,
-            evidence=evidence,
-            checked_at=_utc_timestamp(),
-        )
-        if result.ok:
-            connection.execute(
-                "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
-                (str(observation["member_id"]), logical_server_id),
+    extra = {}
+    if persist_observation:
+        with db_session() as connection:
+            if provider_scope is not None:
+                connection.execute("BEGIN IMMEDIATE")
+            current_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
+            if not _provider_observation_matches(provider_scope, current_scope):
+                return {"ok": False, "logical_server_id": logical_server_id, "status": "unknown",
+                        "latency_ms": None, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+            _persist_member_health(
+                connection,
+                logical_server_id=logical_server_id,
+                member_id=str(observation["member_id"]),
+                provider_scope=current_scope,
+                provider_witness=_provider_fallback_witness(provider_scope, current_scope, typed=typed_provider_sample),
+                status=status,
+                latency_ms=result.delay_ms,
+                error_code=result.error_code,
+                error_message=result.error_message,
+                evidence=evidence,
+                checked_at=_utc_timestamp(),
             )
+            if result.ok:
+                connection.execute(
+                    "UPDATE logical_server_topology SET active_member_id = ?, updated_at = CURRENT_TIMESTAMP WHERE logical_server_id = ?",
+                    (str(observation["member_id"]), logical_server_id),
+                )
+    else:
+        extra["pending_observation"] = {
+            "kind": "member_health",
+            **({"provider_scope": provider_scope, "provider_fallback_typed": typed_provider_sample}
+               if provider_scope is not None else {}),
+            "baseline_member_id": topology["active_member_id"],
+            "member_id": observation["member_id"],
+            "member_runtime_name": member_runtime_name,
+            "status": status,
+            "latency_ms": result.delay_ms,
+            "error_code": result.error_code,
+            "error_message": result.error_message,
+            "evidence": evidence,
+            "checked_at": _utc_timestamp(),
+            "effective_observation": {
+                "source": observation["source"],
+                "observed_at": observed_at,
+                "runtime_adapter_id": observation.get("runtime_adapter_id"),
+            },
+        }
     return {
+        **extra,
         "ok": result.ok,
         "logical_server_id": logical_server_id,
         "status": "success" if result.ok else "failed",
@@ -1549,6 +2400,136 @@ def check_logical_server_delay(
     }
 
 
+def _bound_native_bulk_delays(
+    logical_ids: list[str], *, operations: Any, runtime_owner: tuple[str, str, str], revision: int,
+    test_url: str, timeout_ms: int, probe_reason: str, probe_lane: str,
+) -> list[dict[str, Any]]:
+    def unavailable(logical_id: str) -> dict[str, Any]:
+        return {
+            "logical_server_id": logical_id, "ok": False, "status": "unknown", "checked_at": None,
+            "error_code": "RUNTIME_LOGICAL_PROBE_FAILED", "probe_backend": "runtime_native",
+            "runtime_adapter_id": runtime_owner[0], "pending_observation": {"kind": _NATIVE_AUTO_BULK},
+        }
+
+    results = {logical_id: unavailable(logical_id) for logical_id in logical_ids}
+    if not results or not runtime_owner[2]:
+        return list(results.values())
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    try:
+        with db_session() as connection:
+            connection.execute("BEGIN")
+            if read_selection_revision(connection) != revision:
+                return list(results.values())
+            owners = _native_bulk_owners(connection, logical_ids)
+            provider_scopes = _provider_probe_scopes(connection, list(owners))
+            direct_ids = _active_direct_target_ids(connection, logical_ids)
+    except ValueError:
+        return list(results.values())
+    for item in direct_ids:
+        results[item]["direct_fallback"] = True
+    if not owners:
+        return list(results.values())
+    provider_started_at = _utc_timestamp()
+    try:
+        snapshots = operations.probe_logical_groups(
+            [owners[item][0] for item in logical_ids if item in owners], test_url=test_url, timeout_ms=timeout_ms,
+        )
+    except Exception:
+        # A failed batch transport witnesses no individual group's state.
+        return list(results.values())
+
+    by_target: dict[str, list[dict[str, Any]]] = {}
+    for snapshot in snapshots if isinstance(snapshots, list) else []:
+        target = snapshot.get("logical_runtime_target") if isinstance(snapshot, dict) else None
+        if isinstance(target, str):
+            by_target.setdefault(target, []).append(snapshot)
+    now = datetime.now(timezone.utc)
+    for logical_id, owner in owners.items():
+        target, roster, _ = owner
+        matches = by_target.get(target, [])
+        if len(matches) != 1:
+            continue
+        snapshot = matches[0]
+        group_stamp = snapshot.get("checked_at")
+        group_time = _native_bulk_timestamp(snapshot.get("observed_at") if group_stamp is None else group_stamp, now=now)
+        members = snapshot.get("members")
+        if (
+            not group_time or not _native_bulk_fresh(group_time, now) or not isinstance(members, list)
+            or type(snapshot.get("ok")) is not bool or not _native_probe_error_fields_valid(snapshot)
+            or snapshot.get("probe_outcome") not in (None, "success", "timeout")
+        ):
+            continue
+
+        by_name = {name: member_id for member_id, name, _ in roster}
+        effective_name = snapshot.get("effective_member_runtime_identity")
+        observed: dict[str, dict[str, Any]] = {}
+        for member in members:
+            name = member.get("runtime_identity") if isinstance(member, dict) else None
+            if not isinstance(name, str) or name not in by_name or name in observed:
+                break
+            sample_time = _native_bulk_timestamp(member.get("checked_at"), now=now)
+            status = member.get("status")
+            latency = member.get("latency_ms")
+            if (
+                status not in ("healthy", "failed", "unknown", "stale", "unsupported")
+                or not _native_probe_error_fields_valid(member)
+                or ((status == "healthy" or latency is not None) and (type(latency) is not int or not 0 <= latency <= 65535))
+                or (not sample_time and (member.get("checked_at") is not None or status in ("healthy", "failed")))
+            ):
+                break
+            observed[name] = {
+                "runtime_identity": name, "checked_at": sample_time, "status": status, "latency_ms": latency,
+                "error_code": member.get("error_code"), "error_message": member.get("error_message"),
+                **({"_provider_checked_at": member.get("checked_at")} if logical_id in provider_scopes else {}),
+            }
+        if len(observed) != len(members):
+            continue
+        effective = observed.get(effective_name) if isinstance(effective_name, str) else None
+        timeout = (
+            snapshot["ok"] is False and not members and effective_name in (None, "")
+            and snapshot.get("error_code") == "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT"
+            and snapshot.get("probe_outcome") in (None, "timeout")
+        )
+        if timeout:
+            checked_at = group_time
+        elif (
+            snapshot["ok"] is True and snapshot.get("probe_outcome") in (None, "success")
+            and effective and effective.get("status") in ("healthy", "failed")
+        ):
+            checked_at = effective["checked_at"]
+        else:
+            continue
+        if not checked_at or not _native_bulk_fresh(checked_at, now):
+            continue
+        ok = not timeout and effective["status"] == "healthy"
+        latency = effective.get("latency_ms") if ok else None
+        results[logical_id] = {
+            **results[logical_id], "ok": ok, "status": "success" if ok else "failed",
+            "latency_ms": latency, "checked_at": checked_at,
+            "member_id": by_name[effective_name] if effective else None, "member_runtime_name": effective_name,
+            "error_code": None if ok else (
+                snapshot.get("error_code") or (effective or {}).get("error_code") or "RUNTIME_LOGICAL_PROBE_FAILED"
+            ),
+            "error_message": None if ok else snapshot.get("error_message") or (effective or {}).get("error_message"),
+            "pending_observation": {
+                "kind": _NATIVE_AUTO_BULK,
+                "snapshot": {
+                    "ok": snapshot["ok"], "logical_runtime_target": target,
+                    "effective_member_runtime_identity": effective_name, "checked_at": group_time,
+                    "observed_at": group_time, "members": list(observed.values()),
+                    "probe_outcome": _group_probe_outcome(snapshot),
+                    "error_code": snapshot.get("error_code"), "error_message": snapshot.get("error_message"),
+                },
+                "owner": owner, "revision": revision, "checked_at": checked_at, "runtime": runtime_owner,
+                "reason": probe_reason, "lane": probe_lane,
+                **({"provider_scope": provider_scopes[logical_id], "provider_started_at": provider_started_at}
+                   if logical_id in provider_scopes else {}),
+            },
+        }
+    return list(results.values())
+
+
 def check_logical_server_delays(
     logical_server_ids: list[str],
     *,
@@ -1558,15 +2539,25 @@ def check_logical_server_delays(
     probe_lane: str = "manual",
     persist_observation: bool = True,
     expected_selection_revision: int | None = None,
+    _bound_runtime: tuple[dict[str, Any], Any, tuple[str, str, str]] | None = None,
 ) -> list[dict[str, Any]] | None:
     ordered_ids = list(dict.fromkeys(str(item) for item in logical_server_ids if str(item).strip()))
-    adapter, operations, capabilities = _runtime_context()
+    if _bound_runtime is None:
+        adapter, operations, capabilities = _runtime_context()
+    else:
+        adapter, operations, runtime_owner = _bound_runtime
+        capabilities = set(adapter.get("capabilities") or ())
     if not (
         _native_health_available(operations, capabilities)
         and RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY in capabilities
         and callable(getattr(operations, "probe_logical_groups", None))
     ):
         return None
+    if _bound_runtime is not None and not persist_observation and probe_lane != "manual" and type(expected_selection_revision) is int:
+        return _bound_native_bulk_delays(
+            ordered_ids, operations=operations, runtime_owner=runtime_owner, revision=expected_selection_revision,
+            test_url=test_url, timeout_ms=timeout_ms, probe_reason=probe_reason, probe_lane=probe_lane,
+        )
     with db_session() as connection:
         if not ordered_ids:
             return []
@@ -1581,8 +2572,10 @@ def check_logical_server_delays(
             for logical_id in ordered_ids
             if logical_id in existing_ids
         }
+        provider_scopes = _provider_probe_scopes(connection, ordered_ids)
     if len(runtime_names) != len(ordered_ids):
         return None
+    provider_started_at = _utc_timestamp()
     try:
         snapshots = operations.probe_logical_groups(
             [runtime_names[logical_id] for logical_id in ordered_ids],
@@ -1615,8 +2608,9 @@ def check_logical_server_delays(
                 probe_lane=probe_lane,
                 record_probe_outcome=True,
                 expected_selection_revision=expected_selection_revision,
+                provider_scope=provider_scopes.get(logical_id), provider_started_at=provider_started_at,
             )
-            refreshed = get_logical_topology(logical_id)
+            refreshed = _get_operational_topology(logical_id)
             current_members = (refreshed or {}).get("members", [])
         else:
             # Use the fresh native snapshot for health, but map its effective
@@ -1669,7 +2663,11 @@ def check_logical_server_delays(
                 "group_delay": None,
                 "probe_backend": "runtime_native",
                 "runtime_adapter_id": adapter.get("adapter_id"),
-                "pending_observation": {"kind": "runtime_snapshot", "snapshot": snapshot} if not persist_observation else None,
+                "pending_observation": {
+                    "kind": "runtime_snapshot", "snapshot": snapshot,
+                    **({"provider_scope": provider_scopes[logical_id], "provider_started_at": provider_started_at}
+                       if logical_id in provider_scopes else {}),
+                } if not persist_observation else None,
             }
         )
     return results
@@ -1692,21 +2690,19 @@ def check_member_delay(
     adapter, operations, capabilities = _runtime_context()
     with db_session() as connection:
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
+        provider_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
     if _native_health_available(operations, capabilities):
+        provider_started_at = None
         try:
-            if (
-                RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_member", None))
-            ):
+            if _runtime_member_probe_available(operations, capabilities):
+                provider_started_at = _utc_timestamp()
                 snapshot = operations.probe_logical_member(
                     logical_runtime_name,
                     member["runtime_name"],
                     timeout_ms=timeout_ms,
                 )
-            elif (
-                RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE in capabilities
-                and callable(getattr(operations, "probe_logical_group", None))
-            ):
+            elif _runtime_group_probe_available(operations, capabilities):
+                provider_started_at = _utc_timestamp()
                 snapshot = operations.probe_logical_group(
                     logical_runtime_name,
                     timeout_ms=timeout_ms,
@@ -1719,15 +2715,19 @@ def check_member_delay(
                 error_code=_probe_error_code(exc, "RUNTIME_LOGICAL_MEMBER_PROBE"),
                 error_message=str(exc),
             )
-        _import_runtime_snapshot(
+        imported = _import_runtime_snapshot(
             logical_server_id,
             snapshot,
             adapter=adapter,
             probe_reason=probe_reason,
             probe_lane=probe_lane,
             update_active=True,
+            provider_scope=provider_scope, provider_started_at=provider_started_at,
         )
-        refreshed = get_logical_topology(logical_server_id)
+        if provider_scope is not None and imported.get("error_code") == "VPN_AUTO_SELECTION_STALE_STATE":
+            return {"ok": False, "logical_server_id": logical_server_id, "member_id": member_id,
+                    "status": "unknown", "latency_ms": None, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
+        refreshed = _get_operational_topology(logical_server_id)
         current = next(
             (item for item in (refreshed or {}).get("members", []) if item.get("member_id") == member_id),
             None,
@@ -1754,12 +2754,22 @@ def check_member_delay(
     result = operations.check_delay(member["runtime_name"], timeout_ms=timeout_ms)
     status = "healthy" if result.ok else "failed"
     with db_session() as connection:
+        if provider_scope is not None:
+            connection.execute("BEGIN IMMEDIATE")
+        current_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
+        if not _provider_observation_matches(provider_scope, current_scope):
+            return {"ok": False, "logical_server_id": logical_server_id, "member_id": member_id,
+                    "status": "unknown", "latency_ms": None, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
         _persist_member_health(
             connection,
             logical_server_id=logical_server_id,
             member_id=member_id,
             status=status,
             latency_ms=result.delay_ms,
+            provider_scope=current_scope,
+            provider_witness=_provider_fallback_witness(
+                provider_scope, current_scope, typed=_provider_fallback_sample_typed(result.ok, result.delay_ms),
+            ),
             error_code=result.error_code,
             error_message=result.error_message,
             evidence={
@@ -1851,6 +2861,8 @@ def probe_members(*, budget: int = 12, timeout_ms: int = 5000, healthy_ttl_secon
                 logical_server_id: _logical_runtime_name(connection, logical_server_id)
                 for logical_server_id in logical_ids
             }
+            provider_scopes = _provider_probe_scopes(connection, logical_ids)
+        provider_started_at = _utc_timestamp()
         try:
             snapshots = operations.probe_logical_groups(
                 [runtime_names[logical_server_id] for logical_server_id in logical_ids],
@@ -1879,11 +2891,12 @@ def probe_members(*, budget: int = 12, timeout_ms: int = 5000, healthy_ttl_secon
                     adapter=adapter,
                     probe_reason="background_member_probe",
                     probe_lane="background",
-                    record_probe_outcome=True,
+                    record_probe_outcome=True, provider_scope=provider_scopes.get(logical_server_id),
+                    provider_started_at=provider_started_at,
                 )
         results = []
         for logical_server_id, member_id in selected:
-            topology = get_logical_topology(logical_server_id)
+            topology = _get_operational_topology(logical_server_id)
             snapshot = snapshots_by_target.get(runtime_names[logical_server_id]) or {}
             member = next(
                 (item for item in (topology or {}).get("members", []) if item.get("member_id") == member_id),

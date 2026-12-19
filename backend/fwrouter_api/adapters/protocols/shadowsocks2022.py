@@ -111,15 +111,24 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
         return ProtocolHookResult(False)
     settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
     servers = settings.get("servers") if isinstance(settings.get("servers"), list) else []
-    server = servers[0] if servers and isinstance(servers[0], dict) else {}
-    cipher = str(server.get("method") or "").lower()
-    if cipher not in CIPHERS:
+    # A legacy-only outbound is not owned by this adapter. Look past the
+    # first entry so a mixed list cannot change classification by reordering.
+    if not any(
+        isinstance(entry, dict) and str(entry.get("method") or "").lower() in CIPHERS
+        for entry in servers
+    ):
         return ProtocolHookResult(False)
     stream = outbound.get("streamSettings") if isinstance(outbound.get("streamSettings"), dict) else {}
     if str(stream.get("security") or "none").lower() != "none":
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_security", "streamSettings.security"),))
     if str(stream.get("network") or "tcp").lower() != "tcp":
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_transport", "streamSettings.network"),))
+    if len(servers) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.servers"),)
+        )
+    server = servers[0]
+    cipher = str(server.get("method") or "").lower()
     return ProtocolHookResult(True, proxy={
         "name": str(outbound.get("remarks") or outbound.get("name") or outbound.get("tag") or server.get("address") or "").strip(),
         "type": "ss", "server": server.get("address"), "port": server.get("port"),

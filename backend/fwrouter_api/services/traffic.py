@@ -4,6 +4,8 @@ import json
 import hashlib
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
@@ -20,6 +22,8 @@ from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_li
 
 TRAFFIC_PATHS = {"direct", "vpn", "blocked"}
 TRAFFIC_HISTORY_RETENTION_MONTHS = 12
+_MONTHLY_REFRESH_AFTER = 15
+_MONTHLY_CACHE_TTL = 120.0
 LOG_DEDUPLICATION_COOLDOWN_SECONDS = 86400
 _TRAFFIC_ACCOUNTING_LOCK = RLock()
 _EXTERNAL_ACCOUNTING_CAPABILITY = object()
@@ -78,10 +82,10 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
     # Keep one bounded entry per owner. Force refresh after 15s without
     # discarding the last successful read when a refresh fails.
     cached = peek_live_probe_cache(cache_key)
-    refresh = cached is not None and time.monotonic() - cached[0] >= 15
+    refresh = cached is not None and time.monotonic() - cached[0] >= _MONTHLY_REFRESH_AFTER
     try:
         _, result = get_live_probe_cache(
-            cache_key, ttl_seconds=120.0, loader=load, force_refresh=refresh,
+            cache_key, ttl_seconds=_MONTHLY_CACHE_TTL, loader=load, force_refresh=refresh,
         )
     except Exception as exc:
         if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
@@ -813,6 +817,63 @@ def monthly_rows_from_snapshot(payload: dict[str, Any], *, subject_id: str | Non
     return rows[:max(1, min(limit, 500))]
 
 
+@contextmanager
+def readonly_monthly_snapshot() -> Iterator[dict[str, Any]]:
+    """Fence local DTO assembly against an owner change. Never refresh the source."""
+    owner = get_external_traffic_accounting_owner()
+    identity = _traffic_owner_identity(owner)
+    source = "fwrouter"
+    sampled_at = coverage_started_at = epoch_key = None
+    freshness = "unknown"
+    if owner is None:
+        rows = list_monthly_traffic(source="legacy", limit=500)
+        complete = len(rows) < 500
+    else:
+        cached = peek_live_probe_cache("traffic.external_monthly." + identity)
+        if cached is None:
+            raise ExternalTrafficSourceUnavailable("Monthly snapshot is unavailable.")
+        cached_at, payload = cached
+        cache_age = time.monotonic() - cached_at
+        # The loader already checked every page, row and counter before publication.
+        source = payload.get("source")
+        epoch = payload.get("accounting_epoch")
+        if (not 0 <= cache_age < _MONTHLY_CACHE_TTL
+                or payload.get("source_complete") is not True or payload.get("page_complete") is not True
+                or payload.get("status") != "ok" or payload.get("period_timezone") != "UTC"
+                or not isinstance(source, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", source)
+                or not isinstance(epoch, str) or not epoch.strip() or not payload.get("snapshot_id")):
+            raise ExternalTrafficSourceUnavailable("Monthly snapshot is invalid.")
+        try:
+            sampled = datetime.fromisoformat(str(payload.get("sampled_at")).replace("Z", "+00:00"))
+            sample_age = (datetime.now(timezone.utc) - sampled).total_seconds()
+        except (TypeError, ValueError) as exc:
+            raise ExternalTrafficSourceUnavailable("Invalid monthly sample time.") from exc
+        if sample_age < -15:
+            raise ExternalTrafficSourceUnavailable("Future monthly sample time.")
+        sampled_at = sampled.isoformat()
+        interval = int((owner.get("collector_config") or {}).get("interval_seconds") or 300)
+        if cache_age >= _MONTHLY_REFRESH_AFTER or sample_age > max(120, interval * 2):
+            freshness = "stale"
+        if payload.get("coverage_started_at"):
+            try:
+                start = datetime.fromisoformat(str(payload["coverage_started_at"]).replace("Z", "+00:00"))
+                if start.tzinfo is not None and start <= sampled:
+                    coverage_started_at = start.isoformat()
+            except ValueError:
+                pass  # An optional, malformed coverage claim is not evidence.
+        epoch_key = f"{identity}:{epoch}"  # Internal only; the facade exposes an opaque ID.
+        rows = monthly_rows_from_snapshot(payload, limit=500)
+        complete = len(rows) == len(payload["traffic_monthly"])
+
+    yield {
+        "rows": rows, "complete": complete, "source": source, "period_timezone": "UTC",
+        "sampled_at": sampled_at, "coverage_started_at": coverage_started_at,
+        "epoch_key": epoch_key, "freshness": freshness,
+    }
+    if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
+        raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
+
+
 def list_monthly_traffic(
     *,
     subject_id: str | None = None,
@@ -920,6 +981,24 @@ def _record_traffic_samples_unlocked(
     dry_run: bool,
     accounting_owner: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    # Each native delta is measured against the same pre-batch snapshot.
+    # Reject ambiguous keys before validation can discard either occurrence.
+    if accounting_owner is None:
+        first_index: dict[str, int] = {}
+        for index, payload in enumerate(samples):
+            key = str(payload.get("counter_key") or "").strip()
+            if not key:
+                continue
+            if key in first_index:
+                return {
+                    "ok": False, "error_code": "TRAFFIC_DUPLICATE_COUNTER_KEY",
+                    "collector": collector, "dry_run": dry_run, "received_count": len(samples),
+                    "invalid_count": 2, "invalid_samples": [{"index": first_index[key]}, {"index": index}],
+                    "processed": [], "processed_count": 0, "updated_count": 0, "seeded_count": 0,
+                    "total_rx_delta": 0, "total_tx_delta": 0,
+                }
+            first_index[key] = index
+
     normalized_samples: list[TrafficCounterSample] = []
     invalid_samples: list[dict[str, Any]] = []
 
@@ -1426,6 +1505,8 @@ def collect_traffic_from_script(
         collector=collector,
         dry_run=dry_run,
     )
+    if collected.get("error_code") == "TRAFFIC_DUPLICATE_COUNTER_KEY":
+        return {**collected, "script_id": script_id}
     if not dry_run:
         cleanup_traffic_history(dry_run=False)
 

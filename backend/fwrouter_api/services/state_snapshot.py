@@ -32,7 +32,7 @@ from fwrouter_api.services.runtime_adapters import (
 )
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
-from fwrouter_api.services.subjects import get_subject, list_subjects
+from fwrouter_api.services.subjects import SUBJECT_PAGE_LIMIT, get_subject, list_subjects_page
 from fwrouter_api.services.watchdog_status import load_watchdog_module
 from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state
 from fwrouter_api.services.subject_server_override_codec import project_row
@@ -373,16 +373,22 @@ class StateSnapshot:
         wanted = str(name)
         return next((item for item in self.modules() if item.get("module_name") == wanted), {})
 
-    def subjects(self, *, include_deleted: bool = False, limit: int = 500) -> list[dict[str, Any]]:
-        key = f"subjects:{include_deleted}:{limit}"
-        return self._get(key, lambda: list_subjects(include_deleted=include_deleted, limit=limit))
+    def subject_page(
+        self, *, include_deleted: bool = False, limit: int = SUBJECT_PAGE_LIMIT,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        limit = max(1, min(limit, SUBJECT_PAGE_LIMIT))
+        key = f"subject_page:{include_deleted}:{limit}"
+        return self._get(key, lambda: list_subjects_page(include_deleted=include_deleted, limit=limit))
+
+    def subjects(self, *, include_deleted: bool = False, limit: int = SUBJECT_PAGE_LIMIT) -> list[dict[str, Any]]:
+        return self.subject_page(include_deleted=include_deleted, limit=limit)[0]
 
     def subject(self, subject_id: str, *, include_deleted: bool = False) -> dict[str, Any] | None:
         cache_key = f"subject:{include_deleted}:{subject_id}"
         return self._get(cache_key, lambda: get_subject(subject_id))
 
     def active_subjects(self) -> list[dict[str, Any]]:
-        return [item for item in self.subjects(include_deleted=False, limit=1000) if not bool(item.get("is_deleted"))]
+        return [item for item in self.subjects() if not bool(item.get("is_deleted"))]
 
     def routing_global_state(self) -> dict[str, Any] | None:
         return self._get("routing_global_state", _read_routing_global_state_snapshot)

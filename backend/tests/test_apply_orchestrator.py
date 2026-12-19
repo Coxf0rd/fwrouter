@@ -104,13 +104,13 @@ def test_apply_implementation_has_no_reverse_facade_imports():
                 ), path.name
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id != "_facade_attr", path.name
-                if path.name != "apply_orchestrator.py" and isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                    assert node.func.id != "attribute_alias_view", path.name
                 if path.name != "apply_orchestrator.py":
-                    if isinstance(node, ast.Name):
-                        assert node.id != "orchestrator", path.name
-                    if isinstance(node, ast.ImportFrom):
-                        assert node.module != "fwrouter_api.services.module_attribute_aliases", path.name
+                    assert node.func.id != "attribute_alias_view", path.name
+            if path.name != "apply_orchestrator.py":
+                if isinstance(node, ast.Name):
+                    assert node.id != "orchestrator", path.name
+                if isinstance(node, ast.ImportFrom):
+                    assert node.module != "fwrouter_api.services.module_attribute_aliases", path.name
 
 
 def test_legacy_facade_patch_reaches_dispatch_and_restores(monkeypatch):
@@ -207,18 +207,33 @@ def test_commit_manual_rules_apply_passes_manual_active_text(monkeypatch):
     }
 
 
-def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
+@pytest.fixture
+def pinned_manual_draft(monkeypatch, tmp_path, request):
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import initialize_database
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    files = rules.get_manual_rules_texts()
+    files["draft_path"].parent.mkdir(parents=True, exist_ok=True)
+    draft = getattr(request, "param", "VPN new.example\n")
+    if draft is not None:
+        files["draft_path"].write_text(draft, encoding="utf-8")
+    files["active_path"].write_text("DIRECT old.example\n", encoding="utf-8")
+    return {"draft_version": rules.get_manual_rules_texts()["draft_version"]}, draft or ""
+
+
+@pytest.mark.parametrize("pinned_manual_draft", ["VPN new.example\n", "", None], indirect=True)
+def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch, pinned_manual_draft):
+    payload, expected = pinned_manual_draft
     previous_active_text = "DIRECT old.example\n"
-    manual_validation = validate_manual_rules("VPN new.example\n")
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(orchestrator, "mark_rules_job_running", lambda **_kwargs: None)
-    monkeypatch.setattr(orchestrator, "get_manual_rules_texts",
-                        lambda: {"active_text": previous_active_text})
-    monkeypatch.setattr(orchestrator, "prepare_manual_rules_candidate", lambda **_kwargs: {
-        "manual_validation": manual_validation,
-        "effective_artifact": {"rules": []},
-    })
+    monkeypatch.setattr("fwrouter_api.services.rules_compile.build_runtime_enforcement_state", lambda: {})
+    monkeypatch.setattr(rules, "write_rules_candidate", lambda **_kwargs: {})
+    # The worker reads once via the orchestrator; the compiler must consume that same snapshot.
+    monkeypatch.setattr(rules, "get_manual_rules_texts", lambda: pytest.fail("second candidate read"))
     monkeypatch.setattr(orchestrator, "get_routing_snapshot", lambda: {})
     monkeypatch.setattr(orchestrator, "_load_subjects_with_overrides", lambda **_kwargs: [])
     monkeypatch.setattr(orchestrator, "_load_user_override_map", lambda: {})
@@ -246,10 +261,11 @@ def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
 
     result = _execute_apply_manual_rules(
         {"job_id": "job-1", "requested_by": "pytest:manual-apply"},
-        {},
+        payload,
     )
 
     assert result["ok"] is True
+    assert captured["draft_text"] == expected
     assert orchestrator.validate_manual_rules(previous_active_text)["valid"] is True
     audit = captured["audit_change"]
     assert audit["requested_by"] == "pytest:manual-apply"
@@ -257,17 +273,17 @@ def test_manual_rules_apply_audit_counts_prior_rules(monkeypatch):
         "sha256": hashlib.sha256(previous_active_text.encode("utf-8")).hexdigest(),
         "rule_count": 1,
     }
-    assert audit["new_value"]["rule_count"] == 1
+    assert audit["new_value"]["rule_count"] == (1 if expected else 0)
 
 
-def test_manual_rules_persistence_failure_does_not_mask_original_exception(monkeypatch):
+def test_manual_rules_persistence_failure_does_not_mask_original_exception(monkeypatch, pinned_manual_draft):
     monkeypatch.setattr(orchestrator, "mark_rules_job_running", lambda **_kwargs: None)
     monkeypatch.setattr(rules_handlers, "_execute_apply_manual_rules_running",
                         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("renderer root cause")))
     monkeypatch.setattr(orchestrator, "_persist_rules_error",
                         lambda **_kwargs: (_ for _ in ()).throw(OSError("projection unavailable")))
     with pytest.raises(RuntimeError, match="renderer root cause"):
-        _execute_apply_manual_rules({"job_id": "job-failed", "requested_by": "pytest"}, {})
+        _execute_apply_manual_rules({"job_id": "job-failed", "requested_by": "pytest"}, pinned_manual_draft[0])
 
 
 def test_mark_rules_job_success_forwards_audit_change_without_mutating_it(monkeypatch):
@@ -422,6 +438,632 @@ def _seed_clean_direct_server_mode_intent() -> None:
         connection.execute("DELETE FROM servers")
 
 
+@pytest.mark.parametrize(
+    ("rule", "default", "requires_vpn", "path_kind", "dns_ready"),
+    [
+        pytest.param("DIRECT 192.0.2.0/24", "direct", False, "ip_only", False, id="direct-only"),
+        pytest.param("VPN 198.51.100.0/24", "direct", True, "ip_only", False, id="vpn-cidr"),
+        pytest.param("DIRECT 192.0.2.0/24", "vpn", True, "ip_only", False, id="vpn-default"),
+        pytest.param("DIRECT scoped.example", "direct", False, "domain_aware", False, id="domain-without-dns"),
+        pytest.param("DIRECT scoped.example", "direct", False, "domain_aware", True, id="direct-domain-with-dns"),
+        pytest.param("VPN scoped.example", "direct", True, "domain_aware", True, id="vpn-domain-with-dns"),
+    ],
+)
+def test_core_only_selective_preflight_does_not_authorize_mode_commit(
+    monkeypatch, tmp_path, isolated_host_observations, rule, default, requires_vpn, path_kind, dns_ready,
+):
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import dataplane_global, dnsmasq, external_vpn, mihomo_config_status
+    from fwrouter_api.services.action_contract import build_job_action_response
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET selective_default=? WHERE id=1", (default,))
+        selection = read_selection_fence(connection)
+
+    validated = validate_manual_rules(rule)
+    assert validated["valid"] is True
+    artifact = {"selective_default": default, "rules": validated["rules"]}
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", lambda: artifact)
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": dns_ready})
+    monkeypatch.setattr(mihomo_config_status, "_resolved_base_config_path", lambda: str(tmp_path / "config.yaml"))
+    monkeypatch.setattr(mihomo_config_status, "_resolved_candidate_config_path", lambda: str(tmp_path / "next.yaml"))
+    for name in ("_current_routing_drift", "_applied_manifest_routing_drift"):
+        monkeypatch.setattr(handlers, name, lambda **kwargs: {"detected": False})
+    monkeypatch.setattr(handlers, "touch_job_running", lambda job_id: None)
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+
+    validations = []
+    reconciles = []
+    reconcile = handlers._reconcile_vpn_runtime_for_apply
+
+    def observe_validation(mode, *, routing):
+        assert xray_writer_guard_is_held()
+        assert mode == routing["desired_mode"] == "selective"
+        assert routing["selective_default"] == default
+        validation = dataplane_global.validate_global_mode_request(mode, routing=routing)
+        validations.append(validation)
+        return validation
+
+    def observe_reconcile(**kwargs):
+        assert xray_writer_guard_is_held()
+        outcome = reconcile(**kwargs)
+        reconciles.append(outcome["error_code"])
+        return outcome
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Core-only refusal must not probe external VPN, apply or commit")
+
+    monkeypatch.setattr(handlers, "validate_global_mode_request", observe_validation)
+    # Here Core-only absence is unconfirmed; even matching rules cannot bypass reconciliation.
+    monkeypatch.setattr(handlers, "_server_mode_requires_mihomo_reconcile", lambda routing: True)
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", observe_reconcile)
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbidden)
+    for name in ("_run_pipeline_for_state", "_run_pipeline_for_manifest", "_commit_global_mode"):
+        monkeypatch.setattr(handlers, name, forbidden)
+
+    result = handlers._execute_set_global_mode(
+        {"job_id": "core-only-selective", "requested_by": "pytest"}, {"mode": "selective"},
+    )
+
+    (validation,) = validations
+    preflight = validation["preflight"]
+    assert preflight["selective_rules"]["rules_count"] == 1
+    assert preflight["selective_rules"]["path_kind"] == path_kind
+    assert preflight["selective_rules"]["domain_rules_count"] == (1 if path_kind == "domain_aware" else 0)
+    assert preflight["selective_rules"]["selective_default"] == default
+    assert preflight["selective_rules"]["requires_vpn_runtime"] is requires_vpn
+    assert preflight["dnsmasq_selective_status"]["ok"] is dns_ready
+    assert preflight["mihomo"]["runtime_state"] == MihomoRuntimeState.NOT_CONFIGURED.value
+    assert preflight["selective_degraded"] is requires_vpn
+    assert preflight["selective_vpn_ready"] is (not requires_vpn)
+    assert preflight["selective_vpn_policy_ready"] is False
+    assert preflight["vpn_egress_ready"] is False
+    if path_kind == "domain_aware" and not dns_ready:
+        assert validation["ok"] is False
+        assert validation["missing"] == [dataplane_global.MISSING_DNSMASQ_DOMAIN_SELECTIVE]
+        assert preflight["missing_by_mode"]["selective"] == validation["missing"]
+        assert reconciles == []
+        assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
+        message = "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+        assert validation["message"] == result["message"] == message
+        response = build_job_action_response(
+            {"status": "failed", "result": {"mutation": result}}, result_key="routing_mutation",
+        )
+        assert response.ok is False
+        assert response.error == {"code": result["code"], "message": message}
+        assert response.data["routing_mutation"]["message"] == message
+    else:
+        assert validation["ok"] is True
+        assert preflight["missing_by_mode"]["selective"] == []
+        assert reconciles == ["MODULE_NOT_FOUND"]
+        assert (result["stage"], result["code"]) == ("lifecycle", "MIHOMO_RECONCILE_FAILED")
+
+    assert result["ok"] is False
+    assert result["apply_id"] is None
+    assert result["runtime_state_unchanged"] is True
+    assert not xray_writer_guard_is_held()
+    routing = handlers.get_routing_snapshot()
+    assert routing["desired_mode"] == routing["applied_mode"] == "direct"
+    assert routing["apply_state"] == "failed"
+    assert routing["error_code"] == result["code"]
+    assert routing["error_message"] == result["message"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == selection
+
+
+def test_core_only_direct_selective_initial_transition_uses_exact_rules(monkeypatch, isolated_host_observations):
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.services import apply_orchestrator_handler_common, apply_orchestrator_results as results
+    from fwrouter_api.services import dataplane_global, dnsmasq
+    from fwrouter_api.services.rules_compile import build_effective_rules_artifact
+
+    _seed_clean_direct_server_mode_intent()
+    artifact = build_effective_rules_artifact(
+        manual_validation=validate_manual_rules("DIRECT 192.0.2.0/24"),
+        selective_default="direct",
+        runtime_enforcement={"enforcement_level": "unknown"},
+    )
+    assert any(rule.get("protected") is True and rule["value"] == "localhost" for rule in artifact["rules"])
+    raw_summary = dataplane_global._selective_rules_summary(artifact)
+    assert raw_summary["direct_rules_count"] < raw_summary["rules_count"]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Confirmed Core-only Selective must not reconcile VPN or reuse a precompiled profile")
+
+    def fresh_rules(*, fresh):
+        assert fresh is True
+        return artifact
+
+    def apply_candidate(**kwargs):
+        assert kwargs["routing"]["desired_mode"] == "selective"
+        assert kwargs["input_data"]["core_only_selective"] is True
+        assert kwargs["extra"]["rules_effective"] is artifact
+        return {"ok": True, "apply_id": "verified-core-apply"}
+
+    def commit(**kwargs):
+        assert kwargs["mode"] == "selective"
+        assert kwargs["expected_apply_id"] == "verified-core-apply"
+        return {"desired_mode": "selective", "applied_mode": "selective"}
+
+    monkeypatch.setattr(apply_orchestrator_handler_common, "vpn_runtime_not_configured", lambda routing: True)
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    # Subject enrichment reads the previous live state independently of the
+    # fresh candidate. Keep that read isolated from the rules artifact store.
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator_state.build_runtime_enforcement_state",
+        lambda: {"enforcement_level": "unknown", "traffic_enforcement_guaranteed": False},
+    )
+    monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", forbidden)
+    monkeypatch.setattr(handlers, "read_effective_rules_artifact", fresh_rules)
+    for name in ("_current_routing_drift", "_applied_manifest_routing_drift"):
+        monkeypatch.setattr(handlers, name, lambda **kwargs: {"detected": False})
+    for name in ("_reconcile_vpn_runtime_for_apply", "mihomo_runtime_satisfies_routing",
+                 "load_precompiled_global_mode_profile", "_run_pipeline_for_manifest"):
+        monkeypatch.setattr(handlers, name, forbidden)
+    monkeypatch.setattr(handlers, "touch_job_running", lambda job_id: None)
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", apply_candidate)
+    monkeypatch.setattr(handlers, "_commit_global_mode", commit)
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "global_selective_enforced", "traffic_enforcement_guaranteed": True,
+    })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "nft_owned_table")
+    response = handlers._execute_set_global_mode(
+        {"job_id": "core-only-direct-selective", "requested_by": "pytest"}, {"mode": "selective"},
+    )
+    assert response["ok"] and response["stage"] == "commit"
+    assert response["routing"]["applied_mode"] == "selective"
+
+
+@pytest.mark.parametrize("case", [
+    "owned", "missing-receipt", "wrong-revision", "wrong-plan", "changed-last-good",
+    "vpn-rules", "new-policy", "unknown-live", "vpn-subject", "runtime-owner", "dns-unverified",
+    "candidate-protection", "history-protection", "unknown-key",
+])
+def test_core_only_selective_reapply_requires_owned_unchanged_policy(
+    monkeypatch, tmp_path, isolated_host_observations, case,
+):
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import dataplane_global, dataplane_nft_artifacts, dnsmasq, native_proof
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.rules_compile import build_effective_rules_artifact
+    from fwrouter_api.services.runtime_adapters import vpn_policy_requires_runtime
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET desired_mode='selective', applied_mode='selective'")
+        connection.execute(
+            "UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', apply_state='clean' "
+            "WHERE module_name='core'"
+        )
+        revision = read_core_intent_revision(connection)
+        connection.execute(
+            "INSERT INTO apply_versions (apply_id, manifest_path, status, summary_json, core_intent_revision) "
+            "VALUES ('owned-apply', 'synthetic', 'applied', ?, ?)",
+            (json.dumps({"mode": "apply", "enforcement_level": "global_selective_enforced"}), revision),
+        )
+        if case == "vpn-subject":
+            connection.execute(
+                "INSERT INTO subjects (subject_id, subject_type, stable_key, desired_mode, applied_mode, is_active) "
+                "VALUES ('synthetic-vpn', 'lan', 'synthetic-vpn', 'vpn', 'vpn', 1)"
+            )
+    assert vpn_policy_requires_runtime() is True  # legacy generic classification is unchanged
+    routing = handlers.get_routing_snapshot()
+    direct_rule = "DIRECT only.example" if case == "dns-unverified" else "DIRECT 192.0.2.0/24"
+    old = build_effective_rules_artifact(
+        manual_validation=validate_manual_rules(direct_rule),
+        selective_default="direct",
+        runtime_enforcement={"enforcement_level": "unknown"},
+    )
+    new_rules = {
+        "vpn-rules": direct_rule + "\nVPN 198.51.100.0/24",
+        "new-policy": "DIRECT 203.0.113.0/24",
+    }.get(case, direct_rule)
+    candidate = build_effective_rules_artifact(
+        manual_validation=validate_manual_rules(new_rules),
+        selective_default="direct",
+        runtime_enforcement={"enforcement_level": "unknown"},
+    )
+    candidate["generated_at"] = "new-timestamp"  # policy equality ignores generation metadata
+    if case in {"candidate-protection", "history-protection", "unknown-key"}:
+        assert candidate["rules"] == old["rules"]
+        if case == "candidate-protection":
+            candidate["protected_ipv4"] = []
+        elif case == "history-protection":
+            old["protected_ipv6"] = []
+        else:
+            candidate["unrecognized_metadata"] = None
+    manifest = {
+        "plan_id": "owned-apply", "routing_global_state": routing,
+        "input": {"core_only_selective": True},
+        "summary": {"requires_vpn_policy_routing": False, "core_bypass_enabled": False},
+        "extra": {"rules_effective": old},
+        "global_preflight": {
+            "effective_rules_present": True, "can_enforce_global_selective": True,
+            "selective_rules": {
+                "rules_count": len(old["rules"]), "selective_default": "direct", "requires_vpn_runtime": False,
+            },
+        },
+    }
+    files = {
+        "applied_manifest_path": tmp_path / "applied-manifest.json",
+        "last_good_manifest_path": tmp_path / "last-good-manifest.json",
+        "applied_nft_path": tmp_path / "applied.nft",
+        "last_good_nft_path": tmp_path / "last-good.nft",
+    }
+    raw_manifest, raw_nft = json.dumps(manifest).encode(), b"synthetic policy bytes"
+    for key, path in files.items():
+        path.write_bytes(raw_manifest if key.endswith("manifest_path") else raw_nft)
+    if case == "changed-last-good":
+        files["last_good_nft_path"].write_bytes(b"different policy bytes")
+    receipt = {
+        "schema": 1, "apply_id": "other-apply" if case == "wrong-plan" else "owned-apply",
+        "core_intent_revision": revision + 1 if case == "wrong-revision" else revision,
+        "candidate_nft_sha256": hashlib.sha256(raw_nft).hexdigest(),
+        "applied_manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
+        "native_semantics_sha256": "a" * 64, "native_ip_semantics_sha256": "b" * 64,
+        "normalization": "nft-table-v1-counter-values-and-dns-timeout-elements-only",
+    }
+    receipt_path = tmp_path / "receipt.json"
+    if case != "missing-receipt":
+        receipt_path.write_text(json.dumps(receipt))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The history gate must not read native state or use a precompiled profile")
+
+    def repair(**kwargs):
+        assert case == "owned" and xray_writer_guard_is_held()
+        assert kwargs["routing"]["applied_mode"] == "selective"
+        assert kwargs["core_intent_revision"] == revision
+        assert kwargs["input_data"]["core_only_selective"] is True
+        assert kwargs["input_data"]["repair_owned_table"] is True
+        assert kwargs["extra"]["rules_effective"] is candidate
+        return {"ok": True, "apply_id": "verified-reapply"}
+
+    def commit(**kwargs):
+        assert case == "owned" and kwargs["expected_apply_id"] == "verified-reapply"
+        return routing
+
+    fallback = []
+
+    def unavailable_runtime(**kwargs):
+        fallback.append(True)
+        return {"ok": False, "stage": "lifecycle", "error_code": "MODULE_NOT_FOUND"}
+
+    monkeypatch.setattr(native_proof, "read_live_nft_semantic_sha256", unexpected)
+    monkeypatch.setattr(native_proof, "_core_readback", unexpected)
+    monkeypatch.setattr(native_proof, "core_native_proof_path", lambda: receipt_path)
+    monkeypatch.setattr(dataplane_nft_artifacts, "get_dataplane_artifact_paths", lambda **_: files)
+    monkeypatch.setattr(handlers, "vpn_runtime_owner_absent", lambda: case != "runtime-owner")
+    monkeypatch.setattr(handlers, "_current_routing_drift", lambda **_: {
+        "detected": True, "live_probe": {"ok": case != "unknown-live", "mode": "direct"},
+    })
+    monkeypatch.setattr(handlers, "_applied_manifest_routing_drift", lambda **_: {"detected": False})
+    monkeypatch.setattr(handlers, "read_effective_rules_artifact", lambda *, fresh: candidate)
+    monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", lambda: candidate)
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(handlers, "touch_job_running", lambda job_id: None)
+    monkeypatch.setattr(handlers, "mihomo_runtime_satisfies_routing", lambda *args, **kwargs: {"ok": False})
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", unavailable_runtime)
+    monkeypatch.setattr(handlers, "load_precompiled_global_mode_profile", unexpected)
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", repair)
+    monkeypatch.setattr(handlers, "_commit_global_mode", commit)
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    outcome = handlers._execute_set_global_mode(
+        {"job_id": "synthetic-selective-reapply", "requested_by": "pytest"}, {"mode": "selective"},
+    )
+    if case == "owned":
+        assert outcome["ok"] and outcome["stage"] == "commit"
+        assert fallback == []
+    elif case == "dns-unverified":
+        assert not outcome["ok"] and outcome["code"] == "SELECTIVE_ENFORCEMENT_NOT_READY"
+        assert fallback == []
+    else:
+        assert not outcome["ok"] and outcome["code"] == "MIHOMO_RECONCILE_FAILED"
+        assert fallback == [True]
+
+
+def test_core_only_selective_required_vpn_refusal_survives_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations,
+):
+    from fastapi.testclient import TestClient
+
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.main import create_app
+    from fwrouter_api.routes import servers
+    from fwrouter_api.services import apply_orchestrator_drift as drift
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import dataplane_global, dnsmasq, external_vpn, mihomo_config_status
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    def apply_state():
+        with db_session() as connection:
+            versions = connection.execute("SELECT * FROM apply_versions ORDER BY apply_id").fetchall()
+            return read_core_intent_revision(connection), read_selection_fence(connection), versions
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET selective_default='direct' WHERE id=1")
+    before = apply_state()
+    validated = validate_manual_rules("VPN 198.51.100.0/24")
+    assert validated["valid"] is True
+    artifact = {"selective_default": "direct", "rules": validated["rules"]}
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", lambda: artifact)
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(mihomo_config_status, "_resolved_base_config_path", lambda: str(tmp_path / "config.yaml"))
+    monkeypatch.setattr(mihomo_config_status, "_resolved_candidate_config_path", lambda: str(tmp_path / "next.yaml"))
+    monkeypatch.setattr(drift, "probe_live_global_mode", lambda: {"ok": True, "mode": "direct"})
+    monkeypatch.setattr(drift, "_probe_live_artifact_consistency", lambda: {"detected": False})
+    for module in (results, servers):
+        monkeypatch.setattr(module, "build_runtime_enforcement_state", lambda: {
+            "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+        })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+
+    calls = []
+
+    def forbid(name):
+        def forbidden(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(name)
+        return forbidden
+
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbid("external VPN"))
+    for name in ("_run_pipeline_for_state", "_run_pipeline_for_manifest", "_commit_global_mode"):
+        monkeypatch.setattr(handlers, name, forbid(name))
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.post("/api/v2/routing/global", json={"mode": "selective", "run_now": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False and body["data"]["status"] == "failed"
+    mutation = body["data"]["routing_mutation"]
+    job_id = body["data"]["job"]["job_id"]
+    assert mutation["job_id"] == job_id and mutation["ok"] is False
+    assert mutation["stage"] == "lifecycle"
+    assert body["error"]["code"] == mutation["code"] == "MIHOMO_RECONCILE_FAILED"
+    assert mutation["apply_id"] is None and mutation["runtime_state_unchanged"] is True
+
+    detail = client.get(f"/api/v2/jobs/{job_id}")
+    assert detail.status_code == 200
+    job = detail.json()
+    assert job["ok"] is True and job["data"]["status"] == "failed"
+    assert job["data"]["job"]["job_id"] == job_id
+    assert job["data"]["job"]["result"]["mutation"] == mutation
+    assert calls == []
+
+    readback = client.get("/api/v2/routing/global")
+    assert readback.status_code == 200 and readback.json()["ok"] is True
+    routing = readback.json()["data"]["routing"]
+    assert routing["desired_mode"] == routing["applied_mode"] == routing["selective_default"] == "direct"
+    assert routing["apply_state"] == "failed"
+    assert routing["error_code"] == mutation["code"]
+    assert routing["error_message"] == mutation["message"]
+    assert apply_state() == before
+
+
+def test_core_only_direct_server_mode_commits_through_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations,
+):
+    """Explicit DIRECT remains DIRECT. Only the server-mode preference changes."""
+    from fastapi.testclient import TestClient
+    from test_apply_pipeline import _FakeRunner, _live_mode_probe, _success_apply_result, _success_check_result
+
+    from fwrouter_api.adapters.dataplane import NftOwnedTableAdapter
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.core.config import get_settings
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.main import create_app
+    from fwrouter_api.routes import servers
+    from fwrouter_api.services import apply, dataplane_global, dataplane_status, dnsmasq, external_vpn, native_proof
+    from fwrouter_api.services import apply_orchestrator_drift as drift
+    from fwrouter_api.services import apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import apply_orchestrator_state as state
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("DELETE FROM external_connections")
+        connection.execute("UPDATE routing_global_state SET selective_default='direct' WHERE id=1")
+        connection.execute("UPDATE modules SET apply_state='clean' WHERE module_name='core'")
+        revision = read_core_intent_revision(connection)
+        fence = read_selection_fence(connection)
+
+    forbidden_calls = []
+
+    def forbid(name):
+        def forbidden(*args, **kwargs):
+            forbidden_calls.append(name)
+            raise AssertionError(name)
+        return forbidden
+
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr("fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER", SimpleNamespace(
+        config_path=tmp_path / "xray" / "config.json", health=forbid("Xray health"),
+    ))
+    monkeypatch.setattr(handlers, "_reconcile_vpn_runtime_for_apply", forbid("VPN reconcile"))
+    monkeypatch.setattr(external_vpn, "_external_vpn_runtime_ready", forbid("external VPN"))
+    monkeypatch.setattr(dataplane_global.DEFAULT_MIHOMO_ADAPTER, "health", forbid("Mihomo health"))
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dataplane_status, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(drift, "_probe_live_artifact_consistency", lambda: {"detected": False})
+    for module in (state, results, servers):
+        monkeypatch.setattr(module, "build_runtime_enforcement_state", lambda: {
+            "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+        })
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    for module in (apply, drift):
+        monkeypatch.setattr(module, "probe_live_global_mode", lambda: _live_mode_probe("direct"))
+    for module in (apply, dnsmasq):
+        monkeypatch.setattr(module, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(apply, "reconcile_dnsmasq_rules", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(apply, "prime_runtime_read_models_async", lambda **kwargs: None)
+    monkeypatch.setattr(native_proof, "write_core_native_apply_receipt", lambda **kwargs: None)
+    runner = _FakeRunner({
+        "dataplane_check": [_success_check_result(table_exists=False)],
+        "dataplane_apply": [_success_apply_result("missing")],
+    })
+    monkeypatch.setattr(apply, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=runner))
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.post("/api/v2/routing/global", json={"server_mode": "fixed", "run_now": True})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True and body["data"]["status"] == "success"
+    mutation = body["data"]["routing_mutation"]
+    job_id = body["data"]["job"]["job_id"]
+    assert mutation["ok"] is True and mutation["job_id"] == job_id
+    assert mutation["intent"] == "set_global_server_mode" and mutation["stage"] == "commit"
+    assert mutation["apply_id"] and mutation["runtime_state_unchanged"] is False
+    assert mutation["traffic_enforcement_guaranteed"] is False
+
+    detail = client.get(f"/api/v2/jobs/{job_id}")
+    assert detail.status_code == 200
+    job = detail.json()
+    assert job["ok"] is True and job["data"]["status"] == "success"
+    assert job["data"]["job"]["job_id"] == job_id
+    assert job["data"]["job"]["result"]["mutation"] == mutation
+    readback = client.get("/api/v2/routing/global")
+    assert readback.status_code == 200 and readback.json()["ok"] is True
+    routing = readback.json()["data"]["routing"]
+    assert routing["apply_state"] == "clean"
+    assert forbidden_calls == []
+    assert [name for name, _ in runner.calls] == ["dataplane_check", "dataplane_apply"]
+
+    receipt = get_settings().paths.generated_dir / "dataplane" / "applied-manifest.json"
+    manifest = json.loads(receipt.read_text(encoding="utf-8"))
+    assert manifest["plan_id"] == mutation["apply_id"]
+    assert manifest["summary"]["requires_vpn_policy_routing"] is False
+    assert manifest["vpn_contour"] is None
+    for snapshot in (routing, mutation["routing"], manifest["routing_global_state"]):
+        assert snapshot["desired_mode"] == snapshot["applied_mode"] == snapshot["selective_default"] == "direct"
+        assert snapshot["server_mode"] == "fixed"
+        assert snapshot["desired_fixed_server_id"] is None and snapshot["applied_fixed_server_id"] is None
+        assert snapshot["active_auto_server_id"] is None
+    with db_session() as connection:
+        assert read_core_intent_revision(connection) == revision
+        assert read_selection_fence(connection) == {**fence, "revision": fence["revision"] + 1}
+        versions = connection.execute(
+            "SELECT apply_id, job_id, status, core_intent_revision FROM apply_versions"
+        ).fetchall()
+    assert [dict(row) for row in versions] == [{
+        "apply_id": mutation["apply_id"], "job_id": job_id, "status": "applied", "core_intent_revision": revision,
+    }]
+
+
+@pytest.mark.parametrize(
+    ("kind", "role", "desired", "applied", "prior_state", "requested", "code"),
+    [
+        ("lan", "lan_client", "disabled", "disabled", "clean", "unknown", "SUBJECT_MODE_INVALID"),
+        ("host", "host_runtime", "disabled", "direct", "pending", "selective", "SUBJECT_MODE_INVALID"),
+        ("docker", "docker_runtime", "direct", "disabled", "failed", "selective", "SUBJECT_MODE_INVALID"),
+        ("fwrouter", "router_core", "direct", "direct", "clean", "vpn", "FWROUTER_DIRECT_ONLY"),
+    ],
+)
+def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations, kind, role, desired, applied, prior_state, requested, code,
+):
+    from fastapi.testclient import TestClient
+
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services import apply_orchestrator_results as results
+    from fwrouter_api.services import apply_orchestrator_subject_handlers as handlers
+    from fwrouter_api.services import dataplane_global, dnsmasq
+
+    _seed_clean_direct_server_mode_intent()
+    subject_id = f"{kind}:admin-rejection"
+    with db_session() as connection:
+        connection.execute("DELETE FROM external_connections")
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+               stable_key, desired_mode, applied_mode, apply_state, is_active, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, '2000-01-01 00:00:00')""",
+            (subject_id, kind, role, kind, subject_id, desired, applied, prior_state),
+        )
+        before = dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone())
+
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr("fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
+                        SimpleNamespace(config_path=tmp_path / "xray" / "config.json"))
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    monkeypatch.setattr(results, "build_runtime_enforcement_state", lambda: {
+        "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
+    })
+    calls = []
+
+    def forbidden(**kwargs):
+        calls.append("stage or apply")
+        raise AssertionError("an invalid mode must fail before staging")
+
+    monkeypatch.setattr(handlers, "_stage_subject_admin_mode", forbidden)
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", forbidden)
+    client = TestClient(create_app(enable_startup_tasks=False))
+    manager = public_api.get_default_job_manager()
+    started = []
+    monkeypatch.setattr(manager, "start_job", started.append)
+    if kind == "lan":
+        assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False
+
+    path = f"/api/v2/subjects/{kind}%3Aadmin-rejection"
+    response = client.post(f"{path}/mode", json={
+        "mode": requested, "actor_scope": "admin", "requested_by": "ui", "run_now": False,
+    })
+    assert response.status_code == 200 and response.json()["ok"] is True
+    job_id = response.json()["data"]["job"]["job_id"]
+    assert started == [job_id]
+    manager.run_job(job_id)
+    detail = client.get(f"/api/v2/jobs/{job_id}")
+    assert detail.status_code == 200 and detail.json()["ok"] is True
+    job = detail.json()["data"]
+    assert job["status"] == "failed" and job["job"]["job_id"] == job_id
+    mutation = job["job"]["result"]["mutation"]
+    assert mutation["ok"] is False and mutation["stage"] == "validate" and mutation["code"] == code
+    assert mutation["apply_id"] is None and mutation["runtime_state_unchanged"] is True
+    readback = client.get(path)
+    assert readback.status_code == 200 and readback.json()["ok"] is True
+    subject = readback.json()["data"]["subject"]
+    for key in ("subject_id", "alias", "desired_mode", "applied_mode", "apply_state", "updated_at"):
+        assert subject[key] == before[key]
+    assert calls == []
+    with db_session() as connection:
+        assert dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone()) == before
+        assert connection.execute("SELECT 1 FROM apply_versions WHERE job_id=?", (job_id,)).fetchone() is None
+    if kind == "lan":
+        assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False
+
+
 def _insert_global_direct_lan_subject(*, applied_mode: str = "global") -> None:
     from fwrouter_api.db.connection import db_session
 
@@ -505,6 +1147,9 @@ def test_server_mode_mihomo_gate_keeps_any_configured_vpn_module(
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "vpn", "vpn", None),
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "global", "vpn"),
         ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "vpn", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "selective", "direct", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "selective", None),
+        ({"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}, "global", "global", "selective"),
     ],
 )
 def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
@@ -512,7 +1157,9 @@ def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
 ):
     from fwrouter_api.db.connection import db_session
     from fwrouter_api.services import apply_orchestrator_handler_common as common
+    from fwrouter_api.services.runtime_adapters import vpn_policy_requires_runtime
 
+    monkeypatch.setattr("fwrouter_api.services.modules.MANAGED_INSTALL_MARKERS", {})
     _seed_clean_direct_server_mode_intent()
     if subject_mode is not None:
         _insert_global_direct_lan_subject(applied_mode=applied_mode)
@@ -525,6 +1172,7 @@ def test_server_mode_mihomo_gate_keeps_uncertain_or_scoped_vpn_intent(
                        VALUES ('lan:core-only', ?, datetime('now', '+1 day'), 'pytest')""",
                     (user_override,),
                 )
+        assert vpn_policy_requires_runtime(routing) is True
     monkeypatch.setattr(
         "fwrouter_api.adapters.xray.DEFAULT_XRAY_ADAPTER",
         SimpleNamespace(config_path=tmp_path / "xray" / "config.json"),

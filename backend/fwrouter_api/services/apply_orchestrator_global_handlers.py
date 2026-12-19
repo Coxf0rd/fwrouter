@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.apply import _core_only_selective_preflight_ready, _core_only_selective_rule_count
 
 from fwrouter_api.services.apply_orchestrator_handler_common import (
     _reconcile_vpn_runtime_for_apply,
@@ -46,6 +48,7 @@ from fwrouter_api.services.apply_orchestrator_state import (
     _sync_subject_server_override_statuses as _sync_subject_server_override_statuses,
 )
 from fwrouter_api.services.dataplane_global import (
+    build_global_preflight,
     read_effective_rules_artifact as read_effective_rules_artifact,
     validate_global_mode_request as validate_global_mode_request,
 )
@@ -66,11 +69,80 @@ from fwrouter_api.services.rules import (
     effective_rules_with_selective_default as effective_rules_with_selective_default,
     sync_active_selective_default as sync_active_selective_default,
 )
+from fwrouter_api.services.native_proof import read_owned_core_apply_history
+from fwrouter_api.services.runtime_adapters import vpn_runtime_owner_absent
 from fwrouter_api.services.subject_policy import (
     get_routing_snapshot as get_routing_snapshot,
+    resolve_effective_capture_mode,
 )
 
 
+
+
+# Match rules_compile.build_effective_rules_artifact, not a runtime/pinned
+# override shape. Unknown top-level fields may change what the renderer applies.
+_CORE_ONLY_REAPPLY_ARTIFACT_KEYS = frozenset({
+    "generated_at", "selective_default", "priority_order", "default_action", "rules",
+    "manual_rules", "manual_rules_count", "source_counts", "effective_counts", "runtime_enforcement",
+})
+_CORE_ONLY_REAPPLY_POLICY_FIELDS = ("selective_default", "default_action", "rules")
+
+
+def _core_only_selective_reapply_source(
+    *, routing: dict[str, Any], core_revision: int, drift: dict[str, Any],
+) -> dict[str, Any] | None:
+    # Prove the previous owner, not that the drifted runtime is still correct.
+    live = drift.get("live_probe")
+    if (
+        drift.get("detected") is not True or not isinstance(live, dict) or live.get("ok") is not True
+        or live.get("mode") not in {"direct", "selective"} or not vpn_runtime_owner_absent()
+    ):
+        return None
+    try:
+        with db_session() as connection:
+            rows = connection.execute(
+                "SELECT subject_id, subject_type, implementation_kind, desired_mode, applied_mode, "
+                "apply_state, is_active FROM subjects WHERE is_deleted = 0",
+            ).fetchall()
+        # The existing apply path loads up to 1000 non-deleted subjects.
+        if len(rows) > 1000:
+            return None
+        overrides = _load_user_override_map()
+        for row in rows:
+            subject = dict(row)
+            if subject["apply_state"] != "clean":
+                return None
+            for key in ("desired_mode", "applied_mode"):
+                mode = subject[key]
+                if key == "applied_mode" and not mode and not subject["is_active"]:
+                    continue
+                if mode not in {"direct", "disabled", "global", "selective"}:
+                    return None
+                effective_mode, _ = resolve_effective_capture_mode(
+                    {**subject, "desired_mode": mode},
+                    routing,
+                    user_override=overrides.get(subject["subject_id"]) if key == "desired_mode" else None,
+                )
+                if effective_mode not in {"direct", "disabled", "selective"}:
+                    return None
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return None
+    history = read_owned_core_apply_history(routing=routing, core_revision=core_revision)
+    if history is None:
+        return None
+    old_input, old_summary, old_extra = (history.get(key) for key in ("input", "summary", "extra"))
+    if (
+        not isinstance(old_input, dict) or old_input.get("core_only_selective") is not True
+        or not isinstance(old_summary, dict) or old_summary.get("requires_vpn_policy_routing") is not False
+        or old_summary.get("core_bypass_enabled") is not False
+        or not isinstance(old_extra, dict) or not isinstance(old_extra.get("rules_effective"), dict)
+    ):
+        return None
+    old_rules = old_extra["rules_effective"]
+    old_count = _core_only_selective_rule_count(old_rules)
+    if not _core_only_selective_preflight_ready(history.get("global_preflight"), rule_count=old_count):
+        return None
+    return old_rules
 
 
 @xray_writer_guarded
@@ -125,6 +197,7 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
 
     core_revision: int | None = None
     core_enable_pending = False
+    bypass_enabled = False
     core_module_snapshot: tuple[str, str, str] | None = None
     core_runtime_context: dict[str, str] | None = None
     expected_selection_revision = payload.get("expected_selection_revision")
@@ -180,7 +253,6 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             bypass = connection.execute(
                 "SELECT value_json FROM settings WHERE key='core.bypass'",
             ).fetchone()
-            bypass_enabled = False
             if bypass is not None:
                 import json
                 try:
@@ -287,7 +359,41 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
     future_routing["error_code"] = None
     future_routing["error_message"] = None
 
-    mode_validation = validate_global_mode_request(mode, routing=future_routing)
+    # The settled DIRECT owner check also rejects unknown/scoped VPN demand,
+    # configured adapters and residual state. This is not a recovery shortcut.
+    core_only_rules = None
+    reapply_source = None
+    if (
+        mode == "selective" and core_revision is not None
+        and future_routing.get("selective_default") == "direct" and routing.get("server_mode") == "auto"
+    ):
+        if (
+            routing.get("desired_mode") == routing.get("applied_mode") == "selective"
+            and routing.get("apply_state") == "clean"
+            and core_module_snapshot == ("enabled", "managed", "clean") and not bypass_enabled
+        ):
+            reapply_source = _core_only_selective_reapply_source(
+                routing=routing, core_revision=core_revision, drift=drift,
+            )
+        if reapply_source is not None or not _server_mode_requires_mihomo_reconcile(routing):
+            core_only_rules = read_effective_rules_artifact(fresh=True)
+    core_only_rule_count = _core_only_selective_rule_count(core_only_rules)
+    if reapply_source is not None and (
+        core_only_rule_count is None
+        or core_only_rules.keys() != _CORE_ONLY_REAPPLY_ARTIFACT_KEYS
+        or reapply_source.keys() != _CORE_ONLY_REAPPLY_ARTIFACT_KEYS
+        or any(core_only_rules[field] != reapply_source[field] for field in _CORE_ONLY_REAPPLY_POLICY_FIELDS)
+    ):
+        # Repair reuses the owned compiler policy, not an overridden protection snapshot.
+        core_only_rule_count = None
+    if core_only_rule_count is None:
+        mode_validation = validate_global_mode_request(mode, routing=future_routing)
+    else:
+        mode_validation = validate_global_mode_request(
+            mode,
+            routing=future_routing,
+            preflight=build_global_preflight(routing=future_routing, effective_rules_artifact=core_only_rules),
+        )
     if not mode_validation["ok"]:
         result = _build_failure_result(
             intent=INTENT_SET_GLOBAL_MODE,
@@ -302,11 +408,18 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
 
     touch_job_running(str(job["job_id"]))
 
-    if mode == "direct":
+    core_only_selective = _core_only_selective_preflight_ready(
+        mode_validation.get("preflight"), rule_count=core_only_rule_count,
+    )
+
+    if mode == "direct" or core_only_selective:
         mihomo_reconcile: dict[str, Any] = {
             "ok": True,
             "skipped": True,
-            "reason": "global_direct_does_not_change_mihomo_config",
+            "reason": (
+                "core_only_selective_without_vpn_demand"
+                if core_only_selective else "global_direct_does_not_change_mihomo_config"
+            ),
         }
     else:
         # A same-mode Core enable applies authority, not a new fixed selection.
@@ -347,7 +460,9 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             return result
 
     # Precompiled profiles can retain a previous policy decision in global_preflight.
-    precompiled_profile = None if recheck_policy else load_precompiled_global_mode_profile(mode, routing=routing)
+    precompiled_profile = (
+        None if recheck_policy or core_only_selective else load_precompiled_global_mode_profile(mode, routing=routing)
+    )
     affected_subjects: list[str]
     subjects: list[dict[str, Any]]
     if precompiled_profile is not None:
@@ -388,14 +503,22 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             and subject["effective_state"]["mode_source"] == "global"
         ]
 
+        input_data = {"intent": INTENT_SET_GLOBAL_MODE, "mode": mode,
+                      "repair_owned_table": bool((drift.get("live_artifact_consistency") or {}).get("detected"))}
+        extra = {"affected_subject_ids": affected_subjects}
+        if core_only_selective:
+            input_data["core_only_selective"] = True
+            if reapply_source is not None:
+                # Classify-only hot swaps cannot restore the entire owned policy.
+                input_data["repair_owned_table"] = True
+            extra["rules_effective"] = core_only_rules
         apply_result = _run_pipeline_for_state(
             job_id=str(job["job_id"]),
             reason=INTENT_SET_GLOBAL_MODE,
-            input_data={"intent": INTENT_SET_GLOBAL_MODE, "mode": mode,
-                        "repair_owned_table": bool((drift.get("live_artifact_consistency") or {}).get("detected"))},
+            input_data=input_data,
             routing=future_routing,
             subjects=subjects,
-            extra={"affected_subject_ids": affected_subjects},
+            extra=extra,
             core_intent_revision=core_revision,
         )
 

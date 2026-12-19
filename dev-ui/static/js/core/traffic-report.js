@@ -1,6 +1,6 @@
 import { $, esc } from "./dom.js";
 import { tr as l } from "./i18n.js";
-import { invalid, isObj } from "./backend.js";
+import { invalid, isObj, readOnly } from "./backend.js";
 import { formatBytes, na, stamp, text } from "./format.js";
 import { showPending } from "./interaction.js";
 import { state } from "./state.js";
@@ -36,6 +36,10 @@ export function validateReport(result, weeks) {
   return result;
 }
 export function drawPeriod({ prefix, weeks, pending = false, available }) {
+  if (readOnly) {
+    $(prefix + "PeriodControls").hidden = true;
+    return;
+  }
   const select = $(prefix + "Period"),
     refresh = $(prefix + "Refresh");
   const label = l("Период", "Period");

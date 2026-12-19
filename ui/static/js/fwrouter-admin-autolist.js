@@ -81,7 +81,9 @@
 
   function renderTopologyMembersHtml(members, pending) {
     const ordered = (Array.isArray(members) ? members : [])
-      .filter((member) => member && member.is_active !== false)
+      // A provider can advertise a former runtime member again.
+      .filter((member) => member && (member.is_active !== false
+        || (member.is_provider_member === true && member.provider_advertised === true)))
       .slice()
       .sort((left, right) => {
         const order = Number(left.member_order || 0) - Number(right.member_order || 0);

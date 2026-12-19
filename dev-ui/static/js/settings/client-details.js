@@ -1,6 +1,6 @@
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj } from "../core/backend.js";
+import { api, has, invalid, isObj, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { na, stamp, text } from "../core/format.js";
@@ -24,10 +24,54 @@ import {
 import { state } from "../core/state.js";
 
 let current = null;
+// A revoked inventory clears current before the dialog's close event.
+let returnToOverview = false;
+let returnToMonthly = false;
 const dialog = () => $("clientDrawer");
 const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
-const profileVal = (d, r, k) => (Object.hasOwn(d ?? {}, k) ? d[k] : r[k]);
+const profileKey = (row) => "client/" + row.id;
+const visibleRow = (row) => readDenied(profileKey(row)) ? { id: row.id } : row;
+const profileVal = (profile, row, key) =>
+  profile && (readOnly || Object.hasOwn(profile, key)) ? profile[key] : row[key];
+export function clientGroupLabel(group) {
+  // The facade also assigns network to roles it cannot classify.
+  if (readOnly && group === "network") return l("Сети и прочие", "Networks and other entries");
+  return Object.hasOwn(shortCats, group) ? l(...shortCats[group]) : na();
+}
+export function clientProfile(profile, id) {
+  if (!isObj(profile) || ((readOnly || profile.id !== undefined) && profile.id !== id))
+    throw invalid();
+  if (!readOnly) return profile;
+  const { name, address, category, active, egress, desiredMode, appliedMode, applyState } = profile;
+  if (typeof name !== "string" || !name.trim()) throw invalid();
+  // A new projection replaces the old one; omitted fields stay unknown.
+  return { id, name, address, category, active, egress, desiredMode, appliedMode, applyState };
+}
+function readOnlyPolicy(get) {
+  const unknown = l("Неизвестно", "Unknown");
+  const mode = (value) => text(
+    ["GLOBAL", "DIRECT", "SELECTIVE", "VPN", "DISABLED", "ENABLED", "FORCED_VPN", "MIXED"].includes(value)
+      ? value : unknown,
+  );
+  const states = {
+    pending: l("Ожидает применения", "Pending"),
+    applying: l("Применяется", "Applying"),
+    failed: l("Ошибка применения", "Apply failed"),
+    clean: l("Нет ожидающих изменений", "No pending changes"),
+  };
+  const state = get("applyState");
+  return [
+    [l("Сохранённый режим", "Saved mode"), mode(get("desiredMode"))],
+    [l("Политика выхода", "Egress policy"),
+      text(["DIRECT", "VPN"].includes(get("egress")) ? get("egress") : null)],
+    [l("Последний применённый режим", "Last applied mode"), mode(get("appliedMode"))],
+    [l("Применение", "Apply status"),
+      text(typeof state === "string" && Object.hasOwn(states, state) ? states[state] : unknown)],
+    // Neither policy nor the apply record is per-client traffic evidence.
+    [l("Наблюдаемый выход", "Observed egress"), text(unknown)],
+  ];
+}
 function facts(entries) {
   return `<dl class="client-facts">${entries.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 }
@@ -68,10 +112,12 @@ function domainView() {
             "За этот период DNS-запросы не зафиксированы.",
             "No DNS queries were recorded for this period.",
           )
-        : l(
-            "Статистика DNS за этот период недоступна.",
-            "DNS statistics are unavailable for this period.",
-          ),
+        : readOnly
+          ? l("Статистика DNS для этого клиента недоступна.", "DNS statistics are unavailable for this client.")
+          : l(
+              "Статистика DNS за этот период недоступна.",
+              "DNS statistics are unavailable for this period.",
+            ),
     );
     return;
   }
@@ -118,20 +164,26 @@ function domainView() {
 export function renderClientDetails() {
   if (!current || !dialog().open) return;
   const {
-    row,
+    row: inventoryRow,
     profile,
     profileBusy,
     profileError,
     inventoryStale,
+    inventoryPending,
     weeks,
     trafficBusy,
     trafficError,
     report,
   } = current;
+  // A monthly ID can be reused. Only a confirmed, current profile may populate this drawer.
+  const row = returnToMonthly ? { id: inventoryRow.id } : inventoryRow;
+  const denied = readDenied(profileKey(row));
   const get = (k) => profileVal(profile, row, k);
   const getTime = (k) => esc(stamp(get(k)));
-  $("clientDetailName").textContent = get("name") || row.name;
-  $("clientDetailLabel").textContent = l("Карточка клиента", "Client details");
+  $("clientDetailName").textContent = denied ? na() : get("name") || row.name || na();
+  $("clientDetailLabel").textContent = returnToMonthly
+    ? l("Текущая карточка", "Current profile")
+    : l("Карточка клиента", "Client details");
   $("clientClose").title = l("Закрыть", "Close");
   $("clientClose").setAttribute("aria-label", $("clientClose").title);
   $("clientOverviewTitle").textContent = l("Устройство", "Device");
@@ -148,7 +200,8 @@ export function renderClientDetails() {
     "Дополнительные сведения",
     "More details",
   );
-  const activity = get("active");
+  const unconfirmed = readOnly && (inventoryPending || inventoryStale || profileError);
+  const activity = unconfirmed ? null : get("active");
   const mode =
     typeof get("routingMode") === "string"
       ? get("routingMode").toUpperCase()
@@ -159,38 +212,43 @@ export function renderClientDetails() {
     SELECTIVE: "Selective",
     VPN: "VPN",
   };
-  const category = Object.hasOwn(shortCats, row.category)
-    ? l(...shortCats[row.category])
-    : na();
+  const category = clientGroupLabel(get("category"));
   const normalizedMode = Object.hasOwn(routing, mode) ? routing[mode] : null;
   $("clientOverview").innerHTML = facts([
-    [l("Тип клиента", "Client type"), text(get("deviceType") ?? category)],
+    [readOnly ? l("Группа в API", "API group") : l("Тип клиента", "Client type"),
+      text(get("deviceType") ?? category)],
     [
-      l("IP-адрес", "IP address"),
+      l("Адрес", "Address"),
       text(get("address") === "—" ? null : get("address")),
     ],
     [
       l("Активность", "Activity"),
-      `<span class="badge ${activity === true ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
+      `<span class="badge ${activity === true && !profileError && !inventoryStale ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
     ],
-    [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
-    [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
-    [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
-    [l("Маршрутизация", "Routing"), text(normalizedMode)],
-    ...(normalizedMode === "Direct"
-      ? []
-      : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
+    ...(readOnly ? readOnlyPolicy(unconfirmed ? () => null : get) : [
+      [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
+      [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
+      [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
+      [l("Маршрутизация", "Routing"), text(normalizedMode)],
+      ...(normalizedMode === "Direct"
+        ? []
+        : [[l("VPN-сервер", "VPN server"), text(get("vpnServerName"))]]),
+    ]),
   ]);
-  $("clientProfileStatus").textContent = profileError
-    ? l(
-        "Не удалось обновить сведения. Показаны последние доступные данные.",
-        "Could not update details. Showing the latest available data.",
-      )
-    : inventoryStale
-      ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
-      : profileBusy && !profile
-        ? l("Загрузка сведений…", "Loading details…")
-        : "";
+  $("clientProfileStatus").textContent = denied || (returnToMonthly && profileError)
+    ? l("Сведения о клиенте недоступны.", "Client details unavailable.")
+    : inventoryPending
+      ? l("Инвентарь обновляется. Текущие данные не подтверждены.", "Refreshing inventory. Current data is unconfirmed.")
+      : profileError
+        ? l(
+            "Сведения не обновились. Показанные данные могут быть устаревшими.",
+            "Refresh failed. Displayed details may be stale.",
+          )
+        : inventoryStale
+          ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
+          : profileBusy && !profile
+            ? l("Загрузка сведений…", "Loading details…")
+            : "";
   const refresh = $("clientProfileRefresh");
   refresh.title = l(
     "Обновить сведения об устройстве",
@@ -208,7 +266,7 @@ export function renderClientDetails() {
     available: periodAvailable(),
   });
   const inventoryTotals =
-    api &&
+    api && !readOnly &&
     !periodAvailable() &&
     (bytes(row.weeklyTraffic?.ingressBytes) !== null ||
       bytes(row.weeklyTraffic?.egressBytes) !== null)
@@ -226,10 +284,12 @@ export function renderClientDetails() {
           "Снимок инвентаря за 7 дней · детализация и выбор периода недоступны.",
           "7-day inventory snapshot · breakdown and period selection unavailable.",
         )
-      : l(
-          "FWRouter не предоставляет статистику трафика этого клиента.",
-          "FWRouter does not provide traffic statistics for this client.",
-        )
+      : readOnly
+        ? l("Детализация трафика для этого клиента недоступна.", "Traffic details are unavailable for this client.")
+        : l(
+            "Статистика за выбранный период для этого клиента недоступна.",
+            "Period statistics are unavailable for this client.",
+          )
     : trafficError
       ? report
         ? l(
@@ -297,7 +357,7 @@ export function renderClientDetails() {
     .map(([k, label]) => [label, text(get(k))]);
   const extra = [
     ...idRows,
-    ...routePrefs,
+    ...(readOnly ? [] : routePrefs),
     ...(count(connections) === null
       ? []
       : [
@@ -323,20 +383,33 @@ export function renderClientDetails() {
 async function loadProfile(manual = false) {
   const entry = current;
   if (!entry || !profileAvailable() || entry.profileBusy) return;
+  const key = profileKey(entry.row);
+  if (!manual && readDenied(key)) return;
+  const revision = entry.profileRevision;
   entry.profileBusy = true;
   renderClientDetails();
   try {
     const profile = await api.getClientDetails(entry.row.id);
-    if (
-      !isObj(profile) ||
-      (profile.id !== undefined && profile.id !== entry.row.id)
-    )
-      throw invalid();
-    entry.profile = profile;
+    if (current !== entry || !dialog().open || revision !== entry.profileRevision) return;
+    entry.profile = clientProfile(profile, entry.row.id);
+    recordRead(key, null);
     entry.profileError = false;
     if (current === entry && manual)
       notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
-  } catch {
+  } catch (e) {
+    // A row refresh may race the denial. Revoke this ID even if the drawer changed.
+    if (recordRead(key, e)) {
+      if (current?.row.id === entry.row.id) {
+        current.profileRevision++;
+        current.profile = null;
+        current.row = visibleRow(current.row);
+        current.profileError = false;
+        if (current !== entry) renderClientDetails();
+      }
+      return;
+    }
+    if (revision !== entry.profileRevision) return;
+    if (current === entry && returnToMonthly) entry.profile = null;
     entry.profileError = true;
     if (current === entry && manual)
       notify(
@@ -398,19 +471,42 @@ async function loadPeriod(weeks, manual = false) {
     if (current === entry) renderClientDetails();
   }
 }
-export function syncClientRow(row, stale) {
+export function syncClientRow(row, stale, { confirmedAbsent = false, pending = false } = {}) {
   if (!current || !dialog().open) return;
-  if (row) current.row = row;
+  // Only a successful, complete read can confirm that this ID is no longer available.
+  if (readOnly && confirmedAbsent) {
+    dialog().close();
+    return;
+  }
+  if (readOnly && row !== current.row) {
+    current.profileRevision++;
+    current.profile = null;
+    current.profileError = returnToMonthly;
+  }
+  if (row) current.row = visibleRow(row);
   current.inventoryStale = !!stale || (!row && !!current.row.id);
+  current.inventoryPending = pending;
   renderClientDetails();
 }
-export function openClientDetails(row, trigger, stale) {
-  if (dialog().open) return;
+export function clearClientDetails() {
+  current = null;
+  if (dialog().open) dialog().close();
+  $("clientDetailName").textContent = "";
+  $("clientOverview").innerHTML = "";
+  $("clientExtras").innerHTML = "";
+  $("clientProfileStatus").textContent = "";
+}
+export function openClientDetails(row, trigger, stale, fromOverview = false, pending = false) {
+  if (dialog().open || readDenied("inventory")) return;
+  returnToOverview = fromOverview;
+  returnToMonthly = readOnly && trigger?.dataset?.monthlyCard !== undefined;
   current = {
-    row,
+    row: visibleRow(row),
+    profileRevision: 0,
     scrollY: window.scrollY,
     trigger,
     inventoryStale: stale,
+    inventoryPending: pending,
     weeks: 1,
     sort: "queries",
     dir: -1,
@@ -434,31 +530,39 @@ export function setupClientDetails() {
   dialog().addEventListener("close", () => {
     const entry = current;
     if (dialog().open) return;
-    current = null;
+    if (readOnly) clearClientDetails();
+    else current = null;
     if (entry && window.scrollY !== entry.scrollY)
       window.scrollTo({ top: entry.scrollY, behavior: "instant" });
+    if (returnToMonthly && document.documentElement.dataset.view !== "statistics") return;
     if (entry?.trigger?.isConnected)
       entry.trigger.focus({ preventScroll: true });
+    else if (returnToMonthly) $("monthlyTrafficRefresh").focus({ preventScroll: true });
     else {
-      const replacement = [
-        ...$("settingsClientsWrap").querySelectorAll("[data-client-open]"),
-      ].find(
-        (el) => el.dataset.clientOpen === entry?.trigger?.dataset.clientOpen,
-      );
-      (replacement ?? $("settingsClientsRefresh")).focus({
+      const table = $(returnToOverview ? "adminDevicesWrap" : "settingsClientsWrap");
+      const refresh = $(returnToOverview ? "adminDevicesRefresh" : "settingsClientsRefresh");
+      const key = entry?.trigger?.dataset.clientOpen;
+      const replacement = key && [...table.querySelectorAll("[data-client-open]")]
+        .find((el) => el.dataset.clientOpen === key);
+      (replacement || refresh).focus({
         preventScroll: true,
       });
     }
   });
+  window.addEventListener("hashchange", () => {
+    if (returnToMonthly && dialog().open && location.hash !== "#statistics") clearClientDetails();
+  });
   window.addEventListener("online", () => {
     if (current && dialog().open) {
-      if (current.profileError) loadProfile();
+      if (current.profileError && !returnToMonthly) loadProfile();
       if (current.trafficError) loadPeriod(current.weeks);
     }
   });
   $("clientProfileRefresh").onclick = () => loadProfile(true);
-  $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
-  $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  if (!readOnly) {
+    $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
+    $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  }
   $("clientDnsLimit").onchange = (e) => {
     if (current) {
       current.limit = Number(e.target.value);

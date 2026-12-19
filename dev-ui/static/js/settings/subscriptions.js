@@ -3,12 +3,11 @@ import {
   showPending,
   showFieldError,
   restoreFocus,
-  reportRead,
 } from "../core/interaction.js";
 import { notify } from "../core/activity.js";
 import { $, esc, icon } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj, errorText } from "../core/backend.js";
+import { api, has, invalid, isObj, errorText, readOnly, recordRead } from "../core/backend.js";
 import { na, stamp } from "../core/format.js";
 import { facts } from "./components.js";
 
@@ -84,18 +83,29 @@ function summary() {
       "Источники пока не загружены.",
       "Sources have not been loaded yet.",
     );
-  const name = snapshot.sources.find(
-    (r) => r.id === snapshot.vpnAutoSourceId,
-  )?.name;
-  return snapshot.vpnAutoSourceId
-    ? l("VPN-auto ограничен: ", "VPN-auto limited to: ") +
-        (name ? safe(name) : l("источник не найден", "source not found"))
-    : snapshot.vpnAutoSourceId === null
-      ? l(
-          "VPN-auto: без ограничения по источнику",
-          "VPN-auto: not limited to one source",
-        )
-      : l("Ограничение VPN-auto неизвестно", "VPN-auto scope is unknown");
+  return scopeSummary(snapshot);
+}
+const sourceCount = (row) =>
+  !(readOnly && stale) && Number.isSafeInteger(row.serverCount) && row.serverCount >= 0
+    ? String(row.serverCount) : null;
+const uncertainScope = ({ vpnAutoScope, vpnAutoSourceId }) =>
+  readOnly && (stale || (vpnAutoScope?.kind === "all" && vpnAutoSourceId != null));
+export function scopeSummary(data) {
+  const unknown = l("Ограничение VPN-auto неизвестно", "VPN-auto scope is unknown");
+  if (uncertainScope(data)) return unknown;
+  const { sources, vpnAutoScope, vpnAutoSourceId } = data;
+  const name = vpnAutoSourceId && sources.find((r) => r.id === vpnAutoSourceId)?.name;
+  if (vpnAutoScope?.kind === "subscription" || vpnAutoSourceId)
+    return l("VPN-auto ограничен: ", "VPN-auto limited to: ") +
+      (name || vpnAutoScope?.name
+        ? safe(name || vpnAutoScope.name)
+        : l("имя источника неизвестно", "source name unknown"));
+  return vpnAutoScope?.kind === "all" || vpnAutoSourceId === null
+    ? l(
+        "VPN-auto: без ограничения по источнику",
+        "VPN-auto: not limited to one source",
+      )
+    : unknown;
 }
 function resultView() {
   if (!results) return "";
@@ -118,15 +128,34 @@ export function renderSubscriptions() {
   $("subscriptionsRefreshAll").disabled =
     Boolean(disabled("refreshSubscriptions")) || !snapshot?.sources.length;
   const rows = snapshot?.sources ?? [];
+  const marker = (row) => {
+    if (!readOnly) return stageBadge(row.stages?.data);
+    return !uncertainScope(snapshot) && row.id === snapshot.vpnAutoSourceId
+      ? `<span class="badge neutral">${l("Ограничение VPN-auto", "VPN-auto limit")}</span>`
+      : "";
+  };
   $("subscriptionsList").innerHTML = rows.length
     ? rows
         .map(
           (r, i) =>
-            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${Number.isInteger(r.serverCount) ? r.serverCount : "—"} · ${l("серверов", "servers")}</small>${stageBadge(r.stages?.data)}</button>`,
+            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${l("Серверов: ", "Servers: ")}${sourceCount(r) ?? "—"}</small>${marker(r)}</button>`,
         )
         .join("")
-    : `<p class="note">${snapshot ? l("Нет сохранённых источников.", "No saved sources.") : na()}</p>`;
+    : `<p class="note">${snapshot && !(readOnly && stale) ? l("Нет сохранённых источников.", "No saved sources.") : na()}</p>`;
   const r = rows.find((r) => r.id === selected);
+  if (readOnly) {
+    const enabled = stale ? na() : r?.enabled === true ? l("Да", "Yes")
+      : r?.enabled === false ? l("Нет", "No") : na();
+    $("subscriptionDetail").innerHTML = r
+      ? `<h4>${info(r.name)}</h4><dl class="tool-facts">${facts([
+          [l("Источник включён", "Source enabled"), enabled],
+          [l("Серверов в инвентаре", "Inventory servers"), sourceCount(r) ?? na()],
+          [l("Последнее успешное обновление", "Last successful update"), na()],
+        ])}</dl>`
+      : "";
+    restore();
+    return;
+  }
   const schedule = r ? (drafts.get(r.id) ?? savedSchedule(r)) : null;
   $("subscriptionDetail").innerHTML = r
     ? `<div class="stack"><h4>${info(r.name)}</h4>${r.maskedUrl ? `<div class="mono note">${esc(r.maskedUrl)}</div>` : ""}<dl class="tool-facts">${facts(
@@ -287,13 +316,16 @@ async function execute(action, opts = {}) {
     refreshed = true;
     stale = false;
     feedback = "";
-    reportRead("subscriptions", null, loadSubscriptions);
+    recordRead("subscriptions", null, loadSubscriptions);
   } catch (e) {
+    if (recordRead("subscriptions", e, loadSubscriptions)) {
+      snapshot = null;
+      selected = null;
+    }
     stale = !!snapshot;
     feedback =
       l("Не удалось обновить источники", "Could not refresh sources") +
       (stale ? " · " + l("данные устарели", "stale data") : "");
-    reportRead("subscriptions", e, loadSubscriptions);
   }
   const confirmed =
     refreshed &&

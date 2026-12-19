@@ -25,7 +25,7 @@ Live nftables, `ip rule`, and `ip route` state are not stored as source of truth
 - `settings.key='core.intent_revision'`: local monotonic Core intent fence. It is initialized at zero, is never imported from another control plane, and advances atomically with Core desired/lifecycle/bypass/import writes. Malformed or missing values block Core apply completion.
 - `external_connections`: persistent registry for `external_management`, `external_vpn_module`, `external_network_source`, and `display_only` connections. `connection_id` is the primary key, `system_id` is a non-unique compatibility/display identifier, and `value_json` stores the normalized connection contract.
 - `external_connection_generated_state`: generated/per-connection state keyed by `connection_id`; rows are cascade-deleted with their connection.
-- `external_connection_migrations`: one-time external-registry migration markers for explicit external-registry compatibility moves. Provider discovery does not promote runtime subjects into persistent connection instances.
+- `external_connection_migrations`: historical registry markers keyed by `migration_key`, not by `connection_id`. The bootstrap in `fdf9586` used `bootstrap_discovered_tailscale_v1`; `8d2a398` removed that path. No current domain reader or writer of marker rows was identified. `external_connections_registry.py` manages connections and generated state, not this ledger. Provider discovery does not promote runtime subjects into persistent connection instances.
 - `modules`: desired/runtime/apply state plus `lifecycle_mode`. Clean DB seeds only core FWRouter rows (`core`, `vpn`, `watchdog`, `selector`, `subscription`). Optional provider/runtime rows such as `xray` and `tailscale` are not pre-created; they appear only after explicit user/API action or preserved migrated user state. `lifecycle_mode` is `none`, `managed`, or `external`; `ui` is intentionally not a runtime module.
 
 ### Subjects
@@ -75,8 +75,9 @@ Historically, the schema-25-to-26 migration ran its DDL, initial Core intent row
   servers even when they contain one concrete endpoint.
 - `logical_server_members`: concrete members for each logical server. A
   single-endpoint server has one member; a structured profile has many.
-  Reverse member_id/runtime_name indexes (2026-10-02) support canonical
-  source-ownership lookup; these are additive indexes, schema remains 23.
+  Reverse member_id/runtime_name indexes added on 2026-10-02 support canonical
+  source-ownership lookup. This addition left the then-current schema at 23;
+  the current version is 27.
 - `logical_server_member_health`: provider-role-scoped member evidence with
   `unknown`, `healthy`, `failed`, `stale`, and `unsupported` states.
 - `logical_server_group_probe_outcome`: latest explicit group-level probe result
@@ -98,7 +99,7 @@ Subscription identity rules:
 
 ### Jobs And Logs
 
-Job tables store asynchronous apply/refresh/maintenance work, compact results, status, timestamps, artifact references, and a separate sanitized event-context snapshot used to correlate worker-thread events (never mixed into job input). Log envelopes include stable event IDs, UTC timestamps, severity, component, category/code and schema version. Migration `20 -> 21` scrubs credential-bearing operational SQLite rows and operational/technical JSONL records; JSONL rewrites are atomic and preserve record IDs/timestamps. All operational `created_at` values retain SQLite's sortable UTC format.
+Job tables store asynchronous apply/refresh/maintenance work, compact results, status, timestamps, artifact references, and a separate sanitized event-context snapshot used to correlate worker-thread events (never mixed into job input). Log envelopes include stable event IDs, UTC timestamps, severity, component, category/code and schema version. The historical `20 -> 21` migration scrubbed credential-bearing operational SQLite rows and operational/technical JSONL records; JSONL rewrites are atomic and preserve record IDs/timestamps. All operational `created_at` values retain SQLite's sortable UTC format.
 
 ### Rules And Subscriptions
 
@@ -114,11 +115,12 @@ Traffic tables store raw snapshots, computed deltas, monthly aggregates, and att
 - Schema version other than `27`, missing canonical objects, changed constraints outside an exact known profile, corruption, or unsupported structure fails closed. No upgrade, reset, reseed, or repair is attempted on an existing file.
 - Only explicit bootstrap initialization or an admitted private rebuild candidate may create a missing database. It builds and validates the canonical schema only, in a private sibling, then publishes without replacing a concurrently created path. A concurrent published winner must pass existing-database structural, integrity, and foreign-key checks without being rewritten.
 - Existing-schema inspection admits complete baseline profiles produced by the historical 7→27 and 10/11→27 routes. The allowlist compares the exact full object inventory and all canonical table semantics, with exact fingerprints for the only changed table set; it is not a generic missing-FK/CHECK exception. Both historical profiles lack the three `routing_global_state` foreign keys to `servers`; this compatibility label does not claim those databases enforce them. Inline CHECK placement and ALTER-added column order are retained as captured. Unknown hybrids continue to fail closed. Existing source/pinned backup validation can read these exact profiles without changing them; rebuild candidates remain canonical-only, and the exact source-to-candidate schema equality guard still refuses a legacy-shape rebuild.
+- `PRAGMA foreign_key_check` checks only declared relationships. In the 7→27 and 10/11→27 profiles, physically deleting a server can leave dangling `desired_fixed_server_id`, `applied_fixed_server_id`, and `active_auto_server_id` references. Marking a server `missing` instead retains its row and can intentionally preserve selection intent; this alone is not an orphan.
 - The exact `legacy_migrated_schema27_manual_ping_additive` profile additionally preserves historical 7→8 module/proxy and 13→15 preference/manual-ping ALTER declarations together. All canonical foreign keys remain; only the historical `manual_status` CHECK is absent. Admission requires the full four-table fingerprint combination and the unchanged remaining schema; an isolated missing CHECK or an unknown hybrid is rejected. This existing-file compatibility does not alter fresh canonical initialization or permit a legacy-shape rebuild.
 - Repeated initialization of an existing schema-27 database is observational: intentional deleted seed rows and user data remain untouched.
 - Additive non-unique performance indexes remain compatible, as they were explicitly admitted by the prior schema preflight. Additional unique indexes and other unexpected tables, views, triggers, or canonical-object changes are rejected.
 - Writer opens use a process-local positive structural-admission LRU capped at 32 entries. Each open reads `schema_meta.schema_version` and hashes the ordered same-connection `sqlite_master` content inside a query-only SQLite transaction; the key also contains the canonical `schema.sql`/SQLite runtime identity. A cache hit skips repeated PRAGMA introspection only when the exact schema content and version were previously admitted. Invalid schemas are never cached. DDL/content changes produce a different key; the bounded cache is discarded on process restart. It does not cache data integrity, row state, or native proof.
-- `external_connection_migrations` remains a domain-data migration ledger. Its purpose is separate from retired SQLite DDL/schema version transitions.
+- `external_connection_migrations` is required by schema 27, separate from retired DDL transitions. A full SQLite backup includes it; the v2 control-plane snapshot does not. On a new offline rebuild, a nonempty ledger fails restore eligibility before backup (`DATABASE_REBUILD_UNSUPPORTED_DURABLE_TABLES`). This guard is not the replay path for an already published operation.
 - `database upgrade --expected-schema 27` remains a verified, non-mutating current-schema check. Upgrade execution for schemas 24–26 and earlier is retired; old files remain intact for separately reviewed recovery.
 
 ## Historical Schema Transition Record

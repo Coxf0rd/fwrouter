@@ -976,13 +976,19 @@ def validate_global_mode_request(
     if normalized_mode == "selective":
         if resolved_preflight["can_enforce_global_selective"]:
             return {"ok": True, "mode": normalized_mode, "preflight": resolved_preflight}
+        missing = resolved_preflight["missing_by_mode"]["selective"]
         return {
             "ok": False,
             "mode": normalized_mode,
             "stage": "preflight",
             "code": "SELECTIVE_ENFORCEMENT_NOT_READY",
-            "message": "Selective enforcement is not ready because the effective rules artifact or owned-table foundation is missing.",
-            "missing": resolved_preflight["missing_by_mode"]["selective"],
+            "message": (
+                "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+                if missing == [MISSING_DNSMASQ_DOMAIN_SELECTIVE]
+                else "Selective enforcement is not ready because the effective rules artifact "
+                "or owned-table foundation is missing."
+            ),
+            "missing": missing,
             "preflight": resolved_preflight,
         }
 

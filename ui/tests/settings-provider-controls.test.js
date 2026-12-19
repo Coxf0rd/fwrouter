@@ -317,31 +317,235 @@ assert.match(autoSwitchAction, /provider\/configuration/);
 assert.match(autoSwitchAction, /allow_automatic_member_switch: enabled/);
 assert.doesNotMatch(autoSwitchAction, /\/provider\/configs|manual-check|probeRuntime|applyRuntime|runtimeApply/,
   "Saving the local policy does not start provider operations, probes, or runtime apply.");
-(async () => {
-  {
-    const requests = [];
-    const nodes = {
-      providerManagedControls: { dataset: { sourceRef: "source-a" } },
-      providerManagedState: { textContent: "" },
-      vpnSubscriptionDeleteSource: { value: "source-a" },
-    };
-    const context = {
-      el: (id) => nodes[id],
-      t: (key) => key,
-      setText: (id, value) => { nodes[id].textContent = value; },
-      actionMessage: (error) => String(error?.message || error),
-      window: { FwrouterUIAction: { runAction: async (spec) => { await spec.action(); await spec.refresh(); } } },
-      fetchApiV2: async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); return {}; },
-      invalidateSettingsCaches: (names) => assert.deepStrictEqual(Array.from(names), ["workspace"]),
-      reloadSubscriptionProjection: async () => {},
-      encodeURIComponent, JSON,
-    };
-    vm.createContext(context);
-    vm.runInContext(autoSwitchAction, context);
-    await context.runProviderAutoSwitchToggle({ checked: true });
-    assert.deepStrictEqual(requests, [{
-      url: "/subscription/sources/source-a/provider/configuration",
-      body: { allow_automatic_member_switch: true },
-    }]);
+
+const common = fs.readFileSync(path.join(root, "static/js/fwrouter-common.js"), "utf8");
+const actions = fs.readFileSync(path.join(root, "static/js/fwrouter-ui-action.js"), "utf8");
+function extract(source, name) {
+  const match = source.match(new RegExp("^  (?:async )?function " + name + "\\([\\s\\S]*?\\n  \\}", "m"));
+  assert.ok(match, name);
+  return match[0];
+}
+const policySource = [
+  autoSwitchAction, autoSwitchRenderer, providerIntentSource, extract(actions, "runAction"),
+  ...["actionMessage", "apiErrorMessage", "payloadMessage", "translateBackendMessage"].map(name => extract(common, name)),
+  ...["runVpnAutoExclusiveToggle", "invalidateSettingsCaches", "reloadSubscriptionProjection", "loadSettingsWorkspace",
+    "settingsHasPendingUi", "refreshSettingsOnReturn", "toggleSettingsVisibility"].map(name => extract(settings, name)),
+].join("\n");
+
+function snapshot(enabled) {
+  return { workspace: { subscription: { provider_managed: { bindings: [
+    { source_ref: "source-a", binding_revision: 3, enabled: true, allow_automatic_member_switch: enabled },
+  ] } } } };
+}
+
+async function checkProviderEvidenceExpiry() {
+  let monotonic = 0, timerId = 0, statusNode = null, markup = "", httpStatus = 200;
+  const timers = new Map(), reads = [];
+  const evidenceResponse = (evidence) => {
+    const reply = snapshot(true);
+    reply.workspace.subscription.provider_managed.bindings[0].provider_evidence = evidence;
+    return reply;
+  };
+  let reply = evidenceResponse({ status: "up", observed_at: 20, fresh: true, valid_for_ms: 5000 });
+  const window = {
+    performance: { now: () => monotonic },
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const body = {
+    get innerHTML() { return markup; },
+    set innerHTML(html) {
+      markup = html;
+      const span = html.match(/data-provider-evidence-status>([^<]*)<\/span>/);
+      statusNode = span ? { textContent: span[1] } : null;
+    },
+    querySelector: () => statusNode,
+  };
+  const nodes = { providerManagedControls: { dataset: { sourceRef: "source-a" } },
+    providerManagedBody: body, vpnSubscriptionDeleteSource: { value: "source-a" } };
+  const ctx = {
+    window, document: { documentElement: { dataset: {} }, addEventListener() {} },
+    Date: { now: () => 6e12 - monotonic }, // Wall clock skew does not participate in evidence expiry.
+    el: id => nodes[id], t: key => key, escapeHtml: String, safeSubscriptionSourceLabel: () => "A",
+    vpnSubscriptionSources: [{ source_ref: "source-a" }],
+    fetch: async (url, opts) => {
+      reads.push([url, opts.cache]);
+      const data = reply;
+      return { ok: httpStatus === 200, status: httpStatus, headers: { get: () => "application/json" },
+        clone: () => ({ json: async () => ({ data }) }) };
+    },
+  };
+  vm.runInNewContext(common, ctx);
+  vm.runInNewContext(autoSwitchRenderer, ctx);
+  const renderWorkspace = (payload) => {
+    ctx.settingsWorkspace = payload.workspace;
+    ctx.renderProviderManagedControls();
+  };
+  const store = window.FwrouterDataStore;
+  const ui = window.FwrouterUI;
+  const unknown = "settings.provider.evidence.unknown";
+  const first = await store.getSettingsWorkspace(); // Request starts at observation time + 10s.
+  monotonic = 4000;
+  assert.strictEqual(await store.getSettingsWorkspace(), first);
+  renderWorkspace(first);
+  assert.strictEqual(statusNode.textContent, "settings.provider.evidence.up");
+  const timer = timers.get(body._providerEvidenceTimer);
+  const formMarkup = markup;
+  assert.strictEqual(timer.delay, 1000);
+
+  monotonic = 6000;
+  timers.delete(body._providerEvidenceTimer);
+  timer.callback();
+  assert.strictEqual(statusNode.textContent, unknown);
+  assert.strictEqual(markup, formMarkup, "Expiry must not rerender the form or policy");
+  renderWorkspace(await store.getSettingsWorkspace());
+  assert.strictEqual(statusNode.textContent, unknown, "A DataStore hit cannot re-stamp expired evidence");
+  assert.deepStrictEqual(reads, [["/api/v2/ui/settings/workspace", "no-store"]]);
+
+  renderWorkspace(await ui.fetchSettingsWorkspace());
+  assert.strictEqual(statusNode.textContent, unknown, "A repeated evidence object cannot gain a new budget");
+  reply = evidenceResponse({ status: "down", observed_at: 34, fresh: true, valid_for_ms: 5000 });
+  const current = await ui.fetchSettingsWorkspace();
+  renderWorkspace(current);
+  timer.callback();
+  assert.strictEqual(statusNode.textContent, "settings.provider.evidence.down", "An old timer must not dim newer evidence");
+  renderWorkspace(JSON.parse(JSON.stringify(current)));
+  assert.strictEqual(statusNode.textContent, unknown, "Cloned evidence cannot inherit request timing");
+
+  for (const budget of [undefined, 0, -1, "1000", 0.1]) {
+    reply = evidenceResponse({ status: "up", fresh: true, valid_for_ms: budget });
+    renderWorkspace(await ui.fetchSettingsWorkspace());
+    assert.strictEqual(statusNode.textContent, unknown);
+    assert.strictEqual(timers.size, 0);
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+  window.FwrouterUI = {};
+  renderWorkspace(current);
+  assert.strictEqual(statusNode.textContent, unknown, "Old common script must fail closed");
+  httpStatus = 304;
+  await assert.rejects(ui.fetchSettingsWorkspace(), error => error.status === 304);
+}
+
+checkProviderEvidenceExpiry().catch(error => { console.error(error); process.exitCode = 1; });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function policyFixture(initial, rejectPost = false) {
+  const posts = [], gets = [], invalidations = [], renders = [], outcomes = [], hidden = [];
+  const reads = Array.from({ length: 3 }, () => ({ started: deferred(), answer: deferred() }));
+  function read(source) {
+    const next = reads[gets.length];
+    gets.push(source);
+    next.started.resolve();
+    return next.answer.promise;
+  }
+  const nodes = {
+    providerManagedControls: { dataset: { sourceRef: "source-a" }, querySelectorAll: () => [] },
+    providerManagedBody: {}, providerManagedState: {}, vpnSubscriptionDeleteSource: { value: "source-a" },
+    vpnAutoExclusiveControls: { dataset: { sourceRef: "source-a" } }, vpnAutoExclusiveState: {}, settingsClientsState: {},
+  };
+  const servers = [{}], health = {}, noop = () => {};
+  const ctx = {
+    window: { FwrouterI18n: i18n }, document: { documentElement: { dataset: { view: "settings" } },
+      querySelector: noop, querySelectorAll: () => [], dispatchEvent: noop },
+    CSS: { escape: String }, CustomEvent: class {}, getSettingsClientRow: noop, slugifySystemId: noop,
+    queueDisplayWrite: write => write(), settingsHiddenSubjectIds: new Set(),
+    el: id => nodes[id], t: (key, params) => i18n.t(key, params), setText: (id, value) => { nodes[id].textContent = value; },
+    startAction: () => ({}), setPending: noop,
+    finishAction: (_, __, opts) => { outcomes.push([opts.id, "ok"]); return {}; },
+    failAction: (_, error, opts) => { outcomes.push([opts.id, error.message]); return { state: "failed" }; },
+    dataStore: { getSettingsWorkspace: () => read("focus"), invalidate: keys => invalidations.push(Array.from(keys)) },
+    settingsWorkspace: snapshot(initial).workspace, settingsWorkspaceRevision: 0,
+    settingsServers: servers, settingsReadCache: { diagnostics: health }, settingsTab: "controls",
+    settingsAutoRefreshBusy: false, settingsAutoRefreshLastAt: 0, AUTO_REFRESH_MIN_INTERVAL_MS: 2000, isJournalTab: () => false,
+    vpnSubscriptionSources: [{ source_ref: "source-a" }], vpnSubscriptionSavedOnServer: false,
+    normalizeSubscriptionPayload: noop, subscriptionMetadataUrls: () => [], safeSubscriptionSourceLabel: () => "A",
+    escapeHtml: String, renderVpnSubscriptionDeleteSources: noop, renderVpnAutoExclusiveControls: noop,
+    renderSubscriptionMeta: () => renders.push(ctx.settingsWorkspace), syncVpnSubscriptionHint: noop, applyDisplaySettings: noop,
+    loadSettingsInventory: async () => {}, loadSettingsProxyServers: async () => {},
+    fetchApiV2: async (url, opts) => {
+      if (opts.method === "PUT") {
+        hidden.push(JSON.parse(opts.body).hidden_subject_ids[0].subject_id);
+        return { display_settings: { hidden_subject_ids: [...hidden] } };
+      }
+      if (!opts.method) return read(url);
+      posts.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      if (rejectPost) throw new Error("declined");
+      return {};
+    },
+  };
+  vm.runInNewContext(policySource, ctx);
+  ctx.window.FwrouterUIAction = { runAction: ctx.runAction };
+  ctx.renderProviderManagedControls();
+  const hide = id => ctx.toggleSettingsVisibility({ dataset: { settingsAdminVisibility: id }, getAttribute: () => "true" });
+  return { ctx, nodes, reads, gets, posts, invalidations, renders, outcomes, servers, health, hide };
+}
+
+const deadline = setTimeout(() => { console.error("Provider readback did not settle"); process.exitCode = 1; }, 2000);
+(async () => {
+  const path = "/ui/settings/workspace";
+  for (const enabled of [true, false]) {
+    const { ctx, nodes, reads, gets, posts, invalidations, renders, outcomes, servers, health } = policyFixture(!enabled);
+    const focus = ctx.refreshSettingsOnReturn();
+    await reads[0].started.promise;
+    const save = ctx.runProviderAutoSwitchToggle({ checked: enabled });
+    await reads[1].started.promise;
+    const fresh = snapshot(enabled);
+    reads[1].answer.resolve(fresh);
+    await save;
+    assert.deepStrictEqual(posts, [{ url: "/subscription/sources/source-a/provider/configuration",
+      method: "POST", body: { allow_automatic_member_switch: enabled } }]);
+    assert.deepStrictEqual(outcomes, [["settings.provider.auto_switch", "ok"]]);
+    assert.strictEqual(ctx.settingsWorkspaceRevision, 1);
+    assert.strictEqual(nodes.providerManagedState.textContent, i18n.t("status.ok"));
+    reads[0].answer.resolve(snapshot(!enabled));
+    await reads[2].started.promise;
+    assert.strictEqual(ctx.settingsWorkspace, fresh.workspace);
+    assert.deepStrictEqual(renders, [fresh.workspace]);
+    reads[2].answer.resolve(snapshot(enabled));
+    await focus;
+    assert.deepStrictEqual(gets, ["focus", path, "focus"]);
+    assert.deepStrictEqual(renders, [fresh.workspace, fresh.workspace]);
+    assert.match(nodes.providerManagedBody.innerHTML, /data-provider-auto-switch/);
+    assert.strictEqual(/data-provider-auto-switch checked/.test(nodes.providerManagedBody.innerHTML), enabled);
+    assert.deepStrictEqual(invalidations, [["settingsWorkspace"]]);
+    assert.strictEqual(ctx.settingsServers, servers);
+    assert.strictEqual(ctx.settingsReadCache.diagnostics, health);
+    assert.strictEqual(nodes.settingsClientsState.textContent, undefined);
+  }
+
+  for (const [action, status] of [["runProviderAutoSwitchToggle", "providerManagedState"],
+    ["runProviderIntentToggle", "providerManagedState"], ["runVpnAutoExclusiveToggle", "vpnAutoExclusiveState"]]) {
+    const { ctx, nodes, reads, gets, renders, outcomes, hide } = policyFixture(false);
+    const save = ctx[action]({ checked: true });
+    await reads[0].started.promise;
+    await hide("A");
+    reads[0].answer.resolve(snapshot(false));
+    await reads[1].started.promise;
+    assert.deepStrictEqual(ctx.settingsWorkspace.display_settings.hidden_subject_ids, ["A"]);
+    await hide("B");
+    reads[1].answer.resolve(snapshot(true));
+    await save;
+    assert.deepStrictEqual(gets, [path, path]);
+    assert.deepStrictEqual(renders, []);
+    assert.deepStrictEqual(ctx.settingsWorkspace.display_settings.hidden_subject_ids, ["A", "B"]);
+    const message = i18n.t("settings.subscription.outcome.unconfirmed");
+    assert.notStrictEqual(message, "settings.subscription.outcome.unconfirmed");
+    assert.strictEqual(outcomes[outcomes.length - 1][1], message);
+    assert.strictEqual(nodes[status].textContent, i18n.t("status.error_prefix", { message }));
+
+    const rejected = policyFixture(false, true);
+    const rollback = rejected.ctx[action]({ checked: true });
+    await rejected.reads[0].started.promise;
+    const original = snapshot(false);
+    rejected.reads[0].answer.resolve(original);
+    await rollback;
+    assert.strictEqual(rejected.ctx.settingsWorkspaceRevision, 0);
+    assert.deepStrictEqual(rejected.gets, [path]);
+    assert.deepStrictEqual(rejected.renders, [original.workspace]);
+    assert.strictEqual(rejected.nodes[status].textContent, i18n.t("status.error_prefix", { message: "declined" }));
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));

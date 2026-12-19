@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from fwrouter_api.schemas import ApiResponse
 from fwrouter_api.services.action_contract import (
@@ -21,6 +21,7 @@ from fwrouter_api.services.rules import (
     submit_rules_full_update,
     validate_manual_rules,
 )
+from fwrouter_api.services.rules_state_files import ManualDraftConflict
 
 
 router = APIRouter()
@@ -31,7 +32,22 @@ class ManualRulesRequest(BaseModel):
     requested_by: str | None = "api"
 
 
-class ApplyManualRulesRequest(BaseModel):
+class DraftVersionRequest(BaseModel):
+    expected_draft_version: str | None = Field(default=None, strict=True, pattern=r"^[a-f0-9]{64}$")
+
+    @field_validator("expected_draft_version")
+    @classmethod
+    def require_version_if_supplied(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("Omit expected_draft_version for an unversioned request.")
+        return value
+
+
+class SaveManualRulesRequest(ManualRulesRequest, DraftVersionRequest):
+    pass
+
+
+class ApplyManualRulesRequest(DraftVersionRequest):
     requested_by: str | None = "api"
     run_now: bool = True
 
@@ -83,8 +99,16 @@ def validate_manual_rules_endpoint(request: ManualRulesRequest) -> ApiResponse:
 
 
 @router.post("/rules/manual", response_model=ApiResponse, summary='Save Manual Rules Draft')
-def save_manual_rules_draft_endpoint(request: ManualRulesRequest) -> ApiResponse:
-    overview = save_manual_draft(request.text, requested_by=request.requested_by or "api")
+def save_manual_rules_draft_endpoint(request: SaveManualRulesRequest) -> ApiResponse:
+    try:
+        overview = save_manual_draft(
+            request.text, requested_by=request.requested_by or "api",
+            expected_draft_version=request.expected_draft_version,
+        )
+    except ManualDraftConflict as exc:
+        return ApiResponse(ok=False, data={}, error={"code": exc.code, "message": exc.message})
+    except JobLockConflictError as exc:
+        return build_conflict_response(exc)
     validation: dict[str, Any] = overview["manual"]["draft_validation"]
 
     return ApiResponse(
@@ -107,10 +131,12 @@ def apply_manual_rules_endpoint(request: ApplyManualRulesRequest) -> ApiResponse
     try:
         job = submit_apply_mutation(
             intent="apply_manual_rules",
-            payload={},
+            payload=request.model_dump(include={"expected_draft_version"}, exclude_unset=True),
             requested_by=request.requested_by or "api",
             run_now=request.run_now,
         )
+    except ManualDraftConflict as exc:
+        return ApiResponse(ok=False, data={}, error={"code": exc.code, "message": exc.message})
     except JobLockConflictError as exc:
         return build_conflict_response(exc)
 

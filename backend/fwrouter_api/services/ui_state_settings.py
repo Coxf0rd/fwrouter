@@ -9,12 +9,14 @@ from fwrouter_api.services.ui_display_settings import (
     UI_SYSTEM_VISIBILITY_DEFAULTS,
     _normalize_system_visibility,
 )
-from fwrouter_api.services.ui_state_common import _normalize_traffic_metric_keys
+from fwrouter_api.services.ui_state_common import DEFAULT_TRAFFIC_PANEL_KEYS, _normalize_traffic_metric_keys
 from fwrouter_api.services.ui_client_list_settings import (
     CONTRACT_KEY,
     ClientListSettingsError,
     read_client_list_settings,
     save_display_settings_delta,
+    save_subject_traffic_pair,
+    save_visibility_update,
 )
 
 
@@ -130,6 +132,23 @@ def get_ui_display_snapshot() -> dict[str, Any]:
     }
 
 
+def save_ui_visibility_update(payload: dict[str, Any]) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+
+    field = "system_visibility" if "system_visibility" in payload else "hidden_subject_ids"
+    updates = payload.get(field)
+    if set(payload) != {field} or not isinstance(updates, list) or len(updates) != 1:
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    update = updates[0]
+    systems = list_external_connections()
+    result = save_visibility_update(field, update, {str(item.get("connection_id") or "") for item in systems})
+    display = _normalize_display_settings(result["row"], list_external_connections=lambda: systems)
+    if field == "system_visibility":
+        # A visible custom connection may still have its implicit default.
+        display[field].setdefault(update["system_id"], True)
+    return display
+
+
 def save_ui_display_settings(
     payload: dict[str, Any],
     *,
@@ -141,6 +160,18 @@ def save_ui_display_settings(
         raise ClientListSettingsError("CLIENT_LIST_BOOLEAN_REQUIRED", 422)
     state = _default_display_settings()
     state["custom_external_systems"] = list_external_connections()
+    updates = payload.get("subject_traffic_preferences")
+    if isinstance(updates, list):
+        if set(payload) != {"subject_traffic_preferences"} or len(updates) != 1:
+            raise ClientListSettingsError("UI_TRAFFIC_PAIR_INVALID", 422)
+        update = updates[0]
+        result = save_subject_traffic_pair(update)
+        display = _normalize_display_settings(
+            result["row"], list_external_connections=lambda: state["custom_external_systems"],
+        )
+        # An absent row already has the default pair. Acknowledge it without storing it.
+        display["subject_traffic_preferences"].setdefault(update["subject_id"], list(DEFAULT_TRAFFIC_PANEL_KEYS))
+        return display
     state["system_visibility"] = _normalize_system_visibility(
         payload,
         {

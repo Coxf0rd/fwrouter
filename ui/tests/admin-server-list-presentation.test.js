@@ -383,14 +383,14 @@ assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top :is\(\.server-
 assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top :is\(\.server-matrix__head,[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\) 44px 36px 36px 34px/);
 assert.match(responsiveCss, /html\[data-view="admin"\] #admin-top \.server-matrix__row \.server-switch\s*\{[\s\S]*width:\s*100%[\s\S]*min-width:\s*0/,
   "Narrow Admin switch controls must stay within their grid columns.");
-assert.match(adminJs, /if \(!currentCandidates\.includes\(name\)\) currentCandidates\.push\(name\);[\s\S]*currentPriorities\[name\] = 1;/);
+assert.match(adminJs, /if \(auto\) currentCandidates\.push\(id\);/);
 assert.match(adminJs, /priorityOrigin:\s*String\(server\?\.preferences\?\.vpn_auto_priority_origin \|\| "legacy"\)/);
-assert.match(adminJs, /currentPriority === 0 && meta\.priorityOrigin !== "manual"/);
-assert.match(adminJs, /currentPriority === 1 && meta\.priorityOrigin === "auto"[\s\S]*currentPriorities\[name\] = 0/);
-assert.match(adminJs, /const body = \{[\s\S]*global_list: nextVisible/);
-assert.match(adminJs, /body\.vpn_auto = nextVpnAuto;/,
-  "Admin saves persist configured Auto membership separately from effective eligibility.");
-assert.match(adminJs, /if \(touchedPriorities\.has\(serverId\) && nextPriority !== currentPriority\) \{[\s\S]*body\.vpn_auto_priority = nextPriority;/);
+assert.match(adminJs, /auto && !prefs\.vpn_auto && priority === 0 && meta\.priorityOrigin !== "manual"\) priority = 1;/);
+assert.match(adminJs, /!auto && prefs\.vpn_auto && priority === 1 && meta\.priorityOrigin === "auto"\) priority = 0;/);
+assert.match(adminJs, /if \(prefs\.vpn_auto && meta\.autoEligible && !meta\.vpnAutoExcluded\) currentEffectiveCandidates\.push\(id\);/);
+assert.match(adminJs, /currentPriorities\[id\] = edits\?\.vpn_auto_priority\?\.value \?\? priority/);
+assert.match(adminJs, /const changes = changedPreferences\(id, edits, catalog\);[\s\S]*if \(!fields\.length\) continue;[\s\S]*JSON\.stringify\(\{ \.\.\.changes, expected_preferences: expected, requested_by: "ui", reconcile_mihomo: false \}\)/,
+  "Only changed fields may be submitted; vpn-auto-exclusive exercises exact request bodies.");
 assert.match(adminJs, /String\(server\.server_id \|\| ""\)/);
 assert.match(adminJs, /data-topology-members/);
 assert.match(autolist, /data-topology-server/);
@@ -443,22 +443,57 @@ assert.match(adminJs, /finally \{[\s\S]*target\.classList\.remove\("is-loading"\
 assert.match(responsiveCss, /@media \(max-width: 420px\)[\s\S]*grid-template-columns:\s*minmax\(34px,\s*1fr\) 48px 55px minmax\(70px,\s*1\.5fr\)/);
 assert.match(responsiveCss, /\.admin-server-member-row > span \{[\s\S]*min-width:\s*0/);
 
-const classState = new Set(["is-current"]);
-const rows = ["A", "B"].map((id) => ({
-  dataset: { autoServerRow: id },
-  classList: { toggle(name, enabled) { enabled ? classState.add(`${id}:${name}`) : classState.delete(`${id}:${name}`); } },
-  querySelector() { return this.badge; },
-  badge: { hidden: id !== "A" },
-}));
-const currentId = { value: "A" };
-const draft = { priority: -1, focused: true };
-global.FwrouterAdminAutolist.patchCurrentServerRows({ querySelectorAll: () => rows }, "B");
-assert.strictEqual(rows[0].badge.hidden, true);
-assert.strictEqual(rows[1].badge.hidden, false);
-assert.ok(classState.has("B:is-current"));
-assert.ok(!classState.has("A:is-current"));
-assert.strictEqual(draft.priority, -1, "in-place current-row patch preserves unsaved table drafts");
-assert.strictEqual(draft.focused, true, "in-place current-row patch does not replace focused controls");
-assert.strictEqual(currentId.value, "A", "independent draft state remains untouched by badge movement");
+// This synthetic DOM does not parse markup: reject subtree writes rather than
+// silently keeping detached controls and focus in the fixture.
+function withoutMarkupReplacement(node) {
+  for (const property of ["innerHTML", "outerHTML", "textContent"]) {
+    Object.defineProperty(node, property, {
+      set() { assert.fail(`Current-server patch replaced table markup via ${property}`); },
+    });
+  }
+  return node;
+}
+
+const rowSelector = "[data-auto-server-row]";
+const prioritySelector = "[data-auto-priority]";
+const classState = new Set(["A:is-current"]);
+const editableTableFixture = withoutMarkupReplacement({
+  rows: ["A", "B"].map((id) => withoutMarkupReplacement({
+    dataset: { autoServerRow: id },
+    classList: { toggle(name, enabled) { enabled ? classState.add(`${id}:${name}`) : classState.delete(`${id}:${name}`); } },
+    badge: { hidden: id !== "A" },
+    priority: withoutMarkupReplacement({
+      value: "0",
+      focus() { document.activeElement = this; },
+      blur() { if (document.activeElement === this) document.activeElement = null; },
+    }),
+    querySelector(selector) {
+      if (selector === "[data-auto-current-badge]") return this.badge;
+      return selector === prioritySelector ? this.priority : null;
+    },
+  })),
+  querySelectorAll(selector) { return selector === rowSelector ? this.rows : []; },
+});
+const previousRow = editableTableFixture.querySelectorAll(rowSelector)[0];
+const draftPriority = previousRow.querySelector(prioritySelector);
+draftPriority.value = "-1";
+const previousFocus = document.activeElement;
+draftPriority.focus();
+try {
+  global.FwrouterAdminAutolist.patchCurrentServerRows(editableTableFixture, "B");
+  const rows = editableTableFixture.querySelectorAll(rowSelector);
+  assert.strictEqual(rows[0].badge.hidden, true);
+  assert.strictEqual(rows[1].badge.hidden, false);
+  assert.ok(classState.has("B:is-current"));
+  assert.ok(!classState.has("A:is-current"));
+  assert.strictEqual(rows[0], previousRow, "badge movement preserves the existing row");
+  const priority = rows[0].querySelector(prioritySelector);
+  assert.strictEqual(priority, draftPriority, "badge movement preserves the edited input");
+  assert.strictEqual(document.activeElement, priority, "the edited row input remains focused");
+  assert.strictEqual(priority.value, "-1", "the edited row input preserves its unsaved priority");
+} finally {
+  if (previousFocus === undefined) delete document.activeElement;
+  else document.activeElement = previousFocus;
+}
 
 console.log("fwrouter admin server list presentation contract ok");

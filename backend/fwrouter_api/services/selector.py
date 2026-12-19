@@ -440,7 +440,10 @@ def restore_auto_selection_snapshot(
                             "runtime_observed": observed_before}
                 return {"ok": True, "changed": False, "selection_revision": expected_revision,
                         "runtime_target": target}
-            applied = runtime_operations.apply_server(target)
+            apply_server = getattr(runtime_operations, "apply_server", None)
+            if not callable(apply_server):
+                return {"ok": False, "error_code": "VPN_AUTO_RUNTIME_APPLY_UNAVAILABLE"}
+            applied = apply_server(target)
             details = getattr(applied, "details", None)
             observed = str((details or {}).get("selector_after") or "").strip() or None if isinstance(details, dict) else None
             if not bool(getattr(applied, "ok", False)) or observed != target:
@@ -601,6 +604,14 @@ def _auto_selectable_candidates(candidates: list[dict[str, Any]]) -> list[dict[s
 
 def _runtime_capabilities(adapter: dict[str, Any]) -> set[str]:
     return {str(item) for item in adapter.get("capabilities") or []}
+
+
+def _runtime_apply_selector_available(adapter: dict[str, Any], operations: Any | None) -> bool:
+    return (
+        operations is not None
+        and RUNTIME_CAPABILITY_APPLY_SELECTOR in _runtime_capabilities(adapter)
+        and callable(getattr(operations, "apply_server_to_selector", None))
+    )
 
 
 def _active_selector_runtime() -> tuple[dict[str, Any], Any | None]:
@@ -898,7 +909,7 @@ def restore_mihomo_selector_state(
     if (
         runtime_operations is None
         or RUNTIME_CAPABILITY_LIST_SERVERS not in _runtime_capabilities(runtime_adapter)
-        or RUNTIME_CAPABILITY_APPLY_SELECTOR not in _runtime_capabilities(runtime_adapter)
+        or not _runtime_apply_selector_available(runtime_adapter, runtime_operations)
     ):
         result["skipped"] = True
         result["skip_reason"] = "vpn_runtime_selector_unsupported"
@@ -1010,7 +1021,13 @@ def restore_mihomo_selector_state(
         str(item.get("runtime_target") or item.get("server_id") or "")
         for item in eligible_candidates
     }
-    inventory_ids = {server.server_id for server in runtime_operations.list_servers()}
+    list_servers = getattr(runtime_operations, "list_servers", None)
+    if not callable(list_servers):
+        result["skipped"] = True
+        result["skip_reason"] = "vpn_runtime_selector_unsupported"
+        result["mihomo_runtime_state"] = runtime_state
+        return result
+    inventory_ids = {server.server_id for server in list_servers()}
     vpn_auto_restore_required = bool(
         server_mode == "auto"
         and active_auto_server_id
@@ -1189,7 +1206,7 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             if candidate is None:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TARGET_INELIGIBLE"}
             adapter, operations = _active_selector_runtime()
-            if operations is None or RUNTIME_CAPABILITY_APPLY_SELECTOR not in _runtime_capabilities(adapter):
+            if not _runtime_apply_selector_available(adapter, operations):
                 return {"ok": False, "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED"}
             before_health, error = _runtime_health_or_error(adapter, operations)
             if before_health is None:
@@ -1300,10 +1317,7 @@ def _load_selector_candidates() -> list[dict[str, Any]]:
             "mihomo_target": row["runtime_target"] or row["server_id"],
             "vpn_auto": bool(row["vpn_auto"]) if row["vpn_auto"] is not None else False,
             "manually_deleted_at": row["manually_deleted_at"],
-            "vpn_auto_priority": max(
-                MIN_VPN_AUTO_PRIORITY,
-                min(MAX_VPN_AUTO_PRIORITY, int(row["vpn_auto_priority"] or 0)),
-            ),
+            "vpn_auto_priority": _clamp_candidate_priority(row["vpn_auto_priority"]),
             "global_list": bool(row["global_list"]) if row["global_list"] is not None else True,
             "ping": {
                 "status": row["ping_status"] or "unknown",
@@ -1417,11 +1431,12 @@ def _latency_sort_value(candidate: dict[str, Any]) -> int:
         return 10**9
 
 
+def _clamp_candidate_priority(value: Any) -> int:
+    return max(MIN_VPN_AUTO_PRIORITY, min(MAX_VPN_AUTO_PRIORITY, int(value or 0)))
+
+
 def _candidate_priority(candidate: dict[str, Any]) -> int:
-    return max(
-        MIN_VPN_AUTO_PRIORITY,
-        min(MAX_VPN_AUTO_PRIORITY, int(candidate.get("vpn_auto_priority") or 0)),
-    )
+    return _clamp_candidate_priority(candidate.get("vpn_auto_priority"))
 
 
 def _candidate_effective_ping(candidate: dict[str, Any]) -> float | None:
@@ -2380,7 +2395,25 @@ def select_vpn_auto_server(
                         "auto_transition": {**result["auto_transition"], "outcome": "deferred"},
                     })
                     return result
-                apply_result = runtime_operations.apply_server(selected_runtime_target)
+                apply_server = getattr(runtime_operations, "apply_server", None)
+                if not callable(apply_server):
+                    result.update({
+                        "ok": False,
+                        "applied": False,
+                        "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED",
+                        "error_message": (
+                            "Active VPN runtime adapter does not expose a callable apply_server operation."
+                        ),
+                        "fail_open_direct_recommended": False,
+                        "selection_outcome": "failed",
+                        "auto_transition": {
+                            **result["auto_transition"],
+                            "outcome": "failed",
+                            "selector_readback": "unconfirmed",
+                        },
+                    })
+                    return result
+                apply_result = apply_server(selected_runtime_target)
                 result["applied"] = apply_result.ok
                 result["apply_result"] = apply_result.to_dict()
                 apply_details = getattr(apply_result, "details", None)

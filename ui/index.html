@@ -198,6 +198,7 @@
                   </div>
 
                   <span id="adminVpnState" class="pill mono"></span>
+                  <span id="adminSelectiveDenial" class="pill" role="status" hidden></span>
                   <span id="selectiveState" class="pill mono"></span>
                 </div>
 
@@ -297,6 +298,11 @@
 
                   <div id="autolistExclusiveNotice" class="settings-subscription-hint" hidden></div>
                   <div id="autolistState" class="manual-check-summary" role="status" aria-live="polite"></div>
+                  <div id="autolistPreferences" hidden>
+                    <span id="autolistPreferenceMessage" role="status" aria-live="polite"></span>
+                    <button id="autolistRetry" type="button" class="btn btn--secondary" data-i18n="admin.autolist.retry" hidden>Retry</button>
+                    <button id="autolistDiscard" type="button" class="btn btn--secondary" data-i18n="admin.autolist.discard" hidden>Discard unsaved changes</button>
+                  </div>
 
                   <div id="autoServerTable" class="server-matrix"></div>
 
@@ -490,11 +496,13 @@
                         <div id="rulesPolicyView"></div>
                         <details class="admin-advanced settings-rules-editor">
                           <summary class="admin-advanced__summary settings-rules-editor__summary" data-i18n="routing.raw_rules">Raw rules</summary>
-                          <textarea id="rulesText" class="input input--mono admin-rules-input" placeholder="VPN example.com&#10;DIRECT 1.2.3.4/32&#10;or: VPN / DIRECT" data-i18n-placeholder="html.settings.rules_placeholder"></textarea>
+                          <div id="rulesDraftInfo" role="status"></div>
+                          <textarea id="rulesText" aria-describedby="rulesDraftInfo" class="input input--mono admin-rules-input" placeholder="VPN example.com&#10;DIRECT 1.2.3.4/32&#10;or: VPN / DIRECT" data-i18n-placeholder="html.settings.rules_placeholder"></textarea>
                           <div id="settingsRulesActions" class="settings-subscription-actions">
-                            <button id="rulesRefresh" class="btn" type="button" data-i18n="html.settings.apply">Apply</button>
+                            <button id="rulesRefresh" class="btn" type="button" disabled data-i18n="html.settings.apply">Apply</button>
                             <button id="rulesRefreshAll" class="btn" type="button" data-i18n="html.settings.refresh_refilter">Refresh Re-filter</button>
-                            <button id="rulesSave" class="btn btn--primary" type="button" data-i18n="html.settings.save">Save</button>
+                            <button id="rulesSave" class="btn btn--primary" type="button" disabled data-i18n="html.settings.save">Save</button>
+                            <button id="rulesReload" class="btn" type="button" data-i18n="settings.rules.editor.reload">Reload saved</button>
                             <span id="rulesState" class="pill mono"></span>
                           </div>
                         </details>
@@ -757,24 +765,24 @@
     </section>
   </main>
 
-  <script src="/static/js/fwrouter-i18n.js?v=20261002j"></script>
-  <script src="/static/js/fwrouter-common.js?v=20261001g"></script>
+  <script src="/static/js/fwrouter-i18n.js?v=20261216a"></script>
+  <script src="/static/js/fwrouter-common.js?v=20261216b"></script>
   <script src="/static/js/fwrouter-ui-action.js?v=20260909a"></script>
-  <script src="/static/js/fwrouter-labels.js?v=20260929b"></script>
+  <script src="/static/js/fwrouter-labels.js?v=20261214b"></script>
   <script src="/static/js/fwrouter-settings-events.js?v=20260930a"></script>
-  <script src="/static/js/fwrouter-settings-inventory.js?v=20261001a"></script>
+  <script src="/static/js/fwrouter-settings-inventory.js?v=20261216a"></script>
   <script src="/static/js/fwrouter-settings-journal.js?v=20260930a"></script>
-  <script src="/static/js/fwrouter-settings-domain-state.js?v=20260930a"></script>
-  <script src="/static/js/fwrouter-admin-devices.js?v=20260930a"></script>
-  <script src="/static/js/fwrouter-admin-autolist.js?v=20261002b"></script>
+  <script src="/static/js/fwrouter-settings-domain-state.js?v=20261215a"></script>
+  <script src="/static/js/fwrouter-admin-devices.js?v=20261215a"></script>
+  <script src="/static/js/fwrouter-admin-autolist.js?v=20261215a"></script>
   <script src="/static/js/fwrouter-user-servers.js?v=20261002a"></script>
   <script src="/static/js/fwrouter-ip-check.js?v=20260715h"></script>
   <script src="/static/js/ping-select.js?v=20260930b"></script>
-  <script src="/static/js/user.js?v=20261001g"></script>
-  <script src="/static/js/admin.js?v=20261002b"></script>
+  <script src="/static/js/user.js?v=20261216a"></script>
+  <script src="/static/js/admin.js?v=20261216a"></script>
   <script src="/static/js/fwrouter-settings-lazy-read.js?v=20260929a"></script>
   <script src="/static/js/fwrouter-client-list-setting.js?v=20261027a"></script>
-  <script src="/static/js/settings.js?v=20261027a"></script>
+  <script src="/static/js/settings.js?v=20261216b"></script>
   <script src="/static/js/ui.js?v=20260823a"></script>
   <script src="/static/js/liquid-glass.js?v=20260613e"></script>
 </body>

@@ -465,10 +465,15 @@ def _prepare_verified_reentry_runtime(controller: Any, pending: dict[str, Any]) 
         return {"ok": False, "error_code": "MIHOMO_REENTRY_PREPARE_FAILED"}
 
 
-def _provider_down_evidence_is_fresh(observed_at: float, *, now: float | None = None) -> bool:
+def _provider_down_evidence_seconds_left(observed_at: float, *, now: float | None = None) -> float | None:
     current = time.time() if now is None else float(now)
     age = current - float(observed_at)
-    return 0 <= age <= 15.0
+    remaining = 15.0 - age
+    return remaining if age >= 0 and remaining >= 0 else None
+
+
+def _provider_down_evidence_is_fresh(observed_at: float, *, now: float | None = None) -> bool:
+    return _provider_down_evidence_seconds_left(observed_at, now=now) is not None
 
 
 def _transition_event(code: str, pending: dict[str, Any]) -> None:

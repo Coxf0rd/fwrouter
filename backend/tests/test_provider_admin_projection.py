@@ -168,9 +168,40 @@ def test_revision_mismatch_clears_health_and_rebuilds_provider_group_summary() -
     assert result["health_reason"] == "health_evidence_incomplete"
 
 
-def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provider_group(monkeypatch) -> None:
+def test_readvertised_member_keeps_inactive_runtime_history_out_of_health() -> None:
+    from fwrouter_api.services import logical_topology
+
+    topology = {"active_member_id": "b", "members": [
+        {"member_id": "a", "is_active": False, "status": "healthy", "latency_ms": 12},
+        {"member_id": "b", "is_active": True, "is_effective_active": True,
+         "status": "healthy", "fresh": True, "latency_ms": 91},
+    ]}
+    advertised = {"is_provider_member": True, "provider_advertised": True,
+                  "is_active": True, "is_provider_applied": False}
+    logical_topology._merge_provider_members({"root": topology}, ["root"], provider_members={"root": [
+        dict(advertised, member_id="a"),
+        {"member_id": "b", "is_provider_member": True, "provider_advertised": False,
+         "is_provider_current": True, "is_provider_applied": True, "is_active": True},
+        dict(advertised, member_id="c"),
+    ]})
+
+    previous, current, new = topology["members"]
+    assert previous["member_id"] == "a" and previous["provider_advertised"] is True
+    assert previous["is_active"] is False and previous["is_effective_active"] is False
+    assert previous["status"] == "unknown" and previous["latency_ms"] is None
+    assert current["member_id"] == "b" and current["is_effective_active"] is True
+    assert new["member_id"] == "c" and new["provider_advertised"] is True
+    assert topology["effective_latency_ms"] == 91
+    assert topology["health"] == {"status": "usable", "usable_members": 1, "total_members": 2}
+
+
+def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provider_group(monkeypatch, tmp_path: Path) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import initialize_database
     from fwrouter_api.services import custom_servers, logical_topology, provider_admin_projection
 
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
     existing = {"server_id": "logical-provider", "server_name": "Existing name", "kind": "vpn_server"}
     monkeypatch.setattr(custom_servers, "list_servers", lambda **_kwargs: [dict(existing)])
     monkeypatch.setattr(custom_servers, "enrich_server_with_custom_metadata", lambda server: server)
@@ -193,6 +224,51 @@ def test_servers_api_enriches_existing_logical_row_and_only_adds_missing_provide
     assert by_id["logical-new"]["provider_group_label"] == "Provider vpn"
     assert by_id["logical-new"]["kind"] == "provider_vpn"
     assert by_id["logical-new"]["topology"]["health_status"] == "unknown"
+
+
+def test_servers_api_filters_real_groups_before_synthesis_and_limits_projection(monkeypatch, tmp_path: Path) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.services import custom_servers, logical_topology, provider_admin_projection, server_inventory
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    rows = [
+        ("visible", "Alpha", "active", 0, 0),
+        ("auto", "Beta", "active", 1, 0),
+        ("listed", "Gamma", "active", 0, 1),
+        ("second", "Zebra", "active", 0, 0),
+        ("truncated", "Zulu", "active", 0, 0),
+        ("inactive", "Earlier", "missing", 0, 0),
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, ?)",
+            [row[:3] for row in rows],
+        )
+        connection.executemany(
+            "INSERT INTO server_preferences (server_id, vpn_auto, global_list) VALUES (?, ?, ?)",
+            [(row[0], row[3], row[4]) for row in rows],
+        )
+
+    groups = ["auto", "listed", "inactive", "truncated", "first-new", "next-new", "last-new", "visible"]
+    monkeypatch.setattr(provider_admin_projection, "provider_members_by_logical_id", lambda: {key: [] for key in groups})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", lambda _ids: {})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _id: None)
+    projected = []
+    monkeypatch.setattr(logical_topology, "get_runtime_logical_topology", lambda key: projected.append(key) or {})
+
+    servers = custom_servers.list_servers_api(inventory_state="active", vpn_auto=False, global_list=False, limit=2)
+    assert [row["server_id"] for row in servers] == ["visible", "first-new"]
+    assert servers[0]["provider_admin_group"] is True and servers[0]["server_name"] == "Alpha"
+    assert servers[1]["kind"] == "provider_vpn"
+    assert projected == ["first-new", "next-new"]
+
+    projected.clear()
+    for limit in (1, 2):
+        servers = custom_servers.list_servers_api(vpn_auto=True, include_virtual_xray_vpn_auto=True, limit=limit)
+        assert [row["server_id"] for row in servers] == ["auto", custom_servers.VIRTUAL_XRAY_VPN_AUTO_SERVER_ID][:limit]
+    assert projected == []
 
 
 def test_servers_and_logical_members_endpoints_project_provider_intent_locally(monkeypatch, tmp_path: Path) -> None:
@@ -257,3 +333,108 @@ def test_servers_and_logical_members_endpoints_project_provider_intent_locally(m
     assert member["latency_ms"] is None
     assert member["is_provider_applied"] is False
     assert member["is_effective_active"] is False
+
+
+def test_members_get_readvertises_previous_provider_member_without_reactivating_it(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from _test_support import configure_test_state_dir_without_schedulers, database_table_snapshot
+    from fwrouter_api.db import provider_managed as store
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import logical_topology
+    from fwrouter_api.services.provider_managed import provider_runtime_member_id
+
+    configure_test_state_dir_without_schedulers(monkeypatch, tmp_path)
+    initialize_database()
+    ref, logical_id, protocol, location = "src:" + "d" * 64, "logical-provider-api", "hysteria2", "6"
+    previous, current, alternative = "901", "902", "903"
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name) VALUES (?, 'Provider vpn')", (logical_id,))
+        binding = store.save_binding(connection, ref, "stealthsurf", "123", logical_id, protocol, True)
+        revision = binding["binding_revision"]
+        identities = {
+            member: provider_runtime_member_id(binding, member, protocol)
+            for member in (previous, current, alternative)
+        }
+        # Real topology sync retires A when B replaces it; A's old measurement survives.
+        for member, latency in ((previous, 12), (current, 91)):
+            store.record_config(connection, ref, revision, {
+                "server_id": member, "location_id": location, "protocol": protocol,
+            })
+            logical_topology.sync_logical_topology(connection, [{
+                "server_id": logical_id,
+                "raw": {"_fwrouter_topology": {
+                    "kind": "logical_profile", "source_semantic": "provider_managed",
+                    "endpoints": [{"identity": identities[member], "runtime": {"name": logical_id}}],
+                }},
+            }])
+            store.record_applied(connection, ref, revision=revision, member_id=member, protocol=protocol)
+            # Bind each simulated health sample to its own applied generation.
+            [row] = logical_topology._provider_material_rows(connection, [logical_id])[logical_id]
+            material = logical_topology._provider_material_digest(row)
+            assert material
+            connection.execute(
+                "DELETE FROM provider_evidence WHERE source_ref=? AND evidence_kind=?",
+                (ref, logical_topology._PROVIDER_APPLIED_MATERIAL),
+            )
+            connection.execute(
+                """INSERT INTO provider_evidence
+                   (source_ref, evidence_kind, scope_key, binding_revision, observed_at, safe_json, outcome)
+                   VALUES (?, ?, 'current', ?, unixepoch(), ?, 'success')""",
+                (ref, logical_topology._PROVIDER_APPLIED_MATERIAL, revision, json.dumps({"material": material})),
+            )
+            scope = logical_topology._provider_probe_scopes(connection, [logical_id])[logical_id]
+            assert scope[1] and scope[1][0] == material
+            evidence = logical_topology._private_probe_evidence({}, scope, material)
+            connection.execute(
+                """INSERT INTO logical_server_member_health
+                   (logical_server_id, member_id, provider_role, status, latency_ms, checked_at, evidence_json)
+                   VALUES (?, ?, ?, 'healthy', ?, CURRENT_TIMESTAMP, ?)""",
+                (logical_id, identities[member], logical_topology.PROVIDER_ROLE_VPN_DATAPLANE, latency, json.dumps(evidence)),
+            )
+        runtime_name = connection.execute(
+            "SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=?",
+            (logical_id, identities[current]),
+        ).fetchone()[0]
+
+    operations = SimpleNamespace(list_servers=lambda: [{"server_name": runtime_name}])
+    monkeypatch.setattr(logical_topology, "_runtime_context", lambda: (
+        {"adapter_id": "local"}, operations, {logical_topology.RUNTIME_CAPABILITY_LIST_SERVERS},
+    ))
+    client = TestClient(create_app(enable_startup_tasks=False))
+    for window in ((alternative,), (previous, alternative)):
+        with db_session() as connection:
+            store.record_discovery(connection, ref, revision, location, protocol, [
+                {"server_id": member, "available_slots": 1} for member in window
+            ])
+        before = database_table_snapshot()
+        response = client.get(f"/api/v2/servers/{logical_id}/members")
+        assert database_table_snapshot() == before
+        assert response.status_code == 200 and response.json()["ok"] is True
+        topology = response.json()["data"]["topology"]
+        assert topology["runtime_observation_ok"] is True and topology["active_member_source"] == "runtime_inventory"
+        assert topology["active_member_id"] == identities[current] and topology["effective_latency_ms"] == 91
+        assert topology["health"] == {"status": "usable", "usable_members": 1, "total_members": 2}
+        assert topology["breakdown"] == {"healthy": 1, "failed": 0, "stale": 0, "unknown": 1, "unsupported": 0}
+        rows = topology["members"]
+        assert len(rows) == len({row["member_id"] for row in rows}) == 3
+        assert {row["provider_member_id"]: row["member_id"] for row in rows} == identities
+        by_id = {row["provider_member_id"]: row for row in rows}
+        for flag in ("is_effective_active", "is_provider_current", "is_provider_applied"):
+            assert [member for member, row in by_id.items() if row[flag]] == [current]
+        assert by_id[current]["status"] == "healthy" and by_id[current]["latency_ms"] == 91
+        assert by_id[current]["provider_advertised"] is False
+        assert by_id[previous]["provider_advertised"] is (previous in window)
+        assert by_id[previous]["is_active"] is False
+        assert by_id[alternative]["provider_advertised"] is True
+        for member in (previous, alternative):
+            assert by_id[member]["status"] == "unknown"
+            assert by_id[member]["latency_ms"] is None and by_id[member]["checked_at"] is None
+        assert any(row["member_id"] == identities[previous] and row["latency_ms"] == 12
+                   for row in before["logical_server_member_health"])

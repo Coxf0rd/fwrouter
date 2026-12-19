@@ -102,6 +102,13 @@ def external_ingress_clients_from_payload(
         if not stable_key:
             continue
 
+        if routing_hint:
+            import_reason = "routing_hint"
+        elif online and address:
+            import_reason = "online_provider_ip"
+        else:
+            import_reason = "include_all_peers"
+
         clients.append(
             {
                 "provider": provider,
@@ -115,7 +122,7 @@ def external_ingress_clients_from_payload(
                 "user_name": _first_string(item, user_fields) or None,
                 "online": online,
                 "routing_hint": routing_hint,
-                "import_reason": "routing_hint" if routing_hint else "online_provider_ip",
+                "import_reason": import_reason,
                 "source_json": item,
             }
         )

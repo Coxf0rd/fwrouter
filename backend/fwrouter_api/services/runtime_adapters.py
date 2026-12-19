@@ -13,8 +13,9 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_vpn import (
     active_external_vpn_module_for_replacement_target,
     build_external_vpn_contour,
+    normalize_external_runtime_id,
 )
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.modules import get_module_state
 
 
@@ -66,24 +67,24 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
     adapter_id = _normalize_token(registration.adapter_id)
     if not role or not adapter_id:
         raise ValueError("Runtime adapter registration requires role and adapter_id.")
-    _RUNTIME_ADAPTER_REGISTRY[:] = [
+    normalized = RuntimeAdapterRegistration(
+        role=role,
+        adapter_id=adapter_id,
+        capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
+        priority=int(registration.priority),
+        replacement_targets=frozenset(
+            _normalize_token(item) for item in registration.replacement_targets if item
+        ),
+        resolver=registration.resolver,
+        operations_factory=registration.operations_factory,
+    )
+    updated = [
         item
         for item in _RUNTIME_ADAPTER_REGISTRY
         if not (item.role == role and item.adapter_id == adapter_id)
     ]
-    _RUNTIME_ADAPTER_REGISTRY.append(
-        RuntimeAdapterRegistration(
-            role=role,
-            adapter_id=adapter_id,
-            capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
-            priority=int(registration.priority),
-            replacement_targets=frozenset(
-                _normalize_token(item) for item in registration.replacement_targets if item
-            ),
-            resolver=registration.resolver,
-            operations_factory=registration.operations_factory,
-        )
-    )
+    updated.append(normalized)
+    _RUNTIME_ADAPTER_REGISTRY[:] = updated
 
 
 def registered_runtime_adapters(role: str | None = None) -> list[RuntimeAdapterRegistration]:
@@ -116,23 +117,6 @@ def _load_display_settings() -> dict[str, Any]:
     except sqlite3.OperationalError:
         return {}
     return _json_loads(row["value_json"]) if row else {}
-
-
-def _slugify_system_id(value: Any) -> str:
-    normalized = str(value or "").strip().lower()
-    result: list[str] = []
-    previous_dash = False
-    for char in normalized:
-        if char.isalnum():
-            result.append(char)
-            previous_dash = False
-        elif char == "_":
-            result.append("_")
-            previous_dash = False
-        elif char in {"-", ".", ":"} and not previous_dash:
-            result.append("-")
-            previous_dash = True
-    return "".join(result).strip("-")[:64]
 
 
 def _visible(settings: dict[str, Any], system_id: str) -> bool:
@@ -217,115 +201,125 @@ def vpn_runtime_not_configured(routing: dict[str, Any] | None = None) -> bool:
     the existing Mihomo health/reconciliation path active.
     """
     try:
-        from fwrouter_api.adapters import xray as xray_adapter_module
-        from fwrouter_api.services.external_connections_registry import list_external_connections
-        from fwrouter_api.services.mihomo_config_paths import (
-            _resolved_base_config_path,
-            _resolved_candidate_config_path,
-            _resolved_contours_path,
-            _resolved_debug_dir,
-            _resolved_last_good_mihomo_dir,
+        return (
+            get_module_state("vpn") is None
+            and not vpn_policy_requires_runtime(routing)
+            and _no_optional_vpn_owner_or_residue()
         )
-        from fwrouter_api.services.xray_runtime_state import (
-            _load_xray_bindings_state,
-            xray_runtime_not_configured,
-        )
-
-        if get_module_state("vpn") is not None:
-            return False
-
-        if vpn_policy_requires_runtime(routing):
-            return False
-
-        # A custom registration may own VPN even when its resolver currently
-        # returns no adapter. Inspect metadata only; never execute resolvers to
-        # decide whether their own health check can be skipped.
-        builtins = {
-            ("mihomo", _managed_mihomo_vpn_dataplane_adapter),
-            ("external_vpn_module", _external_vpn_dataplane_adapter),
-        }
-        for item in registered_runtime_adapters(RUNTIME_ROLE_VPN_DATAPLANE):
-            if (item.adapter_id, item.resolver) not in builtins:
-                return False
-
-        # Persisted enabled external VPN modules are configuration even if the
-        # built-in VPN module row is absent or not currently selected.
-        if any(
-            str(item.get("connection_type") or "").strip().lower() == "external_vpn_module"
-            for item in list_external_connections(enabled_only=True)
-        ):
-            return False
-
-        # A missing row is a valid first-boot state. Do not mistake the
-        # read-model's synthesized DIRECT/pending fallback for stored intent.
-        if not xray_runtime_not_configured(
-            module=get_module_state("xray"),
-            subjects=[],
-            bindings=_load_xray_bindings_state(),
-            adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
-        ):
-            return False
-
-        for raw_path in (
-            _resolved_base_config_path(),
-            _resolved_candidate_config_path(),
-            _resolved_contours_path(),
-        ):
-            try:
-                Path(raw_path).lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-            return False
-
-        last_good = _resolved_last_good_mihomo_dir()
-        try:
-            info = last_good.lstat()
-        except FileNotFoundError:
-            info = None
-        except OSError:
-            return False
-        if info is not None:
-            if not last_good.is_dir() or last_good.is_symlink():
-                return False
-            try:
-                with os.scandir(last_good) as entries:
-                    if next(entries, None) is not None:
-                        return False
-            except OSError:
-                return False
-
-        debug_dir = _resolved_debug_dir()
-        try:
-            debug_info = debug_dir.lstat()
-        except FileNotFoundError:
-            debug_info = None
-        except OSError:
-            return False
-        if debug_info is not None:
-            if not debug_dir.is_dir() or debug_dir.is_symlink():
-                return False
-            try:
-                with os.scandir(debug_dir) as entries:
-                    for entry in entries:
-                        if entry.is_symlink():
-                            return False
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        candidate = Path(entry.path) / "mihomo-config.yaml"
-                        try:
-                            candidate.lstat()
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            return False
-                        return False
-            except OSError:
-                return False
-        return True
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
+
+
+def vpn_runtime_owner_absent() -> bool:
+    """Check ownership and residue only; callers must prove policy separately."""
+    try:
+        return get_module_state("vpn") is None and _no_optional_vpn_owner_or_residue()
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+
+
+def _no_optional_vpn_owner_or_residue() -> bool:
+    from fwrouter_api.adapters import xray as xray_adapter_module
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+    from fwrouter_api.services.mihomo_config_paths import (
+        _resolved_base_config_path,
+        _resolved_candidate_config_path,
+        _resolved_contours_path,
+        _resolved_debug_dir,
+        _resolved_last_good_mihomo_dir,
+    )
+    from fwrouter_api.services.xray_runtime_state import (
+        _load_xray_bindings_state,
+        xray_runtime_not_configured,
+    )
+
+    # A custom registration may own VPN even when its resolver currently
+    # returns no adapter. Inspect metadata only; never execute resolvers to
+    # decide whether their own health check can be skipped.
+    builtins = {
+        ("mihomo", _managed_mihomo_vpn_dataplane_adapter),
+        ("external_vpn_module", _external_vpn_dataplane_adapter),
+    }
+    for item in registered_runtime_adapters(RUNTIME_ROLE_VPN_DATAPLANE):
+        if (item.adapter_id, item.resolver) not in builtins:
+            return False
+
+    # Persisted enabled external VPN modules are configuration even if the
+    # built-in VPN module row is absent or not currently selected.
+    if any(
+        str(item.get("connection_type") or "").strip().lower() == "external_vpn_module"
+        for item in list_external_connections(enabled_only=True)
+    ):
+        return False
+
+    # A missing row is a valid first-boot state. Do not mistake the
+    # read-model's synthesized DIRECT/pending fallback for stored intent.
+    if not xray_runtime_not_configured(
+        module=get_module_state("xray"),
+        subjects=[],
+        bindings=_load_xray_bindings_state(),
+        adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+    ):
+        return False
+
+    for raw_path in (
+        _resolved_base_config_path(),
+        _resolved_candidate_config_path(),
+        _resolved_contours_path(),
+    ):
+        try:
+            Path(raw_path).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+
+    last_good = _resolved_last_good_mihomo_dir()
+    try:
+        info = last_good.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError:
+        return False
+    if info is not None:
+        if not last_good.is_dir() or last_good.is_symlink():
+            return False
+        try:
+            with os.scandir(last_good) as entries:
+                if next(entries, None) is not None:
+                    return False
+        except OSError:
+            return False
+
+    debug_dir = _resolved_debug_dir()
+    try:
+        debug_info = debug_dir.lstat()
+    except FileNotFoundError:
+        debug_info = None
+    except OSError:
+        return False
+    if debug_info is not None:
+        if not debug_dir.is_dir() or debug_dir.is_symlink():
+            return False
+        try:
+            with os.scandir(debug_dir) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        return False
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    candidate = Path(entry.path) / "mihomo-config.yaml"
+                    try:
+                        candidate.lstat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    return False
+        except OSError:
+            return False
+    return True
 
 
 def _runtime_adapter(
@@ -507,6 +501,48 @@ def is_managed_mihomo_health_registration(
     )
 
 
+def default_health_cache_applicable(role: str) -> bool:
+    """Reject ambiguous default evidence without resolving adapters or probing a replacement."""
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+
+    if role == RUNTIME_ROLE_VPN_DATAPLANE:
+        target, module_name = "mihomo", "vpn"
+        external_id, external_resolver = "external_vpn_module", _external_vpn_dataplane_adapter
+        cache_key = "external_vpn.active_module.mihomo"
+    elif role == RUNTIME_ROLE_EXPLICIT_CLIENT:
+        target, module_name = "xray", "xray"
+        external_id, external_resolver = "external_explicit_client_runtime", _external_explicit_client_runtime_adapter
+        cache_key = "runtime_adapters.external_explicit_client_runtime"
+    else:
+        return False
+
+    for registration in registered_runtime_adapters(role):
+        if (registration.adapter_id == external_id and registration.resolver is external_resolver
+                and registration.operations_factory is _no_runtime_operations):
+            if any(_normalize_token(item.get("connection_type")) == "external_vpn_module"
+                   and (_normalize_token(item.get("replacement_target")) or "mihomo") == target
+                   for item in list_external_connections(enabled_only=True)):
+                return False
+            if peek_live_probe_cache(cache_key) is not None:
+                return False
+            continue
+
+        # An earlier custom registration might win, even under a built-in ID.
+        if role == RUNTIME_ROLE_VPN_DATAPLANE:
+            if not (is_managed_mihomo_health_registration(registration)
+                    and RUNTIME_CAPABILITY_HEALTH in registration.capabilities):
+                return False
+        elif not (registration.adapter_id == "xray"
+                  and registration.resolver is _managed_xray_explicit_client_runtime_adapter
+                  and registration.operations_factory is _no_runtime_operations
+                  and RUNTIME_CAPABILITY_EXPLICIT_CLIENTS in registration.capabilities):
+            return False
+        module = _module_state(module_name)
+        return bool(module and module.get("lifecycle_mode") == "managed" and module.get("desired_state") == "enabled"
+                    and (role == RUNTIME_ROLE_VPN_DATAPLANE or module.get("runtime_state") in {"running", "degraded"}))
+    return False
+
+
 def runtime_role_for_replacement_target(target: str) -> str | None:
     normalized = _normalize_token(target)
     if not normalized:
@@ -535,8 +571,8 @@ def _active_external_explicit_client_runtime_uncached() -> dict[str, Any] | None
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue
-        system_id = _slugify_system_id(item.get("system_id") or item.get("connection_id"))
-        connection_id = _slugify_system_id(item.get("connection_id"))
+        system_id = normalize_external_runtime_id(item.get("system_id") or item.get("connection_id"))
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
         if not connection_id or not _visible(settings, connection_id):
             continue
         endpoints = item.get("endpoints") if isinstance(item.get("endpoints"), dict) else {}
