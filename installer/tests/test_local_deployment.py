@@ -788,6 +788,38 @@ def test_self_upgrade_retries_atomic_replacement_left_pending_after_interruption
     monkeypatch.setattr(deploy, "_gh_api", lambda *_args, **_kwargs:
                         (_ for _ in ()).throw(AssertionError("pending exact transition must resume offline")))
     monkeypatch.setattr(deploy, "_write_identity", write_identity)
+    # Simulate another writer retiring or replacing the operation before lock acquisition.
+    other = json.loads(pending_bytes)
+    other["operation"]["operation_id"] = str(uuid.uuid4())
+    replacement = json.dumps(other).encode()
+    load_module = deploy._load_module
+
+    def unexpected_write(*_args, **_kwargs):
+        pytest.fail("stale resume must not publish or repair another operation")
+
+    for competing_record in (None, replacement):
+        def observe_competing_writer(path, name):
+            lock = load_module(path, name)
+            if name != "fwrouter_updater_component_lock":
+                return lock
+            if competing_record is None:
+                identity_path.unlink()
+            else:
+                identity_path.write_bytes(competing_record)
+            return lock
+
+        with monkeypatch.context() as race:
+            race.setattr(deploy, "_load_module", observe_competing_writer)
+            race.setattr(deploy, "_write_identity", unexpected_write)
+            race.setattr(deploy, "_atomic_replace_module", unexpected_write)
+            with pytest.raises(deploy.DeploymentError, match="identity changed during updater qualification"):
+                deploy._self_upgrade(paths, source, sha, args)
+        if competing_record is None:
+            assert not identity_path.exists()
+        else:
+            assert identity_path.read_bytes() == competing_record
+        identity_path.write_bytes(pending_bytes)
+        identity_path.chmod(0o600)
     recovered = deploy._self_upgrade(paths, source, sha, args)
     assert recovered["status"] == "UPDATER_UPGRADED"
     assert deploy._read_identity(paths)["operation"]["status"] == "COMPLETE"
@@ -889,6 +921,17 @@ def test_installed_f919e27_self_upgrade_resumes_offline_with_local_app(
     monkeypatch.setattr(resumed, "_write_identity", unexpected)
     retry = resumed._self_upgrade(paths, source, sha, args)
     assert retry["status"] == "UPDATER_ALREADY_INSTALLED" and retry["operation_id"] == transition["operation_id"]
+    # A matching operation ID and installed module cannot override inconsistent evidence.
+    identity_path = paths.state_dir / "deployment-identity.json"
+    original_bytes = identity_path.read_bytes()
+    inconsistent = json.loads(original_bytes)
+    inconsistent["operation"]["source_sha"] = app_sha
+    identity_path.write_text(json.dumps(inconsistent), encoding="utf-8")
+    before_retry = identity_path.read_bytes()
+    with pytest.raises(resumed.DeploymentError, match="completed updater transition differs"):
+        resumed._self_upgrade(paths, source, sha, args)
+    assert identity_path.read_bytes() == before_retry
+    identity_path.write_bytes(original_bytes)
     assert resumed._read_identity(paths) == final
     assert resumed._digest(module_path) == candidate_digest and wrapper_path.read_bytes() == wrapper
 

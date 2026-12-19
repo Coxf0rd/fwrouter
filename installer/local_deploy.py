@@ -3073,17 +3073,22 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
         f"{args.artifact_digest}:{args.expected_installed_module_sha256}:{wrapper_digest}:{candidate_module_digest}"))
     identity_before = _read_identity(paths)
     prior_operation = identity_before.get("operation") if identity_before.get("status") != "UNKNOWN" else None
-    pending_resume = _matches_self_upgrade_transition(
-        prior_operation, status="PENDING", operation_id=operation_id, source_sha=sha,
-        run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-        artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-        candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-    pending_resume = pending_resume and prior_operation.get("source_path") == source_location
+    def matches_transition(operation, status):
+        return (_matches_self_upgrade_transition(
+            operation, status=status, operation_id=operation_id, source_sha=sha,
+            run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
+            artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
+            candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
+            and operation.get("source_path") == source_location)
+
+    pending_resume = matches_transition(prior_operation, "PENDING")
     if prior_operation and prior_operation.get("status") in {"PENDING", "FAILED"} and not pending_resume:
         raise DeploymentError("another unfinished deployment operation prevents updater self-upgrade")
     if prior_operation and prior_operation.get("kind") == "self_upgrade" and prior_operation.get("status") == "COMPLETE":
         if (prior_operation.get("operation_id") == operation_id
                 and current_module_digest == candidate_module_digest):
+            if not matches_transition(prior_operation, "COMPLETE"):
+                raise DeploymentError("completed updater transition differs from its pinned source or evidence")
             return {"status": "UPDATER_ALREADY_INSTALLED", "operation_id": operation_id,
                     "source_sha": sha, "module_sha256": candidate_module_digest,
                     "native_proof": "NOT_VERIFIED", "acceptance": "NOT_VERIFIED"}
@@ -3123,6 +3128,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             _verify_main_bundle(source, Path(scratch), artifact, qualification)
     lock = _load_module(source / "installer/component_install_lock.py", "fwrouter_updater_component_lock")
     lock_fd = None
+    owns_transition = False
     try:
         lock_fd, _ = lock.acquire(paths.target("opt"), maintenance_mode="shared")
         _assert_requested_source(paths, source, commit)
@@ -3152,32 +3158,17 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             lifecycle = _load_module(source / "installer/controlled_backend_lifecycle.py",
                                      "fwrouter_updater_lifecycle")
             current = lifecycle._read_checkpoint(checkpoint)
-            identity = _read_identity(paths)
-            active_transition = identity.get("operation") if identity.get("status") != "UNKNOWN" else None
-            same_transition = _matches_self_upgrade_transition(
-                active_transition, status="PENDING", operation_id=operation_id, source_sha=sha,
-                run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-                artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-                candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-            same_transition = same_transition and active_transition.get("source_path") == source_location
             if current.get("status") == "pending":
                 raise DeploymentError("pending lifecycle operation prevents updater self-upgrade")
-        else:
-            identity = _read_identity(paths)
-            active_transition = identity.get("operation") if identity.get("status") != "UNKNOWN" else None
-            same_transition = _matches_self_upgrade_transition(
-                active_transition, status="PENDING", operation_id=operation_id, source_sha=sha,
-                run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-                artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-                candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-            same_transition = same_transition and active_transition.get("source_path") == source_location
-        if active_transition and active_transition.get("status") in {"PENDING", "FAILED"} and not same_transition:
-            raise DeploymentError("another unfinished deployment operation prevents updater self-upgrade")
+        # An offline resume relies on the saved qualification. Never recreate it
+        # after a concurrent completion, replacement or removal of that record.
+        if _read_identity(paths) != identity_before:
+            raise DeploymentError("deployment identity changed during updater qualification")
         current_module_digest = _digest(module_path)
         if current_module_digest not in {args.expected_installed_module_sha256, candidate_module_digest}:
             raise DeploymentError("installed updater changed before atomic publication")
         record = _identity_record_base(paths)
-        if not same_transition:
+        if not pending_resume:
             record["operation"] = {"kind": "self_upgrade", "status": "PENDING",
                 "operation_id": operation_id, "source_sha": sha, "source_path": source_location,
                 "source_mode": "UNKNOWN", "provenance": "verified_actual_main_ci",
@@ -3188,6 +3179,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
                 "wrapper_sha256": wrapper_digest, "verifier_sources": verifier_files,
                 "acceptance": {"status": "NOT_VERIFIED", "scope": "updater_self_upgrade_only"}}
             _write_identity(paths, record)
+        owns_transition = True
         if current_module_digest == args.expected_installed_module_sha256:
             _atomic_replace_module(module_path, source_module, paths.owner_uid)
         final_info = module_path.lstat()
@@ -3212,7 +3204,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             "wrapper_sha256": wrapper_digest}
         _write_identity(paths, record)
     except Exception:
-        if lock_fd is not None:
+        if lock_fd is not None and owns_transition:
             try:
                 current = _read_identity(paths)
                 transition = current.get("operation") if current.get("status") != "UNKNOWN" else None
