@@ -2889,6 +2889,13 @@ def command_run(args: argparse.Namespace) -> int:
             if args.output:
                 atomic_json(Path(args.output), report)
             print_json(report)
+            # Keep diagnostics outside the signed shard receipt and after the
+            # large JSON payload so the worker's bounded log tail retains them.
+            for failure in failure_diagnostics:
+                print("Failed suite:", failure["path"], "exit:", failure.get("exit_code"))
+                for line in failure["captured_output_redacted"].splitlines():
+                    if line.lstrip().startswith(("E ", "> ", "FAILED ", "error:", "expected:", "actual:", "location:", "at ", "AssertionError")):
+                        print("  |", line[:360])
             if installer_progress is not None:
                 try:
                     sys.stdout.flush()
