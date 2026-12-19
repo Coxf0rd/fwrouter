@@ -3992,7 +3992,7 @@ def test_dev_snapshot_retains_only_secondary_deployable_assets(deployment_fixtur
     (secondary / 'static/js').mkdir(parents=True, exist_ok=True)
     (secondary / 'index.html').write_text('secondary read-only')
     (secondary / 'static/js/adapter.js').write_text('GET only')
-    (secondary / 'lab').mkdir()
+    (secondary / 'lab').mkdir(exist_ok=True)
     (secondary / 'lab/private.db').write_text('never deployed')
     (secondary / 'index.html.extra').write_text('not the entry')
     paths.state_dir.mkdir(mode=0o700, parents=True)

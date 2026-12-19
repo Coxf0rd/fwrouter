@@ -3115,11 +3115,16 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     job = _create_apply_job()
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    # Exercise full-table publication on initial install and owned-table repair.
+    # An already populated table without a repair request selects classify hot-swap.
+    reapply = case.startswith("repair-")
+    previous = "present" if reapply else "missing"
     fake_runner = _FakeRunner(
         {
-            "dataplane_check": [_success_check_result(table_exists=True)],
-            "dataplane_apply": [_success_apply_result("present")],
-            "dataplane_rollback": [_success_rollback_result("present")],
+            "dataplane_check": [_success_check_result(table_exists=reapply)],
+            "dataplane_apply": [_success_apply_result(previous)],
+            "dataplane_rollback": [_success_rollback_result(previous)],
         }
     )
     monkeypatch.setattr(
@@ -3132,7 +3137,6 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
         apply_service, "probe_live_global_mode",
         lambda: _live_mode_probe("selective", selective_default="direct"),
     )
-    reapply = case.startswith("repair-")
     if case in {"unverified", "repair-unverified"}:
         real_enforcement = apply_service.build_applied_runtime_enforcement
 

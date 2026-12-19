@@ -2647,6 +2647,7 @@ def command_run(args: argparse.Namespace) -> int:
     blocked: list[str] = []
     node_status: dict[str, str] = {}
     executions: list[dict[str, Any]] = []
+    adapter_failure_frames = []
     failure_diagnostics: list[dict[str, Any]] = []
     installer_progress = None
     try:
@@ -2833,6 +2834,10 @@ def command_run(args: argparse.Namespace) -> int:
                     validate_authorized_node_skips(manifest, observed, authorized_skip_reasons,
                                                    required_paths={path})
             elif adapter == "node-tap":
+                if code and path == "dev-ui/tests/adapter.test.mjs":
+                    # Retain frame locations only, including failures before the bounded output tail.
+                    frames = re.findall(r"adapter\.test\.mjs:(\d+:\d+)", output)
+                    adapter_failure_frames = frames[:32]
                 observed = node_status_from_tap(output, path, require_observed=True)
                 authorized_skip_reasons = {}
             else:
@@ -2889,14 +2894,9 @@ def command_run(args: argparse.Namespace) -> int:
             if args.output:
                 atomic_json(Path(args.output), report)
             print_json(report)
-            if args.output and failure_diagnostics:
+            if adapter_failure_frames:
                 sys.stdout.flush()
-                for failure in failure_diagnostics:
-                    print("Failed suite:", failure["path"], "exit:", failure.get("exit_code"), file=sys.stderr)
-                    for line in failure["captured_output_redacted"].splitlines():
-                        if (line.lstrip().startswith(("E ", "> ", "FAILED ", "error:", "expected:", "actual:", "location:", "at ", "AssertionError", "fwrouter_api/", "tests/", "file://", "not ok", "failureType:"))
-                                or "adapter.test.mjs:" in line):
-                            print("  |", line[:360], file=sys.stderr)
+                print("Adapter failure locations:", adapter_failure_frames, file=sys.stderr)
             if installer_progress is not None:
                 try:
                     sys.stdout.flush()

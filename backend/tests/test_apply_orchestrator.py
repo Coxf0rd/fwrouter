@@ -600,6 +600,12 @@ def test_core_only_direct_selective_initial_transition_uses_exact_rules(monkeypa
     monkeypatch.setattr(apply_orchestrator_handler_common, "vpn_runtime_not_configured", lambda routing: True)
     monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED))
     monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+    # Subject enrichment reads the previous live state independently of the
+    # fresh candidate. Keep that read isolated from the rules artifact store.
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator_state.build_runtime_enforcement_state",
+        lambda: {"enforcement_level": "unknown", "traffic_enforcement_guaranteed": False},
+    )
     monkeypatch.setattr(dataplane_global, "read_effective_rules_artifact", forbidden)
     monkeypatch.setattr(handlers, "read_effective_rules_artifact", fresh_rules)
     for name in ("_current_routing_drift", "_applied_manifest_routing_drift"):
