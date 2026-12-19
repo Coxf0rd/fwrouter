@@ -570,7 +570,11 @@ def test_custom_malformed_active_target_is_unknown_without_echo(monkeypatch) -> 
     assert "secret-token-value" not in str(observation)
 
 
-def test_custom_actual_selector_mismatch_is_reported_as_drift(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("server_mode", "auto_id", "selected_id"),
+    [("fixed", None, "selected-id"), ("fixed", "auto-id", "selected-id"), ("auto", "auto-id", "auto-id")],
+)
+def test_custom_actual_selector_mismatch_is_reported_as_drift(monkeypatch, server_mode, auto_id, selected_id) -> None:
     from types import SimpleNamespace
 
     from fwrouter_api.db.connection import db_session
@@ -583,10 +587,14 @@ def test_custom_actual_selector_mismatch_is_reported_as_drift(monkeypatch) -> No
             "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('observed-id', 'Observed', 'active')"
         )
         connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('auto-id', 'Auto', 'active')"
+        )
+        connection.execute(
             """INSERT INTO routing_global_state (
                 id, desired_mode, applied_mode, selective_default, server_mode,
-                desired_fixed_server_id, apply_state
-            ) VALUES (1, 'vpn', 'vpn', 'direct', 'fixed', 'selected-id', 'clean')"""
+                desired_fixed_server_id, active_auto_server_id, apply_state
+            ) VALUES (1, 'vpn', 'vpn', 'direct', ?, 'selected-id', ?, 'clean')""",
+            (server_mode, auto_id),
         )
     _register_custom_vpn(
         monkeypatch,
@@ -601,6 +609,10 @@ def test_custom_actual_selector_mismatch_is_reported_as_drift(monkeypatch) -> No
 
     vpn = build_vpn_state_projection(snapshot=StateSnapshot())["vpn"]
 
+    assert vpn["intent"]["target_id"] == selected_id
+    assert vpn["intent"]["details"]["selected_server_id"] == selected_id
+    assert vpn["effective"]["active_server_id"] == "observed-id"
+    assert vpn["effective"]["fallback_state"].get("auto_server_id") == auto_id
     assert vpn["observation"]["evidence"]["server_health"]["active_matches_selected"] is False
     assert vpn["reconcile"]["state"] == "runtime_drift"
     assert vpn["reconcile"]["reason_code"] == "VPN_SELECTED_SERVER_MISMATCH"

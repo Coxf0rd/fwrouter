@@ -127,26 +127,32 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_security", "streamSettings.security"),))
     settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
     servers = settings.get("servers") if isinstance(settings.get("servers"), list) else []
-    server = servers[0] if servers and isinstance(servers[0], dict) else {}
     network = str(stream.get("network") or "tcp").lower()
     if network not in {"tcp", "ws", "grpc"}:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_transport", "streamSettings.network"),))
-    proxy: dict[str, Any] = {
-        "name": str(outbound.get("remarks") or outbound.get("name") or outbound.get("tag") or server.get("address") or "").strip(),
-        "type": "trojan", "server": server.get("address"), "port": server.get("port"),
-        "password": server.get("password"),
-    }
     tls = stream.get("tlsSettings") if isinstance(stream.get("tlsSettings"), dict) else {}
     reality = stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
     if security == "reality" and not reality:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("missing_security_options", "realitySettings"),))
     if security == "tls" and reality:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_security", "realitySettings"),))
+    if tls.get("allowInsecure") is not None and not isinstance(tls["allowInsecure"], bool):
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),)
+        )
+    if len(servers) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.servers"),)
+        )
+    server = servers[0] if servers and isinstance(servers[0], dict) else {}
+    proxy: dict[str, Any] = {
+        "name": str(outbound.get("remarks") or outbound.get("name") or outbound.get("tag") or server.get("address") or "").strip(),
+        "type": "trojan", "server": server.get("address"), "port": server.get("port"),
+        "password": server.get("password"),
+    }
     if tls.get("serverName"):
         proxy["sni"] = tls["serverName"]
     if tls.get("allowInsecure") is not None:
-        if not isinstance(tls["allowInsecure"], bool):
-            return ProtocolHookResult(True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),))
         proxy["skip-cert-verify"] = tls["allowInsecure"]
     alpn = tls.get("alpn")
     if isinstance(alpn, list):

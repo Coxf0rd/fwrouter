@@ -488,6 +488,12 @@ def _populate_traffic(
         meta["traffic_available"] = month is not None or total is not None
         if month is None:
             breakdown.update(dict.fromkeys(TRAFFIC_METRIC_KEYS))
+        elif item.get("inventory_role") == "docker_runtime" and month > 0:
+            # Native deltas write only their path. In a positive Docker month
+            # zero directions cannot be distinguished from SQLite defaults.
+            for key in TRAFFIC_METRIC_KEYS:
+                if breakdown.get(key) in (None, 0):
+                    breakdown[key] = None
     else:
         total, month = aggregate(total_map), aggregate(month_map)
     if external:

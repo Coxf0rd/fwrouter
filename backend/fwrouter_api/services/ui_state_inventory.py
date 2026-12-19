@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_source_observations import (
@@ -65,6 +65,11 @@ def _xray_mode_support(mode: Any) -> str:
     }.get(value, "unsupported_legacy")
 
 
+class InventorySnapshot(NamedTuple):
+    items: list[dict[str, Any]]
+    complete: bool
+
+
 def list_ui_settings_inventory(
     *,
     role: str = "all",
@@ -74,13 +79,29 @@ def list_ui_settings_inventory(
     live_observations: bool = True,
     display_settings: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    return read_ui_settings_inventory_snapshot(
+        role=role, query=query, limit=limit, include_inactive=include_inactive,
+        live_observations=live_observations, display_settings=display_settings,
+    ).items
+
+
+def read_ui_settings_inventory_snapshot(
+    *,
+    role: str = "all",
+    query: str = "",
+    limit: int = 200,
+    include_inactive: bool = False,
+    live_observations: bool = True,
+    display_settings: dict[str, Any] | None = None,
+    include_traffic: bool = True,
+) -> InventorySnapshot:
     normalized_role = _normalize_inventory_role(role)
     selected_kinds = set(KINDS_BY_INVENTORY_ROLE.get(normalized_role, set()))
     normalized_query = str(query or "").strip().lower()
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     health_by_subject = _subject_health_by_subject_for_ui(blocking=live_observations)
     health_cache_pending = not live_observations and not health_by_subject
-    total_map, month_map, month_breakdown_map = _traffic_maps()
+    traffic_maps = _traffic_maps() if include_traffic else None
     subscription_map = _subscription_client_map()
     if normalized_role != "all":
         include_client_kinds = bool(selected_kinds & {"lan", "external_network_client", "explicit_external_client", "tailscale", "tailscale_node", "xray"})
@@ -108,6 +129,14 @@ def list_ui_settings_inventory(
             return {"state": "unknown", "reason": "HEALTH_EVIDENCE_NOT_LOADED"}
         return {"state": "unknown"}
 
+    # Legacy applied_mode has a presentation fallback. Keep the actual stored
+    # value separate: an absent write is not evidence that intent was applied.
+    def execution_fields(row: Any) -> dict[str, str | None]:
+        return {
+            "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
+            "apply_state": str(row["apply_state"] or "") or None,
+        }
+
     def mode_source_for(desired_mode: str | None) -> str:
         return "GLOBAL" if str(desired_mode or "").lower() == "global" else "ADMIN_LOCKED"
 
@@ -122,6 +151,8 @@ def list_ui_settings_inventory(
         return {"effective_mode": mode.upper(), "mode_source": source.upper()}
 
     items: list[dict[str, Any]] = []
+    raw_limit = max(limit * 2, limit)
+    raw_limit_reached = False
     with db_session() as connection:
         if include_client_kinds:
             wants_lan = (
@@ -142,8 +173,9 @@ def list_ui_settings_inventory(
                     ORDER BY s.is_active DESC, COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 user_override_modes = _active_user_override_modes([str(row["subject_id"]) for row in rows])
                 for row in rows:
                     subject_id = str(row["subject_id"])
@@ -165,7 +197,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "desired_mode": desired,
                             "applied_mode": applied,
-                            "apply_state": str(row["apply_state"] or "clean"),
+                            **execution_fields(row),
                             "runtime_state": row["runtime_state"],
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -198,8 +230,9 @@ def list_ui_settings_inventory(
                     ORDER BY s.is_active DESC, COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 external_providers = sorted(
                     {
                         str(row["implementation_kind"] or row["subject_type"] or "").strip().lower()
@@ -256,7 +289,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "desired_mode": desired,
                             "applied_mode": applied,
-                            "apply_state": str(row["apply_state"] or "clean"),
+                            **execution_fields(row),
                             "runtime_state": row["runtime_state"],
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             "is_active": _row_bool(row, "is_active"),
@@ -288,8 +321,9 @@ def list_ui_settings_inventory(
                     ORDER BY COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 grouped_xray: dict[str, dict[str, Any]] = {}
                 for row in rows:
                     subject_id = str(row["subject_id"])
@@ -382,7 +416,7 @@ def list_ui_settings_inventory(
                             "committed_desired_mode": desired,
                             "desired_mode": desired,
                             "applied_mode": applied,
-                            "apply_state": str(row["apply_state"] or "clean"),
+                            **execution_fields(row),
                             "runtime_state": row["runtime_state"],
                             "health": subject_health(subject_id, desired_mode=row["desired_mode"], is_active=row["is_active"]),
                             **_activity_state(
@@ -484,6 +518,9 @@ def list_ui_settings_inventory(
                                 else _xray_mode_support(bucket["desired_values"][0] if bucket["desired_values"] else "enabled")
                             ),
                             "applied_mode": applied_group_mode,
+                            # The inventory query caps members before grouping.
+                            # A recorded mode for each included member cannot prove the whole group's mode.
+                            "recorded_applied_mode": None,
                             "apply_state": group_apply_state,
                             "runtime_state": _latest_text(bucket["runtime_state_values"]),
                             "health": _aggregate_subject_health(bucket["health_values"]),
@@ -521,8 +558,9 @@ def list_ui_settings_inventory(
                     ORDER BY s.is_active DESC, COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 for row in rows:
                     subject_id = str(row["subject_id"])
                     desired = str(row["desired_mode"] or "direct").upper()
@@ -544,6 +582,7 @@ def list_ui_settings_inventory(
                             "effective_mode": applied,
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
+                            **execution_fields(row),
                             "desired_mode": desired,
                             "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["docker"]),
                             "desired_mode_mixed": False,
@@ -574,8 +613,9 @@ def list_ui_settings_inventory(
                     ORDER BY s.is_active DESC, COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 for row in rows:
                     subject_id = str(row["subject_id"])
                     desired = str(row["desired_mode"] or "direct").upper()
@@ -598,6 +638,7 @@ def list_ui_settings_inventory(
                             "effective_mode": applied,
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
+                            **execution_fields(row),
                             "desired_mode": desired,
                             "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["host"]),
                             "runtime_state": str(row["runtime_state"] or ""),
@@ -626,8 +667,9 @@ def list_ui_settings_inventory(
                     ORDER BY s.is_active DESC, COALESCE(s.last_seen_at, s.updated_at) DESC
                     LIMIT ?
                     """,
-                    (max(limit * 2, limit),),
+                    (raw_limit,),
                 ).fetchall()
+                raw_limit_reached |= len(rows) >= raw_limit
                 for row in rows:
                     subject_id = str(row["subject_id"])
                     desired = str(row["desired_mode"] or "direct").upper()
@@ -650,6 +692,7 @@ def list_ui_settings_inventory(
                             "effective_mode": applied,
                             "committed_desired_mode": desired,
                             "applied_mode": applied,
+                            **execution_fields(row),
                             "desired_mode": desired,
                             "supported_admin_modes": sorted(ADMIN_MODES_BY_SUBJECT_TYPE["fwrouter"]),
                             "runtime_state": str(row["runtime_state"] or ""),
@@ -709,6 +752,9 @@ def list_ui_settings_inventory(
         filtered.append(item)
         if len(filtered) >= limit:
             break
-    for item in filtered:
-        _populate_traffic(item, display_settings, total_map, month_map, month_breakdown_map)
-    return filtered
+    if traffic_maps is not None:
+        for item in filtered:
+            _populate_traffic(item, display_settings, *traffic_maps)
+    # Filtering/grouping can hide truncation. Reaching either bound means
+    # absence is not evidence that no more rows exist in the requested scope.
+    return InventorySnapshot(filtered, not raw_limit_reached and len(filtered) < limit)

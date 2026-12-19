@@ -69,6 +69,26 @@ for (const mode of [undefined, "", "NEW_POLICY"]) {
   assert.deepStrictEqual(modeControl("lan_client", mode), ["", true, [], []]);
 }
 
+const source = fs.readFileSync(path.join(root, "static/js/admin.js"), "utf8");
+const projection = source.match(/effective_mode: ([^,\n]+),\s*mode_source: item\.mode_source/)?.[1];
+assert.ok(projection, "Admin should project the recorded mode before rendering it");
+const recordedMode = new Function("item", "adminDeviceMode", `return (${projection});`);
+const translate = global.FwrouterI18n.t;
+global.FwrouterI18n.t = (key, params) => key === "admin.devices.policy_line" ? `${params.policy} / ${params.current}` : key;
+for (const [apply_state, recorded_applied_mode, expected] of [
+  ["clean", "DIRECT", "mode.direct"], ["clean", null, "—"], ["pending", "DIRECT", "—"],
+  ["failed", "DIRECT", "—"], ["clean", "OTHER", "—"], [undefined, "DIRECT", "—"],
+]) {
+  const item = { apply_state, recorded_applied_mode, desired_mode: "VPN", applied_mode: "VPN", effective_mode: "VPN" };
+  const effective = recordedMode(item, FwrouterAdminDevices.adminDeviceMode);
+  const row = FwrouterAdminDevices.renderAdminDeviceRows([{
+    id: "system", inventory_role: "docker_runtime", override: "VPN", effective_mode: effective,
+  }], String);
+  assert.ok(row.includes(`mode.vpn / ${expected}`));
+  assert.match(row, /data-initial-value="VPN"/, "The editor still starts from policy");
+}
+global.FwrouterI18n.t = translate;
+
 const adminHtml = global.FwrouterAdminDevices.renderAdminVlessClientsHtml([{
   id: "client-1",
   email: "misha",

@@ -91,22 +91,26 @@ def test_global_help_exposes_configuration_client_without_running_operation(caps
 
 
 class _ResponseBody(BytesIO):
-    def __init__(self, value: bytes):
+    def __init__(self, value: bytes, *, read_error: IncompleteRead | None = None):
         super().__init__(value)
         self.read_sizes: list[int] = []
+        self.read_error = read_error
 
     def read(self, size: int = -1) -> bytes:
         self.read_sizes.append(size)
+        if self.read_error is not None:
+            raise self.read_error
         return super().read(size)
 
 
 def _fake_read_api(monkeypatch, payload: bytes | Exception, *, status: int = 200):
-    body = _ResponseBody(payload if isinstance(payload, bytes) else b"")
+    read_error = payload if isinstance(payload, IncompleteRead) else None
+    body = _ResponseBody(payload if isinstance(payload, bytes) else b"", read_error=read_error)
     requests = []
 
     def fake_open(_handler, request):
         requests.append(request)
-        if isinstance(payload, Exception):
+        if isinstance(payload, Exception) and read_error is None:
             raise payload
         headers = Message()
         headers["Content-Type"] = "application/json"
@@ -342,6 +346,9 @@ def test_read_cli_rejects_bad_transport_or_payload(
     _assert_read_request(requests, path)
     if http_status in {302, 403}:
         assert body.read_sizes == []
+        assert body.closed
+    elif isinstance(payload, IncompleteRead):
+        assert body.read_sizes == [64 * 1024 + 1]
         assert body.closed
 
 

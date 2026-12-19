@@ -248,11 +248,18 @@
       stale: Boolean(observation.stale) || String(client.activity_reason || "") === "stale_seen",
       stale_after: observation.stale_after,
     }) : (isExternalClient ? freshnessFor(null) : null);
+    const recordedMode = client.apply_state === "clean" && !client.is_aggregate
+      ? String(client.recorded_applied_mode ?? "").toLowerCase() : "";
+    const recordedXrayEnabled = recordedMode === "enabled" && isExternalClient
+      && String(client.implementation_kind || "").toLowerCase() === "xray";
+    const appliedLabel = recordedXrayEnabled
+      || ["global", "direct", "selective", "vpn", "disabled", "forced_vpn"].includes(recordedMode)
+      ? modeLabel(recordedMode) : "—";
     const infoItems = [
       [t("inventory.info.type"), domainCategoryLabel(domainCategory)],
       implementation ? [t("inventory.info.implementation"), implementation] : null,
       subscriptionStatus ? [t("inventory.info.subscription"), subscriptionStatus] : null,
-      [t("inventory.info.effective"), displayXrayModeLabel(client, client.effective_mode || client.applied_mode || client.desired_mode)],
+      [t("inventory.info.effective"), appliedLabel],
       [t("inventory.info.policy"), displayXrayModeLabel(client, client.committed_desired_mode || client.desired_mode)],
       [t("inventory.info.source"), sourceLabel(client.mode_source)],
       [t("inventory.info.state"), uxState.summary, "", "", false, "health_summary"],

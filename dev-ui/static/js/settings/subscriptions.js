@@ -85,6 +85,9 @@ function summary() {
     );
   return scopeSummary(snapshot);
 }
+const sourceCount = (row) =>
+  !(readOnly && stale) && Number.isSafeInteger(row.serverCount) && row.serverCount >= 0
+    ? String(row.serverCount) : null;
 const uncertainScope = ({ vpnAutoScope, vpnAutoSourceId }) =>
   readOnly && (stale || (vpnAutoScope?.kind === "all" && vpnAutoSourceId != null));
 export function scopeSummary(data) {
@@ -135,19 +138,18 @@ export function renderSubscriptions() {
     ? rows
         .map(
           (r, i) =>
-            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${Number.isInteger(r.serverCount) ? r.serverCount : "—"} · ${l("серверов", "servers")}</small>${marker(r)}</button>`,
+            `<button type="button" class="source-option ${r.id === selected ? "is-active" : ""}" data-source="${i}" aria-pressed="${r.id === selected}"><strong>${info(r.name)}</strong><small>${l("Серверов: ", "Servers: ")}${sourceCount(r) ?? "—"}</small>${marker(r)}</button>`,
         )
         .join("")
-    : `<p class="note">${snapshot ? l("Нет сохранённых источников.", "No saved sources.") : na()}</p>`;
+    : `<p class="note">${snapshot && !(readOnly && stale) ? l("Нет сохранённых источников.", "No saved sources.") : na()}</p>`;
   const r = rows.find((r) => r.id === selected);
   if (readOnly) {
-    const enabled = r?.enabled === true ? l("Да", "Yes")
+    const enabled = stale ? na() : r?.enabled === true ? l("Да", "Yes")
       : r?.enabled === false ? l("Нет", "No") : na();
     $("subscriptionDetail").innerHTML = r
       ? `<h4>${info(r.name)}</h4><dl class="tool-facts">${facts([
           [l("Источник включён", "Source enabled"), enabled],
-          [l("Серверов в инвентаре", "Inventory servers"),
-            Number.isSafeInteger(r.serverCount) && r.serverCount >= 0 ? String(r.serverCount) : na()],
+          [l("Серверов в инвентаре", "Inventory servers"), sourceCount(r) ?? na()],
           [l("Последнее успешное обновление", "Last successful update"), na()],
         ])}</dl>`
       : "";

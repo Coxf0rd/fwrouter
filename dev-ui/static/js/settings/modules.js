@@ -116,8 +116,32 @@ function optionFor(t) {
 function infoForKey(map, k) {
   return Object.hasOwn(map, k) ? map[k] : map.unknown;
 }
-// The facade reports runtime status separately from the desired enabled flag.
+// Canonical read-only registry references are display identities, not capabilities.
+const isExternalRegistration = (m) => readOnly && typeof m.id === "string" &&
+  m.id.length === 35 && /^connection:[0-9a-f]{24}$/.test(m.id);
+const lifecycleOwners = {
+  managed: ["FWRouter", "FWRouter"],
+  external: ["Внешний оператор", "External operator"],
+  none: ["Управление не настроено", "No lifecycle management configured"],
+};
+const connectionPurposes = {
+  external_management: ["Внешнее управление", "External management"],
+  external_vpn_module: ["Внешний VPN-модуль", "External VPN module"],
+  external_network_source: ["Источник внешних устройств", "External network source"],
+  display_only: ["Только отображение", "Display only"],
+};
+function moduleTypeLabel(m, type) {
+  if (!isExternalRegistration(m)) return type?.name ?? m.typeName;
+  const purpose = m.typeId === "external_network" ? "external_network_source" : m.typeId;
+  return Object.hasOwn(connectionPurposes, purpose)
+    ? l(...connectionPurposes[purpose])
+    : l("Назначение не указано", "Purpose not reported");
+}
+
+// For modules, the facade reports runtime status separately from desired state.
 export function moduleSnapshotState(m) {
+  // A registration's disabled flag describes config, not the remote service.
+  if (isExternalRegistration(m)) return { status: "unknown", active: null };
   const status = !readOnly && m.enabled === false
     ? "disabled"
     : typeof m.status === "string" && Object.hasOwn(statuses, m.status)
@@ -188,6 +212,7 @@ function capabilities(m) {
     : `<p class="note">${l("Список возможностей не передан.", "No capabilities reported.")}</p>`;
 }
 function detailView(m, type, wasOpen) {
+  const moduleRecord = readOnly && m.id.startsWith("module:");
   const issues = list(m.issues),
     errors = issues.filter((i) => i.severity === "error").length,
     warnings = issues.filter((i) => i.severity === "warning").length;
@@ -218,12 +243,22 @@ function detailView(m, type, wasOpen) {
       ),
     )
     .join("");
-  return `<div class="stack"><div class="split"><h4>${safe(m.name)}</h4>${badgeOf(statuses, moduleSnapshotState(m).status)}</div><p class="note">${safe(type?.name ?? m.typeName)}${m.description || type?.description ? " · " + safe(m.description ?? type.description) : ""}</p><dl class="tool-facts">${facts(
+  return `<div class="stack"><div class="split"><h4>${safe(m.name)}</h4>${badgeOf(statuses, moduleSnapshotState(m).status)}</div><p class="note">${safe(moduleTypeLabel(m, type))}${m.description || type?.description ? " · " + safe(m.description ?? type.description) : ""}</p><dl class="tool-facts">${facts(
     [
       [
         l("Регистрация", "Registration"),
-        bool(true, l("Зарегистрирован", "Registered"), ""),
+        isExternalRegistration(m)
+          ? l("Внешняя регистрация", "External registration")
+          : moduleRecord
+            ? l("Модуль FWRouter", "FWRouter module")
+            : bool(true, l("Зарегистрирован", "Registered"), ""),
       ],
+      ...(moduleRecord ? [[
+        l("Кто управляет", "Lifecycle owner"),
+        typeof m.lifecycleMode === "string" && Object.hasOwn(lifecycleOwners, m.lifecycleMode)
+          ? l(...lifecycleOwners[m.lifecycleMode])
+          : l("Неизвестно", "Unknown"),
+      ]] : []),
       [
         readOnly ? l("Задано в настройках", "Configured state")
           : l("Использование модуля", "Module enabled"),
@@ -632,7 +667,7 @@ export function moduleInventoryState() {
     items: readOnly && needsRead ? [] : items().map((m) => ({
       id: m.id,
       name: m.name,
-      typeName: typeFor(m.typeId)?.name ?? m.typeName,
+      typeName: moduleTypeLabel(m, typeFor(m.typeId)),
       ...moduleSnapshotState(m),
     })),
     loading: reading,

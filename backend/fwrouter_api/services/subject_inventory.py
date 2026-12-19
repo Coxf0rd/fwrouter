@@ -198,32 +198,49 @@ def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventory
     return records, {"script_id": result.script_id, "rows_count": len(rows)}
 
 
-def _discover_lan_records() -> list[SubjectInventoryRecord]:
-    """Parse dnsmasq.leases to discover LAN clients."""
-    leases_path = Path("/var/lib/misc/dnsmasq.leases")
-    if not leases_path.exists():
-        return []
+def _discover_lan_records() -> tuple[list[SubjectInventoryRecord], bool]:
+    """Read MAC-keyed DHCPv4 leases and report whether the snapshot can prove absence."""
+    import re
+    from ipaddress import IPv4Address
 
+    hex_id = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})*", re.IGNORECASE)
+    hw_address = re.compile(
+        r"(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}-[0-9a-f]{2}(?::[0-9a-f]{2})*)"
+    )
+    leases_path = Path("/var/lib/misc/dnsmasq.leases")
     records: list[SubjectInventoryRecord] = []
+    complete = True
     try:
-        content = leases_path.read_text(encoding="utf-8")
-        for line in content.splitlines():
+        content = leases_path.read_text(encoding="utf-8", errors="surrogateescape")
+        complete = not content or content.endswith("\n") or not content.strip()
+        for line in content.split("\n"):
             parts = line.split()
-            if len(parts) < 4:
+            if not parts:
                 continue
-            # expiry mac ip hostname client_id
-            mac = parts[1].strip().lower()
-            ip = parts[2].strip()
-            hostname = parts[3].strip()
-            
+            if len(parts) == 2 and parts[0] == "duid" and hex_id.fullmatch(parts[1]):
+                continue  # Server DUID is metadata, not a lease.
+            if len(parts) != 5:
+                complete = False
+                continue
+            expiry, hardware_address, ip, hostname, client_id = parts
+            mac = hardware_address.lower()
+            if (
+                not (expiry.isascii() and expiry.isdecimal())
+                or not hw_address.fullmatch(mac)
+                or not hostname.isprintable()
+                or (client_id != "*" and not hex_id.fullmatch(client_id))
+            ):
+                complete = False
+                continue
+            try:
+                IPv4Address(ip)
+            except ValueError:
+                complete = False
+                continue
             if hostname == "*":
                 hostname = ""
 
-            stable = mac or ip or hostname
-            if not stable:
-                continue
-            
-            subject_id = f"lan:{_safe_slug(stable)}"
+            subject_id = f"lan:{_safe_slug(mac)}"
             records.append(
                 SubjectInventoryRecord(
                     subject_id=subject_id,
@@ -244,9 +261,9 @@ def _discover_lan_records() -> list[SubjectInventoryRecord]:
                     },
                 )
             )
-    except Exception:
-        pass
-    return records
+    except (OSError, UnicodeError):
+        complete = False
+    return records, complete
 
 
 def _structured_lan_records(items: list[dict[str, Any]]) -> list[SubjectInventoryRecord]:
@@ -524,6 +541,8 @@ def _mark_missing_subjects(
 ) -> int:
     runtime_state = INACTIVE_RUNTIME_BY_TYPE[subject_type]
     scoped_connection_id = str(connection_id or "").strip()
+    if subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES and not scoped_connection_id:
+        return 0
     subject_types = {
         EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: (
             EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
@@ -570,6 +589,9 @@ def _mark_missing_subjects(
             """
             params = [runtime_state, *subject_types]
 
+        if subject_type == "lan":
+            # Structured observations are not an exhaustive lease snapshot.
+            query += " AND json_extract(metadata_json, '$.source') = 'dnsmasq_leases'"
         if scoped_connection_id:
             query += " AND json_extract(metadata_json, '$.connection_id') = ?"
             params.append(scoped_connection_id)
@@ -685,6 +707,47 @@ def _external_ingress_connections_for_requested_providers(
     return connections, providers - covered
 
 
+def _verified_external_inventory_records(
+    provider: str,
+    result: ScriptResult,
+    contract: dict[str, Any],
+    clients: list[dict[str, Any]],
+    connection_id: str,
+    *,
+    include_all_peers: bool,
+) -> tuple[list[SubjectInventoryRecord], bool]:
+    from collections import Counter
+
+    from fwrouter_api.services.external_ingress import external_ingress_clients_from_payload
+    from fwrouter_api.services.external_source_observations import external_peer_collection
+
+    payload = json.loads(result.stdout) if result.stdout.strip() else None
+    if not isinstance(payload, dict) or not connection_id or payload.get("ok", True) is not True:
+        return [], False
+
+    mapping = contract.get("status_mapping") or {}
+    peers, complete = external_peer_collection(payload, mapping)
+    candidates = _external_ingress_records(provider, clients, connection_id=connection_id)
+    all_candidates = candidates
+    if candidates and not include_all_peers and len(peers) > len(clients):
+        # An offline row filtered out by the admission policy can still repeat a scoped ID.
+        all_clients = external_ingress_clients_from_payload(
+            provider, payload, connection_id=connection_id, include_all_peers=True,
+        )
+        all_candidates = _external_ingress_records(provider, all_clients, connection_id=connection_id)
+
+    occurrences = Counter(record.subject_id for record in all_candidates)
+    online_field = str(mapping.get("peer_online_field") or "online")
+    records = [
+        record for record in candidates
+        if record.metadata.get("connection_id") == connection_id
+        and occurrences[record.subject_id] == 1
+        and isinstance((raw := record.detail.get("source")), dict)
+        and isinstance(raw.get(online_field), bool)
+    ]
+    return records, complete and len(peers) == len(records)
+
+
 def sync_subject_inventory(
     *,
     requested_by: str = "api",
@@ -709,14 +772,12 @@ def sync_subject_inventory(
         records_by_type.setdefault(subject_type, [])
     sources: dict[str, Any] = {}
     warnings: list[dict[str, Any]] = []
-    scoped_tailscale_nodes_count = 0
     if tailscale_nodes:
         scoped_tailscale_nodes = [
             item
             for item in tailscale_nodes
             if isinstance(item, dict) and str(item.get("connection_id") or "").strip()
         ]
-        scoped_tailscale_nodes_count = len(scoped_tailscale_nodes)
         if scoped_tailscale_nodes:
             records_by_type[EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE].extend(
                 _external_ingress_records("tailscale", scoped_tailscale_nodes)
@@ -730,8 +791,13 @@ def sync_subject_inventory(
                 }
             )
 
-    # Auto-discovery for LAN from dnsmasq leases
-    records_by_type["lan"].extend(_discover_lan_records())
+    # Explicit rows are positive observations, not permission to retire other rows.
+    leases, leases_complete = _discover_lan_records()
+    records_by_type["lan"].extend(leases)
+    sources["lan"] = {"source": "dnsmasq_leases", "complete": leases_complete}
+    # External connection IDs can coincide with built-in source names.
+    # Authorize missing-row updates at the successful read, not from a label.
+    refreshed_subject_types: set[str] = {"lan"} if leases_complete else set()
 
     if discover_docker:
         try:
@@ -745,6 +811,7 @@ def sync_subject_inventory(
                 docker_records, docker_source = _extract_docker_records(docker_result)
                 records_by_type["docker"].extend(docker_records)
                 sources["docker"] = docker_source
+                refreshed_subject_types.add("docker")
             else:
                 warnings.append(
                     {
@@ -769,6 +836,7 @@ def sync_subject_inventory(
                 host_records, host_source = _extract_host_records(host_result)
                 records_by_type["host"].extend(host_records)
                 sources["host"] = host_source
+                refreshed_subject_types.add("host")
             else:
                 warnings.append(
                     {
@@ -854,18 +922,20 @@ def sync_subject_inventory(
                     connection_id=connection_id,
                     include_all_peers=include_all_provider_peers,
                 )
-                provider_records = _external_ingress_records(
-                    provider,
-                    provider_clients,
-                    connection_id=connection_id,
+                provider_records, complete = _verified_external_inventory_records(
+                    provider, probe_result, contract, provider_clients, connection_id,
+                    include_all_peers=include_all_provider_peers,
                 )
                 records_by_type.setdefault(subject_type, []).extend(provider_records)
                 sources[connection_id] = {
                     **provider_source,
                     "provider": provider,
                     "connection_id": connection_id,
+                    "peers_imported_count": len(provider_records),
+                    "complete": complete,
                 }
-                refreshed_external_connections_by_type.setdefault(subject_type, set()).add(connection_id)
+                if complete:
+                    refreshed_external_connections_by_type.setdefault(subject_type, set()).add(connection_id)
             else:
                 warnings.append(
                     {
@@ -886,6 +956,7 @@ def sync_subject_inventory(
     if discover_xray:
         try:
             records_by_type[EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE].extend(_xray_records())
+            refreshed_subject_types.add(EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE)
             sources["xray"] = {
                 "adapter": "xray",
                 "clients_count": len(records_by_type[EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE]),
@@ -903,20 +974,9 @@ def sync_subject_inventory(
     stale_counts: dict[str, int] = {}
     tombstoned_counts: dict[str, int] = {}
     seen_by_type: dict[str, set[str]] = {}
-    refreshed_subject_types: set[str] = {"lan"}
     settings = get_settings()
 
-    if sources.get("docker"):
-        refreshed_subject_types.add("docker")
-    if sources.get("host"):
-        refreshed_subject_types.add("host")
-    for subject_type, connection_ids in refreshed_external_connections_by_type.items():
-        if connection_ids:
-            refreshed_subject_types.add(subject_type)
-    if sources.get("xray"):
-        refreshed_subject_types.add(EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE)
-    if scoped_tailscale_nodes_count:
-        refreshed_subject_types.add(EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE)
+    refreshed_subject_types.update(refreshed_external_connections_by_type)
     if host_services:
         refreshed_subject_types.add("host")
 

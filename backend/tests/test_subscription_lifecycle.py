@@ -2922,6 +2922,7 @@ def test_subscription_delete_http_resumes_failed_generation_in_new_job(
     assert [job["job_id"] for job in manager.list_jobs(job_type=operation)] == [first]
     duplicate = client.delete(endpoint, params=[("resume_job_id", first)] * 2)
     assert duplicate.status_code == 200
+    assert url not in duplicate.text and other not in duplicate.text
     rejected = duplicate.json()
     assert rejected["ok"] is False and rejected["data"]["accepted"] is False
     assert rejected["error"]["code"] == "SUBSCRIPTION_DELETE_RESUME_INVALID"

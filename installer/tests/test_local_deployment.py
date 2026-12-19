@@ -485,14 +485,20 @@ def test_stable_report_separates_recorded_acceptance_from_current_identity(deplo
     sha = last["git_sha"]
     result = {"installed_version": sha, "deployment_identity": identity, "storage": {"stable_current": sha},
               "acceptance": last["acceptance"]}
-    for status in ("FAIL", "INCOMPLETE"):
-        result["stages"] = {"Identity": {"status": status, "detail": "current content not verified"}}
+    for status in (None, "SKIP", "FAIL", "INCOMPLETE"):
+        result["stages"] = ({"Identity": {"status": status, "detail": "current content not verified"}}
+                            if status else {"Storage": {"status": "FAIL", "detail": "read failed before Identity"}})
         deploy._emit_result(result, as_json=False)
         output = capsys.readouterr().out
         assert f"Last recorded STABLE: {sha[:12]}" in output
         assert f"Last accepted Stable: {sha[:12]}" in output
         assert "Recorded Stable acceptance: VERIFIED" in output
-        assert "Active Stable:" not in output
+        assert "Installed STABLE:" not in output and "Active Stable:" not in output
+        assert "Installed Stable acceptance:" not in output
+    deploy._emit_result({**result, "stages": {}, "storage": {}, "acceptance": {"status": "NOT_VERIFIED"}}, as_json=False)
+    output = capsys.readouterr().out
+    assert "Recorded Stable acceptance: VERIFIED" in output and "Current attempt acceptance: NOT_VERIFIED" in output
+    assert f"Last accepted Stable: {sha[:12]}" in output and "Active Stable:" not in output
     result["stages"] = {"Identity": {"status": "PASS", "detail": "content matches"}}
     result["health"] = {"API": {"status": "FAIL", "detail": "unavailable"}}
     deploy._emit_result(result, as_json=False)
@@ -500,6 +506,13 @@ def test_stable_report_separates_recorded_acceptance_from_current_identity(deplo
     assert f"Installed STABLE: {sha[:12]}" in output
     assert f"Active Stable: {sha[:12]}" in output
     assert "Installed Stable acceptance: VERIFIED" in output
+
+    dev = {**last, "mode": "DEV", "dirty": True}
+    deploy._emit_result({"installed_version": sha, "deployment_identity": {"last_verified_install": dev},
+                         "storage": {"dev_current": dev}}, as_json=False)
+    output = capsys.readouterr().out
+    assert "Last recorded DEV:" in output and "Recorded DEV snapshot:" in output
+    assert "Installed DEV:" not in output and "Active DEV:" not in output
 
 
 
@@ -1973,7 +1986,7 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     assert original["stable_current"]["source_sha"] == shas[1] and installed["git_sha"] == shas[2]
     assert deploy._unaccepted_stable_backend(original) == digest
     checkpoint = paths.state_dir / "pending.json"
-    owner, _, ui = deploy._source_modules(origin, paths)
+    owner, component_lock, ui = deploy._source_modules(origin, paths)
     saved = owner._read_checkpoint(checkpoint)
     assert saved["status"] == "complete" and saved["backend_manifest_sha256"] == digest
 
@@ -2100,6 +2113,7 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
         forward(old, first)
     assert first["backup"]["status"] == "REUSED" and events == ["verified C", "pending", "interrupted"]
     resumed = _load_checked_updater(module_path, "test_stable_handoff_candidate", candidate_digest, monkeypatch)
+    apply_candidate = resumed.apply
     isolate(resumed)
     monkeypatch.setattr(resumed, "_atomic_replace_module", forbidden)
     pending = resumed._read_identity(paths)
@@ -2125,8 +2139,13 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     class BeforeApply(Exception):
         pass
 
-    def stop(selected, root, commit, **_kwargs):
+    before_apply = []
+
+    def stop(selected, root, commit, *, checked_recovery, **_kwargs):
         assert selected.stable_source == source and root == origin and commit == sha
+        policy_snapshot = resumed._read_acceptance_policy(paths)
+        assert checked_recovery == (policy_snapshot, resumed._recovery_backup_stamp(paths, policy_snapshot, digest))
+        before_apply.append((selected, checked_recovery))
         events.append("before apply")
         raise BeforeApply
 
@@ -2179,6 +2198,42 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     assert restored["source_commit"] == sha and restored["qualification"] == source.qualification
     assert_unchanged()
 
+    # Resume a transferred checkpoint with C still installed. The verified backup
+    # becomes unusable while taking the publication lock, after the last full read.
+    selected, guard = before_apply[-1]
+    target = owner._backend_manifest(origin / "backend")
+    target_digest = owner._manifest_digest(target)
+    transfer_id = str(uuid.uuid4())
+    transfer_file = tmp_path / "transferred.json"
+    transfer_file.write_text(json.dumps({
+        **saved, "status": "pending", "operation_id": transfer_id, "backend_manifest": target,
+        "backend_manifest_sha256": target_digest, "initial_backend_manifest_sha256": digest,
+        "source_transitions": [{"from_manifest_sha256": digest, "to_manifest_sha256": target_digest,
+                                "operation_id": transfer_id, "created_at": saved["created_at"]}],
+    }))
+    transfer_file.chmod(0o600)
+    transferred = owner._read_checkpoint(transfer_file)
+    sidecar = backup.with_name(backup.name + "-wal")
+    attempts = []
+    acquire = resumed._component_lock
+
+    def invalidate(lock_module, target_paths):
+        sidecar.touch()
+        return acquire(lock_module, target_paths)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(owner, "_read_checkpoint", lambda _: transferred)
+        locked.setattr(resumed, "_source_modules", lambda *_: (owner, component_lock, ui))
+        locked.setattr(resumed, "_component_lock", invalidate)
+        locked.setattr(resumed, "_record_operation", lambda *a, **kw: attempts.append(a[8]))
+        locked.setattr(resumed, "_normalize_legacy_ui", forbidden)
+        locked.setattr(resumed, "_run_installer", forbidden)
+        with pytest.raises(resumed.DeploymentError, match="SQLite sidecar"):
+            apply_candidate(resumed.replace(selected, test_driver=True), origin, sha,
+                            owner_driver=forbidden, system_driver=forbidden, checked_recovery=guard)
+    assert attempts == ["FAILED"] and sidecar.is_file()
+    assert_unchanged()
+
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("no-policy", []), ("wrong-pin", []), ("unsafe-mode", []), ("missing-file", []),
@@ -2190,6 +2245,7 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     ("valid", ["verify", "lock", "write", "verify", "publish"]),
     ("changed-after-admission", ["verify", "lock", "write", "verify"]),
     ("sidecar-during-final-check", ["verify", "lock", "write", "verify"]),
+    ("policy-after-upgrade", ["verify", "lock", "write", "verify", "publish"]),
     ("resuming", ["lock", "verify", "publish"]), ("updater-only", ["lock", "write", "publish"]),
     ("same-backend", ["lock", "write", "verify", "publish"]),
 ])
@@ -2296,6 +2352,9 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
 
     def publish(*_):
         events.append("publish")
+        if case == "policy-after-upgrade":
+            policy_path.write_text(json.dumps({**policy, "ui_port": 5056}))
+            return
         raise BeforePublication
 
     lifecycle = SimpleNamespace(
@@ -2310,13 +2369,15 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
     _isolate_forward_preflight(monkeypatch, deploy, source, lifecycle, updater_only=case == "updater-only")
     monkeypatch.setattr(deploy, "_self_upgrade", publish)
     monkeypatch.setattr(deploy, "_managed_rollback_backup", lambda *_: pytest.fail("unexpected backup reservation"))
+    monkeypatch.setattr(deploy, "apply", lambda *a, **kw: pytest.fail("unexpected lifecycle stop"))
     monkeypatch.setattr(deploy, "_run", verify)
 
     result = {"stages": {}}
     error = deploy.DeploymentError if case in {"unsafe-mode", "missing-file", "corrupt", "sidecar",
                                               "dangling-sidecar", "sidecar-during-final-check",
                                               "changed-after-admission"} else deploy.DeploymentIncomplete
-    with pytest.raises(BeforePublication if "publish" in expected else error):
+    stops_at_upgrade = "publish" in expected and case != "policy-after-upgrade"
+    with pytest.raises(BeforePublication if stops_at_upgrade else error):
         deploy._stable_deploy(paths, result, owner_driver=None, system_driver=None, progress=lambda _: None)
     assert events == expected
     if case == "sidecar-during-final-check":
@@ -2341,6 +2402,29 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
     initial = deploy._read_identity(paths)
     before = calls.copy()
     origin = Path(deploy.MAIN_ORIGIN)
+    if not accepted:
+        monkeypatch.setattr(deploy, "_cleanup_retired_ui",
+                            lambda *_: pytest.fail("no cleanup before application acceptance"))
+    if not accepted and change_backend:
+        # The qualified SHA and actual files match, but the recorded vector does
+        # not. A fresh proof for these files must not attest the recorded vector.
+        stale = json.loads(json.dumps(initial))
+        wrong_ui = initial["stable_current"]["installed_content"]["ui_sha256"]
+        assert wrong_ui != initial["last_verified_install"]["installed_content"]["ui_sha256"]
+        for field in ("source_content", "installed_content"):
+            stale["last_verified_install"][field]["ui_sha256"] = wrong_ui
+        stale["operation"]["source_content"]["ui_sha256"] = wrong_ui
+        stale["components"]["ui"]["installed_sha256"] = wrong_ui
+        deploy._write_identity(paths, stale)
+        pinned = deploy._identity_path(paths).read_bytes()
+        code, refused = invoke("--stable")
+        assert code == 3 and refused["result"] == "INCOMPLETE" and refused["content_noop"]
+        assert refused["source_commit"] == refused["installed_version"] == shas[2]
+        assert refused["native_proof"]["status"] == "PASS" and refused["acceptance"]["status"] == "NOT_VERIFIED"
+        assert refused["stages"]["Identity"]["status"] == "INCOMPLETE"
+        assert refused["deployment_identity"] == stale and deploy._identity_path(paths).read_bytes() == pinned
+        assert calls == before
+        deploy._write_identity(paths, initial)
 
     def updater(_paths, source, commit, _args):
         module = paths.target("usr/local/libexec/fwrouter/local_deploy.py")
@@ -2435,6 +2519,7 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
         final["database_rollback_candidate"] = candidate
         deploy._write_identity(paths, final)
     monkeypatch.setattr(deploy, "_validate_managed_backup", lambda _p, _l, pin: verified.append(pin))
+    write_identity = deploy._write_identity
     monkeypatch.setattr(deploy, "_write_identity", lambda *_: pytest.fail("unexpected identity write"))
     identity = deploy._identity_path(paths).read_bytes()
     code, report = invoke("--stable", "--check")
@@ -2451,6 +2536,23 @@ def test_stable_content_noop_reports_only_the_installed_application_pin(
     assert deploy._identity_path(paths).read_bytes() == identity and calls == before
     if accepted:
         assert code == 0 and report["status"] == "CHECKED" and "Stable rollback" not in stages
+        pin = final["stable_current"]
+        mismatched = {**final, "stable_current": {**pin, "proof_sha256": "0" * 64}}
+        write_identity(paths, mismatched)
+        mismatched_bytes = deploy._identity_path(paths).read_bytes()
+        verified.clear()
+        code, mismatch = invoke("--stable", "--check")
+        assert code == 3 and mismatch["status"] == mismatch["result"] == "INCOMPLETE"
+        assert mismatch["acceptance"]["status"] == "NOT_VERIFIED"
+        assert mismatch["stages"] == {**stages, "Stable rollback": {
+            "status": "INCOMPLETE",
+            "detail": "rollback blocked: installed Stable acceptance proof differs from its current pin",
+        }}
+        assert mismatch["health"] == report["health"] and mismatch["native_proof"] == report["native_proof"]
+        assert mismatch["storage"] == report["storage"]
+        assert mismatch["rollback_database_backup"] == "VERIFIED" and verified == [candidate]
+        assert mismatch["deployment_identity"] == mismatched
+        assert deploy._identity_path(paths).read_bytes() == mismatched_bytes and calls == before
         return
     assert code == 3 and report["status"] == report["result"] == "INCOMPLETE"
     assert stages["Stable rollback"]["status"] == "INCOMPLETE"
@@ -3876,72 +3978,6 @@ def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_att
         assert backup.exists() and wal.exists() and shm.exists()
         return {**replacement, "filename": "rollback-" + "e" * 32 + ".bak",
                 "sha256": "1" * 64, "snapshot_sha256": "2" * 64}, "CREATED"
-
-    monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
-    monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)
-    monkeypatch.setattr(deploy, "_write_identity", lambda _paths, _record: None)
-    monkeypatch.setattr(deploy, "_prepare_managed_backup", prepare)
-    monkeypatch.setattr(deploy, "_retained_backup_owner", lambda _paths: None)
-    monkeypatch.setattr(deploy, "_validate_managed_backup", lambda *_args: None)
-
-    result = {}
-    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
-    first = identity["dev_baseline_backup"]
-    assert result["backup"]["status"] == "CREATED"
-    assert len(created) == 1 and first["id"] == created[0]["id"]
-    assert backup.exists() and wal.exists() and shm.exists()
-
-    deploy._ensure_dev_baseline_backup(paths, lifecycle, {}, result)
-    assert result["backup"]["status"] == "REUSED"
-    assert len(created) == 1
-
-    (directory / "operator-file").write_text("preserve")
-    assert not deploy._is_known_wal_sidecar_reservation(paths, reservation)
-
-
-def test_dev_baseline_backup_rotates_only_recognized_unpublished_wal_sidecar_attempt_variant_2(
-        deployment_fixture, monkeypatch) -> None:
-    deploy, paths, *_ = deployment_fixture
-    paths = deploy.replace(paths, test_driver=False)
-    stable_sha, backend_sha = "a" * 40, "b" * 64
-    reservation = {"id": "c" * 32, "source_sha": stable_sha,
-                   "backend_sha256": backend_sha, "schema": 27}
-    identity = {"stable_current": {"source_sha": stable_sha,
-                                   "installed_content": {"backend_sha256": backend_sha}},
-                "dev_admission": {"mode": "DEV"},
-                "dev_baseline_backup": reservation.copy()}
-    directory = deploy._backup_directory(paths, reservation)
-    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory.mkdir(mode=0o700)
-    backup = directory / ("rollback-" + "d" * 32 + ".bak")
-    header = bytearray(100)
-    header[:16] = b"SQLite format 3\x00"
-    header[18:20] = b"\x02\x02"
-    backup.write_bytes(header)
-    backup.chmod(0o600)
-    wal = backup.with_name(backup.name + "-wal")
-    wal.touch(mode=0o600)
-    shm = backup.with_name(backup.name + "-shm")
-    shm.write_bytes(bytes(32768))
-    for sidecar in (wal, shm):
-        sidecar.chmod(0o600)
-
-    assert deploy._is_known_wal_sidecar_reservation(paths, reservation)
-    current_manifest = [backend_sha]
-    lifecycle = SimpleNamespace(_manifest_digest=lambda _items: current_manifest[0],
-                                _backend_manifest=lambda _path: [])
-    created = []
-
-    @contextmanager
-    def lock(_paths):
-        yield
-
-    def prepare(_paths, _lifecycle, replacement):
-        created.append(replacement.copy())
-        assert replacement["id"] != reservation["id"]
-        assert backup.exists() and wal.exists() and shm.exists()
-        return {**replacement, "filename": "rollback-" + "e" * 32 + ".bak",
-                "sha256": "1" * 64, "snapshot_sha256": "2" * 64}
 
     monkeypatch.setattr(deploy, "_configuration_component_lock", lock)
     monkeypatch.setattr(deploy, "_read_identity", lambda _paths: identity)

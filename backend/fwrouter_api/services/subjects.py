@@ -9,6 +9,7 @@ from fwrouter_api.services.events import safe_human_label, write_audit_event
 from fwrouter_api.services.subject_taxonomy import normalize_subject_type
 
 
+SUBJECT_PAGE_LIMIT = 500
 DETAIL_TABLE_BY_TYPE = {
     "lan": "subject_lan",
     "docker": "subject_docker",
@@ -332,7 +333,27 @@ def list_subjects(
     This is read-only and does not run discovery.
     """
 
-    safe_limit = max(1, min(limit, 500))
+    return list_subjects_page(
+        subject_type=subject_type,
+        is_active=is_active,
+        include_deleted=include_deleted,
+        include_detail=include_detail,
+        limit=limit,
+        after_subject_id=after_subject_id,
+    )[0]
+
+
+def list_subjects_page(
+    *,
+    subject_type: str | None = None,
+    is_active: bool | None = None,
+    include_deleted: bool = False,
+    include_detail: bool = True,
+    limit: int = 100,
+    after_subject_id: str | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return the bounded page and whether it exhausts the matching rows."""
+    safe_limit = max(1, min(limit, SUBJECT_PAGE_LIMIT))
 
     where: list[str] = []
     params: list[Any] = []
@@ -340,7 +361,7 @@ def list_subjects(
     if subject_type:
         normalized_subject_type = canonical_subject_type(subject_type)
         if normalized_subject_type is None:
-            return []
+            return [], True
         legacy_values = {
             "external_network_client": ("external_network_client", "tailscale", "tailscale_node"),
             "explicit_external_client": ("explicit_external_client", "xray"),
@@ -373,14 +394,16 @@ def list_subjects(
             ORDER BY {order}
             LIMIT ?
             """,
-            (*params, safe_limit),
+            (*params, safe_limit + 1),
         ).fetchall()
 
-    subjects = [_row_to_subject(row) for row in rows]
+    # Look ahead in the same SELECT, without decoding or enriching the extra row.
+    complete = len(rows) <= safe_limit
+    subjects = [_row_to_subject(row) for row in rows[:safe_limit]]
     if not include_detail:
-        return subjects
+        return subjects, complete
 
     details = _load_subject_details(subjects)
     for subject in subjects:
         subject["detail"] = details.get(str(subject["subject_id"]))
-    return subjects
+    return subjects, complete

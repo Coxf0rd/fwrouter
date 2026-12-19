@@ -1047,31 +1047,31 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
     output_tail = bytearray()
     seen = 0
     exceeded = False
-    timed_out = False
+    stop_code: int | None = None
     deadline = time.monotonic() + timeout
     finished = False
-    termination_sent = False
     force_attempts = 0
     while not finished:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 and not termination_sent:
-            timed_out = True
-            _terminate_process_group(proc)
-            termination_sent = True
-            deadline = time.monotonic() + 5
-        try:
-            block = chunks.get(timeout=0.05 if remaining > 0 else 0.2)
-        except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
-                finished = True
-            elif termination_sent and (timed_out or exceeded) and time.monotonic() > deadline:
+        if remaining <= 0:
+            # Enforce the grace periods even while output is still arriving.
+            if stop_code is None:
+                stop_code = 124
+                _terminate_process_group(proc)
+                deadline = time.monotonic() + 5
+            else:
                 _terminate_process_group(proc, force=True)
                 force_attempts += 1
                 if force_attempts >= 2:
                     if proc.stdout:
                         proc.stdout.close()
-                    finished = True
+                    break
                 deadline = time.monotonic() + 2
+        try:
+            block = chunks.get(timeout=0.05 if remaining > 0 else 0.2)
+        except queue.Empty:
+            if proc.poll() is not None and not thread.is_alive():
+                finished = True
             continue
         if block is None:
             finished = proc.poll() is not None
@@ -1085,10 +1085,10 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
             output.extend(block[: output_limit - len(output)])
         if seen > output_limit and not exceeded:
             exceeded = True
-            _terminate_process_group(proc)
-            termination_sent = True
-            timed_out = False
-            deadline = time.monotonic() + 5
+            if stop_code is None:
+                stop_code = 125
+                _terminate_process_group(proc)
+                deadline = time.monotonic() + 5
     try:
         returncode = proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
@@ -1099,7 +1099,7 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
         proc.stdout.close()
     except OSError:
         pass
-    code = 124 if timed_out else (125 if exceeded else returncode)
+    code = stop_code if stop_code is not None else returncode
     if exceeded:
         marker = b"\n...[bounded output omitted]...\n"
         if output_limit <= len(marker):
@@ -1982,6 +1982,8 @@ def check_ruff_paths(paths: list[str], owned: Path, *, rules: str, label: str) -
          "--no-cache", "--", *paths],
         30, MAX_RUFF_OUTPUT_BYTES, cwd=ROOT, env=clean_test_environment(owned),
     )
+    if code == 124:
+        return [f"Ruff {label} check exceeded the 30 second timeout"]
     if truncated:
         return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte output bound"]
     if code:
@@ -2023,10 +2025,10 @@ def check_ruff_paths_batched(paths: list[str], owned: Path, *, rules: str, label
             remaining_seconds, remaining_output, cwd=ROOT, env=env,
         )
         output_used += len(output.encode("utf-8"))
-        if truncated or output_used > MAX_RUFF_OUTPUT_BYTES:
-            return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte aggregate output bound"]
         if code == 124:
             return [f"Ruff {label} checks exceeded the aggregate 30 second timeout"]
+        if truncated or output_used > MAX_RUFF_OUTPUT_BYTES:
+            return [f"Ruff {label} diagnostics exceeded the {MAX_RUFF_OUTPUT_BYTES} byte aggregate output bound"]
         if code not in (0, 1):
             detail = output.strip()[:2048]
             return [f"Ruff {label} check failed" + (f": {detail}" if detail else "")]

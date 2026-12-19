@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from fwrouter_api.main import create_app
 from fwrouter_api.routes import ui_next
+from fwrouter_api.services.ui_state_inventory import InventorySnapshot
 
 
 def _client() -> TestClient:
@@ -25,7 +26,7 @@ def test_secondary_entry_redirects_and_facade_is_get_only() -> None:
 
 def test_inventory_projects_only_safe_read_fields(monkeypatch) -> None:
     secret_id = "xray-client:opaque-subscription-token"
-    monkeypatch.setattr(ui_next, "list_ui_settings_inventory", lambda **_kwargs: [{
+    monkeypatch.setattr(ui_next, "read_ui_settings_inventory_snapshot", lambda **_kwargs: InventorySnapshot([{
         "subject_id": secret_id,
         "display_name": "Router client",
         "inventory_role": "lan_client",
@@ -36,7 +37,7 @@ def test_inventory_projects_only_safe_read_fields(monkeypatch) -> None:
         "client_uuid": "secret-client-uuid",
         "traffic_total_bytes": 999,
         "traffic_month_bytes": 100,
-    }])
+    }], complete=True))
     monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
     monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
 
@@ -63,11 +64,11 @@ def test_inventory_projects_only_safe_read_fields(monkeypatch) -> None:
 
 def test_client_details_use_the_same_opaque_inventory_identity(monkeypatch) -> None:
     raw_id = "subject-with-private-material"
-    monkeypatch.setattr(ui_next, "list_ui_settings_inventory", lambda **_kwargs: [{
+    monkeypatch.setattr(ui_next, "read_ui_settings_inventory_snapshot", lambda **_kwargs: InventorySnapshot([{
         "subject_id": raw_id, "display_name": "Device", "inventory_role": "lan_client",
         "ip_address": "198.51.100.7", "is_active": True,
         "subscription_url": "/s/private-token", "client_uuid": "private-uuid",
-    }])
+    }], complete=True))
     monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
     monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
     opaque_id = ui_next._opaque_id("client", raw_id)
@@ -95,7 +96,9 @@ def test_inventory_and_details_classify_vless_by_role_without_exposing_group_mem
          "subscription_client": {"display_name": "Group Canary", "token": "group-canary"}},
         {"subject_id": "network-example", "inventory_role": "external_network_source", "display_name": "VLESS"},
     ]
-    monkeypatch.setattr(ui_next, "list_ui_settings_inventory", lambda **_kwargs: rows)
+    monkeypatch.setattr(
+        ui_next, "read_ui_settings_inventory_snapshot", lambda **_kwargs: InventorySnapshot(rows, complete=True),
+    )
     monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
     monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
     client = _client()
@@ -112,18 +115,41 @@ def test_inventory_and_details_classify_vless_by_role_without_exposing_group_mem
         assert client.get(f"/api/v2/ui-next/api/client/{row['subject_id']}").status_code == 404
 
 
-def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monkeypatch) -> None:
+def test_inventory_does_not_infer_completeness_from_projected_count(monkeypatch) -> None:
+    def snapshot(**scope):
+        assert scope == {
+            "role": "all", "limit": 1000, "include_inactive": True, "live_observations": False,
+            "include_traffic": False,
+        }
+        return InventorySnapshot([{"subject_id": "one-client", "inventory_role": "lan_client"}], complete=False)
+
+    monkeypatch.setattr(ui_next, "read_ui_settings_inventory_snapshot", snapshot)
+    monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
+    monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
+    response = _client().get("/api/v2/ui-next/api/inventory")
+    assert response.status_code == 200
+    assert len(response.json()["data"]["items"]) == 1
+    assert response.json()["data"]["complete"] is False
+
+
+def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monkeypatch, tmp_path) -> None:
+    from fwrouter_api.db import connection as database
+    from fwrouter_api.services import server_inventory
+
     raw_server_id = "provider-server-internal-id"
-    monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{
-        "server_id": raw_server_id,
-        "server_name": "Example VPN",
-        "inventory_state": "active",
-        "selectable": True,
-        "auto_eligible": True,
-        "country_code": "NL",
-        "preferences": {"vpn_auto": True, "vpn_auto_priority": 2},
-        "ping": {"background": {"status": "unknown", "checked_at": None}},
-    }])
+    monkeypatch.setattr(database, "get_db_path", lambda: tmp_path / "inventory.sqlite3")
+    database.initialize_database()
+    monkeypatch.setattr(server_inventory, "get_logical_topologies", lambda _ids: {})
+    monkeypatch.setattr(server_inventory, "get_logical_topology", lambda _id: None)
+
+    decoded_ids = []
+    original_decoder = server_inventory._row_to_server
+
+    def decode_page_row(row, **kwargs):
+        decoded_ids.append(row["server_id"])
+        return original_decoder(row, **kwargs)
+
+    monkeypatch.setattr(server_inventory, "_row_to_server", decode_page_row)
     monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {
         "desired_mode": "direct", "server_mode": "fixed", "desired_fixed_server_id": raw_server_id,
         "selective_default": "direct",
@@ -133,16 +159,48 @@ def test_server_inventory_uses_stored_data_and_never_claims_unknown_runtime(monk
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (_ for _ in ()).throw(
         AssertionError("DIRECT must not read VPN health")))
 
-    response = _client().get("/api/v2/ui-next/api/servers")
-    assert response.status_code == 200
-    data = response.json()["data"]
+    client = _client()
+
+    def read_inventory():
+        response = client.get("/api/v2/ui-next/api/servers")
+        assert response.status_code == 200
+        assert raw_server_id not in response.text
+        return response.json()["data"]
+
+    empty = read_inventory()
+    assert empty["items"] == []
+    assert empty.get("complete", True) is True
+
+    insert = "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')"
+    with database.db_session() as connection:
+        connection.execute(insert, (raw_server_id, "0000 Example VPN"))
+        connection.executemany(insert, [(f"server-{index}", f"{index:04d}") for index in range(1, 1000)])
+
+    data = read_inventory()
+    assert len(data["items"]) == 1000
+    assert data.get("complete", True) is True
     assert data["items"][0]["id"] == ui_next._opaque_id("server", raw_server_id)
     assert data["items"][0]["check"]["state"] == "unknown"
     assert data["activeServerId"] is None
     assert data["selection"]["mode"] == "manual"
     assert data["selection"]["targetServerId"] == ui_next._opaque_id("server", raw_server_id)
     assert "vpnState" not in data["routing"]
-    assert raw_server_id not in response.text
+
+    decoded_ids.clear()
+    with database.db_session() as connection:
+        connection.execute(insert, ("extra-id", "z last"))
+    overflow = read_inventory()
+    assert overflow["complete"] is False
+    assert len(overflow["items"]) == 1000
+    assert len(decoded_ids) == 1000
+    assert "extra-id" not in decoded_ids
+
+    with database.db_session() as connection:
+        connection.execute("DELETE FROM servers WHERE server_id = ?", ("extra-id",))
+        connection.execute("UPDATE servers SET server_id = '' WHERE server_id = ?", ("server-1",))
+    masked = read_inventory()
+    assert masked["complete"] is False
+    assert len(masked["items"]) == 999
 
 
 def test_modules_and_subscriptions_drop_urls_secrets_and_actions(monkeypatch) -> None:
@@ -176,6 +234,44 @@ def test_modules_and_subscriptions_drop_urls_secrets_and_actions(monkeypatch) ->
         assert "not-returned" not in body
         assert "private-token" not in body
         assert "user:pass" not in body
+
+
+def test_modules_expose_only_known_lifecycle_declarations(monkeypatch) -> None:
+    module = {"desired_state": "enabled", "runtime_state": "running", "apply_state": "clean"}
+    monkeypatch.setattr(ui_next, "fetch_modules", lambda: [
+        {**module, "module_name": mode, "lifecycle_mode": mode}
+        for mode in ("managed", "external", "none")
+    ] + [
+        {**module, "module_name": "legacy"},
+        {**module, "module_name": "invalid", "lifecycle_mode": "fixture-private-mode"},
+        {**module, "module_name": "wrong-case", "lifecycle_mode": "MANAGED"},
+        {**module, "module_name": "wrong-type", "lifecycle_mode": ["managed"]},
+    ])
+    monkeypatch.setattr(ui_next, "list_external_connections", lambda: [{
+        "connection_id": "registered", "connection_type": "external_vpn_module",
+        "label": "Registered", "enabled": False, "lifecycle_mode": "external",
+    }])
+
+    response = _client().get("/api/v2/ui-next/api/modules")
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["types"] == [] and data["complete"] is True
+    items = {item["id"]: item for item in data["items"]}
+    for mode in ("managed", "external", "none"):
+        assert items[f"module:{mode}"]["lifecycleMode"] == mode
+    for mode in ("legacy", "invalid", "wrong-case", "wrong-type"):
+        assert "lifecycleMode" not in items[f"module:{mode}"]
+    for item in (row for key, row in items.items() if key.startswith("module:")):
+        assert item["status"] == "active"
+        assert item["enabled"] is True and item["connected"] is True
+        assert item["actions"] == {} and item["configState"] == "clean"
+    connection = ui_next._opaque_id("connection", "registered")
+    assert items[connection] == {
+        "id": connection, "typeId": "external_vpn_module", "typeName": "external_vpn_module",
+        "name": "Registered", "status": "disabled", "enabled": False, "connected": None,
+        "configState": "saved", "configuredSecrets": [], "actions": {},
+    }
+    assert "fixture-private-mode" not in response.text
 
 
 def test_failed_read_is_sanitized_and_readonly_database_guard_is_kept(monkeypatch) -> None:
@@ -287,7 +383,10 @@ def test_health_consumes_only_completed_cache_without_starting_probes(monkeypatc
         assert read_clients() == unknown
 
 
-def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement(monkeypatch) -> None:
+@pytest.mark.parametrize("active_server_id", ["example", None])
+def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement(
+    monkeypatch, active_server_id: str | None,
+) -> None:
     from dataclasses import replace
     from fwrouter_api.services import runtime_adapters as adapters
 
@@ -298,67 +397,8 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
     monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
         "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
     monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (
-        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING, active_server_id="example"),
+        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING, active_server_id=active_server_id),
         2.0, ui_next.datetime.now(ui_next.UTC),
-    ))
-    monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
-    monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
-    monkeypatch.setattr("fwrouter_api.services.vpn_auto_exclusive.get_vpn_auto_exclusive_source_ref", lambda: None)
-    client = _client()
-
-    def assert_unknown():
-        components = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
-        for key in ("vpn", "clients"):
-            assert components[key]["state"] == "unknown"
-            assert "checkedAt" not in components[key] and "freshUntil" not in components[key]
-        servers = client.get("/api/v2/ui-next/api/servers").json()["data"]
-        assert servers["activeServerId"] is None
-        assert "vpnState" not in servers["routing"]
-
-    connections.append({"connection_type": "external_vpn_module", "replacement_target": ""})
-    health = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
-    assert health["vpn"]["state"] == "unknown" and health["clients"]["state"] == "ok"
-    connections.append({"connection_type": "external_vpn_module", "replacement_target": "xray"})
-    assert_unknown()
-    connections.clear()
-    cached["external_vpn.active_module.mihomo"] = {"connection_id": "old-vpn"}
-    cached["runtime_adapters.external_explicit_client_runtime"] = {"connection_id": "old-clients"}
-    assert_unknown()
-    cached.clear()
-    modules["vpn"]["desired_state"] = "disabled"
-    modules["xray"]["runtime_state"] = "stopped"
-    assert_unknown()
-    modules["vpn"]["desired_state"] = "enabled"
-    modules["xray"]["runtime_state"] = "running"
-
-    def forbidden(*_args):
-        raise AssertionError("Secondary UI must not resolve or probe custom registrations")
-
-    registrations = adapters.registered_runtime_adapters()
-    monkeypatch.setattr(adapters, "_RUNTIME_ADAPTER_REGISTRY", list(registrations))
-    for item in registrations:
-        if item.adapter_id in {"mihomo", "xray"}:
-            adapters.register_runtime_adapter(replace(
-                item, adapter_id="custom" if item.adapter_id == "mihomo" else "xray",
-                priority=200, resolver=forbidden, operations_factory=forbidden,
-            ))
-    assert_unknown()
-
-
-def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacement_variant_2(monkeypatch) -> None:
-    from dataclasses import replace
-    from fwrouter_api.services import runtime_adapters as adapters
-
-    modules, connections, cached = _managed_health_modules(monkeypatch)
-    monkeypatch.setattr(ui_next, "get_cached_schema_state", lambda: {})
-    monkeypatch.setattr(ui_next, "summarize_schema_state", lambda _state: {"ok": True})
-    _xray_health_clock(monkeypatch)
-    monkeypatch.setattr(ui_next, "peek_live_probe_cache_with_expiry", lambda _key: ({
-        "runtime_state": "running", "checked_at": "2026-01-01T00:00:00Z"}, 2.0))
-    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_health", lambda _adapter: {
-        "runtime_state": "running", "active_server_id": "example"})
-    monkeypatch.setattr(ui_next, "peek_readonly_mihomo_observation", lambda _adapter: (
-        ui_next.MihomoHealth(ui_next.MihomoRuntimeState.RUNNING), 2.0, ui_next.datetime.now(ui_next.UTC),
     ))
     monkeypatch.setattr(ui_next, "list_servers", lambda **_kwargs: [{"server_id": "example"}])
     monkeypatch.setattr(ui_next, "get_routing_global_state", lambda **_kwargs: {"desired_mode": "vpn"})
@@ -654,14 +694,68 @@ def test_rules_default_requires_consistent_saved_evidence(
 
 
 
+def test_audit_window_is_independent_bounded_and_projected() -> None:
+    from _test_support import database_table_snapshot
+    from fwrouter_api.db.connection import db_session
+
+    client = _client()
+    audit_id = "fixture-audit-original-id"
+    audit_time = "2024-01-01 10:00:00"
+    private_fixture = "fixture-private-audit-value"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO operational_logs (event_id, event_type, message, details_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (audit_id, private_fixture, private_fixture,
+                 '{"event_category":"audit","actor":"fixture-private-audit-value",'
+                 '"action":"fixture-private-audit-value","result":"fixture-private-audit-value"}', audit_time),
+                *((f"fixture-routine-{i}", "routine", "Routine", '{"event_category":"operational"}',
+                   "2024-01-02 10:00:00") for i in range(101)),
+                *((f"fixture-earlier-audit-{i}", "audit", "Audit", '{"event_category":"audit"}',
+                   "2024-01-01 09:00:00") for i in range(100)),
+            ],
+        )
+    before = database_table_snapshot()
+    path = "/api/v2/ui-next/api/events"
+    general = client.get(path)
+    audit = client.get(path, params={"window": "audit"})
+    assert general.status_code == audit.status_code == 200
+    audit_row = {
+        "id": ui_next._opaque_id("event", audit_id),
+        "time": audit_time,
+        "category": "audit",
+        "level": "info",
+        "message": "Event",
+    }
+    general_data = general.json()["data"]
+    assert set(general_data) == {"items", "complete"}
+    assert general_data["complete"] is True
+    assert all(row["id"] != audit_row["id"] for row in general_data["items"])
+    scoped_data = audit.json()["data"]
+    assert set(scoped_data) == {"items", "complete", "window"}
+    assert scoped_data["window"] == "audit"
+    assert scoped_data["complete"] is True
+    assert len({row["id"] for row in scoped_data["items"]}) == len(scoped_data["items"]) == 100
+    assert audit_row in scoped_data["items"]
+    assert all(row["category"] == "audit" and row.keys() == audit_row.keys() for row in scoped_data["items"])
+    assert audit_id not in audit.text and private_fixture not in audit.text
+    for query in ("?window=", "?window=operational", "?window=audit&window=audit", "?window=audit&limit=1"):
+        assert client.get(path + query).status_code == 422
+    assert database_table_snapshot() == before
+
+
 def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkeypatch) -> None:
     from fwrouter_api.adapters import mihomo, xray
+    from fwrouter_api.services import ui_state_inventory
 
     def forbidden(*_args, **_kwargs):
-        raise AssertionError("Read-only UI must not start a runtime check")
+        raise AssertionError("Read-only UI must not start probes or fetch unused inventory traffic")
 
     monkeypatch.setattr(mihomo.DEFAULT_MIHOMO_ADAPTER, "health", forbidden)
     monkeypatch.setattr(xray.DEFAULT_XRAY_ADAPTER, "health", forbidden)
+    monkeypatch.setattr(ui_state_inventory, "_traffic_maps", forbidden)
+    monkeypatch.setattr(ui_state_inventory, "_populate_traffic", forbidden)
     client = _client()
     for resource in ("servers", "inventory", "subscriptions", "modules", "events", "health", "rules", "traffic-monthly"):
         response = client.get(f"/api/v2/ui-next/api/{resource}")

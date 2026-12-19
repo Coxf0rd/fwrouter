@@ -395,12 +395,12 @@
       </div>
     `;
     }).join("");
-    const totalRules = Number(
-      summary?.metadata?.find?.((item) => String(item.ruleset_type || "") === "effective")?.metadata_json?.effective_counts?.total
-      || summary?.manual?.effective?.effective_counts?.total
-      || ruleRows.length
-      || 0
-    );
+    const effectiveTotal = summary?.metadata?.find?.((item) => String(item.ruleset_type || "") === "effective")
+      ?.metadata_json?.effective_counts?.total;
+    const manualTotal = summary?.manual?.effective?.effective_counts?.total;
+    const totalRules = Number.isFinite(effectiveTotal) ? effectiveTotal
+      : Number.isFinite(manualTotal) ? manualTotal
+        : ruleRows.filter((rule) => rule.kind !== "default").length;
 
     return `
       <div class="settings-domain-panel">

@@ -2219,9 +2219,10 @@ def test_select_vpn_auto_server_equal_effective_score_is_deterministic(
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _seed_server("srv-a", server_name="A", vpn_auto_priority=0)
-    _seed_server("srv-b", server_name="B", vpn_auto_priority=1)
-    _seed_global_auto_state("srv-a")
+    # The higher-priority candidate is listed first and has the earlier name.
+    _seed_server("srv-a", server_name="B", vpn_auto_priority=1)
+    _seed_server("srv-b", server_name="A", vpn_auto_priority=2)
+    _seed_global_auto_state("srv-b")
 
     monkeypatch.setattr(
         "fwrouter_api.services.runtime_adapters.DEFAULT_MIHOMO_ADAPTER",
@@ -2231,28 +2232,46 @@ def test_select_vpn_auto_server_equal_effective_score_is_deterministic(
             apply_server=lambda server_id: SimpleNamespace(ok=True, active_server_id=server_id, to_dict=lambda: {"ok": True}),
         ),
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.selector.check_server_delay",
-        lambda server_id, **kwargs: {
-            "ok": True,
-            "server_id": server_id,
-            "status": "success",
-            "last_ping_ms": 100 if server_id == "srv-a" else 200,
-            "latency_label": "ok",
-            "checked_by": kwargs.get("checked_by"),
-            "test_url": "https://example.test/generate_204",
-            "timeout_ms": kwargs.get("timeout_ms"),
-            "error_code": None,
-            "error_message": None,
-            "updated_state": kwargs.get("update_state", False),
-        },
-    )
+    latencies = {"srv-a": 100, "srv-b": 200}
+    probe_batches = []
+
+    def probe_shortlist(server_ids, **kwargs):
+        probe_batches.append(tuple(server_ids))
+        return [
+            {
+                "ok": True,
+                "server_id": server_id,
+                "status": "success",
+                "last_ping_ms": latencies[server_id],
+                "latency_label": "ok",
+                "checked_by": kwargs["checked_by"],
+                "updated_state": False,
+            }
+            for server_id in server_ids
+        ]
+
+    on_demand_scores = []
+
+    def capture_ranking(candidates):
+        assert all(candidate["on_demand_ping"]["status"] == "success" for candidate in candidates)
+        on_demand_scores.append({
+            candidate["server_id"]: selector_service._candidate_effective_ping(candidate)
+            for candidate in candidates
+        })
+        return _select_candidate_with_priority(candidates)
+
+    monkeypatch.setattr(selector_service, "check_server_delays", probe_shortlist)
+    monkeypatch.setattr(selector_service, "_select_candidate_with_priority", capture_ranking)
 
     first = select_vpn_auto_server(apply=False, reason="pytest-tie", check_on_demand=True)
     second = select_vpn_auto_server(apply=False, reason="pytest-tie", check_on_demand=True)
 
-    assert first["selected_server_id"] == "srv-a"
-    assert second["selected_server_id"] == "srv-a"
+    assert probe_batches == [("srv-b", "srv-a"), ("srv-b", "srv-a")]
+    for result in (first, second):
+        assert result["on_demand"]["success_count"] == 2
+        assert {probe["server_id"]: probe["last_ping_ms"] for probe in result["on_demand"]["results"]} == latencies
+        assert result["selected_server_id"] == "srv-a"
+    assert on_demand_scores == [{"srv-a": 100.0, "srv-b": 100.0}] * 2
 
 
 def test_select_vpn_auto_server_missing_ping_does_not_win_by_priority(monkeypatch, tmp_path: Path) -> None:

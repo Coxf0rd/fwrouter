@@ -1679,13 +1679,16 @@ class MihomoHttpAdapter(MihomoAdapter):
         delays: dict[str, Any],
         *,
         checked_at: str,
+        strict_recovery: bool = False,
     ) -> dict[str, Any]:
         updated = dict(snapshot)
         members: list[dict[str, Any]] = []
+        measured = False
         for member in snapshot.get("members") or []:
             item = dict(member)
             delay = delays.get(str(item.get("runtime_identity") or ""))
             if type(delay) is int and 0 <= delay <= 65535:
+                measured = True
                 status = "healthy"
                 latency_ms = delay
                 runtime_timestamp_matches = bool(
@@ -1695,11 +1698,18 @@ class MihomoHttpAdapter(MihomoAdapter):
                 )
                 item["status"] = status
                 item["latency_ms"] = latency_ms
-                if not runtime_timestamp_matches:
+                # Strict recovery has a new measurement even when its value is unchanged.
+                if strict_recovery or not runtime_timestamp_matches:
                     item["checked_at"] = checked_at
                 item["error_code"] = None
                 item["error_message"] = None
             members.append(item)
+        # A successful inventory read can contain only history, not a refresh.
+        if strict_recovery and snapshot.get("ok") and not measured:
+            return {
+                "ok": False, "logical_runtime_target": snapshot.get("logical_runtime_target"),
+                "error_code": "RUNTIME_INVALID_HEALTH_REFRESH",
+            }
         updated["members"] = members
         updated["observed_at"] = checked_at
         return updated
@@ -1754,6 +1764,7 @@ class MihomoHttpAdapter(MihomoAdapter):
                 snapshot,
                 delays if isinstance(delays, dict) else {},
                 checked_at=checked_at,
+                strict_recovery=strict_recovery,
             )
         except (httpx.HTTPError, OSError, ValueError, yaml.YAMLError) as exc:
             return {

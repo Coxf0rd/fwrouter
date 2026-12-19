@@ -1232,10 +1232,15 @@ def test_list_ui_clients_includes_traffic_and_filters_internal_xray(monkeypatch,
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET applied_mode = 'direct' WHERE subject_id = 'tailscale:node-1'")
 
     clients = list_ui_clients()
     by_subject = {item["subject_id"]: item for item in clients}
 
+    assert by_subject["lan:aa-bb"]["applied_mode"] == "GLOBAL"
+    assert by_subject["lan:aa-bb"]["recorded_applied_mode"] is None
+    assert by_subject["tailscale:node-1"]["applied_mode"] == by_subject["tailscale:node-1"]["recorded_applied_mode"] == "DIRECT"
     assert by_subject["lan:aa-bb"]["traffic_total_bytes"] == 3000
     assert by_subject["tailscale:node-1"]["traffic_total_bytes"] == 9000
     assert by_subject["lan:aa-bb"]["traffic_month"]["direct_rx_bytes"] == 1000
@@ -1551,10 +1556,12 @@ def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeyp
             INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode, is_active)
             VALUES ('docker:web', 'docker', 'docker_runtime', 'docker', 'web', 'vpn', 1),
                    ('docker:idle', 'docker', 'docker_runtime', 'docker', 'idle', 'direct', 1),
+                   ('docker:direct-only', 'docker', 'docker_runtime', 'docker', 'direct-only', 'direct', 1),
                    ('host:past', 'host', 'host_runtime', 'host', 'past', 'direct', 1),
                    ('fwrouter:none', 'fwrouter', 'router_core', 'fwrouter', 'none', 'direct', 1)
         """)
         connection.execute("INSERT INTO subject_docker (subject_id) VALUES ('docker:web'), ('docker:idle')")
+        connection.execute("INSERT INTO subject_docker (subject_id) VALUES ('docker:direct-only')")
         connection.execute("INSERT INTO subject_host (subject_id) VALUES ('host:past')")
         connection.execute("""
             INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes, direct_tx_bytes,
@@ -1564,26 +1571,47 @@ def test_system_inventory_uses_recorded_traffic_without_inventing_zeroes(monkeyp
                    ('docker:idle', '2026-03', 0, 0, 0, 0, 0, 0),
                    ('host:past', '2026-02', 0, 0, 8, 0, 0, 0)
         """)
+        connection.execute("""
+            INSERT INTO traffic_monthly (subject_id, period_month, direct_rx_bytes)
+            VALUES ('docker:direct-only', '2026-03', 42)
+        """)
 
     settings = {**get_ui_display_settings(), "system_visibility": {"docker": True, "host": True}}
     rows = {item["subject_id"]: item for role in ("docker_runtime", "host_runtime", "router_core")
             for item in list_ui_settings_inventory(role=role, display_settings=settings, live_observations=False)}
     web, idle = rows["docker:web"], rows["docker:idle"]
     assert idle["desired_mode"] == "DIRECT" and "mode_support_state" not in idle
+    assert web["recorded_applied_mode"] is None and web["apply_state"] == "clean"
     assert web["supported_admin_modes"] == idle["supported_admin_modes"] == ["direct", "disabled", "vpn"]
     assert rows["host:past"]["supported_admin_modes"] == ["direct", "disabled", "vpn"]
     assert rows["fwrouter:none"]["supported_admin_modes"] == ["direct"]
     assert (web["traffic_month_bytes"], web["traffic_total_bytes"]) == (21, 31)
     assert [metric["bytes"] for metric in web["traffic_panel_metrics"]] == [3, 4]
     assert idle["traffic_month_bytes"] == idle["traffic_total_bytes"] == 0
-    assert all(metric["available"] and metric["bytes"] == 0 for metric in idle["traffic_panel_metrics"])
+    assert [
+        (metric["key"], metric["available"], metric["bytes"])
+        for metric in idle["traffic_panel_metrics"]
+    ] == [("vpn_rx_bytes", True, 0), ("vpn_tx_bytes", True, 0)]
+    assert idle["traffic_month"]["vpn_rx_bytes"] == idle["traffic_month"]["vpn_tx_bytes"] == 0
+    direct_only = rows["docker:direct-only"]
+    assert direct_only["traffic_month_bytes"] == direct_only["traffic_total_bytes"] == 42
+    assert direct_only["traffic_month"]["direct_rx_bytes"] == 42
+    assert all(direct_only["traffic_month"][key] is None for key in ("direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes"))
+    assert [
+        (metric["key"], metric["available"], metric["bytes"])
+        for metric in direct_only["traffic_panel_metrics"]
+    ] == [("vpn_rx_bytes", False, None), ("vpn_tx_bytes", False, None)]
+    assert ui_state_common._traffic_maps()[2]["docker:direct-only"]["vpn_rx_bytes"] == 0
     past = rows["host:past"]
     assert past["traffic_total_bytes"] == past["traffic_month"]["vpn_rx_total_bytes"] == 8
     assert rows["fwrouter:none"]["traffic_total_bytes"] is None
     for item in (past, rows["fwrouter:none"]):
         assert item["traffic_month_bytes"] is None
         assert all(item["traffic_month"][key] is None for key in ui_state_common.TRAFFIC_METRIC_KEYS)
-        assert all(not metric["available"] and metric["bytes"] is None for metric in item["traffic_panel_metrics"])
+        assert [
+            (metric["key"], metric["available"], metric["bytes"])
+            for metric in item["traffic_panel_metrics"]
+        ] == [("vpn_rx_bytes", False, None), ("vpn_tx_bytes", False, None)]
     assert ui_state_common._traffic_maps()[2]["host:past"]["vpn_rx_bytes"] == 0
 
 
@@ -1600,6 +1628,9 @@ def test_system_inventory_preserves_partial_external_directions_only_while_avail
         ui_state_common._populate_traffic(item, {}, *ui_state_common._load_traffic_maps())
         assert item["traffic_month_bytes"] is None and item["traffic_total_bytes"] is None
         assert [metric["bytes"] for metric in item["traffic_panel_metrics"]] == expected
+        assert item["traffic_state"] == item["traffic_month"]["traffic_state"] == state
+        if state == "available":
+            assert [item["traffic_month"][key] for key in ("vpn_rx_bytes", "vpn_tx_bytes")] == expected
 
 
 def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
@@ -1801,6 +1832,37 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
     assert items[0]["live_state"] in {"unknown", "offline"}
     assert items[0]["health"]["state"] == "unknown"
     assert items[0]["health"]["reason"] == "HEALTH_EVIDENCE_NOT_LOADED"
+
+
+def test_ui_next_inventory_keeps_policy_separate_from_last_apply(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.routes import ui_next
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                                  desired_mode, applied_mode, apply_state, is_active)
+            VALUES ('lan:new', 'lan', 'lan_client', 'lan', 'new', 'vpn', NULL, 'pending', 1),
+                   ('lan:old', 'lan', 'lan_client', 'lan', 'old', 'direct', 'vpn', 'failed', 1)
+        """)
+        connection.execute("INSERT INTO subject_lan (subject_id) VALUES ('lan:new'), ('lan:old')")
+
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.get("/api/v2/ui-next/api/inventory")
+    assert response.status_code == 200
+    items = {item["id"]: item for item in response.json()["data"]["items"]}
+    for subject_id, policy, last_apply, state in (
+        ("lan:new", "VPN", None, "pending"), ("lan:old", "DIRECT", "VPN", "failed"),
+    ):
+        key = ui_next._opaque_id("client", subject_id)
+        detail = client.get(f"/api/v2/ui-next/api/client/{key}")
+        assert detail.status_code == 200
+        for row in (items[key], detail.json()["data"]):
+            assert row["desiredMode"] == row["egress"] == policy
+            assert row["applyState"] == state
+            assert row.get("appliedMode") == last_apply
+            assert "observedEgress" not in row
 
 
 def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path) -> None:
@@ -2731,6 +2793,19 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
     assert grouped["traffic_month"]["vpn_rx_bytes"] == 400
     assert grouped["traffic_month"]["vpn_tx_bytes"] == 600
     assert grouped["traffic_month_bytes"] == 1000
+    assert grouped["applied_mode"] == "VPN" and grouped["recorded_applied_mode"] is None
+    assert grouped["apply_state"] == "clean"
+    client = TestClient(create_app(enable_startup_tasks=False))
+    for state, expected in (("pending", "pending"), ("applying", "pending"), ("failed", "failed")):
+        with db_session() as connection:
+            connection.execute("UPDATE subjects SET apply_state = ? WHERE subject_id = 'xray:sub-nina-nl'", (state,))
+        response = client.get("/api/v2/ui/clients")
+        assert response.status_code == 200 and response.json()["ok"]
+        item = next(row for row in response.json()["data"]["clients"] if row["subject_id"] == grouped["subject_id"])
+        assert item["apply_state"] == expected
+        assert item["applied_mode"] == "VPN" and item["recorded_applied_mode"] is None
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET apply_state = 'clean' WHERE subject_id = 'xray:sub-nina-nl'")
 
     panel_ids = {item["subject_id"] for item in filter_ui_clients(clients)}
     assert "xray-subscription:nina" in panel_ids
@@ -2741,6 +2816,31 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
     assert inventory[0]["desired_mode"] == "VPN"
     assert inventory[0]["desired_mode_mixed"] is False
     assert inventory[0]["mode_support_state"] == "supported"
+
+    from fwrouter_api.services.ui_state_inventory import read_ui_settings_inventory_snapshot
+
+    # Limit 2 examines four raw rows. Three rows below the raw cap group to
+    # one public profile. An additional excluded row can hide truncation.
+    def bounded_inventory():
+        return read_ui_settings_inventory_snapshot(
+            role="vless_client", limit=2, live_observations=False,
+        )
+
+    initial = bounded_inventory()
+    assert initial.complete and len(initial.items) == 1
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                  stable_key, desired_mode, last_seen_at, metadata_json)
+            VALUES ('xray:excluded-service', 'explicit_external_client', 'vless_client', 'xray',
+                    'xray:excluded-service', 'enabled', '2099-01-01T00:00:00Z',
+                    '{"detail":{"email":"vpn-auto-fixture@example.test"}}')
+        """)
+    bounded = bounded_inventory()
+    assert not bounded.complete and bounded.items == initial.items
+    # An unrelated role that does not read Xray keeps its own scope.
+    unrelated = read_ui_settings_inventory_snapshot(role="lan_client", limit=2, live_observations=False)
+    assert unrelated.complete and unrelated.items == []
 
     # A missing direction from one subscription member must not hide a known
     # zero in another direction, raise int(None), or synthesize a group total.
@@ -2863,6 +2963,19 @@ def test_disabled_xray_subscription_profile_remains_visible_with_separate_runtim
     assert inventory_item["desired_mode"] == "DISABLED"
     assert inventory_item["apply_state"] == "pending"
     assert inventory_item["applied_mode"] == "VPN"
+    assert inventory_item["recorded_applied_mode"] is None
+
+    # Even all members of this limited projection reporting VPN cannot prove
+    # a group-wide apply. Preserve the legacy field independently.
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET applied_mode='vpn' WHERE subject_id='xray:sub-codex-de'")
+    recorded_group = next(
+        item for item in list_ui_settings_inventory(role="vless_client", include_inactive=True, live_observations=False)
+        if item["subject_id"] == inventory_item["subject_id"]
+    )
+    assert recorded_group["subject_ids"] == ["xray:sub-codex-de"]
+    assert recorded_group["applied_mode"] == "VPN"
+    assert recorded_group["recorded_applied_mode"] is None
 
 
 def test_opaque_xray_subscription_profile_nodes_are_hidden(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:

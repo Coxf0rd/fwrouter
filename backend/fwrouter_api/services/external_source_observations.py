@@ -49,15 +49,21 @@ def _first_list(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> li
     return []
 
 
-def _peer_items(payload: dict[str, Any], mapping: dict[str, Any]) -> list[dict[str, Any]]:
-    fields = mapping.get("peer_collection_fields") or ()
-    for field in fields:
-        peers_value = payload.get(str(field))
-        if isinstance(peers_value, dict):
-            return [item for item in peers_value.values() if isinstance(item, dict)]
-        if isinstance(peers_value, list):
-            return [item for item in peers_value if isinstance(item, dict)]
-    return []
+def _peer_payload_reports_complete(payload: dict[str, Any]) -> bool:
+    return all(payload.get(key, True) is True for key in ("ok", "complete", "source_complete")) and not any(
+        payload.get(key) for key in ("partial", "truncated", "has_more", "next_cursor")
+    )
+
+
+def external_peer_collection(
+    payload: dict[str, Any], mapping: dict[str, Any],
+) -> tuple[dict[str, Any] | list[Any], bool]:
+    """Keep raw row counts and distinguish missing collections from valid empty ones."""
+    for field in mapping.get("peer_collection_fields") or ():
+        peers = payload.get(str(field))
+        if isinstance(peers, (dict, list)):
+            return peers, _peer_payload_reports_complete(payload)
+    return [], False
 
 
 def _subject_id_from_template(template: str, *, provider: str, external_id: str) -> str | None:
@@ -134,6 +140,14 @@ def external_source_observations_from_payload(
     contract = _provider_contract(provider)
     mapping = dict(contract.get("status_mapping") or {})
     checked_at = observed_at or _utc_timestamp()
+    if payload.get("ok", True) is not True:
+        return {
+            **_error_payload(
+                provider, connection_id, checked_at, "EXTERNAL_SOURCE_PROBE_FAILED",
+                "External source payload did not confirm a successful read.",
+            ),
+            "complete": False,
+        }
     self_field = str(mapping.get("self_field") or "")
     self_info = payload.get(self_field) if self_field and isinstance(payload.get(self_field), dict) else {}
     observations: list[dict[str, Any]] = []
@@ -151,7 +165,10 @@ def external_source_observations_from_payload(
     )
     if local_identity:
         observations.append(local_identity)
-    for item in _peer_items(payload, mapping):
+    peers, complete = external_peer_collection(payload, mapping)
+    for item in peers.values() if isinstance(peers, dict) else peers:
+        if not isinstance(item, dict):
+            continue
         observation = _observation_from_item(
             provider,
             item,
@@ -162,18 +179,31 @@ def external_source_observations_from_payload(
         )
         if observation:
             observations.append(observation)
+    by_subject_id: dict[str, dict[str, Any]] = {}
+    ambiguous_ids: set[str] = set()
+    for item in observations:
+        subject_id = str(item.get("subject_id") or "")
+        if not subject_id or item.get("is_local_identity"):
+            continue
+        if subject_id in by_subject_id or subject_id in ambiguous_ids:
+            ambiguous_ids.add(subject_id)
+            by_subject_id.pop(subject_id, None)
+        else:
+            by_subject_id[subject_id] = item
+    if ambiguous_ids:
+        observations = [
+            item for item in observations
+            if item.get("is_local_identity") or str(item.get("subject_id") or "") not in ambiguous_ids
+        ]
     return {
         "ok": True,
+        "complete": complete and len(peers) == len(by_subject_id),
         "provider": provider,
         "provider_connection_id": connection_id,
         "observed_at": checked_at,
         "items": observations,
         "local_identities": [item for item in observations if item.get("is_local_identity")],
-        "by_subject_id": {
-            str(item["subject_id"]): item
-            for item in observations
-            if item.get("subject_id") and not item.get("is_local_identity")
-        },
+        "by_subject_id": by_subject_id,
     }
 
 
@@ -198,7 +228,9 @@ def resolve_unscoped_subject_observation(
     if state.get("ok") is not True or not isinstance(observations, dict):
         return None, "unconfirmed"
     if subject_id not in observations:
-        return None, "missing"
+        if state.get("complete") is True and _peer_payload_reports_complete(state):
+            return None, "missing"
+        return None, "unconfirmed"
 
     observation = observations[subject_id]
     if not isinstance(observation, dict):

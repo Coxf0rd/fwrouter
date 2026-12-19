@@ -113,14 +113,21 @@ export function renderTraffic() {
   renderMonthlyTraffic();
 }
 
-export const monthlyBytes = (value) =>
-  Number.isSafeInteger(value) && value >= 0 ? formatBytes(value) : na();
+const validMonthlyBytes = (value) => Number.isSafeInteger(value) && value >= 0;
+export const monthlyBytes = (value) => validMonthlyBytes(value) ? formatBytes(value) : na();
+function monthlyTotal(total, rx, tx) {
+  // A measure for only one direction never becomes a total.
+  if (total != null) return total;
+  if (!validMonthlyBytes(rx) || !validMonthlyBytes(tx)) return null;
+  const sum = rx + tx;
+  return validMonthlyBytes(sum) ? sum : null;
+}
 export function monthlyStamp(value) {
   if (!readOnly || Number.isFinite(observationTime(value))) return stamp(value);
   // A row timestamp may lack a zone even when the calendar period uses UTC.
   // Validate the calendar fields only, never convert a wall time to browser time.
   if (typeof value === "string" &&
-      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(value) &&
+      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$/.test(value) &&
       Number.isFinite(observationTime(value.replace(" ", "T") + "Z")))
     return value + l(" (пояс не указан)", " (zone unspecified)");
   return na();
@@ -233,14 +240,19 @@ function renderMonthlyTraffic() {
     total: l("Итого", "Total"),
     updated: l("Обновлено", "Updated"),
   };
-  const cell = (item, prefix, totalKey) =>
-    `<td><strong>${esc(monthlyBytes(item[totalKey]))}</strong><small>${labels.rx}: ${esc(monthlyBytes(item[`${prefix}_rx_bytes`]))} · ${labels.tx}: ${esc(monthlyBytes(item[`${prefix}_tx_bytes`]))}</small></td>`;
+  const cell = (item, prefix) => {
+    const rx = item[prefix + "_rx_bytes"];
+    const tx = item[prefix + "_tx_bytes"];
+    const provided = item["total_" + prefix + "_bytes"];
+    const total = readOnly ? monthlyTotal(provided, rx, tx) : provided;
+    return `<td><strong>${esc(monthlyBytes(total))}</strong><small>${labels.rx}: ${esc(monthlyBytes(rx))} · ${labels.tx}: ${esc(monthlyBytes(tx))}</small></td>`;
+  };
   const subject = (item, index) => {
     const name = esc(item.subjectName || l("Нет отображаемого имени", "No display name available"));
     if (!readOnly) return name;
     return `${name}<small><button type="button" class="btn" data-monthly-card="${index}">${l("Текущая карточка", "Current profile")}</button></small>`;
   };
-  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item, index) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${subject(item, index)}</td>${cell(item, "direct", "total_direct_bytes")}${cell(item, "vpn", "total_vpn_bytes")}${cell(item, "blocked", "total_blocked_bytes")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
+  table.innerHTML = `<table class="device-table monthly-traffic-table"><thead><tr><th>${labels.month}</th><th>${labels.subject}</th><th>${labels.direct} · ${labels.total}</th><th>${labels.vpn} · ${labels.total}</th><th>${labels.blocked} · ${labels.total}</th><th>${labels.updated}</th></tr></thead><tbody>${items.map((item, index) => `<tr><td class="mono">${esc(item.period_month)}</td><td>${subject(item, index)}</td>${cell(item, "direct")}${cell(item, "vpn")}${cell(item, "blocked")}<td class="mono">${esc(monthlyStamp(item.updated_at))}</td></tr>`).join("")}</tbody></table>`;
   if (!readOnly) return;
   status.textContent += l(
     " · Карточка показывает текущую запись. В выбранном месяце устройство могло быть другим.",
@@ -294,7 +306,7 @@ export function validateMonthlyTraffic(data) {
           "direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes", "vpn_tx_bytes",
           "blocked_rx_bytes", "blocked_tx_bytes", "total_direct_bytes",
           "total_vpn_bytes", "total_blocked_bytes",
-        ].some((key) => item[key] != null && (!Number.isSafeInteger(item[key]) || item[key] < 0)),
+        ].some((key) => item[key] != null && (!validMonthlyBytes(item[key]))),
     ) ||
     new Set(data.items.map((r) => r.period_month + ":" + r.subject_id)).size !== data.items.length
   )

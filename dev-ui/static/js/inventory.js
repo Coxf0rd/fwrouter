@@ -100,11 +100,9 @@ const currentText = () =>
       )
     : !has("getInventory")
       ? l("API инвентаря не подключён", "Inventory API is not connected")
-      : readOnly && feedback
-        ? feedback
-        : busy
-          ? l("Загрузка инвентаря…", "Loading inventory…")
-          : feedback || (!loaded ? na() : "");
+      : busy
+        ? l("Загрузка инвентаря…", "Loading inventory…")
+        : feedback || (!loaded ? na() : "");
 function deviceEditable(row) {
   return (
     !readOnly && row.editable !== false && (!api || (row.id && has("updateInventoryDevice")))
@@ -190,7 +188,7 @@ const statusKey = (r) =>
       : "deviceUnknown";
 const snapshotEgress = (r) =>
   busy || feedback || !hasClientCard(r) ? null : r.egress;
-const snapshotEgressLabel = () => l("Выход по снимку", "Egress in snapshot");
+const snapshotEgressLabel = () => l("Политика выхода", "Egress policy");
 const deviceColumns = (settings) => [
   { key: "device", label: () => t("device"), sort: (r) => r.name },
   { key: "address", label: () => t("address"), sort: address },
@@ -332,18 +330,19 @@ export function renderDevices(settings = false) {
   const base = settings
     ? data()
     : data().filter((row) => !isModule(row) && row.active !== false);
-  const rows = readOnly && feedback
+  const rows = readOnly && (busy || feedback)
     ? base.map(cachedRow)
     : settings ? combinedInventory(base, modules.items) : base;
   const current = categoryChoices[settings ? "settings" : "admin"];
   const list = rows.filter(
     (row) => current === "all" || row.category === current,
   );
+  const countsKnown = !readDenied("inventory") && (!readOnly || (loaded && !busy && !feedback));
   const tabs = $(settings ? "settingsClientTabs" : "deviceTabs");
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${readDenied("inventory") ? "—" : rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${countsKnown ? rows.filter((r) => k === "all" || r.category === k).length : "—"}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
@@ -441,16 +440,21 @@ export function renderDevices(settings = false) {
           opener ?? tr.querySelector("[data-client-open]"),
           !!feedback && !!loaded,
           !settings,
+          readOnly && busy,
         );
     };
 }
-function renderBoth() {
+function renderBoth(confirmedInventory = false) {
   renderDevices();
   renderDevices(true);
   const opened = openedClientId();
   if (opened !== undefined) {
-    const row = opened === null ? undefined : data().find((r) => r.id === opened);
-    syncClientRow(readOnly && feedback && row ? cachedRow(row) : row, !!feedback && loaded);
+    const row = opened === null ? undefined : data().find((r) =>
+      r.id === opened && (!readOnly || hasClientCard(r)));
+    syncClientRow(row, !!feedback && loaded, {
+      confirmedAbsent: confirmedInventory && !!opened && !row,
+      pending: readOnly && busy,
+    });
   }
 }
 export async function loadCurrentClientRow(id) {
@@ -470,6 +474,7 @@ export function loadInventory(internal = false) {
   if (!readOnly) feedback = "";
   renderBoth();
   readTask = (async () => {
+    let confirmedInventory = false;
     try {
       const result = requireComplete(
         await api.getInventory({ includeInactive: true }),
@@ -511,6 +516,7 @@ export function loadInventory(internal = false) {
       loaded = true;
       feedback = "";
       recordRead("inventory", null, loadInventory);
+      confirmedInventory = readOnly;
       return true;
     } catch (e) {
       if (recordRead("inventory", e, loadInventory)) {
@@ -535,7 +541,7 @@ export function loadInventory(internal = false) {
       return false;
     } finally {
       busy = false;
-      renderBoth();
+      renderBoth(confirmedInventory);
     }
   })().finally(() => {
     readTask = null;

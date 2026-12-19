@@ -364,11 +364,11 @@ def test_bootstrap_does_not_mutate_or_run_recovery_for_integrity_invalid_databas
     path = get_db_path()
     assert initialize_database()["ok"] is True
     with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
             "INSERT INTO jobs(job_id, job_type, status, input_json) "
             "VALUES ('pending-before-bootstrap', 'test', 'running', '{}')"
         )
-        connection.execute("PRAGMA foreign_keys=OFF")
         connection.execute(
             "INSERT INTO subscription_profile_snapshots(token, nodes_json) "
             "VALUES ('missing-client', '[]')"

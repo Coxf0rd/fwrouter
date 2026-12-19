@@ -17,15 +17,18 @@ import { stamp } from "../core/format.js";
 import { subscribeToActivity, notify } from "../core/activity.js";
 import { initialEvents } from "../demo/data.js";
 import { renderContext } from "./context.js";
-import { loadInitialHealth } from "./health.js";
+import { loadInitialHealth, renderHealth } from "./health.js";
 import { loadInitialPolicy } from "./rules.js";
 
 let journalTab = "all",
-  liveEvents = null,
-  journalBusy = false,
-  journalError = "",
-  revision = null,
+  journalScope = 0,
   demoId = initialEvents.length;
+const emptyJournalWindow = () => ({
+  liveEvents: null, receivedAt: null, journalBusy: false, journalError: "", revision: null,
+});
+const journalWindows = { general: emptyJournalWindow(), audit: emptyJournalWindow() };
+const auditSelected = () => readOnly && journalTab === "audit";
+const currentJournalWindow = () => journalWindows[auditSelected() ? "audit" : "general"];
 const tools = ["rules", "diagnostics", "controls"];
 const eventClasses = readOnly
   ? ["audit", "operational", "diagnostic"]
@@ -77,7 +80,9 @@ export function eventTimeLabel(e) {
   if (!readOnly)
     return e.shortTime ?? (e.time && Number.isFinite(Date.parse(e.time)) ? stamp(e.time) : "—");
   // eventWindow already normalized the instant to ISO UTC. The facade supplies no server zone.
-  const iso = e.time;
+  return utcLabel(e.time);
+}
+function utcLabel(iso) {
   if (iso?.length !== 24) return l("Неизвестно", "Unknown");
   return `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(2, 4)} ${iso.slice(11, 19)} UTC`;
 }
@@ -101,11 +106,16 @@ const journalTable = createTable({
   renderRow: (e) =>
     `<tr data-row-id="${esc(e.id)}"><td class="mono address">${esc(eventTimeLabel(e))}</td><td><span class="badge ${levelFor(e)[1]}">${levelFor(e)[0]}</span></td><td class="journal-message">${readOnly && eventClasses.includes(e.category) ? `<small>${esc(t(e.category))} · </small>` : ""}${esc(message(e))}</td></tr>`,
 });
+function eventMatchesTab(e, tab) {
+  // Technical diagnostics are available only in their own read-only view.
+  if (readOnly && e.category === "diagnostic") return tab === "diagnostic";
+  if (tab === "all") return true;
+  return tab === "error" ? e.level === "error" : e.category === tab;
+}
 export function filterEvents(events, tab, level, query) {
   return events.filter(
     (e) =>
-      (tab === "all" ||
-        (tab === "error" ? e.level === "error" : e.category === tab)) &&
+      eventMatchesTab(e, tab) &&
       (!level || e.level === level) &&
       searchable(
         [e.id, e.time, e.shortTime, readOnly ? eventTimeLabel(e) : null, e.category, t(e.category ?? ""),
@@ -115,9 +125,12 @@ export function filterEvents(events, tab, level, query) {
   );
 }
 function renderJournalTable() {
+  const { liveEvents, receivedAt, journalBusy, journalError } = currentJournalWindow();
   const q = $("adminEventsSearch").value,
     level = $("adminEventsLevel").value;
   const rows = filterEvents(api ? (liveEvents ?? []) : demo, journalTab, level, q);
+  const scoped = readOnly && liveEvents !== null && rows.length < liveEvents.length;
+  const filtered = !!q.trim() || !!level || journalTab !== "all" || scoped;
   $("journalReset").disabled = !q && !level && journalTab === "all";
   $("adminLogsRefresh").disabled = journalBusy || (!!api && !has("getEvents"));
   $("adminLogsRefresh").classList.toggle("table-busy-icon", journalBusy);
@@ -134,11 +147,14 @@ function renderJournalTable() {
         : journalError;
   const counts = readOnly && liveEvents
     ? l(
-        `В выборке: ${liveEvents.length}. По фильтрам: ${rows.length}. Поиск только в этой выборке.`,
-        `Bounded snapshot: ${liveEvents.length}. Matching entries: ${rows.length}. Search covers this snapshot only.`,
+        `В выборке: ${liveEvents.length}. По фильтрам: ${rows.length}. Фильтры и страницы — только в этой выборке.`,
+        `Bounded snapshot: ${liveEvents.length}. Matching entries: ${rows.length}. Filters and pages cover this snapshot only.`,
       )
     : "";
-  $("journalTableStatus").textContent = [status, counts].filter(Boolean).join(" · ");
+  const receipt = readOnly && receivedAt !== null
+    ? l("Выборка получена: ", "Snapshot received: ") + utcLabel(new Date(receivedAt).toISOString())
+    : "";
+  $("journalTableStatus").textContent = [status, receipt, counts].filter(Boolean).join(" · ");
   journalTable.update({
     rows,
     phase: journalBusy
@@ -153,7 +169,7 @@ function renderJournalTable() {
               ? "ready"
               : "loading",
     stale: !!journalError && !!liveEvents,
-    externalFiltered: !!q.trim() || !!level || journalTab !== "all",
+    externalFiltered: filtered && !(readOnly && liveEvents?.length === 0),
     className: "device-table wrap-cells",
   });
 }
@@ -163,7 +179,7 @@ export function renderEvents() {
   $("settingsSourceTabs").innerHTML = categories
     .map(
       (k) =>
-        `<button type="button" class="${k === journalTab ? "is-active" : ""}" aria-pressed="${k === journalTab}" data-event-tab="${k}">${t(k)}</button>`,
+        `<button type="button" class="${k === journalTab ? "is-active" : ""}" aria-pressed="${k === journalTab}" data-event-tab="${k}">${esc(readOnly && k === "all" ? l("Основные события", "Main events") : t(k))}</button>`,
     )
     .join("");
   $("adminEventsList").hidden =
@@ -177,58 +193,76 @@ export function renderEvents() {
   renderContext(journalTab);
 }
 export async function loadJournal() {
-  if (!has("getEvents") || journalBusy) return;
-  journalBusy = true;
-  if (!readOnly) journalError = "";
+  const audit = auditSelected(), view = currentJournalWindow();
+  if (!has("getEvents") || view.journalBusy) return;
+  const scope = journalScope;
+  view.journalBusy = true;
+  if (!readOnly) view.journalError = "";
   renderJournalTable();
   try {
-    const result = requireComplete(await api.getEvents(), readOnly);
+    const result = requireComplete(await (audit ? api.getEvents({ window: "audit" }) : api.getEvents()), readOnly);
+    if (scope !== journalScope) return false;
+    if (audit && result.window !== "audit")
+      throw new Error(l(
+        "Эта версия API не поддерживает отдельную выборку аудита.",
+        "This API version does not support a separate audit window.",
+      ));
     const rows = result?.items;
     if (
       !Array.isArray(rows) ||
+      (audit && (rows.length > 100 || rows.some((e) => e?.category !== "audit"))) ||
       rows.some((e) => typeof e?.id !== "string" || !e.id.trim()) ||
       new Set(rows.map((e) => e.id)).size !== rows.length
     )
       throw invalid();
     if (
       Number.isSafeInteger(result.revision) &&
-      revision !== null &&
-      result.revision < revision
+      view.revision !== null &&
+      result.revision < view.revision
     )
       throw new Error(
         l("Получен более старый снимок.", "An older snapshot was received."),
       );
-    liveEvents = readOnly ? eventWindow(rows) : rows;
-    if (Number.isSafeInteger(result.revision)) revision = result.revision;
-    journalError = "";
+    view.liveEvents = readOnly ? eventWindow(rows) : rows;
+    // Browser receipt only: the facade exposes no source freshness or expiry.
+    if (readOnly) view.receivedAt = Date.now();
+    if (Number.isSafeInteger(result.revision)) view.revision = result.revision;
+    view.journalError = "";
     reportRead("journal", null, loadJournal);
     return true;
   } catch (e) {
+    if (scope !== journalScope) return false;
     reportRead("journal", e, readOnly ? null : loadJournal);
     if (readOnly && (e?.status === 401 || e?.status === 403)) {
-      // Re-render with no rows, even when the journal is hidden or filtered.
-      liveEvents = null;
-      revision = null;
+      // Discard both windows and reject responses already in flight.
+      journalScope++;
+      for (const cached of Object.values(journalWindows)) {
+        cached.liveEvents = null;
+        cached.receivedAt = null;
+        cached.revision = null;
+        cached.journalError = l("Журнал недоступен.", "Journal unavailable.");
+      }
       const search = $("adminEventsSearch");
       search.value = search.defaultValue = "";
       journalTable.firstPage();
-      journalError = l("Журнал недоступен.", "Journal unavailable.");
       return false;
     }
-    journalError =
+    view.journalError =
       l("Не удалось обновить журнал: ", "Could not refresh the journal: ") +
       errorText(e) +
-      (liveEvents
+      (view.liveEvents
         ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
         : "");
     return false;
   } finally {
-    journalBusy = false;
+    view.journalBusy = false;
     renderJournalTable();
   }
 }
 export function loadVisibleJournal() {
   // Changing views or filters is not an explicit retry.
+  if (readOnly && journalTab === "diagnostics") return renderHealth();
+  const { journalError, liveEvents } = currentJournalWindow();
   if (readOnly && journalError) return;
   if (!tools.includes(journalTab) && !liveEvents) return loadJournal();
 }
@@ -246,8 +280,10 @@ export function setupJournal() {
     journalTab = b.dataset.eventTab;
     journalTable.firstPage();
     renderEvents();
-    if (journalTab === "diagnostics") loadInitialHealth();
-    else if (journalTab === "rules") loadInitialPolicy();
+    if (journalTab === "diagnostics") {
+      if (readOnly) loadVisibleJournal();
+      loadInitialHealth();
+    } else if (journalTab === "rules") loadInitialPolicy();
     else if (journalTab === "controls") {
       if (!readDenied("subscriptions")) loadSubscriptions();
     } else loadVisibleJournal();
@@ -273,9 +309,10 @@ export function setupJournal() {
       notify(t("refreshed"));
       return;
     }
+    const view = currentJournalWindow();
     const ok = await loadJournal();
     if (ok !== undefined)
-      notify(ok ? l("Журнал обновлён", "Journal refreshed") : journalError, {
+      notify(ok ? l("Журнал обновлён", "Journal refreshed") : view.journalError, {
         kind: ok ? "success" : "error",
       });
   };

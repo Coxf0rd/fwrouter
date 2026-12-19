@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from time import time
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -140,6 +141,46 @@ def _build_ui_router_summary() -> dict[str, Any]:
     }
 
 
+def _settings_workspace_with_current_provider_evidence(workspace: dict[str, Any]) -> dict[str, Any]:
+    subscription = workspace.get("subscription")
+    provider = subscription.get("provider_managed") if isinstance(subscription, dict) else None
+    bindings = provider.get("bindings") if isinstance(provider, dict) else None
+    if not isinstance(bindings, list):
+        return workspace
+
+    from fwrouter_api.services.provider_recovery import _provider_down_evidence_seconds_left
+
+    now = time()
+    public_bindings = []
+    for binding in bindings:
+        evidence = binding.get("provider_evidence") if isinstance(binding, dict) else None
+        if not isinstance(evidence, dict):
+            public_bindings.append(binding)
+            continue
+        observed_at = evidence.get("observed_at")
+        remaining = None
+        if (
+            evidence.get("fresh") is True
+            and evidence.get("status") in ("up", "down", "unavailable")
+            and isinstance(observed_at, (int, float))
+            and not isinstance(observed_at, bool)
+        ):
+            try:
+                remaining = _provider_down_evidence_seconds_left(observed_at, now=now)
+            except OverflowError:
+                pass
+        public_evidence = dict(evidence)
+        # This is the budget at response assembly, not at cache fill.
+        valid_for_ms = int(remaining * 1000) if remaining is not None else 0
+        if valid_for_ms > 0:
+            public_evidence["valid_for_ms"] = valid_for_ms
+        else:
+            public_evidence.update(status="unknown", fresh=False)
+            public_evidence.pop("valid_for_ms", None)
+        public_bindings.append({**binding, "provider_evidence": public_evidence})
+    return {**workspace, "subscription": {**subscription, "provider_managed": {**provider, "bindings": public_bindings}}}
+
+
 def get_ui_settings_workspace() -> dict[str, Any]:
     for _attempt in range(2):
         snapshot = get_ui_display_snapshot()
@@ -152,7 +193,7 @@ def get_ui_settings_workspace() -> dict[str, Any]:
             ),
         )
         if read_client_list_settings()["etag"] == snapshot["etag"]:
-            return workspace
+            return _settings_workspace_with_current_provider_evidence(workspace)
     raise ClientListSettingsError("CONFIG_READ_MODEL_STALE", 503, retryable=True)
 
 

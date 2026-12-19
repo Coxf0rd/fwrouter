@@ -4,6 +4,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from fwrouter_api.services import external_source_observations
 from fwrouter_api.services import diagnostics, reconcile, state_snapshot
 from fwrouter_api.services.live_probe_cache import clear_live_probe_cache, get_live_probe_cache
@@ -253,19 +255,26 @@ def test_unconfigured_vpn_snapshot_skips_health_and_has_no_observation_time(monk
     assert calls["health"] == 0
 
 
-def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch) -> None:
-    subjects = [
-        {
-            "subject_id": f"lan:client-{index}",
-            "desired_mode": "global",
-            "runtime_state": "running",
-            "apply_state": "clean",
-            "is_active": True,
-            "is_deleted": False,
-            "updated_at": "2026-09-05T00:00:00Z",
-        }
-        for index in range(25)
-    ]
+@pytest.mark.parametrize("size", [25, 500, 501])
+def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch, size) -> None:
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import state_projection, subjects
+
+    # A real, bounded SELECT: row 501 has a missing runtime and sorts after the healthy rows.
+    with db_session() as connection:
+        connection.executemany(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                desired_mode, applied_mode, runtime_state, is_active, last_seen_at
+            ) VALUES (?, 'lan', 'lan_client', 'lan', ?, 'vpn', 'vpn', ?, 1, datetime('now', ?))
+            """,
+            [
+                (f"lan:client-{i}", f"lan:client-{i}", "missing" if i == 500 else "running",
+                 "-1 minute" if i == 500 else "+0 seconds")
+                for i in range(size)
+            ],
+        )
     snapshot = StateSnapshot()
     snapshot._values.update(
         {
@@ -275,7 +284,7 @@ def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch)
                 {"module_name": "xray", "desired_state": "enabled", "runtime_state": "running", "apply_state": "clean"},
                 {"module_name": "watchdog", "desired_state": "disabled", "runtime_state": "stopped", "apply_state": "clean"},
             ],
-            "subjects:False:1000": subjects,
+            "bypass_state": {"enabled": False},
             "routing_global_state": {"desired_mode": "direct", "apply_state": "clean"},
             "live_dataplane_payload": {"ok": True},
             "dataplane_runtime_enforcement": {
@@ -283,7 +292,6 @@ def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch)
                 "active_mode_matches_intent": True,
                 "live_global_mode": "direct",
             },
-            "mihomo_health": {"runtime_state": "running", "active_server_id": "server-1"},
             "xray_health": {"runtime_state": "running"},
             "xray_bindings": {"bindings": []},
             "watchdog_runtime": {"present": False},
@@ -292,7 +300,15 @@ def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch)
             "applied_manifest": None,
         }
     )
-    calls = {"subjects": 0}
+    calls = {"subjects": 0, "page": 0}
+
+    def read_page(**kwargs):
+        calls["page"] += 1
+        return subjects.list_subjects_page(subject_type="lan", **kwargs)
+
+    monkeypatch.setattr(state_snapshot, "list_subjects_page", read_page)
+    monkeypatch.setattr(snapshot, "mihomo_health", lambda: {"runtime_state": "running"})
+    monkeypatch.setattr(state_projection, "enrich_subject_with_effective_state", lambda subject, **_: subject)
 
     monkeypatch.setattr(
         reconcile,
@@ -302,7 +318,7 @@ def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch)
 
     def subject_projection(**kwargs):
         calls["subjects"] += 1
-        return {"items": [_projection_item("subject", item["subject_id"]) for item in subjects]}
+        return state_projection.build_subject_state_projection(**kwargs)
 
     monkeypatch.setattr(reconcile, "build_subject_state_projection", subject_projection)
     monkeypatch.setattr(reconcile, "build_xray_state_projection", lambda **kwargs: {"xray": _projection_item("xray", "xray")})
@@ -312,8 +328,24 @@ def test_reconcile_builds_subject_projection_once_for_many_subjects(monkeypatch)
 
     response = reconcile.build_reconcile_response(snapshot=snapshot)
 
-    assert calls["subjects"] == 1
-    assert len([item for item in response.entities if item.entity_type == "subject"]) == len(subjects)
+    projection = snapshot._projections["subjects"]
+    section, _ = diagnostics._build_subjects_section(projection, response.entities)
+    assert calls == {"subjects": 1, "page": 1}
+    checked = [item for item in response.entities if item.entity_type == "subject"]
+    assert len(checked) == section["total"] == min(500, size)
+    assert all(item.reconcile_state == "in_sync" for item in checked)
+    assert projection["summary"]["inventory_complete"] is (size <= 500)
+    assert section["status"] == ("healthy" if size <= 500 else "unknown")
+    expected_drift = 0 if size <= 500 else None
+    assert projection["summary"]["drift_count"] == section["drift_count"] == expected_drift
+    coverage = [item for item in response.entities if item.entity_type == "subject_inventory"]
+    if size > 500:
+        assert len(coverage) == 1 and coverage[0].reason == "SUBJECT_INVENTORY_INCOMPLETE"
+        assert coverage[0].reconcile_state == "stale"
+        assert response.summary["stale"] >= 1 and response.summary["drift"] == 0
+        assert "lan:client-500" not in {item.entity_id for item in checked}
+    else:
+        assert not coverage
 
 
 def test_diagnose_reuses_same_snapshot_for_projection_and_reconcile(monkeypatch) -> None:

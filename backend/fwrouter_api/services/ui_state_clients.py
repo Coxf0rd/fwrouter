@@ -143,6 +143,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "global").upper(),
                 "desired_mode": str(row["desired_mode"] or "global").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "global").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -174,6 +175,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "global").upper(),
                 "desired_mode": str(row["desired_mode"] or "global").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "global").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -253,7 +255,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             bucket["effective_mode_values"].append(effective_state.get("effective_mode") or row["desired_mode"] or "enabled")
             bucket["desired_mode_values"].append(row["desired_mode"] or "enabled")
             bucket["applied_mode_values"].append(row["applied_mode"] or row["desired_mode"] or "enabled")
-            bucket["apply_state_values"].append(row["apply_state"] or "clean")
+            bucket["apply_state_values"].append(row["apply_state"])
             bucket["runtime_state_values"].append(row["runtime_state"])
             bucket["health_values"].append(health_by_subject.get(subject_id, {"state": "unknown"}).get("state"))
             bucket["is_active"] = bool(bucket["is_active"]) or _row_bool(row, "is_active")
@@ -284,6 +286,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "enabled").upper(),
                 "desired_mode": str(row["desired_mode"] or "enabled").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "enabled").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -327,6 +330,12 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             subscription_client=bucket["subscription_client"],
             subscription_group=True,
         )
+        apply_states = {str(item or "").lower() for item in bucket["apply_state_values"]}
+        group_apply_state = (
+            "failed" if "failed" in apply_states
+            else "pending" if apply_states & {"pending", "applying"}
+            else "clean" if apply_states == {"clean"} else None
+        )
         clients.append(
             {
                 "subject_id": subject_id,
@@ -346,7 +355,9 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": _xray_group_mode(bucket["desired_mode_values"], "enabled"),
                 "desired_mode": _xray_group_mode(bucket["desired_mode_values"], "enabled"),
                 "applied_mode": _xray_group_mode(bucket["applied_mode_values"], "enabled"),
-                "apply_state": "failed" if "failed" in {str(item or "").lower() for item in bucket["apply_state_values"]} else "clean",
+                # The legacy display group is not proof of the profile's applied mode.
+                "recorded_applied_mode": None,
+                "apply_state": group_apply_state,
                 "runtime_state": _latest_text(bucket["runtime_state_values"]),
                 "health": _aggregate_subject_health(bucket["health_values"]),
                 **group_activity,

@@ -100,6 +100,7 @@ def save_manual_draft(
 ) -> dict[str, Any]:
     with rules_service.db_session() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        # Job age is not proof that the full-update worker has stopped.
         active = connection.execute(
             "SELECT job_id, status FROM jobs WHERE job_type = ? AND status IN ('queued', 'running') LIMIT 1",
             (rules_service.JOB_TYPE_RULES_FULL_UPDATE,),

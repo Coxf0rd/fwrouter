@@ -1176,6 +1176,24 @@ def _assert_no_native_probe_payload(result, rows):
         assert all(field not in value for field in ("private_payload", "native_auto_bulk", "native_auto_direct"))
 
 
+def test_native_single_member_uses_bound_operations_for_state_and_probe(monkeypatch, native_auto_bulk) -> None:
+    f = native_auto_bulk
+    monkeypatch.setattr(f.runtime, "probe_logical_group", None)
+    monkeypatch.setattr(logical_topology, "_runtime_context", lambda: pytest.fail("must not resolve a second runtime"))
+    before = _native_bulk_rows()
+
+    result = server_ping.check_server_delay(
+        f.ids[0], source="selector", checked_by="selector:member", update_state=False,
+        expected_selection_revision=f.revision, force_refresh=True,
+    )
+
+    assert result["ok"] is True and (result["active_member_id"], result["last_ping_ms"]) == ("a-effective", 81)
+    assert f.runtime.group_states == ["Native A"]
+    assert f.runtime.member_probes == [("Native A", "Native A :: a-effective")]
+    assert not f.runtime.group_probes and not f.runtime.local_probes
+    assert _native_bulk_rows() == before
+
+
 def test_native_auto_bulk_publishes_only_bound_observations(monkeypatch, native_auto_bulk) -> None:
     f = native_auto_bulk
     f.snapshots["Native B"].update(
@@ -1246,7 +1264,8 @@ def test_native_auto_bulk_publishes_only_bound_observations(monkeypatch, native_
 
 @pytest.mark.parametrize("case", [
     "missing", "wrong-target", "duplicate-target", "unowned-member", "invalid-time",
-    "alias-outside-batch", "member-drift", "effective-drift", "runtime-owner-drift", "older", "batch-exception",
+    "alias-outside-batch", "direct-alias-outside-batch", "late-direct-alias",
+    "member-drift", "effective-drift", "runtime-owner-drift", "older", "batch-exception",
     "future-group", "future-effective", "future-other", "group-error-shape", "member-error-shape",
     "invalid-status", "bool-latency", "http-error-with-timeout-in-url",
     "incarnation-pre-empty", "incarnation-pre-throw", "incarnation-post-empty", "incarnation-post-throw",
@@ -1270,16 +1289,19 @@ def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_au
             return ""
 
         monkeypatch.setattr(f.runtime, "runtime_incarnation", read_unstable_incarnation)
-    if case == "alias-outside-batch":
+    if case in {"alias-outside-batch", "direct-alias-outside-batch"}:
         other = _server("alias-owner-not-in-batch", "Native A", [])
         _seed_servers(other)
-        with db_session() as connection:
-            logical_topology.sync_logical_topology(connection, [other])
+        if case == "alias-outside-batch":
+            with db_session() as connection:
+                logical_topology.sync_logical_topology(connection, [other])
 
     def probe(targets, **kwargs):
         snapshots = probe_groups(targets, **kwargs)
         if case == "batch-exception":
             raise RuntimeError("batch diagnostics are not individual observations")
+        if case == "late-direct-alias":
+            _seed_servers(_server("late-direct-owner", "Native A", []))
         if case in {"member-drift", "effective-drift", "older"}:
             with db_session() as connection:
                 if case == "member-drift":
@@ -1353,8 +1375,10 @@ def test_native_auto_bulk_ignores_unbound_or_stale_result(monkeypatch, native_au
             assert stored["checked_at"] > f.group_at
         else:
             assert all(row["logical_server_id"] != a for row in after["groups"])
-    if case == "alias-outside-batch":
+    if case in {"alias-outside-batch", "direct-alias-outside-batch"}:
         assert f.runtime.bulk_probes == [["Native B"]]
+    if case == "late-direct-alias":
+        assert f.runtime.bulk_probes == [["Native A", "Native B"]]
     if incarnation_case:
         assert all(item["checked_at"] is None and item["updated_state"] is False for item in results)
         assert len(f.incarnation_reads) == 2
@@ -1451,19 +1475,38 @@ def test_native_auto_bulk_preserves_only_witnessed_direct_fallback(monkeypatch, 
 def test_native_auto_bulk_rechecks_cached_group_and_member_utc_window(monkeypatch, native_auto_bulk) -> None:
     f = native_auto_bulk
     before = _native_bulk_rows()
-    assert _native_auto_ping(f, f.ids, update_state=False)[0]["ok"] is True
+    member_at = datetime.fromisoformat(f.member_at).replace(tzinfo=timezone.utc)
+    group_at = datetime.fromisoformat(f.group_at).replace(tzinfo=timezone.utc)
+    ttl = timedelta(seconds=logical_topology.DEFAULT_STALE_TTL_SECONDS)
+    member_expires_at = member_at + ttl
+    assert member_at < group_at <= member_expires_at
 
-    class EarlierUtc(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime.now(tz) - timedelta(minutes=1)
+    def assert_cached_observation_is_rejected(checked_now: datetime) -> None:
+        primed = _native_auto_ping(f, f.ids, update_state=False)
+        assert [(row["server_id"], row["ok"]) for row in primed] == [(server_id, True) for server_id in f.ids]
+        bulk_probes = list(f.runtime.bulk_probes)
 
-    monkeypatch.setattr(logical_topology, "datetime", EarlierUtc)
-    refused = _native_auto_ping(f, f.ids, update_state=True)
-    assert all(row["status"] == "unknown" and row["checked_at"] is None for row in refused)
-    assert all(row["probe_cache_reused"] is True and row["updated_state"] is False for row in refused)
+        class FixedUtc(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return checked_now.astimezone(tz) if tz is not None else checked_now.replace(tzinfo=None)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(logical_topology, "datetime", FixedUtc)
+            refused = _native_auto_ping(f, f.ids, update_state=True)
+
+        assert [row["server_id"] for row in refused] == list(f.ids)
+        assert all(row["status"] == "unknown" and row["checked_at"] is None for row in refused)
+        assert all(row["probe_cache_reused"] is True and row["updated_state"] is False for row in refused)
+        assert f.runtime.bulk_probes == bulk_probes
+        assert not (f.runtime.group_probes or f.runtime.member_probes or f.runtime.local_probes)
+        assert _native_bulk_rows() == before and not server_ping._AUTOMATIC_PROBE_FAILURES
+
+    assert_cached_observation_is_rejected(member_at - timedelta(minutes=1))
     assert f.runtime.bulk_probes == [["Native A", "Native B"]]
-    assert _native_bulk_rows() == before and not server_ping._AUTOMATIC_PROBE_FAILURES
+
+    # The lower TTL bound is strict: the member expires while the group is fresh.
+    assert_cached_observation_is_rejected(member_expires_at)
 
 
 def test_native_bulk_http_adapter_types_only_target_timeout_and_keeps_real_zero(monkeypatch, tmp_path) -> None:
@@ -1694,6 +1737,334 @@ def test_readonly_native_probe_batch_verifies_active_member_without_persisting(m
     assert rejected[0]["status"] == "failed"
     assert rejected[0]["member_id"] is None
     assert logical_topology.get_logical_topology("logical-batch-readonly")["members"] == before["members"]
+
+
+@pytest.mark.parametrize(
+    ("member_probe", "latency", "offset_us", "precision", "expected"), [
+        (True, 0, 50_000, "microseconds", {0}),
+        (False, 0, 0, "microseconds", set()),
+        (True, True, 50_000, "microseconds", set()),
+        (True, 17, -1_000_000, "microseconds", set()),
+        (True, 17, -800_000, "microseconds", set()),
+        (True, 17, 0, "seconds", set()),
+        (True, 0, 100_000, "seconds", {0}),
+        (True, 17, 1_100_000, "microseconds", set()),
+    ], ids=["measured-zero", "passive-state", "non-integer-native-delay", "older-native-member",
+            "older-same-second", "coarse-before-start", "coarse-after-start", "future-native-member"],
+)
+def test_provider_verification_records_only_the_active_native_member_measurement(
+    monkeypatch, tmp_path: Path, member_probe, latency, offset_us, precision, expected,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    logical_id, target, member_id = "fixture-single", "Single fixture", "fixture-member"
+    server = _server(logical_id, target, [(member_id, 1001)])
+    _seed_servers(server)
+    with db_session() as connection:
+        logical_topology.sync_logical_topology(connection, [server])
+    topology = logical_topology.get_logical_topology(logical_id)
+    member = topology["members"][0]["runtime_name"]
+    started = (datetime.now(timezone.utc) - timedelta(seconds=2)).replace(microsecond=900_000)
+    wall_time = [started]
+    sampled = (started + timedelta(microseconds=offset_us)).isoformat(timespec=precision)
+    snapshot = _snapshot(target, member, [(member, "healthy", latency, sampled)])
+    snapshot["checked_at"] = snapshot["observed_at"] = sampled
+    runtime = _NativeRuntime({target: snapshot})
+    native_probe = runtime.probe_logical_member
+
+    class ProbeClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall_time[0].astimezone(tz) if tz is not None else wall_time[0].replace(tzinfo=None)
+
+    def complete_probe(*args, **kwargs):
+        wall_time[0] = started + timedelta(seconds=1)
+        return native_probe(*args, **kwargs)
+
+    monkeypatch.setattr(logical_topology, "datetime", ProbeClock)
+    monkeypatch.setattr(runtime, "probe_logical_member", complete_probe)
+    capabilities = {RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE, RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE}
+    if member_probe:
+        capabilities.add(RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE)
+    adapter = {"adapter_id": "native-runtime", "capabilities": capabilities}
+    monkeypatch.setattr(logical_topology, "_utc_timestamp", lambda: started.strftime("%Y-%m-%d %H:%M:%S"))
+    measured: set[int] = set()
+    token = logical_topology._PROVIDER_VERIFICATION_DELAYS.set((logical_id, target, member, measured))
+    try:
+        result = logical_topology.check_logical_server_delay(
+            logical_id, persist_observation=False, _bound_runtime=(adapter, runtime, ("native-runtime", "fixture", "incarnation")),
+        )
+    finally:
+        logical_topology._PROVIDER_VERIFICATION_DELAYS.reset(token)
+    assert result["ok"] is True and result["probe_backend"] == "runtime_native"
+    assert runtime.member_probes == ([(target, member)] if member_probe else [])
+    assert not runtime.group_probes and measured == expected
+
+
+def test_provider_material_health_fences_aba_late_result_and_preserves_noop(monkeypatch, tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    import sqlite3
+
+    from fwrouter_api.services import provider_managed, subscription
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    url = "https://provider.example.invalid/inventory"
+    ref = subscription._source_id(url)
+    provider = {"provider_id": "stealthsurf", "source_ref": ref}
+    logical_id, target = "provider-fixture", "Provider Fixture"
+    member_id = provider_managed.provider_runtime_member_id(provider, "901", "hysteria2")
+    runtime_name = f"{target} :: {member_id.removeprefix('sub:')[:12]}"
+    unrelated = _server("unrelated-fixture", "Unrelated Fixture", [("unrelated-member", 991)])
+    _seed_servers(unrelated)
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO provider_bindings(source_ref,provider_id,resource_id,logical_server_id,protocol,enabled,"
+            "binding_revision,current_member_id,current_location_id,observed_protocol,applied_member_id,applied_protocol,"
+            "applied_revision,updated_at) VALUES (?,'stealthsurf','11',?,'hysteria2',1,1,'901','6','hysteria2','901','hysteria2',1,1)",
+            (ref, logical_id),
+        )
+        logical_topology.sync_logical_topology(connection, [unrelated])
+        connection.execute(
+            "INSERT INTO logical_server_member_health(logical_server_id,member_id,provider_role,status,latency_ms,checked_at) "
+            "VALUES ('unrelated-fixture','unrelated-member','vpn_dataplane','healthy',91,CURRENT_TIMESTAMP)"
+        )
+
+    marker_key = subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY
+    prepared = {"refresh": {"batch": {"items": [{"ok": True, "url": url}]}}}
+    verdict = {"ok": True, "error_code": None}
+
+    def verified_handoff(_prepared):
+        provider_managed._PROVIDER_VERIFIED_SOURCES.get().add(ref)
+        return verdict
+
+    monkeypatch.setattr(provider_managed, "verify_provider_handoff", verified_handoff)
+    monkeypatch.setattr("fwrouter_api.adapters.xray_common.xray_writer_guard_is_held", lambda: True)
+
+    def stage(port, revision):
+        candidate = _server(logical_id, target, [(member_id, port)])
+        candidate["raw"].update(_fwrouter_parser_format="provider_managed", _fwrouter_server_id=logical_id)
+        topology = candidate["raw"]["_fwrouter_topology"]
+        topology["source_semantic"] = "provider_managed"
+        topology["endpoints"][0]["runtime"]["type"] = "hysteria2"
+        with db_session() as connection:
+            connection.execute(
+                "INSERT INTO servers(server_id,server_name,provider_name,raw_json,inventory_state) VALUES (?,?,?,?, 'active') "
+                "ON CONFLICT(server_id) DO UPDATE SET raw_json=excluded.raw_json",
+                (logical_id, target, "stealthsurf", json.dumps(candidate["raw"])),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO subscription_server_memberships(source_id,server_id,source_url,entry_identity_hash,parser_format) "
+                "VALUES (?,?,?,?, 'provider_managed')", (ref, logical_id, url, member_id),
+            )
+            logical_topology.sync_logical_topology(connection, [candidate])
+            previous = connection.execute("SELECT value_json FROM settings WHERE key=?", (marker_key,)).fetchone()
+            prior = json.loads(previous["value_json"]) if previous else {}
+            digest, _ = subscription._subscription_inventory_digest(connection)
+            same = prior.get("verified_digest") == digest
+            marker = {"schema": 1, "status": "verified" if same else "pending",
+                      "candidate_digest": digest, "candidate_revision": revision,
+                      "verified_digest": digest if same else prior.get("verified_digest"),
+                      "verified_revision": revision if same else prior.get("verified_revision")}
+            connection.execute(
+                "INSERT INTO settings(key,value_json) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (marker_key, json.dumps(marker)),
+            )
+        return marker
+
+    def promote(marker):
+        digest, revision = marker["candidate_digest"], marker["candidate_revision"]
+        with provider_managed.collect_provider_applied_receipts(SimpleNamespace(digest=digest, revision=revision)) as receipts:
+            assert provider_managed.verify_provider_handoff_for_apply(prepared, operation_id=f"fixture-{revision}") is verdict
+        assert len(receipts) == 1
+        with db_session() as connection:
+            final = {**marker, "status": "verified", "verified_digest": digest, "verified_revision": revision}
+            connection.execute("UPDATE settings SET value_json=? WHERE key=?", (json.dumps(final), marker_key))
+        return tuple(receipts), {"ok": True, "digest": digest, "revision": revision}
+
+    def stamp():
+        with db_session() as connection:
+            row = connection.execute(
+                "SELECT source_metadata_json FROM logical_server_topology WHERE logical_server_id=?", (logical_id,),
+            ).fetchone()
+        return json.loads(row["source_metadata_json"])["_provider_material"]
+
+    def current():
+        single = logical_topology.get_logical_topology(logical_id)
+        batch = logical_topology.get_logical_topologies([logical_id, "unrelated-fixture"])
+        assert single["members"] == batch[logical_id]["members"]
+        assert batch["unrelated-fixture"]["members"][0]["latency_ms"] == 91
+        encoded = json.dumps(single)
+        assert "incarnation" not in encoded and "provider_material_witness" not in encoded
+        return single["members"][0]
+
+    from fwrouter_api.services.servers import ensure_routing_global_state
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    ensure_routing_global_state()
+    base = datetime.now(timezone.utc)
+    clock = [base - timedelta(seconds=18)]
+    receipt_clock = [base - timedelta(seconds=19)]
+    monkeypatch.setattr(logical_topology, "_utc_timestamp", lambda: clock[0].strftime("%Y-%m-%d %H:%M:%S"))
+    monkeypatch.setattr(provider_managed, "time", SimpleNamespace(time=lambda: receipt_clock[0].timestamp()))
+    runtime = _NativeRuntime({}, server_targets=[target])
+    _register_native_runtime(monkeypatch, runtime, bulk=True)
+
+    def probe(latency, *, checked_at=None):
+        checked_at = checked_at or clock[0].isoformat()
+        sample = _snapshot(target, runtime_name, [(runtime_name, "healthy", latency, checked_at)])
+        sample["checked_at"] = sample["observed_at"] = checked_at
+        runtime.probe_snapshots[target] = sample
+        return logical_topology.check_logical_server_delay(logical_id, persist_observation=False)["pending_observation"]
+
+    def persist(observation):
+        return logical_topology.persist_logical_server_probe_result(
+            logical_id, observation, adapter_id="native-runtime",
+            probe_reason="provider-fixture", probe_lane="manual", expected_selection_revision=None,
+        )
+
+    def manual(pending):
+        snapshot = pending["snapshot"]
+        result = {"server_id": logical_id, "checked_at": snapshot["checked_at"],
+                  "active_member_id": member_id, "active_member_runtime_name": runtime_name,
+                  "runtime_target": target, "runtime_adapter_id": "native-runtime"}
+        return server_ping._publish_logical_probe(
+            result, pending, adapter_id="native-runtime", checked_by="provider-fixture", lane="manual", revision=None,
+        )
+
+    def bulk_pending():
+        with db_session() as connection:
+            revision = read_selection_revision(connection)
+        owner = ("native-runtime", "test", "fixture-incarnation")
+        results = logical_topology._bound_native_bulk_delays(
+            [logical_id], operations=runtime, runtime_owner=owner, revision=revision,
+            test_url="https://validation.example.invalid/", timeout_ms=1000, probe_reason="provider-fixture", probe_lane="selector",
+        )
+        assert results[0]["ok"] is True
+        return results[0]["pending_observation"], owner, revision
+
+    def validate_bulk(sample):
+        pending, owner, revision = sample
+        return logical_topology._accept_native_bulk_observations(
+            {logical_id: (target, pending)}, runtime_owner=owner, revision=revision, validate_only=True,
+        )[logical_id]
+
+    staged_a = stage(1001, 1)
+    original_stamp = stamp()
+    receipt_a, promotion_a = promote(staged_a)
+    assert current()["status"] == "unknown"
+    provider_managed.record_verified_provider_material(receipt_a, promotion_a)
+    original_probe = probe(17)
+    original_bulk = bulk_pending()
+    assert validate_bulk(original_bulk)["accepted"] is True
+    assert persist(original_probe)["ok"]
+    assert current()["latency_ms"] == 17
+
+    staged_b = stage(1002, 2)
+    assert stamp()["ordinal"] == original_stamp["ordinal"] + 1
+    assert (current()["status"], current()["latency_ms"]) == ("unknown", None)
+    receipt_b, promotion_b = promote(staged_b)
+    clock[0] = base - timedelta(seconds=15)
+    pending_without_receipt = probe(29)
+    bulk_without_receipt = bulk_pending()
+    assert validate_bulk(bulk_without_receipt) == {"accepted": True, "reused": False}
+    assert current()["status"] == "unknown"
+    assert manual(pending_without_receipt) and current()["status"] == "unknown"
+    with db_session() as connection:
+        assert logical_topology._read_logical_topology(connection, logical_id)["members"][0]["latency_ms"] == 29
+
+    class UnavailableProofStore:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, statement, *args):
+            if statement.startswith("UPDATE provider_evidence"):
+                raise sqlite3.OperationalError("synthetic proof write failure")
+            return self.connection.execute(statement, *args)
+
+    @contextmanager
+    def unavailable_proof_session():
+        with db_session() as connection:
+            yield UnavailableProofStore(connection)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(provider_managed, "db_session", unavailable_proof_session)
+        provider_managed.record_verified_provider_material(receipt_b, promotion_b)
+    assert promotion_b["ok"] is True and current()["status"] == "unknown"
+    with db_session() as connection:
+        assert subscription._read_subscription_native_generation(connection)["verified_revision"] == 2
+
+    receipt_clock[0] = base - timedelta(seconds=12)
+    provider_managed.record_verified_provider_material(receipt_b, promotion_b)
+    assert not persist(original_probe)["ok"]
+    historical = probe(17, checked_at=original_probe["snapshot"]["checked_at"])
+    assert not manual(historical) and current()["status"] == "unknown"
+    clock[0] = base - timedelta(seconds=10)
+    malformed = probe(17)
+    malformed["snapshot"]["members"][0]["status"] = ["healthy"]
+    assert persist(malformed)["ok"] and current()["status"] == "unknown"
+    clock[0] = base - timedelta(seconds=9)
+    assert persist(probe(0))["ok"]
+    assert current()["status"] == "healthy" and current()["latency_ms"] == 0
+    b_stamp = stamp()
+    noop_receipt, noop_promotion = promote(stage(1002, 3))
+    provider_managed.record_verified_provider_material(noop_receipt, noop_promotion)
+    assert stamp() == b_stamp and current()["latency_ms"] == 0
+
+    next_receipt, next_promotion = promote(stage(1001, 4))
+    assert stamp()["ordinal"] == original_stamp["ordinal"] + 2
+    assert current()["status"] == "unknown"
+    assert validate_bulk(bulk_without_receipt).get("accepted") is not True
+    # Delayed A returned a recent timestamp after A was restored. The name,
+    # member, transport fingerprint and selection revision are the same.
+    old, owner, selection = original_bulk
+    late_time = (base - timedelta(seconds=7)).strftime("%Y-%m-%d %H:%M:%S")
+    late_snapshot = {**old["snapshot"], "checked_at": late_time, "observed_at": late_time,
+                     "members": [{**item, "checked_at": late_time} for item in old["snapshot"]["members"]]}
+    assert validate_bulk(({**old, "checked_at": late_time, "snapshot": late_snapshot}, owner, selection)).get("accepted") is not True
+    with db_session() as connection:
+        assert logical_topology._read_logical_topology(connection, logical_id)["members"][0]["status"] == "unknown"
+    receipt_clock[0] = base - timedelta(seconds=8)
+    provider_managed.record_verified_provider_material(next_receipt, next_promotion)
+    assert not persist(original_probe)["ok"] and current()["status"] == "unknown"
+    clock[0] = base - timedelta(seconds=6)
+    assert persist(probe(23))["ok"] and current()["latency_ms"] == 23
+    assert not persist(original_probe)["ok"] and current()["latency_ms"] == 23
+
+    with monkeypatch.context() as scoped:
+        supplied = SimpleNamespace(ok=True, delay_ms=0, error_code=None, error_message=None)
+        fallback = SimpleNamespace(check_delay=lambda _name, **_kwargs: supplied)
+        scoped.setattr(logical_topology, "_runtime_context", lambda: ({"adapter_id": "native-runtime"}, fallback, set()))
+
+        def fallback_probe(seconds_before_base, *, ok, latency, lane):
+            clock[0] = base - timedelta(seconds=seconds_before_base)
+            supplied.ok, supplied.delay_ms = ok, latency
+            if lane == "member":
+                return logical_topology.check_member_delay(logical_id, member_id)
+            result = logical_topology.check_logical_server_delay(logical_id, persist_observation=lane != "pending")
+            if lane == "pending":
+                assert persist(result["pending_observation"])["ok"] is True
+            return result
+
+        for lane, offset in (("immediate", 5), ("pending", 3), ("member", 1)):
+            malformed = fallback_probe(offset, ok=1, latency=True, lane=lane)
+            assert malformed["ok"] == 1 and malformed["latency_ms"] is True
+            assert (current()["status"], current()["latency_ms"]) == ("unknown", None)
+            proved = fallback_probe(offset - 1, ok=True, latency=0, lane=lane)
+            assert proved["ok"] is True and (current()["status"], current()["latency_ms"]) == ("healthy", 0)
+
+    previous_incarnation = stamp()["incarnation"]
+    with db_session() as connection:
+        connection.execute("UPDATE logical_server_topology SET source_metadata_json='{' WHERE logical_server_id=?", (logical_id,))
+        connection.execute("DELETE FROM provider_bindings WHERE source_ref=?", (ref,))
+    assert current()["status"] == "unknown"
+    with db_session() as connection:
+        connection.execute("UPDATE logical_server_topology SET source_metadata_json='{}' WHERE logical_server_id=?", (logical_id,))
+    assert current()["status"] == "unknown"
+    with db_session() as connection:
+        connection.execute("DELETE FROM servers WHERE server_id=?", (logical_id,))
+    stage(1001, 5)
+    assert stamp()["incarnation"] != previous_incarnation and current()["status"] == "unknown"
 
 
 def test_provider_generation_probe_keeps_automatic_health_and_refresh_admission(monkeypatch, tmp_path: Path) -> None:

@@ -221,7 +221,7 @@ def test_subject_alias_audit_omits_unsafe_alias_snapshots() -> None:
         subject_id = f"lan:audit-alias-unsafe-{index}"
         _insert_subject(subject_id, alias="Safe old name")
         update_subject_alias(subject_id, alias, requested_by="pytest")
-        row = _audit_rows("client.alias_changed")[-1]
+        [row] = [row for row in _audit_rows("client.alias_changed") if row["subject_id"] == subject_id]
         assert row["details"]["previous_value"]["alias_label"] == "Safe old name"
         assert "alias_label" not in row["details"]["new_value"]
         assert "entity_label" not in row["details"]
@@ -1001,9 +1001,13 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
     generation, pipeline_ok, mihomo_ok = "original", True, True
     dns_raises = False
     calls = []
+    source_reads: set[tuple[str, str, str]] = set()
 
     def source_payload(kind):
-        return {"values": [f"{generation}-{kind}.rules-fixture.invalid"], "version_name": f"{generation}-{kind}"}
+        version = f"{generation}-{kind}"
+        value = f"{version}.rules-fixture.invalid"
+        source_reads.add((kind, version, value))
+        return {"values": [value], "version_name": version}
 
     class Sources:
         def fetch_big_direct_sources(self):
@@ -1035,11 +1039,22 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
         calls.append("dnsmasq")
         if dns_raises:
             raise RuntimeError("Synthetic DNS reconcile exception after publication.")
-        return {"ok": True}
+        return {
+            "ok": True,
+            "dns_capture": {"ok": True, "errors": []},
+            "selective_status": {"ok": True, "missing": []},
+        }
 
     def reconcile_mihomo():
         calls.append("mihomo")
-        return {"ok": mihomo_ok, "stage": "reconcile"}
+        if not mihomo_ok:
+            return {"ok": mihomo_ok, "stage": "reconcile"}
+        return {
+            "ok": True, "state_consistency_ok": True,
+            "reconcile_reason": "unchanged_config", "reconcile_action": "none",
+            "promoted": {"ok": True, "promoted": False, "reason": "unchanged_config"},
+            "container": {"ok": True, "action": "none", "reason": "unchanged_config"},
+        }
 
     monkeypatch.setattr(rules, "DEFAULT_RULES_SOURCE_ADAPTER", Sources())
     monkeypatch.setattr(rules, "run_apply_pipeline", pipeline)
@@ -1058,6 +1073,7 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
         return {key: texts[key].read_bytes() for key in active_keys}
 
     client = TestClient(create_app(enable_startup_tasks=False))
+    terminal_event_ids = {}
 
     def update(request_id, status, *, error_code=None):
         response = client.post(
@@ -1082,6 +1098,7 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
         assert (terminal["request_id"], terminal["result"], terminal["details"]["outcome"]) == (
             request_id, status, status,
         )
+        terminal_event_ids[job_id] = terminal["event_id"]
         # The ordinary summary omits assurance and execution classification.
         [stored] = [row for row in _audit_rows("job.terminal_outcome") if row["event_id"] == terminal["event_id"]]
         assert stored["details"]["snapshot_assurance"] == "terminal_commit"
@@ -1116,12 +1133,46 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
     assert calls == ["apply"] and active_files() == original
 
     calls.clear()
+    source_reads.clear()
     pipeline_ok, mihomo_ok = True, False
     late = update("full-update-postpublication", "failed", error_code="MIHOMO_RECONCILE_FAILED")
     assert late["result"]["stage"] == "reconcile"
     assert late["result"]["mihomo"] == {"ok": False, "stage": "reconcile"}
     assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
     late_files = active_files()
+    late_inputs = source_reads.copy()
+    assert {kind for kind, _, _ in late_inputs} == {"direct", "vpn"}
+    late_stamp = json.loads(texts["metadata_path"].read_bytes())
+    assert late_stamp["last_job_id"] == late["job_id"]
+    assert late_stamp["versions"][rules.RULESET_BIG_DIRECT] == "changed-direct"
+    assert late_stamp["versions"][rules.RULESET_BIG_VPN] == "changed-vpn"
+
+    calls.clear()
+    source_reads.clear()
+    mihomo_ok = True
+    retried = update("full-update-same-generation-retry", "success")
+    assert retried["job_id"] != late["job_id"]
+    assert retried["result"]["stage"] == "commit" and retried["result"]["reconcile_complete"] is True
+    assert calls == ["apply", "publish", "dnsmasq", "mihomo"]
+    assert source_reads == late_inputs
+    retry_stamp = json.loads(texts["metadata_path"].read_bytes())
+    assert (retry_stamp["last_job_id"], retry_stamp["versions"]) == (
+        retried["job_id"], late_stamp["versions"],
+    )
+    retry_files = active_files()
+    for key in ("active_path", "big_direct_path", "big_vpn_path"):
+        assert retry_files[key] == late_files[key]
+
+    terminal_events = _http_event_rows(client, "audit", "job.terminal_outcome")
+    [failed_event] = [event for event in terminal_events if event["job_id"] == late["job_id"]]
+    [retry_event] = [event for event in terminal_events if event["job_id"] == retried["job_id"]]
+    assert (failed_event["event_id"], failed_event["result"], failed_event["details"]["outcome"]) == (
+        terminal_event_ids[late["job_id"]], "failed", "failed",
+    )
+    assert (retry_event["event_id"], retry_event["result"], retry_event["details"]["outcome"]) == (
+        terminal_event_ids[retried["job_id"]], "success", "success",
+    )
+    assert retry_event["event_id"] != failed_event["event_id"]
 
     calls.clear()
     generation, mihomo_ok, dns_raises = "exception", True, True
@@ -1144,7 +1195,8 @@ def test_rules_full_update_http_separates_file_publication_from_terminal_outcome
             )
 
     job_ids_without_success_event = {unchanged["job_id"], early["job_id"], late["job_id"], raised["job_id"]}
-    assert [row["details"]["job_id"] for row in _event_rows("rules_full_update_succeeded")] == [seeded["job_id"]]
+    succeeded_job_ids = [row["details"]["job_id"] for row in _event_rows("rules_full_update_succeeded")]
+    assert sorted(succeeded_job_ids) == sorted([seeded["job_id"], retried["job_id"]])
     assert not any(
         row["details"].get("job_id") in job_ids_without_success_event
         for row in _audit_rows("rules.manual_set_activated")

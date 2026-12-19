@@ -5,7 +5,6 @@ import json
 import os
 import stat
 import re
-from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,8 +46,28 @@ def _print_reconcile_check() -> int:
     response = build_reconcile_response()
     results = response.entities
     summary = response.summary
-    system_ok = summary["drift"] == 0 and summary["stale"] == 0 and summary["failed"] == 0
-    print("SYSTEM OK" if system_ok else "SYSTEM DRIFT")
+    unknown_count = subject_unknown_count = 0
+    inventory_incomplete = False
+    for result in results:
+        if result.reconcile_state == "unknown":
+            unknown_count += 1
+            if result.entity_type == "subject":
+                subject_unknown_count += 1
+        elif (
+            result.entity_type == "subject_inventory"
+            and result.reconcile_state == "stale"
+            and result.reason == "SUBJECT_INVENTORY_INCOMPLETE"
+        ):
+            inventory_incomplete = True
+
+    # The incomplete inventory contributes one stale entry, but is not stale device evidence.
+    if summary["drift"] or summary["failed"] or summary["stale"] > int(inventory_incomplete):
+        status = "DRIFT"
+    elif subject_unknown_count or inventory_incomplete:
+        status = "UNKNOWN"
+    else:
+        status = "OK"
+    print(f"SYSTEM {status}")
     print()
 
     print("XRay:")
@@ -64,15 +83,19 @@ def _print_reconcile_check() -> int:
     print(f"  rules={routing_state}")
     print(f"  dataplane={dataplane_state}")
 
-    extra = Counter(result.reconcile_state for result in results)
-    if not system_ok:
+    if status != "OK":
         print()
         print("Summary:")
-        for state in ("drift", "stale", "failed", "unknown"):
-            count = extra.get(state, 0)
-            if count:
-                print(f"  {state}={count}")
-    return 0 if system_ok else 1
+        for state in ("drift", "stale", "failed"):
+            if summary[state]:
+                print(f"  {state}={summary[state]}")
+        if unknown_count:
+            print(f"  unknown={unknown_count}")
+        if subject_unknown_count:
+            print(f"  subjects_unknown={subject_unknown_count}")
+        if inventory_incomplete:
+            print("  subject_inventory=incomplete")
+    return 0 if status == "OK" else 1
 
 
 def _print_diagnose(*, json_output: bool = False) -> int:

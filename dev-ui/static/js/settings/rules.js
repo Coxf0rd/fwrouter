@@ -50,18 +50,15 @@ const phaseKeys = {
   apply: ["Применение", "Application"],
   verify: ["Проверка результата", "Verification"],
 };
-// The read-only facade puts the last operation state in refilter.configuration.
-const operationStates = {
-  running: ["Выполнялась", "Was running", "neutral"],
-  failed: ["Завершилась с ошибкой", "Failed", "neutral"],
-  success: ["Завершилась успешно", "Succeeded", "neutral"],
-  not_configured: ["Не настроено", "Not configured", "neutral"],
-  unknown: outcomes.unknown,
-};
-function groupStatus(key, group) {
+function savedDefaultDecision(group) {
+  if (policyBusy || policyError || group.configuration !== "saved") return null;
+  return group.decision === "DIRECT" || group.decision === "VPN" ? group.decision : null;
+}
+function groupStatus(key, group, savedDefault) {
   if (key === "protected") return l("Встроенное правило", "Built-in rule");
-  // A fallback and a persisted default have the same projection.
-  if (key === "default") return l("Сохранение не подтверждено", "Save unconfirmed");
+  if (key === "default") return savedDefault
+    ? l("Выбор по умолчанию сохранён", "Default choice saved")
+    : l("Сохранение не подтверждено", "Save unconfirmed");
   return group.configuration === "saved"
     ? l("Сохранено по данным группы", "Saved according to group metadata")
     : na();
@@ -82,8 +79,8 @@ export function renderPolicy() {
         "Source, phases and runtime application.",
       );
   $("refilterFacts").innerHTML = readOnly ? facts([
-    [l("Состояние операции по снимку", "Operation status in snapshot"),
-      badgeOf(operationStates, r?.configuration)],
+    // This facade does not expose a separate verified Re-filter operation.
+    [l("Результат операции Re-filter", "Re-filter operation outcome"), badgeOf(outcomes, "unknown")],
   ]) : facts([
     [l("Источник правил", "Rule source"), text(r?.source)],
     [l("Последняя попытка", "Last attempt"), esc(stamp(r?.lastAttemptAt))],
@@ -159,10 +156,12 @@ export function renderPolicy() {
       .map(([k, name]) => {
         const g = policy?.groups?.[k];
         if (readOnly) {
-          if (!g) return "";
-          const decision = g.decision === "unknown" ? na() : text(g.decision);
-          return detail(k, label(name), l("Решение: ", "Decision: ") + decision,
-            `<span class="badge neutral">${esc(groupStatus(k, g))}</span>`,
+          if (!isObj(g)) return "";
+          const savedDefault = k === "default" ? savedDefaultDecision(g) : null;
+          const decision = k === "default" ? text(savedDefault) : text(g.decision === "unknown" ? null : g.decision);
+          const caption = k === "default" ? l("Сохранённый выбор: ", "Saved choice: ") : l("Решение: ", "Decision: ");
+          return detail(k, label(name), caption + decision,
+            `<span class="badge neutral">${esc(groupStatus(k, g, savedDefault))}</span>`,
             `<dl class="tool-facts">${facts([
               [l("Источник", "Source"), text(g.source)],
               [l("Назначения", "Targets"), number(g.count)],

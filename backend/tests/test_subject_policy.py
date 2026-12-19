@@ -137,7 +137,7 @@ def _seed_user_override(subject_id: str, *, override_mode: str, ttl_hours: int) 
             VALUES (
                 ?,
                 ?,
-                datetime('now', '+' || ? || ' hours'),
+                datetime('now', ?),
                 'pytest'
             )
             ON CONFLICT(subject_id) DO UPDATE SET
@@ -146,7 +146,7 @@ def _seed_user_override(subject_id: str, *, override_mode: str, ttl_hours: int) 
                 created_by = excluded.created_by,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (subject_id, override_mode, ttl_hours),
+            (subject_id, override_mode, f"{ttl_hours:+d} hours"),
         )
 
 
@@ -163,7 +163,7 @@ def _seed_server_override(subject_id: str, *, server_id: str, ttl_hours: int) ->
             VALUES (
                 ?,
                 ?,
-                datetime('now', '+' || ? || ' hours'),
+                datetime('now', ?),
                 'pending'
             )
             ON CONFLICT(subject_id) DO UPDATE SET
@@ -172,7 +172,7 @@ def _seed_server_override(subject_id: str, *, server_id: str, ttl_hours: int) ->
                 apply_state = 'pending',
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (subject_id, server_id, ttl_hours),
+            (subject_id, server_id, f"{ttl_hours:+d} hours"),
         )
 
 
@@ -551,6 +551,18 @@ def test_expired_user_mode_override_is_ignored(monkeypatch, tmp_path: Path) -> N
     _seed_subject("lan-user-expired", desired_mode="global")
     _seed_routing_state(desired_mode="direct")
     _seed_user_override("lan-user-expired", override_mode="vpn", ttl_hours=-1)
+    with db_session() as connection:
+        row = connection.execute(
+            """
+            SELECT override_until, datetime(override_until) < CURRENT_TIMESTAMP AS expired
+            FROM subject_user_overrides
+            WHERE subject_id = ?
+            """,
+            ("lan-user-expired",),
+        ).fetchone()
+    assert row is not None
+    assert row["override_until"]
+    assert row["expired"] == 1
 
     monkeypatch.setattr(
         "fwrouter_api.services.subject_policy._default_subject_runtime_enforcement",
@@ -571,6 +583,18 @@ def test_expired_subject_server_override_is_ignored(monkeypatch, tmp_path: Path)
     _seed_routing_state(desired_mode="vpn")
     _seed_server("server-old")
     _seed_server_override("lan-server-expired", server_id="server-old", ttl_hours=-1)
+    with db_session() as connection:
+        row = connection.execute(
+            """
+            SELECT selected_until, datetime(selected_until) < CURRENT_TIMESTAMP AS expired
+            FROM subject_server_overrides
+            WHERE subject_id = ?
+            """,
+            ("lan-server-expired",),
+        ).fetchone()
+    assert row is not None
+    assert row["selected_until"]
+    assert row["expired"] == 1
 
     monkeypatch.setattr(
         "fwrouter_api.services.subject_policy._default_subject_runtime_enforcement",

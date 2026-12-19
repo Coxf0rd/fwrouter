@@ -201,115 +201,125 @@ def vpn_runtime_not_configured(routing: dict[str, Any] | None = None) -> bool:
     the existing Mihomo health/reconciliation path active.
     """
     try:
-        from fwrouter_api.adapters import xray as xray_adapter_module
-        from fwrouter_api.services.external_connections_registry import list_external_connections
-        from fwrouter_api.services.mihomo_config_paths import (
-            _resolved_base_config_path,
-            _resolved_candidate_config_path,
-            _resolved_contours_path,
-            _resolved_debug_dir,
-            _resolved_last_good_mihomo_dir,
+        return (
+            get_module_state("vpn") is None
+            and not vpn_policy_requires_runtime(routing)
+            and _no_optional_vpn_owner_or_residue()
         )
-        from fwrouter_api.services.xray_runtime_state import (
-            _load_xray_bindings_state,
-            xray_runtime_not_configured,
-        )
-
-        if get_module_state("vpn") is not None:
-            return False
-
-        if vpn_policy_requires_runtime(routing):
-            return False
-
-        # A custom registration may own VPN even when its resolver currently
-        # returns no adapter. Inspect metadata only; never execute resolvers to
-        # decide whether their own health check can be skipped.
-        builtins = {
-            ("mihomo", _managed_mihomo_vpn_dataplane_adapter),
-            ("external_vpn_module", _external_vpn_dataplane_adapter),
-        }
-        for item in registered_runtime_adapters(RUNTIME_ROLE_VPN_DATAPLANE):
-            if (item.adapter_id, item.resolver) not in builtins:
-                return False
-
-        # Persisted enabled external VPN modules are configuration even if the
-        # built-in VPN module row is absent or not currently selected.
-        if any(
-            str(item.get("connection_type") or "").strip().lower() == "external_vpn_module"
-            for item in list_external_connections(enabled_only=True)
-        ):
-            return False
-
-        # A missing row is a valid first-boot state. Do not mistake the
-        # read-model's synthesized DIRECT/pending fallback for stored intent.
-        if not xray_runtime_not_configured(
-            module=get_module_state("xray"),
-            subjects=[],
-            bindings=_load_xray_bindings_state(),
-            adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
-        ):
-            return False
-
-        for raw_path in (
-            _resolved_base_config_path(),
-            _resolved_candidate_config_path(),
-            _resolved_contours_path(),
-        ):
-            try:
-                Path(raw_path).lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-            return False
-
-        last_good = _resolved_last_good_mihomo_dir()
-        try:
-            info = last_good.lstat()
-        except FileNotFoundError:
-            info = None
-        except OSError:
-            return False
-        if info is not None:
-            if not last_good.is_dir() or last_good.is_symlink():
-                return False
-            try:
-                with os.scandir(last_good) as entries:
-                    if next(entries, None) is not None:
-                        return False
-            except OSError:
-                return False
-
-        debug_dir = _resolved_debug_dir()
-        try:
-            debug_info = debug_dir.lstat()
-        except FileNotFoundError:
-            debug_info = None
-        except OSError:
-            return False
-        if debug_info is not None:
-            if not debug_dir.is_dir() or debug_dir.is_symlink():
-                return False
-            try:
-                with os.scandir(debug_dir) as entries:
-                    for entry in entries:
-                        if entry.is_symlink():
-                            return False
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        candidate = Path(entry.path) / "mihomo-config.yaml"
-                        try:
-                            candidate.lstat()
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            return False
-                        return False
-            except OSError:
-                return False
-        return True
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
+
+
+def vpn_runtime_owner_absent() -> bool:
+    """Check ownership and residue only; callers must prove policy separately."""
+    try:
+        return get_module_state("vpn") is None and _no_optional_vpn_owner_or_residue()
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+
+
+def _no_optional_vpn_owner_or_residue() -> bool:
+    from fwrouter_api.adapters import xray as xray_adapter_module
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+    from fwrouter_api.services.mihomo_config_paths import (
+        _resolved_base_config_path,
+        _resolved_candidate_config_path,
+        _resolved_contours_path,
+        _resolved_debug_dir,
+        _resolved_last_good_mihomo_dir,
+    )
+    from fwrouter_api.services.xray_runtime_state import (
+        _load_xray_bindings_state,
+        xray_runtime_not_configured,
+    )
+
+    # A custom registration may own VPN even when its resolver currently
+    # returns no adapter. Inspect metadata only; never execute resolvers to
+    # decide whether their own health check can be skipped.
+    builtins = {
+        ("mihomo", _managed_mihomo_vpn_dataplane_adapter),
+        ("external_vpn_module", _external_vpn_dataplane_adapter),
+    }
+    for item in registered_runtime_adapters(RUNTIME_ROLE_VPN_DATAPLANE):
+        if (item.adapter_id, item.resolver) not in builtins:
+            return False
+
+    # Persisted enabled external VPN modules are configuration even if the
+    # built-in VPN module row is absent or not currently selected.
+    if any(
+        str(item.get("connection_type") or "").strip().lower() == "external_vpn_module"
+        for item in list_external_connections(enabled_only=True)
+    ):
+        return False
+
+    # A missing row is a valid first-boot state. Do not mistake the
+    # read-model's synthesized DIRECT/pending fallback for stored intent.
+    if not xray_runtime_not_configured(
+        module=get_module_state("xray"),
+        subjects=[],
+        bindings=_load_xray_bindings_state(),
+        adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
+    ):
+        return False
+
+    for raw_path in (
+        _resolved_base_config_path(),
+        _resolved_candidate_config_path(),
+        _resolved_contours_path(),
+    ):
+        try:
+            Path(raw_path).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+
+    last_good = _resolved_last_good_mihomo_dir()
+    try:
+        info = last_good.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError:
+        return False
+    if info is not None:
+        if not last_good.is_dir() or last_good.is_symlink():
+            return False
+        try:
+            with os.scandir(last_good) as entries:
+                if next(entries, None) is not None:
+                    return False
+        except OSError:
+            return False
+
+    debug_dir = _resolved_debug_dir()
+    try:
+        debug_info = debug_dir.lstat()
+    except FileNotFoundError:
+        debug_info = None
+    except OSError:
+        return False
+    if debug_info is not None:
+        if not debug_dir.is_dir() or debug_dir.is_symlink():
+            return False
+        try:
+            with os.scandir(debug_dir) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        return False
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    candidate = Path(entry.path) / "mihomo-config.yaml"
+                    try:
+                        candidate.lstat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+                    return False
+        except OSError:
+            return False
+    return True
 
 
 def _runtime_adapter(

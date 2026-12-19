@@ -927,7 +927,13 @@ def test_fixed_refresh_fences_inner_and_outer_publication(monkeypatch, case):
         assert calls == ["stage", "verify", "capture", "promoted", "provider"]
         assert result["ok"] and result["inventory_generation_promotion"]["native_proof_written"] is False
     else:
-        assert not result["ok"] and not result["applied"] and result["reconcile_pending"]
+        assert not result["ok"] and not result["applied"]
+        if case in {"fixed_after_stage", "fixed_nonstaged", "fixed_before_fallback"}:
+            for reported in (result, terminals[0]):
+                assert reported["reconcile_pending"] is False
+                assert reported["recovery_pending"] is (case == "fixed_after_stage")
+        else:
+            assert result["reconcile_pending"] is True
         assert result["outcome"] == "partial" and result["runtime_outcome"] == "unverified"
         assert "provider" not in calls and logs[0]["level"] == "warning"
         if case in {"select_logical", "stale_handoff", "scope", "empty"}:
@@ -936,6 +942,7 @@ def test_fixed_refresh_fences_inner_and_outer_publication(monkeypatch, case):
             assert calls == ["stage", "FIXED_XRAY_ROUTING_SNAPSHOT_STALE"]
         elif case == "fixed_before_fallback":
             assert calls == ["stage"] and result["stage"] == "selection_verification"
+            assert result["status"] == "failed"
         elif case in {"wrong_revision", "skipped"}:
             assert calls == ["stage"]
         elif case in {"callback_changed", "proof_changed", "marker_gone", "pending_again", "provider_changed",

@@ -577,8 +577,10 @@ async function lanDraftCases() {
   }
   const docker = visibilityButton({ settingsSystemToggle: "docker" }, "true");
   const wrap = {
+    meta: {},
     querySelectorAll: () => rows,
     set innerHTML(html) {
+      this.markup = html;
       rows = html.split('data-settings-client-row="').slice(1).map(body => {
         const id = body.split('"')[0];
         const alias = { value: body.match(/data-settings-alias-for="[^"]+"\s+value="([^"]*)"/)[1] };
@@ -617,8 +619,11 @@ async function lanDraftCases() {
     },
   };
   const row = id => rows.find(item => item.dataset.settingsClientRow === id);
+  const listeners = new Map();
   const document = {
-    dispatchEvent() {},
+    documentElement: { dataset: { view: "settings" } },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    dispatchEvent(event) { listeners.get(event.type)?.(event); },
     querySelectorAll(selector) {
       const item = row(selector.split('"')[1]);
       if (selector.includes("traffic-choice")) return item?.metrics || [];
@@ -633,19 +638,20 @@ async function lanDraftCases() {
     },
   };
   const writes = [], errors = [];
-  let release, rejectInventory, delayVisibility, rejectVisibility = false;
+  let release, rejectInventory, delayVisibility, delayMetricPut, rejectVisibility = false;
   let display = { hidden_subject_ids: [], system_visibility: { docker: true }, subject_traffic_preferences: {} };
   let workspaceReads = 0, inventoryReads = 0;
   const delayed = [];
   function delayWorkspace() {
-    let start, finish;
+    let start, finish, fail;
     const started = new Promise(resolve => { start = resolve; });
-    delayed.push(() => new Promise(resolve => {
+    delayed.push(() => new Promise((resolve, reject) => {
       const snapshot = display;
       finish = () => resolve({ workspace: { display_settings: snapshot } });
+      fail = () => reject(new Error("workspace unavailable"));
       start();
     }));
-    return { started, release: () => finish() };
+    return { started, release: () => finish(), reject: () => fail() };
   }
   const window = {
     FwrouterUI: { escapeHtml: String, trafficMetricLabel: String, formatTrafficBytes: String },
@@ -687,6 +693,7 @@ async function lanDraftCases() {
       const hidden = data.hidden_subject_ids?.[0];
       const system = data.system_visibility?.[0];
       if (pair) display = { ...display, subject_traffic_preferences: { [pair.subject_id]: pair.selected } };
+      if (pair && delayMetricPut) await delayMetricPut();
       if (hidden && delayVisibility) await delayVisibility();
       if (hidden && !rejectVisibility) {
         const ids = display.hidden_subject_ids.filter(id => id !== hidden.subject_id);
@@ -706,14 +713,16 @@ async function lanDraftCases() {
     "const { settingsModeOptions, subjectAliasPayload, subjectAliasConfirmed, subjectModeRejected, subjectDomainCategory } = window.FwrouterLabels;",
     "const { renderSettingsClientsHtml, settingsClientActionAdapter, normalizeTrafficPreferences, TRAFFIC_METRIC_KEYS } = window.FwrouterSettingsInventory;",
     'const modeLabel = window.FwrouterLabels.settingsModeLabel, escapeHtml = window.FwrouterUI.escapeHtml;',
-    'const CSS = { escape: id => id }, Event = class {}, el = id => id === "settingsClientsWrap" ? wrap : null;',
-    'const settingsReadCache = { inventory: new Map() }, settingsTab = "all", dataStore = null;',
+    'const CSS = { escape: id => id }, Event = class {}, renderSettingsCounts = () => "counts";',
+    'const el = id => ({ settingsClientsWrap: wrap, settingsClientsMeta: wrap.meta })[id] || null;',
+    'const settingsReadCache = { inventory: new Map(), events: { payload: {} } }, settingsTab = "all", dataStore = null;',
     'const noop = () => {}, t = key => key, actionMessage = String, setText = (_, msg) => errors.push(msg);',
     'const syncSettingsClientTabs = noop, syncSettingsExternalClientCreate = noop, clearDynamicStatus = noop, setDynamicStatus = noop;',
     'const normalizeSubscriptionPayload = noop, subscriptionMetadataUrls = () => [], renderVpnSubscriptionDeleteSources = noop;',
     'const renderVpnAutoExclusiveControls = noop, renderProviderManagedControls = noop, syncVpnSubscriptionHint = noop;',
     'const renderSubscriptionMeta = noop, CustomEvent = class {};',
-    bodyBetween("function slugifySystemId(", "function systemVisible("),
+    'const renderProxyList = noop, isJournalTab = () => true, renderSettingsLogsPayload = noop, syncVpnSubscriptionDynamicLabels = noop;',
+    bodyBetween("function slugifySystemId(", "function settingsConnectionById("),
     bodyBetween("function queueDisplayWrite(", "function renderSubscriptionMeta("),
     bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
     bodyBetween("function cacheNow(", "function updateRefreshStatus("),
@@ -723,10 +732,11 @@ async function lanDraftCases() {
     bodyBetween("async function loadSettingsInventory(", "async function loadSettingsProxyServers("),
     bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
     saveSettingsItemBody,
+    bodyBetween('document.addEventListener("fwrouter:locale",', "\n})();"),
     'return { render: renderSettingsInventoryPayload, save: saveSettingsItem, choose: setSettingsModeValue,',
     '  pick: toggleSettingsTrafficChoice, toggle: toggleSettingsVisibility, load: loadSettingsWorkspace,',
     '  tab(value, options) { settingsClientsTab = value; return loadSettingsInventory(options); },',
-    '  repaint() { applyDisplaySettings(); renderSettingsClients(); }, system: () => settingsSystemVisibility.docker,',
+    '  system: () => settingsSystemVisibility.docker,',
     '  pending: () => getInventoryCacheEntry("all").promise };',
   ].join("\n"))(document, window, wrap, fetchApiV2, errors);
 
@@ -883,7 +893,9 @@ async function lanDraftCases() {
   await again;
   assert.strictEqual(workspaceReads, reads + 4);
   assert.strictEqual(inventoryReads, inventories + 1);
-  api.repaint();
+  const beforeLocale = row("B");
+  document.dispatchEvent(new Event("fwrouter:locale"));
+  assert.notStrictEqual(row("B"), beforeLocale);
   assert.strictEqual(row("A").visibility.pressed, "false");
   assert.strictEqual(row("B").visibility.pressed, "false");
   assert.strictEqual(api.system(), false);
@@ -953,6 +965,64 @@ async function lanDraftCases() {
     ]);
   }
 
+  // A workspace read started before A's metric update. Even if its own refresh
+  // fails, the new pair and B's drafts must survive locale changes and the late read.
+  {
+    const start = writes.length, before = workspaceReads;
+    const stale = delayWorkspace(), reload = delayWorkspace();
+    const loading = api.load();
+    await stale.started;
+    const expected = selected("A");
+    const direct = expected.includes("direct_rx_bytes");
+    api.pick(row("A").metrics[direct ? 0 : 2]);
+    api.pick(row("A").metrics[direct ? 2 : 0]);
+    const goal = selected("A");
+    const started = Promise.withResolvers(), reply = Promise.withResolvers();
+    delayMetricPut = () => { started.resolve(); return reply.promise; };
+    const saving = api.save("A");
+    try {
+      await Promise.race([started.promise, reload.started, saving]);
+      assert.strictEqual(writes.length, start + 1);
+      assert.strictEqual(workspaceReads, before + 1, "The metric PUT must still be awaiting its reply");
+      const beforeReply = row("A");
+      document.dispatchEvent(new Event("fwrouter:locale"));
+      assert.notStrictEqual(row("A"), beforeReply);
+      assert.deepStrictEqual(selected("A"), goal);
+    } finally {
+      delayMetricPut = null;
+      reply.resolve();
+    }
+    await reload.started;
+    const checkRows = () => {
+      assert.deepStrictEqual(rows.map(item => item.dataset.settingsClientRow), ["A", "B"]);
+      assert.deepStrictEqual(selected("A"), goal);
+      assert.strictEqual(row("A").visibility.pressed, "false");
+      assert.strictEqual(api.system(), false);
+      assert.deepStrictEqual(selected("B"), ["vpn_tx_bytes"]);
+      assert.strictEqual(row("B").alias.value, "  Study  ");
+      assert.strictEqual(row("B").select.value, "vpn");
+      assert.strictEqual(row("B").select.dataset.settingsModeDirty, "1");
+    };
+    document.dispatchEvent(new Event("fwrouter:locale"));
+    checkRows();
+    reload.reject();
+    await saving;
+    assert.strictEqual(errors.pop(), "status.error_prefix");
+    document.dispatchEvent(new Event("fwrouter:locale"));
+    checkRows();
+    stale.release();
+    await loading;
+    assert.strictEqual(workspaceReads, before + 3, "The stale read must retry against the confirmed pair");
+    const inventory = api.pending();
+    assert.ok(inventory);
+    release({ items });
+    await inventory;
+    checkRows();
+    assert.deepStrictEqual(writes.slice(start), [
+      ["/ui/settings/display", { subject_traffic_preferences: [{ subject_id: "A", expected, selected: goal }] }],
+    ]);
+  }
+
   // The last real inventory response cached All; row B still has three unsent edits.
   const external = { subject_id: "C", inventory_role: "vless_client", implementation_kind: "xray",
     alias: "External", committed_desired_mode: "VPN", effective_mode: "VPN", is_active: true };
@@ -989,6 +1059,13 @@ async function lanDraftCases() {
   release({ items: [{ ...external, alias: "Updated" }] });
   await active;
   assert.strictEqual(row("C").alias.value, "Updated");
+  await api.tab("connections");
+  wrap.meta.textContent = "";
+  wrap.markup = "";
+  document.dispatchEvent(new Event("fwrouter:locale"));
+  assert.strictEqual(wrap.meta.textContent, "settings.connections.meta");
+  assert.match(wrap.markup, /settings\.connections\.empty/);
+  assert.strictEqual(inventoryReads, after + 1);
   assert.strictEqual(errors.length, beforeErrors);
   assert.strictEqual(writes.length, beforeWrites);
 }
@@ -1125,7 +1202,9 @@ async function trafficPreferenceCases() {
     bodyBetween("function applyDisplaySettings(", "function mountClientListSetting("),
     saveSettingsItemBody,
     bodyBetween("function toggleSettingsTrafficChoice(", "function addSettingsExternalSystem("),
-    'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsVisibility, toggleSettingsPower, setSettingsModeValue };',
+    'return { settingsInventoryItems, trafficDrafts, toggleSettingsTrafficChoice, saveSettingsItem, toggleSettingsVisibility, toggleSettingsPower, setSettingsModeValue,',
+    '  acceptDisplay(display) { settingsWorkspace = { display_settings: display }; applyDisplaySettings(); },',
+    '  get displaySnapshot() { return settingsWorkspace?.display_settings; } };',
   ].join("\n"))(document, window, fetchApiV2, rows, keys, clientsState);
 
   const pick = (id, index) => api.toggleSettingsTrafficChoice(rows[id][index]);
@@ -1374,6 +1453,39 @@ async function trafficPreferenceCases() {
   assert.strictEqual(subjectButton.pressed, "true");
   assert.deepStrictEqual(server.hidden_subject_ids, ["other"]);
   assert.strictEqual(events.at(-1), server);
+
+  // A committed response arrives after Settings has already rendered a newer workspace.
+  pick("B", 0);
+  const pendingB = api.trafficDrafts.get("B");
+  assert.deepStrictEqual(pendingB.selected, [keys[1]]);
+  pick("A", 2);
+  pick("A", 0);
+  const pairA = [keys[0], keys[3]];
+  const delayedAck = Promise.withResolvers();
+  const posted = Promise.withResolvers();
+  duringPut = () => {
+    posted.resolve();
+    return delayedAck.promise;
+  };
+  const writesBefore = writes.length, eventsBefore = events.length, reloadsBefore = document.reloads;
+  const delayedSave = api.saveSettingsItem("A");
+  await posted.promise;
+  const older = { ...server, subject_traffic_preferences: { ...server.subject_traffic_preferences, A: pairA } };
+  server = { ...older, hidden_subject_ids: ["other", "A"],
+    system_visibility: { ...older.system_visibility, docker: true },
+    subject_traffic_preferences: { ...older.subject_traffic_preferences, A: [keys[1], keys[2]] } };
+  api.acceptDisplay(server);
+  delayedAck.resolve({ display_settings: older });
+  await delayedSave; // The fixture's follow-up records a reload but supplies no replacement.
+  assert.strictEqual(document.reloads, reloadsBefore + 1);
+  assert.strictEqual(events.length, eventsBefore);
+  assert.strictEqual(api.displaySnapshot, server);
+  assert.strictEqual(api.trafficDrafts.get("B"), pendingB);
+  assert.deepStrictEqual(pendingB.selected, [keys[1]]);
+  assert.ok(!api.trafficDrafts.has("A"));
+  assert.deepStrictEqual(writes.slice(writesBefore), [
+    { subject_traffic_preferences: [{ subject_id: "A", expected: keys.slice(2), selected: pairA }] },
+  ]);
 }
 
 // Run the actual Settings callbacks with controllable reads and UI action teardown.
@@ -1737,6 +1849,81 @@ async function manualEditorCases() {
   await job.updateAllRules();
   assert.strictEqual(job.requests.length, 1);
   assert.ok(job.el("rulesRefresh").disabled && job.el("rulesSave").disabled);
+
+  const settled = structuredClone(existing);
+  settled.rules.state.status = "failed";
+  for (const action of ["saveRules", "refreshRules"]) {
+    const waiting = manualHarness();
+    waiting.replies.push(existing, running, running, settled);
+    await waiting.loadRules();
+    if (action === "saveRules") waiting.type("DIRECT local.example");
+    const text = waiting.el("rulesText").value;
+
+    await waiting[action]();
+    assert.match(waiting.el("rulesDraftInfo").value, /running/);
+    waiting.renderRulesPayload(settled); // Rendering a cached summary is not a fresh observation.
+    assert.ok(waiting.el("rulesSave").disabled && waiting.el("rulesRefresh").disabled);
+    await waiting.listeners.focus();
+    assert.ok(waiting.el("rulesSave").disabled && waiting.el("rulesRefresh").disabled);
+    await waiting.listeners.pageshow();
+    assert.strictEqual(waiting.el("rulesText").value, text);
+    assert.strictEqual(waiting.el("rulesSave").disabled, action !== "saveRules");
+    assert.strictEqual(waiting.el("rulesRefresh").disabled, action !== "refreshRules");
+    assert.strictEqual(waiting.el("rulesRefreshAll").disabled, false);
+    assert.strictEqual(waiting.posts().length, 0);
+  }
+
+  // The full update can take the lock after preflight but before Save reaches the server.
+  const activeJob = { job_id: "job-lock", status: "running" };
+  for (const [active, fresh, issue] of [
+    [activeJob, settled, "dirty"],
+    [{ ...activeJob, status: "queued" }, settled, "dirty"],
+    [activeJob, moved, "conflict"],
+    [activeJob, { rules: {} }, "unknown"],
+    [{ ...activeJob, status: "failed" }, settled, "unknown"],
+    [{ status: "running" }, settled, "unknown"],
+  ]) {
+    const locked = manualHarness();
+    const code = "JOB_CONFLICT";
+    const refusal = Object.assign(new Error("locked"), {
+      code, payload: { ok: false, error: { code }, data: { active_job: active } },
+    });
+    locked.replies.push(existing, existing, refusal, running, fresh, settled);
+    await locked.loadRules();
+    locked.type("DIRECT local.example");
+    await locked.saveRules();
+    if (issue === "dirty") assert.match(locked.el("rulesDraftInfo").value, /running/);
+    locked.renderRulesPayload(settled);
+    assert.ok(locked.el("rulesSave").disabled);
+    await locked.listeners.focus();
+    assert.ok(locked.el("rulesSave").disabled);
+    await locked.listeners.pageshow();
+    if (issue !== "dirty") await locked.listeners.focus();
+    assert.strictEqual(locked.el("rulesDraftInfo").value, 'settings.rules.editor.' + issue);
+    assert.strictEqual(locked.el("rulesText").value, "DIRECT local.example");
+    assert.strictEqual(locked.el("rulesSave").disabled, issue !== "dirty");
+    assert.ok(locked.el("rulesRefresh").disabled);
+    assert.strictEqual(locked.posts().length, 1);
+    assert.strictEqual(JSON.parse(locked.posts()[0][1].body).expected_draft_version, existing.rules.manual.draft_version);
+  }
+
+  for (const [reply, issue] of [
+    [moved, "conflict"],
+    [rulesReply("DIRECT changed.example"), "conflict"], // Same token, different text.
+    [{ rules: {} }, "unknown"],
+  ]) {
+    const waiting = manualHarness();
+    waiting.replies.push(existing, running, reply, settled);
+    await waiting.loadRules();
+    waiting.type("DIRECT local.example");
+    await waiting.saveRules();
+    await waiting.listeners.focus();
+    await waiting.listeners.pageshow(); // Neither conflict nor unknown clears on a later matching read.
+    assert.strictEqual(waiting.el("rulesDraftInfo").value, `settings.rules.editor.${issue}`);
+    assert.strictEqual(waiting.el("rulesText").value, "DIRECT local.example");
+    assert.ok(waiting.el("rulesSave").disabled && waiting.el("rulesRefresh").disabled);
+    assert.strictEqual(waiting.posts().length, 0);
+  }
 
   const mismatch = manualHarness();
   const wrong = rulesReply("", "VPN still-active.example\n");

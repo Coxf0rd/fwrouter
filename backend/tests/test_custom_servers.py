@@ -7,9 +7,11 @@ from fwrouter_api.db.connection import initialize_database
 
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from fwrouter_api.adapters.subscription import SubscriptionRefreshResult, SubscriptionRefreshStatus, SubscriptionServer
 from fwrouter_api.db.connection import db_session
@@ -46,6 +48,92 @@ def test_servers_list_excludes_virtual_xray_vpn_auto_by_default(monkeypatch, tmp
     assert explicit_response.status_code == 200
     explicit_servers = explicit_response.json()["data"]["servers"]
     assert any(server["server_id"] == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID for server in explicit_servers)
+
+
+@pytest.fixture
+def catalog_topology_ids(monkeypatch, tmp_path: Path) -> list[tuple[str, ...]]:
+    from fwrouter_api.services import provider_admin_projection, server_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    observed: list[tuple[str, ...]] = []
+
+    def observe_page(ids: list[str]) -> dict[str, dict[str, object]]:
+        observed.append(tuple(ids))
+        return {}
+
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", observe_page)
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _: None)
+    monkeypatch.setattr(
+        provider_admin_projection, "provider_members_by_logical_id", lambda *_args, **_kwargs: {},
+    )
+    return observed
+
+
+def test_server_catalog_ranks_owned_custom_before_limit_and_keeps_filters(
+    catalog_topology_ids: list[tuple[str, ...]],
+) -> None:
+    from fwrouter_api.services.custom_servers import list_servers_api
+    from fwrouter_api.services.server_inventory import (
+        StoredServerInventoryPage,
+        list_servers,
+        list_servers_for_readonly_inventory,
+    )
+
+    ordinary = "custom-https:fixture-nonowner"
+    custom = "fixture:owner-row"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(ordinary, "Alpha"), (custom, "Zulu")],
+        )
+        connection.execute(
+            """
+            INSERT INTO server_custom_https_proxy (server_id, proxy_type, host, port, tls, skip_cert_verify)
+            VALUES (?, 'http', 'fixture.example.test', 8080, 0, 0)
+            """,
+            (custom,),
+        )
+        connection.execute(
+            "INSERT INTO server_preferences (server_id, global_list) VALUES (?, 0)",
+            (custom,),
+        )
+
+    full = list_servers_api(inventory_state="active", limit=2)
+    first = list_servers_api(inventory_state="active", limit=1)
+    filtered = list_servers_api(inventory_state="active", global_list=True, limit=1)
+    assert [row["server_id"] for row in full] == [custom, ordinary]
+    assert [row["kind"] for row in full] == ["custom_https_proxy", "vpn_server"]
+    assert first == full[:1]
+    assert [row["server_id"] for row in filtered] == [ordinary]
+    assert catalog_topology_ids == [(custom, ordinary), (custom,), (ordinary,)]
+
+    assert [row["server_id"] for row in list_servers(inventory_state="active", limit=1)] == [ordinary]
+    readonly = list_servers_for_readonly_inventory(limit=1)
+    assert [row["server_id"] for row in readonly] == [ordinary]
+    assert isinstance(readonly, StoredServerInventoryPage) and readonly.has_more is True
+
+
+def test_server_catalog_limits_by_unicode_name_order_and_deterministic_ties(
+    catalog_topology_ids: list[tuple[str, ...]],
+) -> None:
+    from fwrouter_api.services.custom_servers import list_servers_api
+
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [
+                ("fixture:ya-lower", "я"),
+                ("fixture:ya-z", "Я"),
+                ("fixture:yu", "ю"),
+                ("fixture:ya-a", "Я"),
+            ],
+        )
+
+    expected = ["fixture:yu", "fixture:ya-a", "fixture:ya-z", "fixture:ya-lower"]
+    for limit in range(1, len(expected) + 1):
+        assert [row["server_id"] for row in list_servers_api(limit=limit)] == expected[:limit]
+    assert catalog_topology_ids == [tuple(expected[:limit]) for limit in range(1, len(expected) + 1)]
 
 
 def test_custom_https_proxy_server_appears_in_servers_list_without_password(
@@ -141,6 +229,135 @@ def test_custom_https_proxy_update_keeps_vpn_auto_manual_only_priority(
     assert updated["preferences"]["vpn_auto_priority"] == -1
     assert updated["preferences"]["vpn_auto_priority_origin"] == "manual"
     assert updated["preferences"]["global_list"] is True
+
+
+def test_custom_proxy_name_conflicts_preserve_scope_and_current_server(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'missing')",
+            ("fixture:subscription", "Reserved Proxy"),
+        )
+
+    path = "/api/v2/servers/custom/proxy"
+    body = {"server_name": "Office Proxy", "host": "proxy.example.test", "port": 1080, "global_list": False}
+    with _client() as client:
+        duplicate = client.post(path, json={**body, "server_name": " Reserved Proxy "}).json()
+        assert duplicate["error"]["code"] == "CUSTOM_SERVER_NAME_ALREADY_EXISTS"
+        assert duplicate["data"]["custom_server"]["server"] is None
+
+        created = client.post(path, json=body).json()
+        assert created["ok"]
+        server_id = created["data"]["custom_server"]["server"]["server_id"]
+        update = f"{path}/{server_id}"
+        kept = client.put(update, json={**body, "server_name": " Office Proxy ", "port": 1081}).json()
+        assert kept["ok"]
+
+        duplicate = client.put(update, json={**body, "server_name": " Reserved Proxy ", "port": 1082}).json()
+        assert duplicate["error"]["code"] == "CUSTOM_SERVER_NAME_ALREADY_EXISTS"
+        current = duplicate["data"]["custom_server"]["server"]
+        assert current["server_id"] == server_id
+        assert current["server_name"] == "Office Proxy"
+        assert current["custom_proxy"]["port"] == 1081
+        assert client.post(path, json={**body, "server_name": "reserved proxy"}).json()["ok"]
+
+    with db_session() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM servers WHERE server_name = ?", ("Reserved Proxy",)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_custom_proxy_rejects_name_claimed_after_validation(
+    monkeypatch, tmp_path: Path, isolated_host_observations, operation: str,
+) -> None:
+    from fwrouter_api.services import custom_servers
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    path = "/api/v2/servers/custom/proxy"
+    original = {
+        "server_name": "Current Proxy",
+        "host": "current.example.test",
+        "port": 1080,
+        "vpn_auto": False,
+        "global_list": False,
+    }
+    race_name = "Concurrent Proxy"
+    winner_input = {
+        **original, "server_name": f"  {race_name}", "host": "winner.example.test", "port": 1081,
+    }
+    loser_input = {
+        **original, "server_name": f"{race_name}  ", "host": "loser.example.test", "port": 1082,
+    }
+    tables = ("servers", "server_preferences", "server_ping_state", "server_custom_https_proxy")
+
+    def snapshot_rows():
+        with db_session() as connection:
+            return {
+                table: {row["server_id"]: tuple(row) for row in connection.execute(f"SELECT * FROM {table}")}
+                for table in tables
+            }
+
+    winner = None
+    committed_rows = None
+    original_guard = custom_servers.xray_writer_guard
+
+    @contextmanager
+    def commit_winner_before_guard(*, timeout_seconds):
+        nonlocal winner, committed_rows
+        assert winner is None
+        with db_session() as connection:
+            assert connection.execute(
+                "SELECT 1 FROM servers WHERE server_name = ?", (race_name,),
+            ).fetchone() is None
+
+        # The losing request reached its guard after validation. Commit a real
+        # winning request in its own session before letting the loser proceed.
+        with monkeypatch.context() as winning_write:
+            winning_write.setattr(custom_servers, "xray_writer_guard", original_guard)
+            result = custom_servers.create_custom_https_proxy_server(**winner_input)
+        assert result["ok"]
+        winner = result["server"]
+        assert winner is not None
+        committed_rows = snapshot_rows()
+        with original_guard(timeout_seconds=timeout_seconds):
+            yield
+
+    with _client() as client:
+        server_id = None
+        if operation == "update":
+            created = client.post(path, json=original).json()
+            assert created["ok"]
+            server_id = created["data"]["custom_server"]["server"]["server_id"]
+
+        before = snapshot_rows()
+        monkeypatch.setattr(custom_servers, "xray_writer_guard", commit_winner_before_guard)
+        if operation == "create":
+            response = client.post(path, json=loser_input).json()
+        else:
+            response = client.put(f"{path}/{server_id}", json=loser_input).json()
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "CUSTOM_SERVER_NAME_ALREADY_EXISTS"
+    current = response["data"]["custom_server"]["server"]
+    if operation == "create":
+        assert current is None
+    else:
+        assert current["server_id"] == server_id
+        assert current["server_name"] == original["server_name"]
+        assert current["custom_proxy"]["host"] == original["host"]
+        assert current["custom_proxy"]["port"] == original["port"]
+
+    assert winner is not None
+    assert winner["server_name"] == race_name
+    assert winner["custom_proxy"]["host"] == winner_input["host"]
+    assert winner["custom_proxy"]["port"] == winner_input["port"]
+    assert committed_rows is not None
+    winner_id = winner["server_id"]
+    for table in tables:
+        assert set(committed_rows[table]) - set(before[table]) == {winner_id}
+        assert {key: value for key, value in committed_rows[table].items() if key != winner_id} == before[table]
+    assert snapshot_rows() == committed_rows
 
 
 def test_custom_https_proxy_server_runtime_raw_includes_credentials(

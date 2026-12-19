@@ -18,7 +18,7 @@ import { state, save } from "../core/state.js";
 import { touch, announce, notify } from "../core/activity.js";
 import { createTable, clipped } from "../core/table.js";
 import { modes, servers } from "../demo/data.js";
-import { stamp } from "../core/format.js";
+import { na, stamp } from "../core/format.js";
 
 let expiryTimer;
 let snapshot = null,
@@ -180,13 +180,17 @@ function pingCell(r) {
           ? "unavailable"
           : "unknown";
   const val = processing ? rawLatency(r.check) : latencyOf(r);
-  const label = readOnly ? checkTitle(r) : val === null
-    ? "—"
-    : `${Math.round(val)} ${l("мс", "ms")}`;
+  const milliseconds = (n) => Math.round(n) + l(" мс", " ms");
+  const label = readOnly ? l(...checks[status]) : val === null ? "—" : milliseconds(val);
   const checked = observationTime(c?.checkedAt) <= Date.now();
-  const cached = readOnly && status === "unknown" &&
-    ["available", "unavailable", "failed"].includes(c?.state);
-  const previous = cached && checked ? rawLatency(c) : null;
+  // A dated sample without an expiry is history, not current availability.
+  const cached = readOnly && !stale && r.present === true && status === "unknown" &&
+    checked && ["available", "unavailable", "failed"].includes(c?.state) &&
+    (c.freshUntil == null || observationWindow(c) === "expired");
+  const previous = cached && c.state === "available" ? rawLatency(c) : null;
+  const measurement = readOnly && status === "available"
+    ? val === null ? na() : milliseconds(val)
+    : previous === null ? "" : l("Ранее: ", "Previously: ") + milliseconds(previous);
   const caption = [
     processing
       ? pingJob && !pingRunning
@@ -195,14 +199,13 @@ function pingCell(r) {
       : null,
     status === "unknown"
       ? l("Доступность неизвестна", "Availability unknown")
-      : checkTitle(r),
-    readOnly && val !== null ? Math.round(val) + l(" мс", " ms") : null,
+      : l(...checks[status]),
+    measurement,
     stale && status !== "stale" ? l("Данные устарели", "Stale data") : null,
     !readOnly || checked
       ? l("Последняя проверка: ", "Last check: ") + stamp(c?.checkedAt)
       : null,
     cached ? l("В кэше: ", "Cached: ") + l(...checks[c.state]) : null,
-    previous === null ? null : previous + l(" мс", " ms"),
     c?.reason,
     processing && val !== null
       ? l("Предыдущее измерение", "Previous measurement")
@@ -210,7 +213,8 @@ function pingCell(r) {
   ]
     .filter(Boolean)
     .join(" · ");
-  return `<span class="ping-reading signal-${level}${processing ? " ping-previous" : ""}" tabindex="0" role="img" title="${esc(caption)}" aria-label="${esc(caption + " · " + label)}">${processing ? spinner(pingLabel()) : `<svg class="server-signal" viewBox="0 0 16 16" aria-hidden="true">${signalPaths[level]}</svg>`}<span aria-hidden="true">${label}</span></span>`;
+  const detail = measurement ? `<small class="tool-row-caption">${measurement}</small>` : "";
+  return `<span class="ping-reading signal-${level}${processing ? " ping-previous" : ""}" tabindex="0" role="img" title="${esc(caption)}" aria-label="${esc(readOnly ? caption : caption + " · " + label)}">${processing ? spinner(pingLabel()) : `<svg class="server-signal" viewBox="0 0 16 16" aria-hidden="true">${signalPaths[level]}</svg>`}<span aria-hidden="true">${label}${detail}</span></span>`;
 }
 function updatePingProgress(operation, response) {
   if (operation?.method !== "checkServers" || !response?.progress) return;
@@ -294,20 +298,21 @@ export function renderServerObservation(s, failedRead) {
   // The read-only facade observes the default Mihomo cache, not the selected VPN adapter.
   const vpn = readOnly && (failedRead || !["VPN", "SELECTIVE", "GLOBAL"].includes(s?.routing?.mode))
     ? null : s?.routing?.vpnState;
-  const activeId = readOnly && vpn !== "up" ? null : s?.activeServerId;
-  const active = s?.items.find((r) => r.id === activeId);
+  const activeId = s?.activeServerId;
+  const active = !readOnly || (vpn === "up" && id(activeId))
+    ? s?.items.find((r) => r.id === activeId && (!readOnly || r.present === true)) : undefined;
   $("adminServerCurrent").textContent =
-    active?.name ?? (activeId ? l("Нет в инвентаре", "Not in inventory") : "—");
+    active?.name ?? (!readOnly && activeId ? l("Нет в инвентаре", "Not in inventory") : "—");
   $("activeFlag").hidden = !flags.includes(active?.countryCode);
   $("activeFlag").className =
     "flag " + (flags.includes(active?.countryCode) ? active.countryCode : "");
   const badge = $("adminVpnState");
   if (readOnly) {
     document.querySelector("[data-t=activeServer]").textContent =
-      l("Сервер в кэше Mihomo", "Cached Mihomo server");
+      l("Сервер по прошлому наблюдению Mihomo", "Previously observed Mihomo server");
     badge.textContent = vpn === "up"
-      ? l("Mihomo: запущен (кэш)", "Mihomo: running (cached)")
-      : vpn === "down" ? l("Mihomo: ошибка (кэш)", "Mihomo: failed (cached)")
+      ? l("Ранее Mihomo был запущен (кэш)", "Mihomo was running earlier (cached)")
+      : vpn === "down" ? l("Ранее: ошибка Mihomo (кэш)", "Earlier Mihomo error (cached)")
         : l("Неизвестно", "Unknown");
     badge.className = "badge neutral";
   } else {
@@ -443,7 +448,7 @@ function allowPriority(r) {
   );
 }
 function priorityCell(r) {
-  if (readOnly && stale) return "—";
+  if (readOnly) return priorityOf(r) ?? "—";
   const saving =
     currentOperation()?.kind === "priority" &&
     currentOperation()?.rowId === r.id;
@@ -480,8 +485,11 @@ function rowHtml(r) {
       )
     : (r.selectReason ??
       l("Ручной выбор недоступен", "Manual selection unavailable"));
+  const serverAttrs = readOnly
+    ? 'class="id-cell"'
+    : `class="server-select" role="button" aria-disabled="${!eligible}" tabindex="0" data-server-trigger="${key}" data-focus-key="server:${key}" title="${esc(hint)}" aria-label="${esc(r.name + " · " + hint)}"`;
   return `<tr data-row-id="${key}" ${active ? 'class="is-current-server"' : ""} ${waiting ? 'aria-busy="true"' : ""}>
- <td><span class="server-select" role="button" aria-disabled="${!eligible}" tabindex="0" data-server-trigger="${key}" data-focus-key="server:${key}" title="${esc(hint)}" aria-label="${esc(r.name + " · " + hint)}">${flag(r.countryCode)}<strong>${clipped(r.name)}</strong>${waiting ? spinner(l("Ожидает применения", "Pending application")) : ""}</span><div class="tool-row-caption">${clipped(sourceNames(r).join(" · "))}</div><div class="server-row-badges">${active ? `<span class="badge green">${l("Текущий", "Current")}</span>` : ""}${(target || (active && sel.targetServerId === undefined)) && modeLabel(sel.mode) ? `<span class="badge neutral">${modeLabel(sel.mode)}</span>` : ""}</div></td>
+ <td><span ${serverAttrs}>${flag(r.countryCode)}<strong>${clipped(r.name)}</strong>${waiting ? spinner(l("Ожидает применения", "Pending application")) : ""}</span><div class="tool-row-caption">${clipped(sourceNames(r).join(" · "))}</div><div class="server-row-badges">${active ? `<span class="badge green">${l("Текущий", "Current")}</span>` : ""}${(target || (active && sel.targetServerId === undefined)) && modeLabel(sel.mode) ? `<span class="badge neutral">${modeLabel(sel.mode)}</span>` : ""}</div></td>
  <td class="table-number mono">${pingCell(r)}</td><td class="server-auto-cell">${autoCell(r, key)}</td><td class="table-number ${r.auto?.enabled === false ? "priority-muted" : ""}">${priorityCell(r)}</td></tr>`;
 }
 export const availabilityColumn = {

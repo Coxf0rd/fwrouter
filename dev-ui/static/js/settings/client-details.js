@@ -43,10 +43,34 @@ export function clientProfile(profile, id) {
   if (!isObj(profile) || ((readOnly || profile.id !== undefined) && profile.id !== id))
     throw invalid();
   if (!readOnly) return profile;
-  const { name, address, category, active, egress } = profile;
+  const { name, address, category, active, egress, desiredMode, appliedMode, applyState } = profile;
   if (typeof name !== "string" || !name.trim()) throw invalid();
   // A new projection replaces the old one; omitted fields stay unknown.
-  return { id, name, address, category, active, egress };
+  return { id, name, address, category, active, egress, desiredMode, appliedMode, applyState };
+}
+function readOnlyPolicy(get) {
+  const unknown = l("Неизвестно", "Unknown");
+  const mode = (value) => text(
+    ["GLOBAL", "DIRECT", "SELECTIVE", "VPN", "DISABLED", "ENABLED", "FORCED_VPN", "MIXED"].includes(value)
+      ? value : unknown,
+  );
+  const states = {
+    pending: l("Ожидает применения", "Pending"),
+    applying: l("Применяется", "Applying"),
+    failed: l("Ошибка применения", "Apply failed"),
+    clean: l("Нет ожидающих изменений", "No pending changes"),
+  };
+  const state = get("applyState");
+  return [
+    [l("Сохранённый режим", "Saved mode"), mode(get("desiredMode"))],
+    [l("Политика выхода", "Egress policy"),
+      text(["DIRECT", "VPN"].includes(get("egress")) ? get("egress") : null)],
+    [l("Последний применённый режим", "Last applied mode"), mode(get("appliedMode"))],
+    [l("Применение", "Apply status"),
+      text(typeof state === "string" && Object.hasOwn(states, state) ? states[state] : unknown)],
+    // Neither policy nor the apply record is per-client traffic evidence.
+    [l("Наблюдаемый выход", "Observed egress"), text(unknown)],
+  ];
 }
 function facts(entries) {
   return `<dl class="client-facts">${entries.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
@@ -145,6 +169,7 @@ export function renderClientDetails() {
     profileBusy,
     profileError,
     inventoryStale,
+    inventoryPending,
     weeks,
     trafficBusy,
     trafficError,
@@ -175,7 +200,8 @@ export function renderClientDetails() {
     "Дополнительные сведения",
     "More details",
   );
-  const activity = get("active");
+  const unconfirmed = readOnly && (inventoryPending || inventoryStale || profileError);
+  const activity = unconfirmed ? null : get("active");
   const mode =
     typeof get("routingMode") === "string"
       ? get("routingMode").toUpperCase()
@@ -199,10 +225,7 @@ export function renderClientDetails() {
       l("Активность", "Activity"),
       `<span class="badge ${activity === true && !profileError && !inventoryStale ? "green" : "neutral"}">${esc(activity === true ? l("Активен", "Active") : activity === false ? l("Неактивен", "Inactive") : na())}</span>`,
     ],
-    ...(readOnly ? [
-      [l("Маршрут выхода", "Egress route"),
-        text(["DIRECT", "VPN"].includes(get("egress")) ? get("egress") : null)],
-    ] : [
+    ...(readOnly ? readOnlyPolicy(unconfirmed ? () => null : get) : [
       [l("Первое обнаружение", "First seen"), getTime("firstSeenAt")],
       [l("Последнее обнаружение", "Last seen"), getTime("lastSeenAt")],
       [l("Сетевая активность", "Network activity"), getTime("lastActivityAt")],
@@ -214,16 +237,18 @@ export function renderClientDetails() {
   ]);
   $("clientProfileStatus").textContent = denied || (returnToMonthly && profileError)
     ? l("Сведения о клиенте недоступны.", "Client details unavailable.")
-    : profileError
-      ? l(
-          "Сведения не обновились. Показанные данные могут быть устаревшими.",
-          "Refresh failed. Displayed details may be stale.",
-        )
-      : inventoryStale
-        ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
-        : profileBusy && !profile
-          ? l("Загрузка сведений…", "Loading details…")
-          : "";
+    : inventoryPending
+      ? l("Инвентарь обновляется. Текущие данные не подтверждены.", "Refreshing inventory. Current data is unconfirmed.")
+      : profileError
+        ? l(
+            "Сведения не обновились. Показанные данные могут быть устаревшими.",
+            "Refresh failed. Displayed details may be stale.",
+          )
+        : inventoryStale
+          ? l("Снимок инвентаря устарел.", "The inventory snapshot is stale.")
+          : profileBusy && !profile
+            ? l("Загрузка сведений…", "Loading details…")
+            : "";
   const refresh = $("clientProfileRefresh");
   refresh.title = l(
     "Обновить сведения об устройстве",
@@ -446,8 +471,13 @@ async function loadPeriod(weeks, manual = false) {
     if (current === entry) renderClientDetails();
   }
 }
-export function syncClientRow(row, stale) {
+export function syncClientRow(row, stale, { confirmedAbsent = false, pending = false } = {}) {
   if (!current || !dialog().open) return;
+  // Only a successful, complete read can confirm that this ID is no longer available.
+  if (readOnly && confirmedAbsent) {
+    dialog().close();
+    return;
+  }
   if (readOnly && row !== current.row) {
     current.profileRevision++;
     current.profile = null;
@@ -455,6 +485,7 @@ export function syncClientRow(row, stale) {
   }
   if (row) current.row = visibleRow(row);
   current.inventoryStale = !!stale || (!row && !!current.row.id);
+  current.inventoryPending = pending;
   renderClientDetails();
 }
 export function clearClientDetails() {
@@ -465,7 +496,7 @@ export function clearClientDetails() {
   $("clientExtras").innerHTML = "";
   $("clientProfileStatus").textContent = "";
 }
-export function openClientDetails(row, trigger, stale, fromOverview = false) {
+export function openClientDetails(row, trigger, stale, fromOverview = false, pending = false) {
   if (dialog().open || readDenied("inventory")) return;
   returnToOverview = fromOverview;
   returnToMonthly = readOnly && trigger?.dataset?.monthlyCard !== undefined;
@@ -475,6 +506,7 @@ export function openClientDetails(row, trigger, stale, fromOverview = false) {
     scrollY: window.scrollY,
     trigger,
     inventoryStale: stale,
+    inventoryPending: pending,
     weeks: 1,
     sort: "queries",
     dir: -1,

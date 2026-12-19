@@ -1460,7 +1460,7 @@
           committedMode: adminDeviceMode(item.committed_desired_mode),
           override: adminDeviceMode(item.committed_desired_mode === undefined
             ? item.desired_mode : item.committed_desired_mode),
-          effective_mode: adminDeviceMode(item.effective_mode ?? item.applied_mode),
+          effective_mode: item.apply_state === "clean" ? adminDeviceMode(item.recorded_applied_mode) : "",
           mode_source: item.mode_source,
           supported_admin_modes: item.supported_admin_modes,
           active: Boolean(item.is_active),
@@ -1715,7 +1715,7 @@
           () => Boolean(fresh) && (!aliasDirty || fresh.alias === alias)
             && (!guard || (fresh.aliasGuard?.alias === guard.alias && fresh.mac === device.mac
               && fresh.inventory_role === device.inventory_role && fresh.implementation_kind === device.implementation_kind))
-            && (!modeDirty || fresh.override === mode),
+            && (!modeDirty || fresh.committedMode === mode),
           { timeoutMs: 30000 }
         );
         clearDynamicStatus("adminDevicesState");

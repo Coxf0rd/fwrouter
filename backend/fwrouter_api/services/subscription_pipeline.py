@@ -6,7 +6,10 @@ import re
 import sqlite3
 import subprocess
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fwrouter_api.services.provider_managed import _ProviderAppliedReceipt
 
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.mihomo_config import (
@@ -712,7 +715,30 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
     if getattr(inventory_admission, "refresh_refs", None) is not None and (
         (fixed and not staged_xray_first) or not _subscription_inventory_generation_gate(inventory_admission).get("ok")
     ):
-        return _fixed_unverified({**public_prepared, "inventory_synced": inventory_synced}, "preflight")
+        if fixed:
+            return _fixed_unverified({**public_prepared, "inventory_synced": inventory_synced}, "preflight")
+        code = "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED"
+        failed = {
+            **public_prepared,
+            "ok": False,
+            "stage": "preflight",
+            "outcome": "partial" if inventory_synced else "failed",
+            "completion": "PARTIAL/DEGRADED" if inventory_synced else "FAILED",
+            "inventory_synced": inventory_synced,
+            "runtime_outcome": "not_applied",
+            "runtime_verified": False,
+            "intent_saved": _subscription_intent_saved(refresh),
+            "source_outcomes": _source_outcomes(refresh),
+            "reconcile_pending": False,
+            "recovery_pending": False,
+            "promoted": False,
+            "container_restarted": False,
+            "applied": False,
+            "error_code": code,
+            "error": {"code": code, "message": "Inventory generation could not be verified before runtime apply."},
+        }
+        _write_subscription_terminal_event(failed)
+        return failed
     transition_preflight = _subscription_transition_preflight()
     if not transition_preflight.get("ok"):
         failed = {
@@ -770,8 +796,8 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
             nonstaged_selection.setdefault("operation_id", operation_id)
             nonstaged_selection.setdefault("selection_revision", expected_selection_revision)
         if nonstaged_selection.get("ok", True):
-            from fwrouter_api.services.provider_managed import verify_provider_handoff
-            verification = verify_provider_handoff(prepared)
+            from fwrouter_api.services.provider_managed import verify_provider_handoff_for_apply
+            verification = verify_provider_handoff_for_apply(prepared, operation_id=operation_id)
             if not verification.get("ok"):
                 nonstaged_selection = {
                     **verification,
@@ -818,8 +844,8 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
                     prepublication_selection.setdefault("operation_id", operation_id)
                     prepublication_selection.setdefault("selection_revision", expected_selection_revision)
             if prepublication_selection.get("ok", True):
-                from fwrouter_api.services.provider_managed import verify_provider_handoff
-                verification = verify_provider_handoff(prepared)
+                from fwrouter_api.services.provider_managed import verify_provider_handoff_for_apply
+                verification = verify_provider_handoff_for_apply(prepared, operation_id=operation_id)
                 if not verification.get("ok"):
                     prepublication_selection = {
                         **verification,
@@ -893,7 +919,10 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
             else select_if_current()
         )
         if scope_lost:
-            return _fixed_unverified({**public_prepared, "inventory_synced": inventory_synced}, "selection_verification")
+            return _fixed_unverified(
+                {**public_prepared, "inventory_synced": inventory_synced}, "selection_verification",
+                reconcile_pending=False, recovery_pending=False,
+            )
         selector_ms = round((perf_counter() - selector_started_at) * 1000, 2)
         if xray_vpn_auto_reconcile is None or xray_profile_reconcile is None:
             xray_started_at = perf_counter()
@@ -1045,14 +1074,15 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
             _write_applied_refresh_event(result)
         return result
 
-    error_code = str(
+    auto_generation_lost = scope_lost and not fixed
+    error_code = "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED" if auto_generation_lost else str(
         reconcile.get("error_code")
         or ((reconcile.get("verification_callback_result") or {}).get("error_code") if isinstance(reconcile.get("verification_callback_result"), dict) else None)
         or (reconcile.get("promoted") or {}).get("error_code")
         or (reconcile.get("container") or {}).get("error_code")
         or "SUBSCRIPTION_RUNTIME_RECONCILE_FAILED"
     )
-    error_message = str(
+    error_message = "Inventory generation could not be confirmed during verification." if auto_generation_lost else str(
         reconcile.get("error_message")
         or ((reconcile.get("verification_callback_result") or {}).get("error_message") if isinstance(reconcile.get("verification_callback_result"), dict) else None)
         or (reconcile.get("promoted") or {}).get("error_message")
@@ -1096,7 +1126,7 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
         "completion": "PARTIAL/DEGRADED" if inventory_synced else "FAILED",
         "runtime_outcome": "unverified",
         "recovery_pending": bool(reconcile.get("recovery_pending")) or recovery_unconfirmed,
-        "reconcile_pending": inventory_synced,
+        "reconcile_pending": inventory_synced and not auto_generation_lost,
         "selection_diagnostic": selection_diagnostic,
         "outcome": (
             "partial" if inventory_synced else "unconfirmed"
@@ -1143,11 +1173,14 @@ def _apply_prepared_subscription_refresh_under_xray_guard(
     return result
 
 
-def _fixed_unverified(result: dict[str, Any], stage: str) -> dict[str, Any]:
+def _fixed_unverified(
+    result: dict[str, Any], stage: str, *, reconcile_pending: bool = True, recovery_pending: bool = True,
+) -> dict[str, Any]:
     code = "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
-    result.update(ok=False, status="pending", stage=stage, outcome="partial", completion="PARTIAL/DEGRADED",
+    status = "pending" if reconcile_pending or recovery_pending else "failed"
+    result.update(ok=False, status=status, stage=stage, outcome="partial", completion="PARTIAL/DEGRADED",
                   applied=False, runtime_verified=False, runtime_outcome="unverified",
-                  reconcile_pending=True, recovery_pending=True, last_good_retained=False,
+                  reconcile_pending=reconcile_pending, recovery_pending=recovery_pending, last_good_retained=False,
                   error_code=code, error={"code": code, "message": "Fixed publication could not be verified."})
     _write_subscription_terminal_event(result)
     write_technical_log(component="subscription", event_type="subscription_refresh_partial", level="warning",
@@ -1155,11 +1188,14 @@ def _fixed_unverified(result: dict[str, Any], stage: str) -> dict[str, Any]:
     return result
 
 
-def _confirm_fixed_publication(prepared: dict[str, Any], result: dict[str, Any], admission: Any) -> bool:
+def _confirm_fixed_publication(
+    prepared: dict[str, Any], result: dict[str, Any], admission: Any,
+    *, provider_receipts: tuple[_ProviderAppliedReceipt, ...] = (),
+) -> bool:
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.db.connection import db_session
     from fwrouter_api.services.bootstrap import _has_completed_staged_xray_publication
-    from fwrouter_api.services.provider_managed import ProviderError, record_provider_applied
+    from fwrouter_api.services.provider_managed import ProviderError, record_provider_applied, record_verified_provider_material
 
     profile = result.get("xray_profile_reconcile") or {}
     observed = admission.fixed.observed
@@ -1185,6 +1221,7 @@ def _confirm_fixed_publication(prepared: dict[str, Any], result: dict[str, Any],
                         or not _refresh_owner_matches(connection, admission)):
                     return False
             record_provider_applied(prepared)
+            record_verified_provider_material(provider_receipts, promotion)
     except (OSError, ProviderError, RuntimeError, ValueError, sqlite3.Error):
         return False
     result["inventory_generation_promotion"] = promotion
@@ -1261,9 +1298,12 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
         return blocked
     pending = get_xray_vpn_auto_pending_state()
     revision = int(pending.get("revision") or 0) if pending.get("pending") else None
-    result = _apply_prepared_subscription_refresh_under_xray_guard(
-        prepared, inventory_admission=inventory_admission,
-    )
+    from fwrouter_api.services.provider_managed import collect_provider_applied_receipts, record_verified_provider_material
+
+    with collect_provider_applied_receipts(inventory_admission) as provider_receipts:
+        result = _apply_prepared_subscription_refresh_under_xray_guard(
+            prepared, inventory_admission=inventory_admission,
+        )
     xray_profile_result = result.get("xray_profile_reconcile")
     xray_skipped_safely = bool(
         isinstance(xray_profile_result, dict)
@@ -1283,7 +1323,9 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
     )
     if getattr(inventory_admission, "fixed", None):
         if result.get("ok"):  # Failed staged work has already emitted its terminal outcome.
-            if not publication_complete or not _confirm_fixed_publication(prepared, result, inventory_admission):
+            if not publication_complete or not _confirm_fixed_publication(
+                prepared, result, inventory_admission, provider_receipts=tuple(provider_receipts),
+            ):
                 return _fixed_unverified(result, "inventory_generation_promotion")
             _write_applied_refresh_event(result)
         return result
@@ -1291,6 +1333,8 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
         from fwrouter_api.adapters.xray_common import xray_writer_guard
         with xray_writer_guard(timeout_seconds=5.0):
             promotion = _promote_subscription_inventory_generation(inventory_admission)
+            if promotion.get("ok") is True:
+                record_verified_provider_material(tuple(provider_receipts), promotion)
         result["inventory_generation_promotion"] = promotion
         if not promotion.get("ok"):
             result.update({

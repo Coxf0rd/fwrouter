@@ -50,7 +50,7 @@
       read("inventory", `?includeInactive=${encodeURIComponent(String(includeInactive))}`),
     getSubscriptions: () => read("subscriptions"),
     getModules: () => read("modules"),
-    getEvents: () => read("events"),
+    getEvents: (options) => read("events", options?.window === "audit" ? "?window=audit" : ""),
     getHealth: () => read("health"),
     getRules: () => read("rules"),
     getClientDetails: async (id) => {

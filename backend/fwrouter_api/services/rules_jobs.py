@@ -1,9 +1,22 @@
 from __future__ import annotations
 
-from typing import Any
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, TypeGuard
 
 from fwrouter_api.adapters.rules_sources import RulesSourceFetchError, RulesSourcePayload
+from fwrouter_api.adapters.xray_common import xray_writer_guard
 from fwrouter_api.services import rules as rules_service
+from fwrouter_api.services.rules_state_files import publish_rules_candidate_files, write_rules_job_candidate
+from fwrouter_api.services.rules_state_metadata import (
+    StaleRulesUpdate,
+    mark_owned_rules_version_noop_success,
+    mark_rules_job_success,
+    owned_full_update_write,
+    require_full_update_owner,
+    update_rules_metadata_records,
+)
 
 
 def _sanitize_fetch_metadata(fetch_metadata: Any) -> list[dict[str, Any]]:
@@ -102,6 +115,58 @@ def _payload_to_text(payload: RulesSourcePayload | dict[str, Any] | list[str] | 
     }
 
 
+def _rules_reconcile_complete(dns: dict[str, Any], mihomo: dict[str, Any]) -> bool:
+    def confirmed(value: Any) -> TypeGuard[dict[str, Any]]:
+        return isinstance(value, dict) and value.get("ok") is True and value.get("skipped", False) is False
+
+    # DNS can return an ok-only skip when the effective artifact is missing.
+    # A warning remains a warning, but must not suppress the next reconciliation.
+    if not (confirmed(dns) and confirmed(dns.get("dns_capture")) and confirmed(dns.get("selective_status"))):
+        return False
+    promoted, container = mihomo.get("promoted"), mihomo.get("container")
+    if not (confirmed(mihomo) and mihomo.get("state_consistency_ok") is True
+            and confirmed(promoted) and confirmed(container)):
+        return False
+    reason = mihomo.get("reconcile_reason")
+    if reason == "structural_change":
+        return (promoted.get("promoted") is True
+                and mihomo.get("reconcile_action") == container.get("action") == "force_recreate")
+    return (reason in ("unchanged_config", "input_fingerprint_unchanged")
+            and promoted.get("promoted") is False
+            and mihomo.get("reconcile_action") == container.get("action") == "none")
+
+
+def _has_completed_update_stamp(metadata: Any) -> bool:
+    # Promotion writes metadata before DNS/Mihomo and job settlement. A failed
+    # or unidentifiable publisher is not evidence that reconciliation finished.
+    if not isinstance(metadata, dict) or metadata.get("status") != "success":
+        return False
+    publisher = metadata.get("last_job_id")
+    if not isinstance(publisher, str) or not publisher.strip():
+        return False
+    with rules_service.db_session() as connection:
+        row = connection.execute(
+            """
+            SELECT result_json FROM jobs WHERE job_id = ? AND job_type = ? AND lock_key = ?
+              AND status = 'success' AND datetime(started_at) = started_at
+              AND datetime(finished_at) = finished_at
+            """,
+            (publisher, rules_service.JOB_TYPE_RULES_FULL_UPDATE, rules_service.LOCK_RULES_APPLY),
+        ).fetchone()
+    if row is None:
+        return False
+    try:
+        result = json.loads(row["result_json"])
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(result, dict) and result.get("__truncated__", False) is False
+        and result.get("job_id") == publisher and result.get("job_status") == "success"
+        and result.get("status") == "success" and result.get("stage") in ("commit", "noop")
+        and result.get("reconcile_complete") is True
+    )
+
+
 def _is_full_update_noop(
     *,
     texts: dict[str, Any],
@@ -170,7 +235,16 @@ def _try_full_update_version_noop(job_id: str, texts: dict[str, Any]) -> dict[st
     ):
         return None
 
-    state = rules_service.mark_rules_job_success(job_id=job_id, update_type="full_update")
+    state = mark_owned_rules_version_noop_success(job_id=job_id)
+    if state is None:
+        return {
+            "job_status": "failed",
+            "job_id": job_id,
+            "error_code": "RULES_JOB_STALE",
+            "error_message": "This job no longer owns the current rules update.",
+            "stage": "version_noop",
+            "changed": False,
+        }
     result = {
         "job_status": "success",
         "job_id": job_id,
@@ -194,10 +268,82 @@ def _try_full_update_version_noop(job_id: str, texts: dict[str, Any]) -> dict[st
 
 
 def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
-    job_id = str(job["job_id"])
-    requested_by = str(job.get("requested_by") or "api")
-    rules_service.mark_rules_job_running(job_id=job_id, update_type="full_update")
+    job_id = job.get("job_id")
+    started = False
+    try:
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise StaleRulesUpdate("start")
+        rules_service.mark_rules_job_running(job_id=job_id, update_type="full_update")
+        started = True
+        return _run_started_full_update(job_id, str(job.get("requested_by") or "api"))
+    except StaleRulesUpdate as exc:
+        return {
+            "job_status": "failed",
+            "job_id": job_id,
+            "error_code": "RULES_JOB_STALE",
+            "error_message": "This job no longer owns the current rules update.",
+            "stage": str(exc),
+        }
+    except Exception:
+        if started:
+            # Preserve the manager's original exception and terminal outcome.
+            # Only a still-running owner may project this failure.
+            try:
+                rules_service.mark_rules_job_failed(
+                    job_id=job_id, update_type="full_update", code="JOB_HANDLER_FAILED",
+                    message="Unexpected failure during the rules update.",
+                )
+            except Exception:
+                pass
+        raise
 
+
+@contextmanager
+def _owned_full_update_effect(
+    job_id: str, *, stage: str, expected_state: dict[str, Any],
+) -> Iterator[None]:
+    # New starts and manual saves share the writer guard. A job may settle
+    # during one synchronous effect, but its successor cannot enter until it
+    # returns. Recheck before the next effect. Never keep this DB transaction
+    # open across filesystem publication, apply, or runtime reconciliation.
+    with xray_writer_guard():
+        with rules_service.db_session() as connection:
+            connection.execute("BEGIN")
+            require_full_update_owner(connection, job_id, stage=stage, expected_state=expected_state)
+        yield
+
+
+def _record_full_update_success(
+    connection: Any, job_id: str, effective_artifact: dict[str, Any], metadata: dict[str, Any],
+) -> dict[str, Any]:
+    state = mark_rules_job_success(job_id=job_id, update_type="full_update", connection=connection)
+    update_rules_metadata_records(
+        job_id=job_id,
+        effective_artifact=effective_artifact,
+        big_direct_version=metadata["versions"][rules_service.RULESET_BIG_DIRECT],
+        big_vpn_version=metadata["versions"][rules_service.RULESET_BIG_VPN],
+        source_urls=metadata["source_urls"],
+        fetch_summary=metadata["fetch_summary"],
+        status="active",
+        connection=connection,
+    )
+    return state
+
+
+def _write_rejected_candidate(
+    *, job_id: str, expected_state: dict[str, Any], effective_artifact: dict[str, Any],
+    downloads: dict[str, str], download_metadata: dict[str, Any], validations: dict[str, dict[str, Any]],
+) -> None:
+    candidate_text = "# invalid rules candidate\n"
+    write_rules_job_candidate(
+        job_id=job_id, effective_artifact=effective_artifact, candidate_text=candidate_text,
+        downloads=downloads, download_metadata=download_metadata, validations=validations,
+    )
+    with _owned_full_update_effect(job_id, stage="candidate", expected_state=expected_state):
+        publish_rules_candidate_files(effective_artifact=effective_artifact, candidate_text=candidate_text)
+
+
+def _run_started_full_update(job_id: str, requested_by: str) -> dict[str, Any]:
     texts = rules_service.get_manual_rules_texts()
     manual_validation = rules_service.validate_manual_rules(texts["active_text"] or "")
     static_direct_validation = rules_service.validate_value_list(
@@ -221,7 +367,8 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         rules_service.write_job_json_artifact(job_id, "rules/result.json", failure)
         return failure
 
-    version_noop = _try_full_update_version_noop(job_id, texts)
+    can_skip = _has_completed_update_stamp(texts.get("metadata"))
+    version_noop = _try_full_update_version_noop(job_id, texts) if can_skip else None
     if version_noop is not None:
         return version_noop
 
@@ -323,6 +470,21 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
             big_direct_validation=big_direct_validation,
         )
         failure_message = str(big_vpn_policy["errors"][0]["message"])
+        _write_rejected_candidate(
+            job_id=job_id,
+            expected_state=texts["state"],
+            effective_artifact=effective_artifact,
+            downloads=download_texts,
+            download_metadata=download_metadata,
+            validations={
+                rules_service.RULESET_BIG_DIRECT: big_direct_validation,
+                rules_service.RULESET_BIG_VPN: {
+                    **big_vpn_validation,
+                    "source_policy": big_vpn_policy,
+                },
+                f"{rules_service.RULESET_BIG_VPN}_source_policy": big_vpn_policy,
+            },
+        )
         failure = {
             "job_status": "failed",
             "error_code": "RULES_SOURCE_POLICY_VIOLATION",
@@ -345,21 +507,6 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
                 },
             ),
         }
-        rules_service.write_rules_candidate(
-            job_id=job_id,
-            effective_artifact=effective_artifact,
-            candidate_text="# invalid rules candidate\n",
-            downloads=download_texts,
-            download_metadata=download_metadata,
-            validations={
-                rules_service.RULESET_BIG_DIRECT: big_direct_validation,
-                rules_service.RULESET_BIG_VPN: {
-                    **big_vpn_validation,
-                    "source_policy": big_vpn_policy,
-                },
-                f"{rules_service.RULESET_BIG_VPN}_source_policy": big_vpn_policy,
-            },
-        )
         rules_service.write_job_json_artifact(job_id, "rules/result.json", failure)
         rules_service.write_operational_log(
             level="warning",
@@ -374,6 +521,21 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
             *big_direct_validation["errors"],
             *big_vpn_validation["errors"],
         ]
+        _write_rejected_candidate(
+            job_id=job_id,
+            expected_state=texts["state"],
+            effective_artifact=rules_service.build_effective_rules_artifact(
+                manual_validation=manual_validation,
+                selective_default=str(texts["state"]["selective_default"]),
+                static_direct_validation=static_direct_validation,
+            ),
+            downloads=download_texts,
+            download_metadata=download_metadata,
+            validations={
+                rules_service.RULESET_BIG_DIRECT: big_direct_validation,
+                rules_service.RULESET_BIG_VPN: big_vpn_validation,
+            },
+        )
         failure = {
             "job_status": "failed",
             "error_code": "RULES_VALIDATION_FAILED",
@@ -395,21 +557,6 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
                 },
             ),
         }
-        rules_service.write_rules_candidate(
-            job_id=job_id,
-            effective_artifact=rules_service.build_effective_rules_artifact(
-                manual_validation=manual_validation,
-                selective_default=str(texts["state"]["selective_default"]),
-                static_direct_validation=static_direct_validation,
-            ),
-            candidate_text="# invalid rules candidate\n",
-            downloads=download_texts,
-            download_metadata=download_metadata,
-            validations={
-                rules_service.RULESET_BIG_DIRECT: big_direct_validation,
-                rules_service.RULESET_BIG_VPN: big_vpn_validation,
-            },
-        )
         rules_service.write_job_json_artifact(job_id, "rules/result.json", failure)
         return failure
 
@@ -421,7 +568,7 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         big_vpn_validation=big_vpn_validation,
     )
     candidate_text = rules_service.render_effective_rules_text(effective_artifact)
-    rules_service.write_rules_candidate(
+    write_rules_job_candidate(
         job_id=job_id,
         effective_artifact=effective_artifact,
         candidate_text=candidate_text,
@@ -435,7 +582,7 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    if _is_full_update_noop(
+    if can_skip and _is_full_update_noop(
         texts=texts,
         direct_info=direct_info,
         vpn_info=vpn_info,
@@ -461,29 +608,20 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
                 rules_service.RULESET_BIG_VPN: vpn_fetch_summary,
             },
         )
-        rules_service.atomic_write_json(texts["metadata_path"], metadata)
-        state = rules_service.mark_rules_job_success(job_id=job_id, update_type="full_update")
-        rules_service.update_rules_metadata_records(
-            job_id=job_id,
-            effective_artifact=effective_artifact,
-            big_direct_version=direct_info["version_name"],
-            big_vpn_version=vpn_info["version_name"],
-            source_urls={
-                rules_service.RULESET_BIG_DIRECT: direct_info["source_urls"],
-                rules_service.RULESET_BIG_VPN: vpn_info["source_urls"],
-            },
-            fetch_summary={
-                rules_service.RULESET_BIG_DIRECT: direct_fetch_summary,
-                rules_service.RULESET_BIG_VPN: vpn_fetch_summary,
-            },
-            status="active",
-        )
+        # Diagnostic candidates are separately atomic files, not acceptance
+        # evidence. Write the stamp only after both replacements succeeded.
+        with _owned_full_update_effect(job_id, stage="noop", expected_state=texts["state"]):
+            publish_rules_candidate_files(effective_artifact=effective_artifact, candidate_text=candidate_text)
+            rules_service.atomic_write_json(texts["metadata_path"], metadata)
+        with owned_full_update_write(job_id, stage="noop", expected_state=texts["state"]) as (connection, _):
+            state = _record_full_update_success(connection, job_id, effective_artifact, metadata)
         result = {
             "job_status": "success",
             "job_id": job_id,
             "status": "success",
             "stage": "noop",
             "changed": False,
+            "reconcile_complete": can_skip,
             "rules_state": state,
             "versions": {
                 rules_service.RULESET_BIG_DIRECT: direct_info["version_name"],
@@ -499,12 +637,16 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         )
         return result
 
-    apply_result = rules_service.run_apply_pipeline(
-        job_id=job_id,
-        reason=rules_service.JOB_TYPE_RULES_FULL_UPDATE,
-        mode=rules_service.ApplyMode.APPLY,
-        input_data={"intent": rules_service.JOB_TYPE_RULES_FULL_UPDATE, "requested_by": requested_by},
-    )
+    with _owned_full_update_effect(job_id, stage="candidate", expected_state=texts["state"]):
+        publish_rules_candidate_files(effective_artifact=effective_artifact, candidate_text=candidate_text)
+
+    with _owned_full_update_effect(job_id, stage="apply", expected_state=texts["state"]):
+        apply_result = rules_service.run_apply_pipeline(
+            job_id=job_id,
+            reason=rules_service.JOB_TYPE_RULES_FULL_UPDATE,
+            mode=rules_service.ApplyMode.APPLY,
+            input_data={"intent": rules_service.JOB_TYPE_RULES_FULL_UPDATE, "requested_by": requested_by},
+        )
     if not apply_result["ok"]:
         result = {
             "job_status": "failed",
@@ -566,16 +708,18 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
             rules_service.RULESET_BIG_VPN: vpn_fetch_summary,
         },
     )
-    promoted = rules_service.write_active_rules_state(
-        manual_active_text=None,
-        big_direct_text=big_direct_validation["normalized_text"],
-        big_vpn_text=big_vpn_validation["normalized_text"],
-        effective_artifact=effective_artifact,
-        metadata=metadata,
-    )
+    with _owned_full_update_effect(job_id, stage="promote", expected_state=texts["state"]):
+        promoted = rules_service.write_active_rules_state(
+            manual_active_text=None,
+            big_direct_text=big_direct_validation["normalized_text"],
+            big_vpn_text=big_vpn_validation["normalized_text"],
+            effective_artifact=effective_artifact,
+            metadata=metadata,
+        )
     from fwrouter_api.services.dnsmasq import reconcile_dnsmasq_rules
 
-    dnsmasq_reconcile = reconcile_dnsmasq_rules()
+    with _owned_full_update_effect(job_id, stage="dnsmasq", expected_state=texts["state"]):
+        dnsmasq_reconcile = reconcile_dnsmasq_rules()
     if not dnsmasq_reconcile.get("ok"):
         rules_service.write_operational_log(
             level="warning",
@@ -584,7 +728,8 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
             details={"job_id": job_id, "dnsmasq": dnsmasq_reconcile},
         )
 
-    mihomo_reconcile = rules_service.reconcile_mihomo_runtime()
+    with _owned_full_update_effect(job_id, stage="mihomo", expected_state=texts["state"]):
+        mihomo_reconcile = rules_service.reconcile_mihomo_runtime()
     if not mihomo_reconcile["ok"]:
         result = {
             "job_status": "failed",
@@ -611,22 +756,8 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         rules_service.write_job_json_artifact(job_id, "rules/result.json", result)
         return result
 
-    state = rules_service.mark_rules_job_success(job_id=job_id, update_type="full_update")
-    rules_service.update_rules_metadata_records(
-        job_id=job_id,
-        effective_artifact=effective_artifact,
-        big_direct_version=direct_info["version_name"],
-        big_vpn_version=vpn_info["version_name"],
-        source_urls={
-            rules_service.RULESET_BIG_DIRECT: direct_info["source_urls"],
-            rules_service.RULESET_BIG_VPN: vpn_info["source_urls"],
-        },
-        fetch_summary={
-            rules_service.RULESET_BIG_DIRECT: direct_fetch_summary,
-            rules_service.RULESET_BIG_VPN: vpn_fetch_summary,
-        },
-        status="active",
-    )
+    with owned_full_update_write(job_id, stage="commit", expected_state=texts["state"]) as (connection, _):
+        state = _record_full_update_success(connection, job_id, effective_artifact, metadata)
 
     result = {
         "job_status": "success",
@@ -634,6 +765,7 @@ def run_rules_full_update(job: dict[str, Any]) -> dict[str, Any]:
         "status": "success",
         "stage": "commit",
         "changed": True,
+        "reconcile_complete": _rules_reconcile_complete(dnsmasq_reconcile, mihomo_reconcile),
         "apply": apply_result,
         "mihomo": mihomo_reconcile,
         "rules_state": state,

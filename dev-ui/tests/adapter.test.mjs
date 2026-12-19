@@ -33,6 +33,13 @@ test("the read-only UI links back to the local primary UI without a referrer", a
   const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
   assert.match(html, /<a [^>]*href="\/" referrerpolicy="no-referrer" data-t="mainUI"/);
   assert.match(html, /<a [^>]*href="\/\?view=settings" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-t="mainSettings"/);
+  assert.equal(html.match(/data-t="mainUI"/g)?.length, 1);
+  const fallback = html.indexOf('data-t="mainUI"');
+  const status = html.indexOf('id="connectionWarning"');
+  assert.ok(status >= 0 && status < fallback && fallback < html.indexOf("data-scope="));
+  const settings = html.indexOf('data-t="mainSettings"');
+  const editorLink = html.indexOf('id="rulesEditorLink"');
+  assert.ok(editorLink >= 0 && editorLink < settings && settings < html.indexOf('id="rawRulesEditor"'));
 });
 
 test("adapter exposes only same-origin GET projections", async () => {
@@ -258,6 +265,9 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(monthlyStatus(page), /актуальность и полнота данных по строкам не подтверждены/);
       const wall = "2026-04-02 10:00:00";
       assert.equal(monthlyStamp(wall), wall + " (пояс не указан)");
+      const fractionalWall = wall + ".123456";
+      assert.equal(monthlyStamp(fractionalWall), fractionalWall + " (пояс не указан)");
+      assert.equal(monthlyStamp("2026-02-30 10:00:00.123456"), "Нет данных");
       assert.equal(monthlyStamp("2026-04-02T13:00:00+03:00"), monthlyStamp("2026-04-02T10:00:00Z"));
       assert.equal(monthlyStamp("2026-02-30 10:00:00"), "Нет данных");
       assert.match(monthlyStatus({ ...page, lastCollectedAt: wall }), /не дата строк/);
@@ -339,7 +349,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(reads.length, 0);
       const snapshot = {
         aggregation: "subject-calendar-month", complete: true,
-        items: [{ subject_id: "a", subjectName: "old-owner", period_month: "2026-07" }],
+        items: [{
+          subject_id: "a", subjectName: "old-owner", period_month: "2026-07",
+          updated_at: "2026-07-12T10:00:00.123456",
+          direct_rx_bytes: 0, direct_tx_bytes: 0,
+          vpn_rx_bytes: 11,
+          blocked_rx_bytes: Number.MAX_SAFE_INTEGER, blocked_tx_bytes: 1,
+        }],
       };
       const full = json({ ok: true, data: snapshot });
       const cached = json({ ok: true, data: {
@@ -353,6 +369,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
         json({ ok: true, data: { ...snapshot, source: "fwrouter", items: [] } }));
       assert.equal(await enterTraffic(), true);
       assert.match(table.innerHTML, /old-owner/);
+      assert.match(table.innerHTML, /2026-07-12T10:00:00\.123456 \(пояс не указан\)/);
+      assert.match(table.innerHTML, /<strong>0 B<\/strong><small>Вход: 0 B · Выход: 0 B/);
+      assert.match(table.innerHTML, /<strong>Нет данных<\/strong><small>Вход: 11 B · Выход: Нет данных/);
+      assert.match(table.innerHTML, /<strong>Нет данных<\/strong><small>Вход: [^<]+ TiB · Выход: 1 B/);
       assert.equal(elements.monthlyTrafficFilter.hidden, false);
       assert.match(month.innerHTML, /Все месяцы.*2026-07.*2026-06/);
       assert.match(status.textContent, /minis_metrics.*Кэш, данные могут быть устаревшими.*2 из 2/);
@@ -482,32 +502,62 @@ test("read-only views interpret the actual facade projections", async (t) => {
         settings.bar.change({ target: { dataset: { tableFilter }, value } });
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
       const module = { id: "m", name: "Module-M", category: "modules", active: true, status: "active" };
+      const connectionId = "connection:0123456789abcdef01234567";
       const items = [{ ...client, egress: "VPN" }, { ...client, id: "b", egress: "DIRECT" },
         { ...module, egress: "VPN" },
         { ...module, id: "p", name: "Module-P", status: "partial" },
         { ...client, id: "n", category: "network", name: "Twin", route: "VPN" },
         { ...client, id: "e", category: "external", name: "Twin", egress: "direct" },
-        { ...client, category: "connections", id: "link", name: "Link", egress: "DIRECT" }];
+        { ...client, category: "connections", id: connectionId, name: "Link", egress: "DIRECT" }];
       const full = json({ ok: true, data: { items, complete: true } });
+      const lifecycleCases = [
+        ["managed", "managed", "FWRouter"],
+        ["external", "external", "Внешний оператор"],
+        ["none", "none", "Управление не настроено"],
+        ["older", undefined, "Неизвестно"],
+        ["bad", "fixture-private-mode", "Неизвестно"],
+      ];
       const modules = json({ ok: true, data: {
         items: [
           { ...module, typeId: "type", enabled: false, connected: true },
           { id: "p", name: "Module-P", typeId: "type", status: "partial", enabled: true, connected: false },
-          { id: "link", name: "Link", typeId: "external", status: "unknown", enabled: true, connected: null },
+          { id: connectionId, name: "Link", typeId: "external_vpn_module",
+            status: "disabled", enabled: false, connected: null, lifecycleMode: "external" },
+          ...lifecycleCases.map(([id, lifecycleMode]) => ({
+            ...module, id: "module:" + id, typeId: "type",
+            enabled: true, connected: true, lifecycleMode,
+          })),
         ], types: [], complete: true,
       } });
       replies.push(full, json({ ok: true, data: { items, complete: false } }),
         json({ ok: true, data: { items: [client, client], complete: true } }), full,
         modules, json(null, 503), modules);
+      const inventoryTabs = [elements.deviceTabs, elements.settingsClientTabs];
+      const assertUnknownCounts = () => {
+        for (const tabs of inventoryTabs) {
+          assert.match(tabs.innerHTML, /class="seg__count">—</);
+          assert.doesNotMatch(tabs.innerHTML, /class="seg__count">\d+</);
+        }
+      };
+      const assertConfirmedCounts = () => {
+        for (const tabs of inventoryTabs) {
+          assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
+          assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
+          const hostTab = tabs.innerHTML.split("</button>").find((tab) => tab.includes('data-cat="host"'));
+          assert.match(hostTab, /class="seg__count">0</);
+        }
+      };
+      renderDevices();
+      renderDevices(true);
+      assertUnknownCounts();
       const first = loadInitialInventory();
+      assertUnknownCounts();
       assert.equal(loadInitialInventory(), first);
       assert.equal(await first, true);
       assert.equal(loadInitialInventory(), undefined);
       assert.match(admin.innerHTML, /badge green/);
-      for (const tabs of [elements.deviceTabs, elements.settingsClientTabs]) {
-        assert.match(tabs.innerHTML, /data-cat="network">.*?Сети и прочие<span class="seg__count">1</);
-        assert.match(tabs.innerHTML, /data-cat="external">.*?Внешние<span class="seg__count">1</);
-      }
+      assertConfirmedCounts();
+      assert.match(settings.innerHTML, /Политика выхода/);
       const egressCells = /<td>(DIRECT|VPN)<\/td>/g;
       assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
       assert.doesNotMatch(admin.innerHTML, /snapshot-egress|<td>(DIRECT|VPN)<\/td>/);
@@ -525,8 +575,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(reads.length, beforeFilter, "Sorting and filtering must not read the API");
 
       const partial = loadInventory();
+      assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null, "Pending inventory is unclassified");
       assert.equal(await partial, false);
+      assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null);
       assert.doesNotMatch(settings.innerHTML, /badge green/);
       filter("deviceActive");
@@ -534,11 +586,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       filter("deviceUnknown");
       assert.match(settings.innerHTML, /LAN-client/);
       assert.equal(await loadInventory(), false);
+      assertUnknownCounts();
       const inventoryRetry = loadInventory();
       assert.doesNotMatch(admin.innerHTML, /badge green/);
       assert.match(elements.inventoryStatus.textContent, /устаревшие/);
       assert.equal(await inventoryRetry, true);
       assert.match(admin.innerHTML, /badge green/);
+      assertConfirmedCounts();
       filter("");
       assert.deepEqual(settings.innerHTML.match(egressCells), ["<td>VPN</td>", "<td>DIRECT</td>"]);
       filter("module:active");
@@ -774,6 +828,62 @@ test("read-only views interpret the actual facade projections", async (t) => {
       await loadServerInventory();
       noSelection();
       assert.equal(await loadServerInventory(), true);
+      await t.test("read-only server rows show only confirmed latency without a selection button", async (clock) => {
+        let now = Date.parse("2026-04-02T10:00:00Z"), expire;
+        clock.mock.method(Date, "now", () => now);
+        globalThis.setTimeout.mock.mockImplementationOnce((fn) => { expire = fn; });
+        const observation = {
+          state: "available", checkedAt: "2026-04-02T10:00:00Z", freshUntil: "2026-04-02T10:01:00Z",
+        };
+        const item = (id, check) => ({ ...twin, id, check: { ...observation, ...check } });
+        replies.push(ok({ items: [
+          { ...item("zero", { latencyMs: 0 }), auto: { priority: 0 } }, item("timed", { latencyMs: 17 }),
+          item("missing", {}), item("invalid", { latencyMs: -1 }),
+          item("unconfirmed", { latencyMs: 28, freshUntil: undefined }),
+          item("failed", { latencyMs: 32, state: "failed" }),
+          item("undated", { latencyMs: 43, checkedAt: null }),
+          item("future", { latencyMs: 54, checkedAt: "2026-04-02T10:00:01Z", freshUntil: null }),
+          item("bad-expiry", { latencyMs: 65, freshUntil: "invalid" }),
+          item("empty-window", { latencyMs: 76, freshUntil: observation.checkedAt }),
+        ] }), json(null, 503), ok(servers));
+        assert.equal(await loadServerInventory(), true);
+        // Check the visible cell separately from its hover title and accessible description.
+        const cell = (id, index) => row(id).split("</td>")[index].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        const visible = (id) => cell(id, 1);
+        const caption = (id) => {
+          const html = row(id).split("</td>")[1];
+          const title = / title="([^"]+)"/.exec(html)?.[1];
+          assert.ok(title, id);
+          assert.equal(/ aria-label="([^"]+)"/.exec(html)?.[1], title, id);
+          return title;
+        };
+        assert.doesNotMatch(serverTable.innerHTML, /data-server-trigger|data-priority|role="button"|Ручной выбор недоступен/);
+        assert.equal(cell("zero", 3), "0");
+        assert.equal(cell("timed", 3), "—");
+        assert.equal(visible("zero"), "Доступен 0 мс");
+        assert.equal(visible("timed"), "Доступен 17 мс");
+        assert.equal(visible("missing"), "Доступен Нет данных");
+        assert.equal(visible("invalid"), "Доступен Нет данных");
+        assert.equal(visible("unconfirmed"), "Неизвестно Ранее: 28 мс");
+        assert.match(caption("unconfirmed"), /В кэше: Доступен/);
+        for (const id of ["undated", "future", "bad-expiry", "empty-window"]) {
+          assert.equal(visible(id), "Неизвестно");
+          assert.doesNotMatch(caption(id), /В кэше:|Ранее:/);
+        }
+        assert.equal(visible("failed"), "Ошибка проверки");
+        const beforeExpiry = reads.length;
+        now = Date.parse(observation.freshUntil);
+        expire();
+        assert.equal(visible("timed"), "Неизвестно Ранее: 17 мс");
+        assert.match(caption("timed"), /В кэше: Доступен/);
+        assert.match(caption("failed"), /В кэше: Ошибка проверки/);
+        assert.equal(reads.length, beforeExpiry);
+        assert.equal(await loadServerInventory(), false);
+        assert.equal(visible("timed"), "Неизвестно");
+        assert.doesNotMatch(caption("timed"), /В кэше:|Ранее:/);
+        assert.doesNotMatch(caption("failed"), /В кэше:|Ранее:/);
+        assert.equal(await loadServerInventory(), true);
+      });
       await exercise("subscriptions", loadSubscriptions, renderSubscriptions, {
         sources: [{ id: "s", name: "private-subscription" }], vpnAutoSourceId: "s",
       }, () => contains("subscriptionsList", "subscriptionDetail", "subscriptionsSummary"));
@@ -802,6 +912,34 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.doesNotMatch(list.innerHTML, /Ограничение VPN-auto/);
       await loadSubscriptions();
       assert.doesNotMatch(list.innerHTML, /Ограничение VPN-auto/);
+      const details = el("subscriptionDetail");
+      const counted = { sources: [
+        { ...a, enabled: true, serverCount: 0 },
+        { ...b, serverCount: -1 },
+        { id: "large", name: "Large", serverCount: Number.MAX_SAFE_INTEGER + 1 },
+      ] };
+      replies.push(ok(counted), json(null, 503), ok({ sources: [{ ...a, enabled: false, serverCount: 3 }] }));
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /Серверов: 0</);
+      assert.equal(list.innerHTML.match(/Серверов: —</g)?.length, 2);
+      assert.match(details.innerHTML, /Источник включён<\/dt><dd>Да<.*Серверов в инвентаре<\/dt><dd>0</);
+      await loadSubscriptions();
+      assert.match(el("subscriptionFeedback").textContent, /данные устарели/);
+      assert.doesNotMatch(list.innerHTML, /Серверов: \d/);
+      assert.match(details.innerHTML, /Источник включён<\/dt><dd>Нет данных<.*Серверов в инвентаре<\/dt><dd>Нет данных</);
+      list.onclick({ target: { closest: () => ({ dataset: { source: "1" } }) } });
+      assert.doesNotMatch(details.innerHTML, /<dd>Нет<\/dd>|<dd>-1</);
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /Серверов: 3</);
+      assert.match(details.innerHTML, /Источник включён<\/dt><dd>Нет<.*Серверов в инвентаре<\/dt><dd>3</);
+      replies.push(ok({ sources: [] }), json(null, 503), ok({ sources: [] }));
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /Нет сохранённых источников/);
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /Нет данных/);
+      assert.equal(details.innerHTML, "");
+      await loadSubscriptions();
+      assert.match(list.innerHTML, /Нет сохранённых источников/);
       await exercise("rules", loadPolicy, renderPolicy, {
         groups: { manual: { source: "private-source" } },
         refilter: { source: "private-filter" }, rawRules: "private-raw",
@@ -810,45 +948,58 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(el("rulesText").value, "");
       assert.equal(el("updateRefilter").hidden, true);
       assert.equal(el("rulesEditorLink").hidden, false);
-      const groups = {
-        protected: { decision: "DIRECT", configuration: "unknown" },
-        default: { decision: "DIRECT", configuration: "saved" },
-      };
-      const policyWith = (configuration) => ok({ groups, refilter: { configuration, runtime: "unknown" } });
+      const policyWith = (refilter, configuration, decision) => ok({
+        groups: {
+          protected: { decision: "DIRECT", configuration: "unknown" },
+          default: { decision, configuration, runtime: "applied" },
+        },
+        refilter: { configuration: refilter, runtime: "unknown" },
+      });
       const operation = el("refilterFacts"), policyView = el("rulesPolicyView");
-      replies.push(policyWith("not_configured"), json(null, 503), policyWith("running"),
-        policyWith("failed"), policyWith("success"), json(null, 403));
+      const defaultRow = () => policyView.innerHTML.split('data-block="default"')[1] || "";
+      const unconfirmed = () => {
+        assert.match(defaultRow(), /Сохранённый выбор: Нет данных.*Сохранение не подтверждено/);
+        assert.doesNotMatch(defaultRow(), /DIRECT|VPN|Выбор по умолчанию сохранён|Применено/);
+      };
+      const unknownOperation = () => {
+        assert.match(operation.innerHTML, /Результат операции Re-filter.*Нет данных/);
+        assert.doesNotMatch(operation.innerHTML, /Выполнялась|Завершилась|Сохранена|Применено|badge green/);
+      };
+      replies.push(policyWith("not_configured", "saved", "DIRECT"), json(null, 503),
+        policyWith("running", "unknown", "DIRECT"), policyWith("failed", "saved", { mode: "VPN" }),
+        policyWith("success", "saved", "VPN"), json(null, 403));
       await loadPolicy();
-      assert.match(operation.innerHTML, /Не настроено/);
-      const defaults = policyView.innerHTML;
-      assert.match(defaults, /Встроенное правило/);
-      assert.match(defaults, /Решение: DIRECT/);
-      assert.match(defaults, /Сохранение не подтверждено/);
-      assert.doesNotMatch(defaults, /Сохранена|Сохранено|Применено/);
+      assert.match(policyView.innerHTML, /Встроенное правило/);
+      assert.match(defaultRow(), /Сохранённый выбор: DIRECT.*Выбор по умолчанию сохранён/);
+      assert.doesNotMatch(defaultRow(), /Применено/);
+      unknownOperation();
       await loadPolicy();
       assert.match(el("refilterProgress").textContent, /устаревшие данные/);
+      unconfirmed();
       const rereadPolicy = loadPolicy();
       assert.match(el("refilterProgress").textContent, /устаревшие данные/);
       assert.equal(await rereadPolicy, true);
       assert.equal(el("refilterProgress").textContent, "");
-      assert.match(operation.innerHTML, /Состояние операции по снимку.*Выполнялась/);
+      unconfirmed();
+      unknownOperation();
       await loadPolicy();
-      assert.match(operation.innerHTML, /Завершилась с ошибкой/);
+      unconfirmed();
+      unknownOperation();
       await loadPolicy();
-      assert.match(operation.innerHTML, /Завершилась успешно/);
-      assert.doesNotMatch(operation.innerHTML, /Сохранена|Применено|badge green/);
-      assert.equal(policyView.innerHTML, defaults);
+      assert.match(defaultRow(), /Сохранённый выбор: VPN.*Выбор по умолчанию сохранён/);
+      assert.doesNotMatch(defaultRow(), /Применено/);
+      unknownOperation();
       await loadPolicy();
       assert.equal(policyView.innerHTML, "");
-      assert.doesNotMatch(operation.innerHTML, /Завершилась успешно/);
-      replies.push(policyWith("unknown"));
+      unknownOperation();
+      replies.push(policyWith("unknown", "unknown", "VPN"));
       assert.equal(await loadPolicy(), true);
-      assert.match(operation.innerHTML, /Нет данных/);
-      assert.equal(policyView.innerHTML, defaults);
+      unconfirmed();
+      unknownOperation();
       filter("");
       for (const [id, name, status, configured] of [
         ["p", "Module-P", "Частично работает", "Включён"],
-        ["link", "Link", "Неизвестно", "Включён"],
+        [connectionId, "Link", "Неизвестно", "Выключен"],
         ["m", "Module-M", "Активен", "Выключен"],
       ]) {
         selectModuleFromInventory(id);
@@ -858,7 +1009,21 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.ok(detail.includes(`>${configured}</span>`));
         assert.match(detail, /Связь и доступность.*Не подтверждены/);
         assert.doesNotMatch(detail, /Установлено|Нет соединения|>Доступен<|>Недоступен</);
+        if (id === connectionId) {
+          assert.match(detail, /Внешняя регистрация/);
+          assert.match(detail, /Внешний VPN-модуль/);
+          assert.doesNotMatch(detail, /data-module-action|>Отключён<|Кто управляет/);
+        }
       }
+      for (const [id, , owner] of lifecycleCases) {
+        selectModuleFromInventory("module:" + id);
+        const detail = elements.moduleDetail.innerHTML;
+        assert.ok(detail.includes(`<dt>Кто управляет</dt><dd>${owner}</dd>`));
+        assert.match(detail, /<span class="badge green">Активен<\/span>/);
+        assert.match(detail, /Связь и доступность.*Не подтверждены/);
+        assert.doesNotMatch(detail, /data-module-action|fixture-private-mode/);
+      }
+      assert.equal(elements.moduleAdd.disabled, true);
       await exercise("modules", loadModules, () => renderDevices(true), {
         items: [{ ...module, typeId: "type" }], types: [], complete: true,
       }, () => /data-inventory-module/.test(settings.innerHTML));
@@ -939,15 +1104,16 @@ test("read-only views interpret the actual facade projections", async (t) => {
       };
       assert.match(admin.innerHTML, /<button [^>]*data-client-open="id:c"/);
       assert.match(admin.innerHTML, /data-client-open="id:b"/);
-      assert.doesNotMatch(settings.innerHTML, /data-client-open="id:(m|link)"/);
+      assert.doesNotMatch(settings.innerHTML, /data-client-open="id:(m|connection:[0-9a-f]{24})"/);
       await noRetry(() => {
         renderDevices();
         activate(admin, "c", false);
         activate(admin, "missing");
         activate(settings, "m");
-        activate(settings, "link");
+        activate(settings, connectionId);
       });
-      const profile = { id: "c", name: "private-card", address: "private-address", category: "network" };
+      const profile = { id: "c", name: "private-card", address: "private-address", category: "network",
+        desiredMode: "GLOBAL", egress: "VPN", appliedMode: "DIRECT", applyState: "pending" };
       const refresh = el("clientProfileRefresh").onclick;
       const hidden = () => {
         renderClientDetails();
@@ -973,6 +1139,11 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(el("clientDomainRows").innerHTML, /Статистика DNS для этого клиента недоступна/);
       assert.equal(el("clientDetailName").textContent, profile.name);
       assert.match(el("clientOverview").innerHTML, /Сети и прочие/);
+      assert.match(el("clientOverview").innerHTML, /Сохранённый режим<\/dt><dd>GLOBAL/);
+      assert.match(el("clientOverview").innerHTML, /Политика выхода<\/dt><dd>VPN/);
+      assert.match(el("clientOverview").innerHTML, /Последний применённый режим<\/dt><dd>DIRECT/);
+      assert.match(el("clientOverview").innerHTML, /Ожидает применения/);
+      assert.match(el("clientOverview").innerHTML, /Наблюдаемый выход<\/dt><dd>Неизвестно/);
       state.locale = "en";
       renderDevices();
       renderClientDetails();
@@ -990,6 +1161,8 @@ test("read-only views interpret the actual facade projections", async (t) => {
       await settle();
       assert.equal(el("clientDetailName").textContent, "other");
       assert.match(el("clientOverview").innerHTML, /Внешние/);
+      assert.match(el("clientOverview").innerHTML, /Последний применённый режим<\/dt><dd>Неизвестно/);
+      assert.doesNotMatch(el("clientOverview").innerHTML, /DIRECT|VPN|GLOBAL/);
       renderDevices();
       drawer.close();
       assert.equal(focused, "b");
@@ -1023,6 +1196,34 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(focused, "overview");
       assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
       assert.equal(elements.moduleDetail.innerHTML, "");
+
+      // A pending/failed refresh is not proof this open client disappeared.
+      replies.push(ok({ id: "b", name: "Current B", category: "lan", active: true,
+        desiredMode: "VPN", egress: "VPN", appliedMode: "DIRECT", applyState: "pending" }));
+      activate(settings, "b");
+      await settle();
+      assert.equal(drawer.open, true);
+      assert.match(el("clientOverview").innerHTML, /Активен|VPN/);
+
+      const withoutClient = items.filter(({ id }) => id !== "b");
+      let settlePartial;
+      replies.push(new Promise((resolve) => { settlePartial = resolve; }));
+      const incomplete = loadInventory();
+      assert.equal(drawer.open, true);
+      assert.doesNotMatch(settings.innerHTML + admin.innerHTML, /badge green/);
+      assert.match(el("clientProfileStatus").textContent, /Инвентарь обновляется/);
+      assert.doesNotMatch(el("clientOverview").innerHTML, /Активен|VPN|DIRECT/);
+      settlePartial(ok({ items: withoutClient, complete: false }));
+      assert.equal(await incomplete, false);
+      assert.equal(drawer.open, true);
+      assert.match(el("clientProfileStatus").textContent, /Снимок инвентаря устарел/);
+      assert.doesNotMatch(el("clientOverview").innerHTML, /Активен|VPN|DIRECT/);
+
+      replies.push(ok({ items: withoutClient, complete: true }));
+      assert.equal(await loadInventory(), true);
+      assert.equal(drawer.open, false);
+      assert.equal(focused, "settings");
+      assert.doesNotMatch(el("clientDetailName").textContent, /Current B/);
     });
 
     await t.test("only a valid observation window can establish a current state", async () => {
@@ -1058,6 +1259,24 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.deepEqual(orderRows([unknown, removed], availabilityColumn, "desc"), [removed, unknown]);
     });
 
+    await t.test("read-only UI leaves out the unsupported external IP section", async (t) => {
+      const { renderEgress } = await import("../static/js/admin/egress.js");
+      const section = { hidden: false };
+      const elements = {
+        refreshEgress: { closest: () => section, toggleAttribute() {}, removeAttribute() {} },
+        egressDirectIp: {}, egressVpnIp: {}, egressStatus: {},
+      };
+      const previousGetById = Object.getOwnPropertyDescriptor(document, "getElementById");
+      t.after(() => {
+        if (previousGetById) Object.defineProperty(document, "getElementById", previousGetById);
+        else delete document.getElementById;
+      });
+      document.getElementById = (id) => elements[id] ?? null;
+
+      renderEgress();
+      assert.equal(section.hidden, true);
+    });
+
     await t.test("a Mihomo observation is not the selected server or proof of a working VPN", async (t) => {
       const { renderServerObservation } = await import("../static/js/admin/server-inventory.js");
       const heading = {}, badge = {}, name = {}, flag = {};
@@ -1066,20 +1285,34 @@ test("read-only views interpret the actual facade projections", async (t) => {
       document.querySelector = () => heading;
       t.after(() => { delete document.getElementById; delete document.querySelector; });
       const snapshot = {
-        activeServerId: "a", selection: { targetServerId: "b" },
-        items: [{ id: "a", name: "cached", countryCode: "de" }, { id: "b", name: "target" }],
+        selection: { targetServerId: "b" },
+        items: [
+          { id: "a", name: "cached", countryCode: "de", present: true },
+          { id: "b", name: "target", countryCode: "nl", present: true },
+          { id: "removed", name: "gone", countryCode: "fi", present: false },
+          { id: "unconfirmed", name: "unconfirmed", countryCode: "fr" },
+          { id: "invalid", name: "invalid", countryCode: "de", present: "true" },
+        ],
       };
-      for (const [mode, vpnState, stale, expected] of [
-        ["GLOBAL", "up", false, "Mihomo: запущен (кэш)"],
-        ["GLOBAL", "up", true, "Неизвестно"],
-        ["VPN", "up", false, "Mihomo: запущен (кэш)"],
-        ["DIRECT", "up", false, "Неизвестно"],
-        ["SELECTIVE", "down", false, "Mihomo: ошибка (кэш)"],
-        ["VPN", undefined, false, "Неизвестно"],
+      const pastUp = "Ранее Mihomo был запущен (кэш)";
+      const pastDown = "Ранее: ошибка Mihomo (кэш)";
+      const unknown = "Неизвестно";
+      for (const [mode, vpnState, stale, activeServerId, expected, shown] of [
+        ["GLOBAL", "up", false, "a", pastUp, true],
+        ["GLOBAL", "up", true, "a", unknown, false],
+        ["VPN", "up", false, "a", pastUp, true],
+        ["VPN", "up", false, "removed", pastUp, false],
+        ["VPN", "up", false, "unconfirmed", pastUp, false],
+        ["VPN", "up", false, "invalid", pastUp, false],
+        ["DIRECT", "up", false, "a", unknown, false],
+        ["SELECTIVE", "down", false, "a", pastDown, false],
+        ["VPN", undefined, false, "a", unknown, false],
+        ["VPN", "up", false, undefined, pastUp, false],
+        ["VPN", "up", false, "unmatched", pastUp, false],
+        ["unknown", "up", false, "a", unknown, false],
       ]) {
-        renderServerObservation({ ...snapshot, routing: { mode, vpnState } }, stale);
-        const shown = expected.includes("запущен");
-        assert.equal(heading.textContent, "Сервер в кэше Mihomo");
+        renderServerObservation({ ...snapshot, activeServerId, routing: { mode, vpnState } }, stale);
+        assert.equal(heading.textContent, "Сервер по прошлому наблюдению Mihomo");
         assert.equal(badge.textContent, expected);
         assert.equal(badge.className, "badge neutral");
         assert.equal(name.textContent, shown ? "cached" : "—");
@@ -1091,20 +1324,37 @@ test("read-only views interpret the actual facade projections", async (t) => {
     await t.test("cached Mihomo and Xray details do not imply fresh component health", async (t) => {
       const { loadHealth, loadInitialHealth, renderHealth, setupHealth } = await import("../static/js/settings/health.js");
       const { setupRecovery } = await import("../static/js/core/interaction.js");
+      // Keep this synthetic table and selected tab local to the health fixture.
+      const { setupJournal, loadVisibleJournal } = await import("../static/js/settings/journal.js?health-expiry");
       const openDetail = { dataset: { block: "database" }, open: true };
       const elements = {
         healthTitle: {}, healthSummary: {}, healthProgress: {}, healthTechnical: {},
         runDiagnostics: {},
         healthComponents: { querySelectorAll: () => [openDetail] },
+        settingsSourceTabs: { querySelector: () => null }, settingsSectionTitle: {},
+        settingsDiagnosticsPane: { hidden: true }, settingsRulesPane: {}, settingsControlsPane: {},
+        adminEventsSearch: { value: "" }, adminEventsLevel: { value: "" },
+        journalReset: {}, journalFilters: {}, journalTableStatus: {}, contextBody: {},
+        adminLogsRefresh: { classList: { toggle() {} }, toggleAttribute() {}, setAttribute() {}, removeAttribute() {} },
+        adminEventsList: { after() {}, addEventListener() {}, contains: () => false, setAttribute() {} },
       };
+      const checkedAt = "2026-04-02T10:00:00Z";
+      const deadline = "2026-04-02T10:01:00Z";
+      const nextDeadline = "2026-04-02T10:02:00Z";
+      let now = Date.parse(checkedAt);
+      t.mock.method(Date, "now", () => now);
       let online, retry;
       const timers = new Set();
+      const fixtureDocument = document;
+      const createElement = Object.getOwnPropertyDescriptor(fixtureDocument, "createElement");
       const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
       t.after(() => {
         if (nav) Object.defineProperty(globalThis, "navigator", nav);
         else delete globalThis.navigator;
         delete window.addEventListener;
         delete document.getElementById;
+        if (createElement) Object.defineProperty(fixtureDocument, "createElement", createElement);
+        else delete fixtureDocument.createElement;
         delete document.visibilityState;
         state.locale = "ru";
       });
@@ -1112,12 +1362,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
       document.visibilityState = "visible";
       document.getElementById = (id) => elements[id] ?? null;
+      document.createElement = () => ({ remove() {}, addEventListener() {}, contains: () => false });
       t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
       // The VM adapter captured its own request timers. Track only expiry redraws.
       t.mock.method(globalThis, "setTimeout", (fn) => { timers.add(fn); return fn; });
       t.mock.method(globalThis, "clearTimeout", (fn) => timers.delete(fn));
       setupRecovery();
       setupHealth(() => true);
+      setupJournal();
       assert.equal(elements.runDiagnostics.hidden, true);
       assert.equal(elements.runDiagnostics.onclick, undefined);
       const denied = async () => {
@@ -1159,18 +1411,37 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.doesNotMatch(html, /Клиенты и источники/);
       assert.doesNotMatch(html, /badge (green|error)/);
 
-      const snapshot = json({ ok: true, data: {
+      const snapshot = (checkedAt, freshUntil) => json({ ok: true, data: {
         components: { database: {
-          state: "ok", checkedAt: "2000-01-01T00:00:00Z", freshUntil: "2099-01-01T00:00:00Z",
+          state: "ok", checkedAt, freshUntil,
           summary: "retained-summary", issues: [{ name: "retained-issue", reason: "retained-reason" }],
         } },
         technical: "retained-technical",
       } });
-      replies.push(snapshot, json(null, 401), json(null, 503));
+      const reopenAtExpiry = (at, reopen) => {
+        assert.match(elements.healthSummary.textContent, /1 \/ 6/);
+        assert.match(elements.healthComponents.innerHTML, /badge green/);
+        const readsBefore = reads.length;
+        const expiry = [...timers][0];
+        now = Date.parse(at);
+        assert.ok(timers.has(expiry), "The deadline passed before the scheduled redraw ran");
+        reopen();
+        assert.match(elements.healthSummary.textContent, /0 \/ 6/);
+        assert.doesNotMatch(elements.healthComponents.innerHTML, /badge green/);
+        assert.match(elements.healthComponents.innerHTML, /Устаревшие данные|Stale data/);
+        assert.equal(reads.length, readsBefore);
+      };
+      replies.push(snapshot(checkedAt, deadline), json(null, 401), json(null, 503));
       assert.equal(await loadHealth(), true);
       assert.equal(timers.size, 1);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);
       assert.equal(elements.healthTechnical.textContent, "retained-technical");
+      reopenAtExpiry(deadline, () => {
+        elements.settingsSourceTabs.onclick({ target: {
+          closest: () => ({ dataset: { eventTab: "diagnostics" } }),
+        } });
+        assert.equal(elements.settingsDiagnosticsPane.hidden, false);
+      });
       assert.equal(await loadHealth(), false);
       await denied();
       // A manual failure after denial cannot opt the view back into retries.
@@ -1178,12 +1449,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await loadHealth(), false);
       await denied();
 
-      replies.push(snapshot, json(null, 503), json(null, 403));
+      replies.push(snapshot(deadline, nextDeadline), json(null, 503), json(null, 403));
       assert.equal(await loadHealth(), true);
       assert.equal(elements.healthProgress.textContent, "");
       assert.match(elements.healthSummary.textContent, /Snapshot shown.*without running diagnostics/);
       assert.match(elements.healthComponents.innerHTML, /Mihomo runtime/);
       assert.match(elements.healthComponents.innerHTML, /Xray runtime/);
+      // The settings route calls this same hook with Diagnostics retained.
+      reopenAtExpiry(nextDeadline, loadVisibleJournal);
       assert.equal(await loadHealth(), false);
       assert.match(elements.healthProgress.textContent, /stale data/);
       assert.match(elements.healthComponents.innerHTML, /retained-issue/);
@@ -1227,12 +1500,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ]);
       assert.deepEqual(shifted.map(eventTimeLabel), ["02.04.26 22:15:05 UTC", "02.04.26 21:15:05 UTC"]);
       for (const q of ["02.04.26 22:15:05 UTC", "2026-04-02T22:15:05.000Z"])
-        assert.deepEqual(filterEvents(shifted, "all", "", q), [shifted[0]]);
-      assert.deepEqual(filterEvents(rows, "all", "", "Неизвестно"), rows.slice(3));
+        assert.deepEqual(filterEvents(shifted, "diagnostic", "", q), [shifted[0]]);
+      assert.deepEqual(filterEvents(rows, "diagnostic", "", "Неизвестно"), [rows[3], rows[5]]);
+      assert.deepEqual(filterEvents(rows, "all", "", "Неизвестно"), [rows[4]]);
       state.locale = "en";
       assert.equal(eventTimeLabel(rows[3]), "Unknown");
       assert.equal(eventTimeLabel(shifted[0]), "02.04.26 22:15:05 UTC");
-      assert.deepEqual(filterEvents(rows, "all", "", "Unknown"), rows.slice(3));
+      assert.deepEqual(filterEvents(rows, "diagnostic", "", "Unknown"), [rows[3], rows[5]]);
+      assert.deepEqual(filterEvents(rows, "all", "", "Unknown"), [rows[4]]);
       state.locale = "ru";
     });
 
@@ -1245,18 +1520,25 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.deepEqual(filterEvents(events, e.category, e.level, "fwrouter"), [e]);
         assert.deepEqual(filterEvents(events, e.category, "warning", ""), []);
       }
-      assert.deepEqual(filterEvents(events, "error", "", "рабочие"), [events[1]]);
+      const technicalError = { ...events[2], level: "error" };
+      const combined = [...events, technicalError];
+      assert.deepEqual(filterEvents(combined, "all", "", ""), events.slice(0, 2));
+      assert.deepEqual(filterEvents(combined, "error", "", ""), [events[1]]);
+      assert.deepEqual(filterEvents(combined, "error", "", "рабочие"), [events[1]]);
+      assert.deepEqual(filterEvents(combined, "diagnostic", "error", ""), [technicalError]);
       assert.deepEqual(filterEvents(events, "diagnostics", "", ""), []);
       state.locale = "en";
-      assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), [events[2]]);
+      assert.deepEqual(filterEvents(events, "all", "info", "diagnostic events"), []);
+      assert.deepEqual(filterEvents(events, "diagnostic", "info", "diagnostic events"), [events[2]]);
       state.locale = "ru";
     });
 
     await t.test("journal retries are explicit and revoked windows cannot reappear", async (t) => {
       const { setupJournal, loadVisibleJournal } = await import("../static/js/settings/journal.js");
       const { setupRecovery } = await import("../static/js/core/interaction.js");
+      let pager;
       const table = {
-        after() {}, addEventListener() {}, contains: () => false, setAttribute() {},
+        after(el) { pager = el; }, addEventListener() {}, contains: () => false, setAttribute() {},
       };
       const status = {}, search = { value: "", focus() {} };
       const refresh = {
@@ -1285,12 +1567,17 @@ test("read-only views interpret the actual facade projections", async (t) => {
       window.addEventListener = (name, fn) => { if (name === "online") online = fn; };
       document.visibilityState = "visible";
       document.getElementById = (id) => elements[id] ?? null;
-      document.createElement = () => ({ contains: () => false, addEventListener() {}, remove() {} });
+      document.createElement = () => ({
+        contains: () => false, remove() {},
+        addEventListener(name, fn) { this[name] = fn; },
+      });
       t.mock.method(globalThis, "setInterval", (fn) => { retry = fn; });
       t.mock.method(globalThis, "setTimeout", (close) => { close(); });
       setupRecovery();
       setupJournal();
 
+      let now = Date.parse("2026-04-02T11:35:10Z");
+      t.mock.method(Date, "now", () => now);
       const row = (id) => ({ id, message: id, level: "info", category: "audit" });
       const windowOf = (revision, ...ids) =>
         json({ ok: true, data: { revision, complete: true, items: ids.map(row) } });
@@ -1325,11 +1612,25 @@ test("read-only views interpret the actual facade projections", async (t) => {
       replies.push(json(null, 403));
       assert.equal(await loadVisibleJournal(), false);
       await revoked();
+      assert.match(elements.settingsSourceTabs.innerHTML, /Основные события/);
       await manual(windowOf(8, "entry-old", ...Array.from({ length: 30 }, (_, i) => "other-" + i)));
       assert.match(status.textContent, /В выборке: 31\. По фильтрам: 31/);
+      const firstReceipt = /Выборка получена: 02\.04\.26 11:35:10 UTC/;
+      assert.match(status.textContent, firstReceipt);
+      now += 60_000;
+      const pageTwo = { closest: () => ({ dataset: { tablePage: "1" } }) };
+      pager.click({ target: pageTwo });
+      assert.match(pager.innerHTML, /21–31 \/ 31/);
+      assert.doesNotMatch(table.innerHTML, /entry-old/);
+      search.value = "other-";
+      search.oninput();
+      assert.match(pager.innerHTML, /1–20 \/ 30/);
+      assert.match(table.innerHTML, /data-row-id="other-0"/);
       search.value = "not-in-window";
       search.oninput();
       assert.match(status.textContent, /В выборке: 31\. По фильтрам: 0/);
+      assert.match(status.textContent, firstReceipt);
+      assert.match(table.innerHTML, /Ничего не найдено/);
       search.value = search.defaultValue = "entry-";
       search.oninput();
       assert.match(table.innerHTML, /entry-old/);
@@ -1341,6 +1642,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ]) {
         await manual(failure);
         assert.match(status.textContent, /устаревшие/);
+        assert.match(status.textContent, firstReceipt);
         assert.equal(search.value, "entry-");
         assert.match(status.textContent, /В выборке: 31\. По фильтрам: 1/);
         assert.match(table.innerHTML, /entry-old/);
@@ -1353,10 +1655,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(status.textContent, /Чтение журнала.*устаревшие/);
       assert.match(status.textContent, /В выборке: 31\. По фильтрам: 1/);
       assert.match(table.innerHTML, /entry-old/);
+      assert.match(status.textContent, firstReceipt);
+      now += 60_000;
       release(windowOf(9, "entry-new"));
       await pending;
       assert.match(table.innerHTML, /entry-new/);
       assert.doesNotMatch(table.innerHTML, /entry-old/);
+      assert.match(status.textContent, /Выборка получена: 02\.04\.26 11:37:10 UTC/);
       assert.doesNotMatch(status.textContent, /устаревшие/);
 
       state.locale = "en";
@@ -1368,9 +1673,44 @@ test("read-only views interpret the actual facade projections", async (t) => {
       await manual(json(null, 403));
       await revoked();
       await manual(windowOf(1));
+      search.value = "not-in-window";
+      search.oninput();
       assert.match(table.innerHTML, /No records/);
+      assert.doesNotMatch(table.innerHTML, /No matches found/);
       assert.match(status.textContent, /Bounded snapshot: 0\. Matching entries: 0/);
+      assert.match(status.textContent, /Snapshot received: 02\.04\.26 11:37:10 UTC/);
       assert.equal(elements.connectionWarning.hidden, true);
+
+      const select = (eventTab) => elements.settingsSourceTabs.onclick({ target: {
+        closest: () => ({ dataset: { eventTab } }),
+      } });
+      const auditOf = (...ids) =>
+        json({ ok: true, data: { window: "audit", complete: true, items: ids.map(row) } });
+      search.value = "";
+      search.oninput();
+      replies.push(windowOf(1, "wrong-general-window"));
+      select("audit");
+      await new Promise(setImmediate);
+      assert.match(status.textContent, /does not support a separate audit window/);
+      assert.doesNotMatch(table.innerHTML, /wrong-general-window/);
+      await manual(auditOf());
+      assert.match(table.innerHTML, /No records/);
+      await manual(auditOf("audit-only"));
+      assert.match(table.innerHTML, /data-row-id="audit-only"/);
+      select("all");
+      assert.doesNotMatch(table.innerHTML, /audit-only/);
+
+      // A late successful general response cannot repopulate either cache after audit denial.
+      const lateGeneral = manual(new Promise((resolve) => { release = resolve; }));
+      select("audit");
+      assert.match(table.innerHTML, /data-row-id="audit-only"/);
+      await manual(json(null, 403));
+      await revoked();
+      release(windowOf(2, "late-general"));
+      await lateGeneral;
+      assert.match(status.textContent, /^Journal unavailable\.$/);
+      assert.doesNotMatch(table.innerHTML, /data-row-id|late-general|audit-only/);
+      await noRetry();
     });
     assert.deepEqual(reads, [
       ...Array(6).fill("/api/v2/ui-next/api/traffic-monthly"),
@@ -1386,8 +1726,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
+      "/api/v2/ui-next/api/client/b",
+      ...Array(2).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(9).fill("/api/v2/ui-next/api/health"),
       ...Array(11).fill("/api/v2/ui-next/api/events"),
+      ...Array(3).fill("/api/v2/ui-next/api/events?window=audit"),
+      "/api/v2/ui-next/api/events",
+      "/api/v2/ui-next/api/events?window=audit",
     ]);
   } finally {
     delete globalThis.document;

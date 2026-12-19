@@ -120,6 +120,96 @@ def test_record_traffic_samples_aggregates_monthly_deltas(monkeypatch, tmp_path:
     assert rows[0]["total_direct_bytes"] == 500
 
 
+@pytest.fixture
+def readonly_monthly_service(monkeypatch):
+    from fwrouter_api.services import traffic
+
+    def reject_io(*_args, **_kwargs):
+        pytest.fail("read-only monthly view must not fetch, refresh or open a database directly")
+
+    for name in ("get_live_probe_cache", "_load_external_traffic_monthly", "db_session"):
+        monkeypatch.setattr(traffic, name, reject_io)
+    return traffic
+
+
+@pytest.fixture
+def cached_external_monthly(monkeypatch, readonly_monthly_service):
+    from datetime import datetime, timedelta, timezone
+
+    traffic = readonly_monthly_service
+    owner = {"connection_id": "synthetic-owner", "collector_config": {"interval_seconds": 300}}
+    sampled = datetime.now(timezone.utc) - timedelta(seconds=1)
+    payload = {
+        "source": "synthetic_metrics", "accounting_epoch": "synthetic-epoch",
+        "source_complete": True, "page_complete": True, "status": "ok", "period_timezone": "UTC",
+        "sampled_at": sampled.isoformat(), "coverage_started_at": (sampled - timedelta(days=1)).isoformat(),
+        "snapshot_id": "synthetic-snapshot", "traffic_monthly": [],
+    }
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: owner)
+
+    def peek(cache_key):
+        assert cache_key == "traffic.external_monthly." + traffic._traffic_owner_identity(owner)
+        return traffic.time.monotonic(), payload
+
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", peek)
+    return traffic, payload
+
+
+@pytest.mark.parametrize(("count", "complete"), [(499, True), (500, True), (501, False)])
+def test_readonly_monthly_external_completion_matches_cached_rows(cached_external_monthly, count, complete):
+    traffic, payload = cached_external_monthly
+    rows = [{"subject_id": f"synthetic-{index}", "period_month": "2026-01"} for index in range(count)]
+    payload["traffic_monthly"] = rows
+
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["rows"] == rows[:500]
+        assert snapshot["complete"] is complete
+        assert snapshot["source"] == payload["source"]
+        assert snapshot["sampled_at"] == payload["sampled_at"]
+        assert snapshot["coverage_started_at"] == payload["coverage_started_at"]
+        assert snapshot["period_timezone"] == payload["period_timezone"]
+    assert len(payload["traffic_monthly"]) == count
+
+
+@pytest.mark.parametrize("flag", ["page_complete", "source_complete"])
+def test_readonly_monthly_rejects_incomplete_external_snapshot(cached_external_monthly, flag):
+    traffic, payload = cached_external_monthly
+    payload["traffic_monthly"] = [{"subject_id": "synthetic", "period_month": "2026-01"}]
+    payload[flag] = False
+
+    with pytest.raises(traffic.ExternalTrafficSourceUnavailable, match="Monthly snapshot is invalid"):
+        with traffic.readonly_monthly_snapshot():
+            pytest.fail("incomplete cached data must not yield rows")
+
+
+def test_readonly_monthly_rejects_external_owner_change_after_yield(monkeypatch, cached_external_monthly):
+    traffic, _ = cached_external_monthly
+
+    with pytest.raises(traffic.ExternalTrafficSourceUnavailable, match="source changed"):
+        with traffic.readonly_monthly_snapshot():
+            monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: None)
+
+
+def test_readonly_monthly_local_limit_remains_conservatively_partial(monkeypatch, readonly_monthly_service):
+    traffic = readonly_monthly_service
+    rows = [{"subject_id": f"synthetic-{index}", "period_month": "2026-01"} for index in range(500)]
+
+    def read_local(*, source, limit):
+        assert source == "legacy" and limit == 500
+        return rows
+
+    def reject_cache(_key):
+        pytest.fail("local monthly path must not read external cache")
+
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: None)
+    monkeypatch.setattr(traffic, "list_monthly_traffic", read_local)
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", reject_cache)
+    with traffic.readonly_monthly_snapshot() as snapshot:
+        assert snapshot["rows"] == rows
+        assert snapshot["complete"] is False
+        assert snapshot["source"] == "fwrouter"
+
+
 def test_first_positive_xray_sample_counts_as_confirmed_activity(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

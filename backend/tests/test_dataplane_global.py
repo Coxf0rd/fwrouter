@@ -7,6 +7,8 @@ import subprocess
 from threading import Event
 from types import SimpleNamespace
 
+import pytest
+
 from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import ScriptResult
 from fwrouter_api.core.config import get_settings
@@ -129,6 +131,101 @@ def test_runtime_status_passes_empty_candidate_and_preserves_live_readback(
     assert drift_payload["ok"] is False
     assert drift_payload["error_code"] == "LIVE_DATAPLANE_ARTIFACT_DRIFT"
     assert drift_payload["artifact_consistency"]["missing_markers_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "absent", "required", "unknown", "missing-intent", "explicit-health", "explicit-payload",
+        "failed-direct", "live-unknown", "live-vpn", "live-selective",
+    ],
+)
+def test_generic_core_status_skips_mihomo_only_when_absence_is_confirmed(
+    monkeypatch, tmp_path: Path, isolated_host_observations, case: str,
+) -> None:
+    from fwrouter_api.services import dataplane_global, dnsmasq
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    routing = {"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}
+    rules = {"selective_default": "direct", "rules": []}
+    live_payload = {"table_exists": True, "required_chains": {"fwrouter_classify": True}}
+    provided = MihomoHealth(MihomoRuntimeState.RUNNING, details={"checked_at": "existing-observation"})
+    probed = MihomoHealth(MihomoRuntimeState.FAILED, details={"checked_at": "managed-adapter-observation"})
+    unconfirmed = {
+        "failed-direct": {"ok": False, "mode": "direct"},
+        "live-unknown": {"ok": True, "mode": "unknown"},
+        "live-vpn": {"ok": True, "mode": "vpn"},
+        "live-selective": {"ok": True, "mode": "selective"},
+    }
+    readback = unconfirmed.get(case, {"ok": True, "mode": "direct"})
+    mode_calls = []
+    classifications = []
+    health_calls = []
+    seen_preflights = []
+
+    def probe_mode():
+        mode_calls.append(True)
+        return readback
+
+    def classify(snapshot):
+        classifications.append(snapshot)
+        return {"required": False, "unknown": None}.get(case, True)
+
+    def adapter_health():
+        health_calls.append(True)
+        return probed
+
+    def capture_preflight(**kwargs):
+        preflight = build_global_preflight(**kwargs)
+        seen_preflights.append((kwargs["mihomo_health"], preflight["mihomo"]))
+        return preflight
+
+    def read_intent(*, expire_ttl):
+        assert expire_ttl is False
+        return None if case == "missing-intent" else routing
+
+    monkeypatch.setattr(dataplane_status, "get_routing_global_state", read_intent)
+    monkeypatch.setattr(dataplane_status, "get_core_bypass_state", lambda: {"enabled": False})
+    monkeypatch.setattr(dataplane_status, "read_live_dataplane_payload", lambda: live_payload)
+    monkeypatch.setattr(dataplane_status, "read_applied_manifest", lambda: {
+        "routing_global_state": routing, "extra": {"rules_effective": rules},
+    })
+    monkeypatch.setattr(dataplane_status, "probe_live_global_mode", probe_mode)
+    monkeypatch.setattr(dataplane_status, "vpn_runtime_not_configured", classify)
+    monkeypatch.setattr(dataplane_status, "build_global_preflight", capture_preflight)
+    monkeypatch.setattr(dataplane_global, "active_vpn_dataplane_adapter", lambda: {})
+    monkeypatch.setattr(dataplane_global, "DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(health=adapter_health))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+
+    options = {
+        "explicit-payload": {"live_payload": live_payload},
+        "explicit-health": {"mihomo_health": provided},
+    }.get(case, {})
+    state = dataplane_status.build_runtime_enforcement_state(force_refresh=True, **options)
+    assert mode_calls == [True]
+    assert state["live_global_mode"] == readback["mode"]
+    if case in unconfirmed:
+        assert state["active_mode_matches_intent"] is False
+        assert state["traffic_enforcement_guaranteed"] is False
+        assert state["missing_runtime_requirements"] == [MISSING_ACTIVE_DATAPLANE_MODE_MISMATCH]
+    else:
+        assert state["enforcement_level"] == "global_direct_enforced"
+        assert state["active_mode_matches_intent"] is True
+        assert state["traffic_enforcement_guaranteed"] is True
+    assert state["supported_modes"]["vpn"] is False
+    ((used_health, observed),) = seen_preflights
+    if case == "absent":
+        assert classifications == [routing] and health_calls == []
+        assert used_health.runtime_state == MihomoRuntimeState.NOT_CONFIGURED
+        assert observed == {"runtime_state": "not_configured", "message": "VPN runtime is not configured.", "details": {}}
+    elif case == "explicit-health":
+        assert classifications == health_calls == []
+        assert used_health is provided and observed["details"] is provided.details
+    else:
+        assert classifications == ([routing] if case in {"required", "unknown"} else [])
+        assert health_calls == [True] and used_health is None
+        assert observed["runtime_state"] == "failed" and observed["details"] is probed.details
 
 
 def test_runtime_status_script_failure_remains_unavailable(

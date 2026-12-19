@@ -443,22 +443,57 @@ assert.match(adminJs, /finally \{[\s\S]*target\.classList\.remove\("is-loading"\
 assert.match(responsiveCss, /@media \(max-width: 420px\)[\s\S]*grid-template-columns:\s*minmax\(34px,\s*1fr\) 48px 55px minmax\(70px,\s*1\.5fr\)/);
 assert.match(responsiveCss, /\.admin-server-member-row > span \{[\s\S]*min-width:\s*0/);
 
-const classState = new Set(["is-current"]);
-const rows = ["A", "B"].map((id) => ({
-  dataset: { autoServerRow: id },
-  classList: { toggle(name, enabled) { enabled ? classState.add(`${id}:${name}`) : classState.delete(`${id}:${name}`); } },
-  querySelector() { return this.badge; },
-  badge: { hidden: id !== "A" },
-}));
-const currentId = { value: "A" };
-const draft = { priority: -1, focused: true };
-global.FwrouterAdminAutolist.patchCurrentServerRows({ querySelectorAll: () => rows }, "B");
-assert.strictEqual(rows[0].badge.hidden, true);
-assert.strictEqual(rows[1].badge.hidden, false);
-assert.ok(classState.has("B:is-current"));
-assert.ok(!classState.has("A:is-current"));
-assert.strictEqual(draft.priority, -1, "in-place current-row patch preserves unsaved table drafts");
-assert.strictEqual(draft.focused, true, "in-place current-row patch does not replace focused controls");
-assert.strictEqual(currentId.value, "A", "independent draft state remains untouched by badge movement");
+// This synthetic DOM does not parse markup: reject subtree writes rather than
+// silently keeping detached controls and focus in the fixture.
+function withoutMarkupReplacement(node) {
+  for (const property of ["innerHTML", "outerHTML", "textContent"]) {
+    Object.defineProperty(node, property, {
+      set() { assert.fail(`Current-server patch replaced table markup via ${property}`); },
+    });
+  }
+  return node;
+}
+
+const rowSelector = "[data-auto-server-row]";
+const prioritySelector = "[data-auto-priority]";
+const classState = new Set(["A:is-current"]);
+const editableTableFixture = withoutMarkupReplacement({
+  rows: ["A", "B"].map((id) => withoutMarkupReplacement({
+    dataset: { autoServerRow: id },
+    classList: { toggle(name, enabled) { enabled ? classState.add(`${id}:${name}`) : classState.delete(`${id}:${name}`); } },
+    badge: { hidden: id !== "A" },
+    priority: withoutMarkupReplacement({
+      value: "0",
+      focus() { document.activeElement = this; },
+      blur() { if (document.activeElement === this) document.activeElement = null; },
+    }),
+    querySelector(selector) {
+      if (selector === "[data-auto-current-badge]") return this.badge;
+      return selector === prioritySelector ? this.priority : null;
+    },
+  })),
+  querySelectorAll(selector) { return selector === rowSelector ? this.rows : []; },
+});
+const previousRow = editableTableFixture.querySelectorAll(rowSelector)[0];
+const draftPriority = previousRow.querySelector(prioritySelector);
+draftPriority.value = "-1";
+const previousFocus = document.activeElement;
+draftPriority.focus();
+try {
+  global.FwrouterAdminAutolist.patchCurrentServerRows(editableTableFixture, "B");
+  const rows = editableTableFixture.querySelectorAll(rowSelector);
+  assert.strictEqual(rows[0].badge.hidden, true);
+  assert.strictEqual(rows[1].badge.hidden, false);
+  assert.ok(classState.has("B:is-current"));
+  assert.ok(!classState.has("A:is-current"));
+  assert.strictEqual(rows[0], previousRow, "badge movement preserves the existing row");
+  const priority = rows[0].querySelector(prioritySelector);
+  assert.strictEqual(priority, draftPriority, "badge movement preserves the edited input");
+  assert.strictEqual(document.activeElement, priority, "the edited row input remains focused");
+  assert.strictEqual(priority.value, "-1", "the edited row input preserves its unsaved priority");
+} finally {
+  if (previousFocus === undefined) delete document.activeElement;
+  else document.activeElement = previousFocus;
+}
 
 console.log("fwrouter admin server list presentation contract ok");

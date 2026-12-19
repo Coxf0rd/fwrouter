@@ -338,6 +338,95 @@ function snapshot(enabled) {
   ] } } } };
 }
 
+async function checkProviderEvidenceExpiry() {
+  let monotonic = 0, timerId = 0, statusNode = null, markup = "", httpStatus = 200;
+  const timers = new Map(), reads = [];
+  const evidenceResponse = (evidence) => {
+    const reply = snapshot(true);
+    reply.workspace.subscription.provider_managed.bindings[0].provider_evidence = evidence;
+    return reply;
+  };
+  let reply = evidenceResponse({ status: "up", observed_at: 20, fresh: true, valid_for_ms: 5000 });
+  const window = {
+    performance: { now: () => monotonic },
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const body = {
+    get innerHTML() { return markup; },
+    set innerHTML(html) {
+      markup = html;
+      const span = html.match(/data-provider-evidence-status>([^<]*)<\/span>/);
+      statusNode = span ? { textContent: span[1] } : null;
+    },
+    querySelector: () => statusNode,
+  };
+  const nodes = { providerManagedControls: { dataset: { sourceRef: "source-a" } },
+    providerManagedBody: body, vpnSubscriptionDeleteSource: { value: "source-a" } };
+  const ctx = {
+    window, document: { documentElement: { dataset: {} }, addEventListener() {} },
+    Date: { now: () => 6e12 - monotonic }, // Wall clock skew does not participate in evidence expiry.
+    el: id => nodes[id], t: key => key, escapeHtml: String, safeSubscriptionSourceLabel: () => "A",
+    vpnSubscriptionSources: [{ source_ref: "source-a" }],
+    fetch: async (url, opts) => {
+      reads.push([url, opts.cache]);
+      const data = reply;
+      return { ok: httpStatus === 200, status: httpStatus, headers: { get: () => "application/json" },
+        clone: () => ({ json: async () => ({ data }) }) };
+    },
+  };
+  vm.runInNewContext(common, ctx);
+  vm.runInNewContext(autoSwitchRenderer, ctx);
+  const renderWorkspace = (payload) => {
+    ctx.settingsWorkspace = payload.workspace;
+    ctx.renderProviderManagedControls();
+  };
+  const store = window.FwrouterDataStore;
+  const ui = window.FwrouterUI;
+  const unknown = "settings.provider.evidence.unknown";
+  const first = await store.getSettingsWorkspace(); // Request starts at observation time + 10s.
+  monotonic = 4000;
+  assert.strictEqual(await store.getSettingsWorkspace(), first);
+  renderWorkspace(first);
+  assert.strictEqual(statusNode.textContent, "settings.provider.evidence.up");
+  const timer = timers.get(body._providerEvidenceTimer);
+  const formMarkup = markup;
+  assert.strictEqual(timer.delay, 1000);
+
+  monotonic = 6000;
+  timers.delete(body._providerEvidenceTimer);
+  timer.callback();
+  assert.strictEqual(statusNode.textContent, unknown);
+  assert.strictEqual(markup, formMarkup, "Expiry must not rerender the form or policy");
+  renderWorkspace(await store.getSettingsWorkspace());
+  assert.strictEqual(statusNode.textContent, unknown, "A DataStore hit cannot re-stamp expired evidence");
+  assert.deepStrictEqual(reads, [["/api/v2/ui/settings/workspace", "no-store"]]);
+
+  renderWorkspace(await ui.fetchSettingsWorkspace());
+  assert.strictEqual(statusNode.textContent, unknown, "A repeated evidence object cannot gain a new budget");
+  reply = evidenceResponse({ status: "down", observed_at: 34, fresh: true, valid_for_ms: 5000 });
+  const current = await ui.fetchSettingsWorkspace();
+  renderWorkspace(current);
+  timer.callback();
+  assert.strictEqual(statusNode.textContent, "settings.provider.evidence.down", "An old timer must not dim newer evidence");
+  renderWorkspace(JSON.parse(JSON.stringify(current)));
+  assert.strictEqual(statusNode.textContent, unknown, "Cloned evidence cannot inherit request timing");
+
+  for (const budget of [undefined, 0, -1, "1000", 0.1]) {
+    reply = evidenceResponse({ status: "up", fresh: true, valid_for_ms: budget });
+    renderWorkspace(await ui.fetchSettingsWorkspace());
+    assert.strictEqual(statusNode.textContent, unknown);
+    assert.strictEqual(timers.size, 0);
+  }
+  window.FwrouterUI = {};
+  renderWorkspace(current);
+  assert.strictEqual(statusNode.textContent, unknown, "Old common script must fail closed");
+  httpStatus = 304;
+  await assert.rejects(ui.fetchSettingsWorkspace(), error => error.status === 304);
+}
+
+checkProviderEvidenceExpiry().catch(error => { console.error(error); process.exitCode = 1; });
+
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });

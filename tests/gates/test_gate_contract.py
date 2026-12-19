@@ -2630,6 +2630,65 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual(124, code)
         self.assertLess(gate.time.monotonic() - start, 3)
 
+    def test_runner_enforces_shutdown_deadlines_without_empty_output_queue(self) -> None:
+        for timeout, block_size, stop_code, capped, first_stop in (
+            (2, 24, 124, True, 2),   # Output exceeds the cap after timeout.
+            (20, 24, 125, True, 3),  # Output exceeds the cap before timeout.
+            (2, 1, 124, False, 2),   # Timeout alone with continuing output.
+        ):
+            with self.subTest(timeout=timeout, block_size=block_size):
+                output_limit = 64
+                blocks: list[bytes] = []
+                terminations: list[tuple[int, bool]] = []
+                proc = SimpleNamespace(stdout=mock.Mock(), wait=mock.Mock(return_value=-9))
+
+                def receive(*, timeout):
+                    self.assertLess(len(blocks), 12, "runner kept draining after its shutdown deadline")
+                    block = bytes([ord("a") + len(blocks)]) * block_size
+                    blocks.append(block)
+                    return block
+
+                def terminate(target, force=False):
+                    self.assertIs(target, proc)
+                    terminations.append((len(blocks), force))
+
+                with (
+                    mock.patch.object(gate, "os", SimpleNamespace(name="posix")),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: len(blocks))),
+                    mock.patch.object(gate.queue, "Queue", return_value=SimpleNamespace(get=receive)),
+                    mock.patch.object(gate.subprocess, "Popen", return_value=proc),
+                    mock.patch.object(gate.threading, "Thread"),
+                    mock.patch.object(gate, "_terminate_process_group", side_effect=terminate),
+                ):
+                    code, output, exceeded = gate.run_process(["synthetic-runner"], timeout, output_limit)
+
+                self.assertEqual(stop_code, code)
+                self.assertIs(exceeded, capped)
+                self.assertEqual([(first_stop, False), (first_stop + 5, True), (first_stop + 7, True)], terminations)
+                self.assertLessEqual(len(output.encode()), output_limit)
+                if capped:
+                    self.assertIn("\n...[bounded output omitted]...\n", output)
+                    self.assertTrue(output.startswith(blocks[0][:1].decode()))
+                    self.assertTrue(output.endswith(blocks[-1][-1:].decode()))
+                else:
+                    self.assertEqual(b"".join(blocks).decode(), output)
+
+                with (
+                    mock.patch.object(gate, "validate_python_paths"),
+                    mock.patch.object(gate, "ruff_executable", return_value=("synthetic-ruff", None)),
+                    mock.patch.object(gate, "clean_test_environment", return_value={}),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: 0)),
+                    mock.patch.object(gate, "run_process", return_value=(code, output, exceeded)),
+                ):
+                    for check, scope in (
+                        (gate.check_ruff_paths, ""),
+                        (gate.check_ruff_paths_batched, "aggregate "),
+                    ):
+                        problems = check(["synthetic.py"], Path("synthetic"), rules="F821", label="F821")
+                        expected = scope + ("30 second timeout" if stop_code == 124 else "output bound")
+                        self.assertEqual(1, len(problems))
+                        self.assertIn(expected, problems[0])
+
     def test_clean_runner_environment_drops_inherited_secrets_and_test_selection_overrides(self) -> None:
         import os
         with tempfile.TemporaryDirectory() as temp:

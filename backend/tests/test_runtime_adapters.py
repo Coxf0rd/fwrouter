@@ -417,12 +417,15 @@ def _seed_recovery_targets():
 def _recovery_evidence():
     with db_session() as connection:
         return {
-            "group": {row["logical_server_id"]: row["outcome"] for row in connection.execute(
-                "SELECT logical_server_id, outcome FROM logical_server_group_probe_outcome",
+            "group": {(row["logical_server_id"], row["provider_role"]): row["outcome"] for row in connection.execute(
+                "SELECT logical_server_id, provider_role, outcome FROM logical_server_group_probe_outcome",
             )},
-            "member": {row["logical_server_id"]: (row["status"], row["latency_ms"]) for row in connection.execute(
-                "SELECT logical_server_id, status, latency_ms FROM logical_server_member_health",
-            )},
+            "member": {
+                (row["logical_server_id"], row["member_id"], row["provider_role"]): (row["status"], row["latency_ms"])
+                for row in connection.execute(
+                    "SELECT logical_server_id, member_id, provider_role, status, latency_ms FROM logical_server_member_health",
+                )
+            },
             "active": {row["logical_server_id"]: row["active_member_id"] for row in connection.execute(
                 "SELECT logical_server_id, active_member_id FROM logical_server_topology",
             )},
@@ -436,7 +439,10 @@ def _recovery_evidence():
 @pytest.mark.parametrize("case", [
     "wrong-target", "missing-target", "wrong-member", "truthy-status", "bound-failure", "bound-partial",
     "failed-success-outcome", "success-refusal-outcome", "success-error-code", "invalid-outcome",
-    "ambiguous-alias", "duplicate-active-name", "target-drift",
+    "ambiguous-alias", "late-alias", "duplicate-active-name", "target-drift",
+    "bool-latency", "out-of-range-latency", "invalid-member-time", "future-member-time",
+    "invalid-group-time", "future-group-time", "stale-checked-group-time", "stale-observed-group-time",
+    "invalid-secondary-group-time", "future-secondary-group-time", "history-only", "unknown-only", "all-failed",
 ])
 def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_observation(monkeypatch, tmp_path: Path, case) -> None:
     from fwrouter_api.services import vpn_runtime_control
@@ -444,7 +450,10 @@ def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_obser
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_recovery_targets()
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    checked_at = now.isoformat()
+    history = now - timedelta(hours=1)
+    future = (now + timedelta(hours=1)).isoformat()
     calls = []
     if case in {"ambiguous-alias", "duplicate-active-name"}:
         with db_session() as connection:
@@ -462,10 +471,16 @@ def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_obser
             effective = f"{target} after"
             snapshot = {
                 "ok": True, "logical_runtime_target": target, "effective_member_runtime_identity": effective,
-                "observed_at": now, "members": [
-                    {"runtime_identity": effective, "status": "healthy", "latency_ms": 0, "checked_at": now},
+                "observed_at": checked_at, "members": [
+                    {"runtime_identity": effective, "status": "healthy", "latency_ms": 0, "checked_at": checked_at},
                 ],
             }
+            if target == "Group B":
+                snapshot.update(checked_at=checked_at, observed_at=history.isoformat())
+                snapshot["members"].append({
+                    "runtime_identity": "Group B before", "status": "healthy", "latency_ms": 24,
+                    "checked_at": history.isoformat(),
+                })
             if target == "Group A":
                 if case == "wrong-target":
                     snapshot["logical_runtime_target"] = "Group B"
@@ -489,6 +504,39 @@ def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_obser
                     snapshot.update(probe_outcome="success", error_code="RUNTIME_LOGICAL_GROUP_PROBE_FAILED")
                 elif case == "invalid-outcome":
                     snapshot.update(ok=False, probe_outcome="other")
+                elif case in {"bool-latency", "out-of-range-latency"}:
+                    snapshot["members"][0]["latency_ms"] = False if case == "bool-latency" else 65536
+                elif case in {"invalid-member-time", "future-member-time"}:
+                    snapshot["members"][0]["checked_at"] = "not-a-timestamp" if case == "invalid-member-time" else future
+                elif case == "invalid-group-time":
+                    snapshot["observed_at"] = "not-a-timestamp"
+                elif case == "future-group-time":
+                    snapshot["checked_at"] = future
+                elif case == "stale-checked-group-time":
+                    snapshot["checked_at"] = history.isoformat()
+                elif case == "stale-observed-group-time":
+                    snapshot["observed_at"] = history.isoformat()
+                elif case == "invalid-secondary-group-time":
+                    snapshot.update(checked_at=checked_at, observed_at=[])
+                elif case == "future-secondary-group-time":
+                    snapshot.update(checked_at=checked_at, observed_at=future)
+                elif case == "history-only":
+                    snapshot["members"][0]["checked_at"] = history.isoformat()
+                    snapshot["members"].append({
+                        "runtime_identity": "Group A before", "status": "failed", "latency_ms": None,
+                        "checked_at": history.isoformat(),
+                    })
+                elif case == "unknown-only":
+                    snapshot["members"][0].update(status="unknown", latency_ms=None, checked_at=None)
+                elif case == "all-failed":
+                    snapshot["members"][0].update(status="failed", latency_ms=None)
+                    snapshot["members"].append({
+                        "runtime_identity": "Group A before", "status": "failed", "latency_ms": None,
+                        "checked_at": checked_at,
+                    })
+                elif case == "late-alias":
+                    with db_session() as connection:
+                        connection.execute("INSERT INTO servers (server_id, server_name) VALUES ('late-owner', 'Group A')")
                 elif case == "target-drift":
                     with db_session() as connection:
                         connection.execute("UPDATE servers SET server_name='Renamed' WHERE server_id='alpha'")
@@ -497,26 +545,58 @@ def test_runtime_health_refresh_rejects_unbound_snapshot_but_retains_owned_obser
     monkeypatch.setattr(vpn_runtime_control, "runtime_adapter_operations", lambda _: Operations())
     controller = VpnRuntimeController({"adapter_id": "test", "capabilities": [RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH]})
     result = controller.full_health_refresh(timeout_ms=1000)
-    assert result["supported"] is True and result["ok"] is False and result["logical_servers"] == 2
+    all_failed = case == "all-failed"
+    assert result["supported"] is True and result["ok"] is all_failed and result["logical_servers"] == 2
     first, second = result["results"]
     assert (first["logical_server_id"], second["logical_server_id"]) == ("alpha", "beta")
-    assert first["ok"] is False and second["ok"] is True and second["imported"] == 1
+    assert first["ok"] is all_failed and second["ok"] is True and second["imported"] == 2
     assert calls == (["Group B"] if case == "ambiguous-alias" else ["Group A", "Group B"])
     evidence = _recovery_evidence()
-    assert evidence["active"] == {"alpha": "alpha-before", "beta": "beta-after"}
-    groups, members, events = {"beta": "success"}, {"beta": ("healthy", 0)}, {"beta"}
-    if case in {"bound-failure", "bound-partial"}:
+    assert evidence["active"] == {"alpha": "alpha-after" if all_failed else "alpha-before", "beta": "beta-after"}
+    role = RUNTIME_ROLE_VPN_DATAPLANE
+    groups = {("beta", role): "success"}
+    members = {("beta", "beta-after", role): ("healthy", 0), ("beta", "beta-before", role): ("healthy", 24)}
+    events = {"beta"}
+    if all_failed:
+        assert first["imported"] == 2
+        groups[("alpha", role)] = "success"
+        members[("alpha", "alpha-after", role)] = ("failed", None)
+        members[("alpha", "alpha-before", role)] = ("failed", None)
+        events.add("alpha")
+    elif case in {"bound-failure", "bound-partial"}:
         assert first["member_id"] is None and first["member_runtime_name"] is None
-        groups["alpha"] = "timeout" if case == "bound-failure" else "transport_error"
+        groups[("alpha", role)] = "timeout" if case == "bound-failure" else "transport_error"
         events.add("alpha")
         if case == "bound-partial":
-            members["alpha"] = ("failed", None)
+            members[("alpha", "alpha-after", role)] = ("failed", None)
     else:
         assert first["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
     assert evidence["group"] == groups and evidence["member"] == members and evidence["events"] == events
+    with db_session() as connection:
+        persisted_history = connection.execute(
+            """SELECT checked_at FROM logical_server_member_health
+               WHERE logical_server_id = ? AND member_id = ? AND provider_role = ?""",
+            ("beta", "beta-before", role),
+        ).fetchone()
+        persisted_group = connection.execute(
+            """SELECT checked_at FROM logical_server_group_probe_outcome
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", role),
+        ).fetchone()
+    assert persisted_history["checked_at"] == history.strftime("%Y-%m-%d %H:%M:%S")
+    assert persisted_group["checked_at"] == now.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_history(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("payload", [
+    pytest.param([0], id="non-object"),
+    pytest.param({}, id="empty"),
+    pytest.param({"Group B after": 0}, id="foreign-member"),
+    pytest.param({"Group A after": False, "other": 19}, id="bool-and-foreign"),
+    pytest.param({"Group A after": "37"}, id="string"),
+    pytest.param({"Group A after": -1}, id="negative"),
+    pytest.param({"Group A after": 65536}, id="out-of-range"),
+])
+def test_runtime_recovery_refresh_rejects_unmeasured_response_despite_fresh_history(monkeypatch, tmp_path: Path, payload) -> None:
     from fwrouter_api.adapters import mihomo
     from fwrouter_api.services import vpn_runtime_control
 
@@ -524,6 +604,7 @@ def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_hist
     initialize_database()
     _seed_recovery_targets()
     calls = []
+    old_history = datetime.now(timezone.utc) - timedelta(days=1)
 
     class InertClient:
         def __init__(self, **_kwargs):
@@ -541,16 +622,23 @@ def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_hist
             label = "Group A" if "Group%20A" in url else "Group B"
             calls.append(("delay", label))
             request = mihomo.httpx.Request("GET", url, params=params)
-            return mihomo.httpx.Response(200, request=request, json=[0] if label == "Group A" else {"Group B after": 0})
+            return mihomo.httpx.Response(200, request=request, json=payload if label == "Group A" else {"Group B after": 0})
 
     def readback(label):
         calls.append(("readback", label))
-        history = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        beta = label == "Group B"
+        history = (old_history if beta else datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        members = [
+            {"runtime_identity": f"{label} after", "status": "healthy", "checked_at": history,
+             "latency_ms": 0 if beta else 37},
+        ]
+        if beta:
+            members.append({
+                "runtime_identity": "Group B before", "status": "healthy", "checked_at": history, "latency_ms": 24,
+            })
         return {
             "ok": True, "logical_runtime_target": label, "effective_member_runtime_identity": f"{label} after",
-            "observed_at": history, "members": [
-                {"runtime_identity": f"{label} after", "status": "healthy", "checked_at": history, "latency_ms": 37},
-            ],
+            "observed_at": history, "members": members,
         }
 
     adapter = mihomo.MihomoHttpAdapter(base_url="http://adapter.invalid", config_path=tmp_path / "none")
@@ -562,12 +650,41 @@ def test_runtime_recovery_refresh_rejects_non_object_response_despite_fresh_hist
 
     result = controller.full_health_refresh(timeout_ms=1000)
     assert result["ok"] is False and result["results"][0]["error_code"] == "RUNTIME_INVALID_HEALTH_REFRESH"
-    assert result["results"][1]["ok"] is True and result["results"][1]["imported"] == 1
-    assert calls == [("delay", "Group A"), ("delay", "Group B"), ("readback", "Group B")]
+    assert result["results"][1]["ok"] is True and result["results"][1]["imported"] == 2
+    expected = [("delay", "Group A")]
+    if isinstance(payload, dict):
+        expected.append(("readback", "Group A"))
+    assert calls == [*expected, ("delay", "Group B"), ("readback", "Group B")]
     assert _recovery_evidence() == {
-        "group": {"beta": "success"}, "member": {"beta": ("healthy", 0)},
+        "group": {("beta", RUNTIME_ROLE_VPN_DATAPLANE): "success"},
+        "member": {
+            ("beta", "beta-after", RUNTIME_ROLE_VPN_DATAPLANE): ("healthy", 0),
+            ("beta", "beta-before", RUNTIME_ROLE_VPN_DATAPLANE): ("healthy", 24),
+        },
         "active": {"alpha": "alpha-before", "beta": "beta-after"}, "events": {"beta"},
     }
+    with db_session() as connection:
+        member_times = dict(connection.execute(
+            """SELECT member_id, checked_at FROM logical_server_member_health
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", RUNTIME_ROLE_VPN_DATAPLANE),
+        ))
+        group_time = connection.execute(
+            """SELECT checked_at FROM logical_server_group_probe_outcome
+               WHERE logical_server_id = ? AND provider_role = ?""",
+            ("beta", RUNTIME_ROLE_VPN_DATAPLANE),
+        ).fetchone()["checked_at"]
+    old_time = old_history.strftime("%Y-%m-%d %H:%M:%S")
+    assert group_time > old_time
+    assert member_times == {"beta-after": group_time, "beta-before": old_time}
+
+    legacy_same_value = adapter.probe_logical_group("Group B", timeout_ms=1000)
+    assert legacy_same_value["ok"] is True
+    assert [(item["latency_ms"], item["checked_at"]) for item in legacy_same_value["members"]] == [
+        (0, old_history.isoformat()), (24, old_history.isoformat()),
+    ]
+    assert calls[-2:] == [("delay", "Group B"), ("readback", "Group B")]
+
     legacy = adapter.probe_logical_group("Group A", timeout_ms=1000)
     assert legacy["ok"] is True and legacy["members"][0]["latency_ms"] == 37
     assert calls[-2:] == [("delay", "Group A"), ("readback", "Group A")]
@@ -980,6 +1097,30 @@ def test_external_vpn_modules_allow_disabled_duplicate_and_different_targets(mon
             {"ok": True, "selected_server_id": "next", "applied": False},
             "dry_run_only", None, "prior", "next", id="dry-different",
         ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "not_applied", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "not_applied", "prior", "next", id="dry-different-unchanged-active",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "candidate", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "next"},
+            "dry_run_only", "candidate", "prior", "next", id="dry-provider-candidate",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": True, "selection_outcome": "noop", "noop": True, "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": "alias"},
+            "noop", "noop", "prior", "prior", id="dry-explicit-noop",
+        ),
+        pytest.param(
+            False, "prior",
+            {"ok": False, "selection_outcome": "not_applied", "applied": False,
+             "active_before": "prior", "active_after": "prior", "selected_server_id": None},
+            "dry_run_only", "not_applied", "prior", "prior", id="dry-no-candidate",
+        ),
     ],
 )
 def test_mihomo_watchdog_selection_contract(
@@ -1056,11 +1197,12 @@ def test_mihomo_watchdog_selection_contract(
 
     assert events == ["get_state", "selector", "get_state"]
     assert result["runtime_state"] is after
-    assert result["ok"] is (action != "none")
+    expected_ok = action != "none" if apply else reply["ok"]
+    assert result["ok"] is expected_ok
     assert result["applied"] is (action == "switch_vpn_auto")
     assert result["noop"] is (action == "noop")
     assert result == {
-        "ok": action != "none", "applied": action == "switch_vpn_auto",
+        "ok": expected_ok, "applied": action == "switch_vpn_auto",
         "action": action, "selection_outcome": outcome, "noop": action == "noop",
         "noop_reason": reply.get("noop_reason"), "reason": "signal",
         "previous_target_id": previous, "selected_target_id": selected,

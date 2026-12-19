@@ -635,7 +635,7 @@ def test_delete_resume_transfers_only_the_interrupted_publication(monkeypatch, t
 
 
 @pytest.mark.parametrize("change", [
-    "wrong_id", "queue_timeout", "failed_without_evidence", "untyped", "legacy", "checkpoint",
+    "wrong_id", "wrong_source", "queue_timeout", "failed_without_evidence", "untyped", "legacy", "checkpoint",
     "readded", "metadata", "selection", "revision", "digest", "before_bind",
 ])
 def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
@@ -646,8 +646,9 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
     ref = _source_id(url)
     selection_drift = change in {"selection", "before_bind"}
     sources = {url: ("only",)}
-    if selection_drift:
-        sources["https://two.example/sub"] = ("changed",)
+    other_url = "https://two.example/sub"
+    if selection_drift or change == "wrong_source":
+        sources[other_url] = ("changed",)
     _import(monkeypatch, sources)
     original = _start_delete(ref)["job_id"]
     assert delete_subscription_source_intent(ref, job_id=None if change == "legacy" else original)["ok"]
@@ -687,16 +688,31 @@ def test_delete_resume_fails_closed(monkeypatch, tmp_path, change):
 
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", publish)
     previous = "00000000-0000-4000-8000-000000000001" if change == "wrong_id" else original
-    result = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=previous))
+    request_ref = ref
+    registry_before = None
+    if change == "wrong_source":
+        assert before["status"] == "pending" and before["delete_owner"]["job_id"] == original
+        registry_before = get_subscription_state()
+        assert registry_before["url"] == other_url
+        request_ref = _source_id(other_url)
+    job = _start_delete(request_ref, resume=previous)
+    result = refresh_job.run_subscription_source_delete_job(job)
     assert result["job_status"] == "failed" and result["runtime_verified"] is False
+    assert result["reconcile_pending"] is False
     if change == "before_bind":
-        assert result["stage"] == "inventory_generation_admission" and result["reconcile_pending"] is True
+        assert result["stage"] == "inventory_generation_admission" and result["source"]["deleted"] is True
+        assert "pending" not in result["message"]
+        jobs.mark_job_failed(job["job_id"], error_code=result["error_code"], error_message="stale", result=result)
+        retry = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=job["job_id"]))
+        assert retry["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
     else:
         assert result["source"]["deleted"] is False and result["stage"] == "preflight"
-        if change == "selection":
+        if change in {"selection", "wrong_source"}:
             assert result["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
         with subscription_service.db_session() as connection:
             assert subscription_service._read_subscription_native_generation(connection) == before
+        if change == "wrong_source":
+            assert get_subscription_state() == registry_before
     if change == "readded":
         assert get_subscription_state()["url"] == url
 
@@ -722,7 +738,10 @@ def test_source_delete_requires_publication_even_for_same_verified_digest(monkey
     assert marker["verified_digest"] is None and marker["verified_revision"] is None
 
 
-@pytest.mark.parametrize("publication", ["superseded", "missing", "wrong_revision", "unverified_runtime"])
+@pytest.mark.parametrize("publication", [
+    "superseded", "missing_marker", "wrong_owner", "registry_drift",
+    "missing", "wrong_revision", "unverified_runtime", "not_published",
+])
 def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_path: Path, publication: str) -> None:
     from fwrouter_api.adapters.xray_common import xray_writer_guard
 
@@ -738,6 +757,16 @@ def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_pa
             with xray_writer_guard(), subscription_service.db_session() as connection:
                 subscription_service._write_subscription_inventory_candidate(connection)
             return pipeline_module.apply_prepared_subscription_refresh({"ok": True, "refresh": refresh})
+        with subscription_service.db_session() as connection:
+            if publication == "missing_marker":
+                connection.execute("DELETE FROM settings WHERE key=?",
+                                   (subscription_service.SUBSCRIPTION_NATIVE_GENERATION_KEY,))
+            if publication == "wrong_owner":
+                connection.execute("UPDATE settings SET value_json=json_set(value_json, '$.delete_owner.job_id', ?) "
+                                   "WHERE key=?", ("00000000-0000-4000-8000-000000000001",
+                                                   subscription_service.SUBSCRIPTION_NATIVE_GENERATION_KEY))
+            if publication == "registry_drift":
+                connection.execute("UPDATE subscription_state SET metadata_json='{}' WHERE id=1")
         result = {"ok": True, "runtime_verified": publication != "unverified_runtime"}
         if publication != "missing":
             result["inventory_generation_promotion"] = {
@@ -748,16 +777,81 @@ def test_source_delete_requires_its_own_verified_publication(monkeypatch, tmp_pa
     monkeypatch.setattr(refresh_job, "apply_subscription_import_result", apply)
     monkeypatch.setattr(pipeline_module, "_apply_prepared_subscription_refresh_under_xray_guard",
                         lambda *_args, **_kwargs: pytest.fail("unexpected native publication"))
-    result = refresh_job.run_subscription_source_delete_job(_start_delete(_source_id(url)))
+    ref = _source_id(url)
+    job = _start_delete(ref)
+    result = refresh_job.run_subscription_source_delete_job(job)
 
     assert result["job_status"] == "failed" and result["runtime_verified"] is False
-    assert result["source"]["deleted"] is True and result["reconcile_pending"] is True
+    owned_pending = publication not in {"superseded", "missing_marker", "wrong_owner", "registry_drift"}
+    assert result["source"]["deleted"] is True and result["reconcile_pending"] is owned_pending
+    assert ("still pending" in result["message"]) is owned_pending
     assert result["stage"] == ("inventory_generation_admission" if publication == "superseded"
                                else "inventory_generation_promotion")
+    if not owned_pending:
+        jobs.mark_job_failed(job["job_id"], error_code=result["error_code"], error_message=result["message"], result=result)
+        retry = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=job["job_id"]))
+        assert retry["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(monkeypatch, tmp_path: Path, resume: bool) -> None:
+@pytest.mark.parametrize("failure", ["apply_receipt", "apply_exception", "success_event"])
+def test_published_delete_does_not_report_pending_after_a_later_failure(monkeypatch, tmp_path, failure):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+
+    _setup(monkeypatch, tmp_path)
+    url = "https://one.example/sub?token=private"
+    ref = _source_id(url)
+    _import(monkeypatch, {url: ("only",)})
+    published = []
+
+    def apply(refresh):
+        with xray_writer_guard():
+            admission = subscription_service._claim_subscription_inventory_admission()
+            admission = subscription_service._bind_refresh_owner(admission, {"ok": True, "refresh": refresh})
+            promotion = subscription_service._commit_inventory_promotion(admission, None)
+        assert promotion["ok"]
+        published.append((promotion["digest"], promotion["revision"]))
+        if failure == "apply_exception":
+            raise RuntimeError(url)
+        return {"ok": True, "runtime_verified": True,
+                "inventory_generation_promotion": None if failure == "apply_receipt" else promotion}
+
+    monkeypatch.setattr(refresh_job, "apply_subscription_import_result", apply)
+    if failure == "success_event":
+        write_event = refresh_job.write_operational_event
+
+        def stop_after_verification(**kwargs):
+            if kwargs["event_type"] == "subscription_source_delete_applied":
+                raise RuntimeError(url)
+            return write_event(**kwargs)
+
+        monkeypatch.setattr(refresh_job, "write_operational_event", stop_after_verification)
+
+    job = _start_delete(ref)
+    result = refresh_job.run_subscription_source_delete_job(job)
+
+    with subscription_service.db_session() as connection:
+        marker = subscription_service._read_subscription_native_generation(connection)
+    assert marker["status"] == "verified" and "delete_owner" not in marker
+    assert published == [(marker["verified_digest"], marker["verified_revision"])]
+    assert result["job_status"] == "failed" and result["runtime_verified"] is False
+    assert result["source"] == {"source_ref": ref, "deleted": True}
+    assert result["reconcile_pending"] is False
+    assert result["stage"] == ("inventory_generation_promotion" if failure == "apply_receipt" else "verify")
+    assert "published" in result["message"] and "pending" not in result["message"]
+    assert url not in repr(result) and marker["verified_digest"] not in repr(result)
+    jobs.mark_job_failed(job["job_id"], error_code=result["error_code"], error_message=result["message"], result=result)
+    retry = refresh_job.run_subscription_source_delete_job(_start_delete(ref, resume=job["job_id"]))
+    assert retry["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
+    assert len(published) == 1
+
+
+@pytest.mark.parametrize(("resume", "readback"), [
+    (False, "verified"), (True, "verified"), (False, "invalid_logical"), (True, "wrong_target"),
+    (False, "unmapped"), (True, "exception"), (False, "new_generation"),
+])
+def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(
+    monkeypatch, tmp_path: Path, resume: bool, readback: str,
+) -> None:
     _setup(monkeypatch, tmp_path)
     removed_url, remaining_url = "https://one.example/sub", "https://two.example/sub"
     _import(monkeypatch, {removed_url: ("current",), remaining_url: ("alternative",)})
@@ -769,13 +863,19 @@ def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(
         selector_reads["count"] += 1
         if selector_reads["count"] == 1:  # preflight before intent mutation
             return {"auto_selectable_candidate_ids": ["current", "alternative"]}
+        if readback == "exception":
+            raise RuntimeError(removed_url)
+        if readback == "new_generation":
+            with subscription_service.db_session() as connection:
+                subscription_service._write_subscription_inventory_candidate(connection)
+        effective = {"wrong_target": "current", "unmapped": "alternative"}.get(readback, "alternative-runtime")
         return {
             "active_auto_server_id": "alternative",
-            "active_auto_server_valid": True,
+            "active_auto_server_valid": readback != "invalid_logical",
             "auto_selectable_candidate_ids": ["alternative"],
-            "auto_selectable_candidate_target_names": ["alternative-runtime"],
+            "auto_selectable_candidate_target_names": [] if readback == "unmapped" else ["alternative-runtime"],
             "runtime_vpn_auto_targets": ["alternative-runtime"],
-            "selector_runtime": {"vpn_auto_now": "alternative-runtime"},
+            "selector_runtime": {"vpn_auto_now": effective},
         }
     monkeypatch.setattr("fwrouter_api.services.selector.get_vpn_auto_state", read_selector)
     monkeypatch.setattr("fwrouter_api.services.jobs.update_job_running_result", lambda *_args, **_kwargs: None)
@@ -819,10 +919,32 @@ def test_source_delete_reselects_auto_and_verifies_logical_and_effective_target(
         job = _start_delete(ref, resume=job["job_id"])
     result = run_subscription_source_delete_job(job)
 
+    assert selector_calls and selector_calls[0]["apply"] is True
+    with subscription_service.db_session() as connection:
+        marker = subscription_service._read_subscription_native_generation(connection)
+    assert marker["status"] == "verified" and "delete_owner" not in marker
+    assert result["source"] == {"source_ref": ref, "deleted": True}
+    assert result["reconcile_pending"] is False
+    if readback != "verified":
+        assert result["job_status"] == "failed" and result["runtime_verified"] is False
+        assert "pending" not in result["message"]
+        if readback == "new_generation":
+            assert result["error_code"] == "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
+            assert result["stage"] == "inventory_generation_promotion"
+        else:
+            assert result["error_code"] == "SUBSCRIPTION_DELETE_AUTO_SELECTION_UNVERIFIED"
+            assert result["stage"] == "verify_selection" and "published" in result["message"]
+        assert removed_url not in repr(result) and marker["verified_digest"] not in repr(result)
+        jobs.mark_job_failed(job["job_id"], error_code=result["error_code"], error_message=result["message"], result=result)
+        retry = run_subscription_source_delete_job(_start_delete(ref, resume=job["job_id"]))
+        assert retry["error_code"] == "SUBSCRIPTION_DELETE_RESUME_STALE"
+        with subscription_service.db_session() as connection:
+            assert subscription_service._read_subscription_native_generation(connection) == marker
+        assert len(selector_calls) == 1
+        return
     assert result["job_status"] == "success"
     assert result["runtime_verified"] is True
     assert result["selection"] == {"logical_server_id": "alternative", "effective_server_target": "alternative-runtime", "verified": True}
-    assert selector_calls and selector_calls[0]["apply"] is True
 
 
 def test_refresh_preparation_runs_outside_shared_writer_guard(monkeypatch, tmp_path: Path) -> None:

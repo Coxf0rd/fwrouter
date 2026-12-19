@@ -210,6 +210,20 @@ def test_readonly_monthly_snapshot_keeps_one_owner_without_refresh(monkeypatch):
     payload["traffic_monthly"] = rows
     key = "traffic.external_monthly." + traffic._traffic_owner_identity(owner)
     cache[key] = (now[0], payload)
+
+    for count in (499, 500):
+        complete_rows = rows[:count]
+        payload["traffic_monthly"] = complete_rows
+        with traffic.readonly_monthly_snapshot() as snapshot:
+            assert snapshot["rows"] == complete_rows and snapshot["complete"] is True
+        for flag in ("source_complete", "page_complete"):
+            payload[flag] = False
+            with pytest.raises(ExternalTrafficSourceUnavailable, match="Monthly snapshot is invalid"):
+                with traffic.readonly_monthly_snapshot():
+                    pytest.fail(f"{flag} must be true even for {count} cached rows")
+            payload[flag] = True
+    payload["traffic_monthly"] = rows
+
     with traffic.readonly_monthly_snapshot() as snapshot:
         assert snapshot["rows"] == rows[:500] and snapshot["complete"] is False
         assert snapshot["source"] == "minis_metrics" and snapshot["period_timezone"] == "UTC"
@@ -427,13 +441,21 @@ def test_selected_monthly_source_does_not_fall_back_to_legacy_rows(monkeypatch, 
 
     import fwrouter_api.services.traffic as traffic
 
-    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", lambda: (_ for _ in ()).throw(OSError("offline")))
+    called_owner_ids = []
+    offline = OSError("offline")
+
+    def fail_load(owner):
+        called_owner_ids.append(owner["connection_id"])
+        raise offline
+
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", fail_load)
     try:
         list_monthly_traffic()
-    except ExternalTrafficSourceUnavailable:
-        pass
+    except ExternalTrafficSourceUnavailable as exc:
+        assert exc.__cause__ is offline
     else:
         raise AssertionError("selected source must not fall back to legacy monthly rows")
+    assert called_owner_ids == ["minis-metrics"]
 
 
 def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> None:

@@ -2455,6 +2455,8 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
     tmp_path: Path,
     isolated_host_observations,
 ) -> None:
+    from copy import deepcopy
+
     monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
     monkeypatch.setattr(dnsmasq_service, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
     monkeypatch.setattr(modules_service, "MANAGED_INSTALL_MARKERS", {})
@@ -2470,14 +2472,17 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
         }
     )
     plans: list[DataplanePlan] = []
+    plan_inputs = []
 
     class _RecordingDataplaneAdapter(NftOwnedTableAdapter):
         def check(self, plan: DataplanePlan):
             plans.append(plan)
+            plan_inputs.append(deepcopy((plan.artifact_paths, plan.metadata)))
             return super().check(plan)
 
         def apply(self, plan: DataplanePlan):
             plans.append(plan)
+            plan_inputs.append(deepcopy((plan.artifact_paths, plan.metadata)))
             return super().apply(plan)
 
     monkeypatch.setattr(
@@ -2513,6 +2518,8 @@ def test_apply_pipeline_apply_mode_records_owned_table_success(
     assert checked_plan is not applied_plan
     assert checked_plan.operation is DataplaneOperation.CHECK
     assert applied_plan.operation is DataplaneOperation.APPLY
+    checked_inputs, applied_inputs = plan_inputs
+    assert checked_inputs == applied_inputs
     for dataclass_field in fields(DataplanePlan):
         if dataclass_field.name != "operation":
             assert getattr(checked_plan, dataclass_field.name) == getattr(applied_plan, dataclass_field.name)
@@ -3094,6 +3101,95 @@ def test_apply_pipeline_apply_mode_records_selective_ip_only_success(
     assert 'goto fwrouter_direct comment "host output stays direct in selective mode"' in candidate_text
     assert 'goto fwrouter_vpn_mark comment "selective default vpn"' not in candidate_text
     assert 'goto fwrouter_vpn_mark comment "selective domain-aware transparent default"' not in candidate_text
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "unverified", "mixed", "missing", "malformed", "missing-protection",
+    "repair-verified", "repair-unverified",
+])
+def test_core_only_selective_promotes_only_verified_direct_policy(
+    monkeypatch, tmp_path: Path, isolated_host_observations, case: str,
+) -> None:
+    from fwrouter_api.services.rules_compile import build_effective_rules_artifact, validate_manual_rules
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    job = _create_apply_job()
+    fake_runner = _FakeRunner(
+        {
+            "dataplane_check": [_success_check_result(table_exists=True)],
+            "dataplane_apply": [_success_apply_result("present")],
+            "dataplane_rollback": [_success_rollback_result("present")],
+        }
+    )
+    monkeypatch.setattr(
+        apply_service, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=fake_runner),
+    )
+    monkeypatch.setattr(dataplane_global_service, "_mihomo_health", lambda: MihomoHealth(
+        MihomoRuntimeState.NOT_CONFIGURED,
+    ))
+    monkeypatch.setattr(
+        apply_service, "probe_live_global_mode",
+        lambda: _live_mode_probe("selective", selective_default="direct"),
+    )
+    reapply = case.startswith("repair-")
+    if case in {"unverified", "repair-unverified"}:
+        real_enforcement = apply_service.build_applied_runtime_enforcement
+
+        def unverified(**kwargs):
+            return {**real_enforcement(**kwargs), "traffic_enforcement_guaranteed": False}
+
+        monkeypatch.setattr(apply_service, "build_applied_runtime_enforcement", unverified)
+    rules_text = "DIRECT 192.0.2.0/24"
+    if case == "mixed":
+        rules_text += "\nVPN 198.51.100.0/24"
+    artifact = build_effective_rules_artifact(
+        manual_validation=validate_manual_rules(rules_text),
+        selective_default="direct",
+        runtime_enforcement={"enforcement_level": "unknown"},
+    )
+    rules = artifact["rules"]
+    assert any(rule.get("protected") is True and rule["value"] == "localhost" for rule in rules)
+    monkeypatch.setattr(dataplane_global_service, "read_effective_rules_artifact", lambda **kwargs: None)
+    if case == "malformed":
+        next(rule for rule in rules if rule["source"] == "manual")["value"] = "not-a-cidr"
+    elif case == "missing-protection":
+        rules[:] = [rule for rule in rules if rule["value"] != "localhost"]
+        for key in ("total", "direct", "protected"):
+            artifact["effective_counts"][key] -= 1
+    result = run_apply_pipeline(
+        job_id=str(job["job_id"]),
+        reason="set_global_mode",
+        mode=ApplyMode.APPLY,
+        input_data={
+            "intent": "set_global_mode", "mode": "selective", "core_only_selective": True,
+            "repair_owned_table": reapply,
+        },
+        manifest_state={
+            "routing_global_state": {
+                "desired_mode": "selective", "applied_mode": "selective" if reapply else "direct",
+                "selective_default": "direct",
+            },
+            "subjects": [],
+            "extra": {} if case == "missing" else {"rules_effective": artifact},
+        },
+    )
+
+    calls = [name for name, _ in fake_runner.calls]
+    applied = Path(result["manifest"]["paths"]["applied_manifest_path"])
+    if case in {"verified", "repair-verified"}:
+        assert result["ok"] and result["traffic_enforcement_guaranteed"]
+        assert result["enforcement_level"] == "global_selective_enforced"
+        assert applied.exists()
+        assert calls == ["dataplane_check", "dataplane_apply"]
+    else:
+        assert not result["ok"] and not applied.exists()
+        if case in {"mixed", "missing", "malformed", "missing-protection"}:
+            assert result["dataplane"]["error_code"] == "CORE_ONLY_SELECTIVE_NOT_READY"
+            assert calls == ["dataplane_check"]
+        else:
+            assert result["dataplane"]["error_code"] == "CORE_ONLY_SELECTIVE_VERIFY_FAILED"
+            assert calls == ["dataplane_check", "dataplane_apply", "dataplane_rollback"]
 
 
 def test_apply_pipeline_apply_mode_records_selective_domain_aware_success(

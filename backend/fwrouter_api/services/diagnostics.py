@@ -27,6 +27,8 @@ from fwrouter_api.services.state_projection import (
     build_vpn_state_projection,
     build_watchdog_state_projection,
     build_xray_state_projection,
+    subject_projection_covers,
+    subject_state_confirmed,
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
 
@@ -631,10 +633,10 @@ def _build_subjects_section(
     *,
     source_failed: bool = False,
 ) -> tuple[dict[str, Any], list[DiagnosticProblem]]:
-    has_items = isinstance(projection.get("items"), list)
-    items = projection["items"] if has_items else []
+    raw_items = projection.get("items")
+    items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
     subject_results = [result for result in reconcile_entities if result.entity_type == "subject"]
-    impact_items = [item for item in items if isinstance(item, dict) and _subject_has_user_health_impact(item)]
+    impact_items = [item for item in items if _subject_has_user_health_impact(item)]
     impact_items_by_id = {
         str((item.get("entity") or {}).get("id") or ""): item
         for item in impact_items
@@ -656,11 +658,7 @@ def _build_subjects_section(
                 problem.details.setdefault("display_name", label)
             problems.append(problem)
     problems = _aggregate_unconfirmed_subject_problems(problems)
-    active_count = sum(
-        1
-        for item in items
-        if bool(((item.get("observation") or {}).get("evidence") or {}).get("is_active"))
-    )
+    active_count = sum(_subject_active(item) for item in items)
     inactive_count = len(items) - active_count
     drift_ids = {result.entity_id for result in subject_results if result.reconcile_state == "drift"}
     drift_ids.update(
@@ -670,16 +668,13 @@ def _build_subjects_section(
         and (item.get("entity") or {}).get("id")
     )
     severities = [_subject_user_severity(item) for item in impact_items]
-    missing_results = impact_ids - {result.entity_id for result in subject_results}
+    complete = subject_projection_covers(projection, [result.entity_id for result in subject_results]) and not any(
+        result.entity_type == "subject_inventory" and result.reconcile_state != "in_sync"
+        for result in reconcile_entities
+    )
     if source_failed:
         severities.append("failed")
-    elif not has_items or missing_results or any(
-        not (item.get("projection") or {}).get("state")
-        or (item.get("reconcile") or {}).get("state") not in {"in_sync", "not_applicable"}
-        or (item.get("observation") or {}).get("stale")
-        or (item.get("observation") or {}).get("state") in {None, "unknown"}
-        for item in impact_items
-    ):
+    elif not complete or not all(map(subject_state_confirmed, impact_items)):
         severities.append("unknown")
     severities.extend(
         _reconcile_severity(result.reconcile_state)
@@ -699,7 +694,8 @@ def _build_subjects_section(
     )
     status = _max_severity(severities)
     # Confirmed drift survives partial coverage; only complete evidence can establish zero.
-    drift_count = len(drift_ids) if drift_ids or status == "healthy" else None
+    zero_confirmed = status == "healthy" and all(map(subject_state_confirmed, items))
+    drift_count = len(drift_ids) if drift_ids or zero_confirmed else None
     stale_unconfirmed_count = sum(
         1 for item in items
         if isinstance(item, dict)
@@ -750,7 +746,11 @@ def _build_subjects_section(
         "technical_stale_count": technical_stale_count,
         "stale_unconfirmed_count": stale_unconfirmed_count,
         "total": len(items),
-        "summary": {**(projection.get("summary") or {}), "drift_count": drift_count},
+        "summary": {
+            **(projection["summary"] if isinstance(projection.get("summary"), dict) else {}),
+            "inventory_complete": complete and not source_failed,
+            "drift_count": drift_count,
+        },
     }, problems
 
 
@@ -1138,7 +1138,7 @@ def build_diagnostic_report(*, snapshot: StateSnapshot | None = None, include_hi
         "subjects",
         lambda: snapshot.projection(
             "subjects",
-            lambda snap: _call_projection_loader(build_subject_state_projection, snapshot=snap, limit=1000),
+            lambda snap: _call_projection_loader(build_subject_state_projection, snapshot=snap),
         ),
     )
     subject_source_failed = projection_problem is not None

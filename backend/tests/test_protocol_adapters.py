@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from fwrouter_api.adapters.protocol_integration import normalize_protocol_proxy, parse_uri_protocol_proxy
+import pytest
+
+from fwrouter_api.adapters.protocol_integration import (
+    ProtocolValidationIssue,
+    normalize_protocol_proxy,
+    parse_uri_protocol_proxy,
+    parse_xray_protocol_outbound,
+)
 from fwrouter_api.adapters.subscription import (
     SubscriptionRefreshStatus,
     detect_subscription_payload,
@@ -244,6 +251,93 @@ def test_shadowsocks_json_cannot_silently_discard_tls_or_websocket():
     for stream, field in [({'security':'tls'},'streamSettings.security'),({'network':'ws'},'streamSettings.network')]:
         parsed=parse_xray_protocol_outbound({**outbound,'streamSettings':stream})
         assert parsed.issues[0].field==field
+
+
+@pytest.mark.parametrize("field", ["settings.vnext", "settings.vnext.users"])
+def test_vless_xray_json_rejects_compound_settings(field: str) -> None:
+    first_user = {"id": "fixture-first-id"}
+    second_user = {"id": "fixture-second-id"}
+    first = {"address": "first.example", "port": 443, "users": [first_user]}
+    second = {"address": "second.example", "port": 443, "users": [second_user]}
+    if field == "settings.vnext":
+        vnext = [first, second]
+    else:
+        vnext = [{**first, "users": [first_user, second_user]}]
+    outbound = {"protocol": "vless", "settings": {"vnext": vnext}}
+
+    result = parse_xray_protocol_outbound(outbound)
+
+    assert result is not None and result.handled
+    assert result.proxy == {}
+    assert result.issues == (ProtocolValidationIssue("unsupported_option", field),)
+
+    invalid_tls = parse_xray_protocol_outbound({
+        **outbound,
+        "streamSettings": {"security": "tls", "tlsSettings": {"allowInsecure": "fixture-invalid"}},
+    })
+    assert invalid_tls is not None and invalid_tls.proxy == {}
+    assert invalid_tls.issues == (
+        ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),
+    )
+
+
+def test_trojan_xray_json_rejects_multiple_servers_after_security_validation() -> None:
+    servers = [
+        {"address": "first.example", "port": 443, "password": "fixture-first-password"},
+        {"address": "second.example", "port": 443, "password": "fixture-second-password"},
+    ]
+    outbound = {
+        "protocol": "trojan",
+        "settings": {"servers": servers},
+        "streamSettings": {"security": "tls"},
+    }
+
+    result = parse_xray_protocol_outbound(outbound)
+
+    assert result is not None and result.handled
+    assert result.proxy == {}
+    assert result.issues == (ProtocolValidationIssue("unsupported_option", "settings.servers"),)
+
+    invalid_tls = parse_xray_protocol_outbound({
+        **outbound,
+        "streamSettings": {"security": "tls", "tlsSettings": {"allowInsecure": "fixture-invalid"}},
+    })
+    assert invalid_tls is not None and invalid_tls.proxy == {}
+    assert invalid_tls.issues == (
+        ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),
+    )
+
+
+@pytest.mark.parametrize("order", ["ss2022-first", "legacy-first", "non-dict-first", "ss2022-pair"])
+def test_shadowsocks_xray_json_rejects_compound_settings_in_any_order(order: str) -> None:
+    ss2022 = {
+        "address": "first.example",
+        "port": 8388,
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "YWJjZGVmZ2hpamtsbW5vcA==",
+    }
+    legacy = {**ss2022, "address": "legacy.example", "method": "aes-256-gcm"}
+    orders = {
+        "ss2022-first": [ss2022, legacy],
+        "legacy-first": [legacy, ss2022],
+        "non-dict-first": [None, ss2022],
+        "ss2022-pair": [ss2022, {**ss2022, "address": "second.example"}],
+    }
+    outbound = {"protocol": "shadowsocks", "settings": {"servers": orders[order]}}
+
+    result = parse_xray_protocol_outbound(outbound)
+
+    assert result is not None and result.handled
+    assert result.proxy == {}
+    assert result.issues == (ProtocolValidationIssue("unsupported_option", "settings.servers"),)
+
+
+def test_shadowsocks2022_xray_json_leaves_unregistered_ciphers_unhandled() -> None:
+    legacy = {"address": "first.example", "port": 8388, "method": "aes-256-gcm"}
+    unregistered = {**legacy, "address": "second.example", "method": "2022-unknown"}
+    for servers in ([legacy], [legacy, unregistered], [unregistered, legacy]):
+        outbound = {"protocol": "shadowsocks", "settings": {"servers": servers}}
+        assert parse_xray_protocol_outbound(outbound) is None
 
 
 def test_malformed_uri_authority_has_sanitized_protocol_failure():

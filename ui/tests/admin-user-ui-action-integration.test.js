@@ -152,31 +152,31 @@ assert.match(
     message: /messageTarget:\s*el\("serversState"\)/,
     disable: /disable:\s*\[power\]/,
     pending: /pendingMessage:\s*"status\.applying"/,
-    refresh: /waitForAppliedState\(\(\) => loadUserServerOverride\(\{ force: true \}\)[\s\S]*forceRefreshIpsAfterSwitch\(\)[\s\S]*loadServersBasic\(\{ skipIpRefresh: true \}\)/,
+    refresh: /confirmCurrentSubject\(result\.subjectId, \(\) => loadUserServerOverride\(\{ force: true \}\)[\s\S]*forceRefreshIpsAfterSwitch\(\)[\s\S]*loadServersBasic\(\{ skipIpRefresh: true \}\)/,
   },
   {
     name: "User mode save",
     body: bodyBetween(user, "async function saveUserMode", "async function switchUserMode"),
     id: "user.mode.save",
-    api: /fetchApiV2\(`\/subjects\/\$\{encodeURIComponent\(currentSubjectId\)\}\/mode`[\s\S]*method:\s*"POST"[\s\S]*actor_scope:\s*"user"[\s\S]*run_now:\s*false/,
+    api: /fetchApiV2\(`\/subjects\/\$\{encodeURIComponent\(subjectId\)\}\/mode`[\s\S]*method:\s*"POST"[\s\S]*actor_scope:\s*"user"[\s\S]*run_now:\s*false/,
     scope: /scope:\s*scopeNode/,
     result: /resultTarget:\s*scopeNode/,
     message: /messageTarget:\s*el\("routingState"\)/,
     disable: /disable:\s*controls/,
     pending: /pendingMessage:\s*"status\.saving"/,
-    refresh: /job:\s*\(action\) => action\?\.job\?\.job_id[\s\S]*confirm:\s*async \(\) => waitForAppliedState[\s\S]*currentUserMode === safe/,
+    refresh: /job:\s*\(action\) => action\?\.job\?\.job_id[\s\S]*confirm:\s*\(action, job\) => confirmUserRouting\(subjectId, action, job, "USER_OVERRIDE", safe\)/,
   },
   {
     name: "User mode reset to global",
     body: bodyBetween(user, "async function resetUserModeToGlobal", "async function refreshRuntimeOnReturn"),
     id: "user.mode.reset_global",
-    api: /fetchApiV2\(\s*`\/subjects\/\$\{encodeURIComponent\(currentSubjectId\)\}\/mode\?requested_by=ui&run_now=false`[\s\S]*method:\s*"DELETE"/,
+    api: /fetchApiV2\(\s*`\/subjects\/\$\{encodeURIComponent\(subjectId\)\}\/mode\?requested_by=ui&run_now=false`[\s\S]*method:\s*"DELETE"/,
     scope: /scope:\s*scopeNode/,
     result: /resultTarget:\s*scopeNode/,
     message: /messageTarget:\s*el\("routingState"\)/,
     disable: /disable:\s*controls/,
     pending: /pendingMessage:\s*"user\.mode\.returning_global"/,
-    refresh: /job:\s*\(action\) => action\?\.job\?\.job_id[\s\S]*waitForAppliedState\(\(\) => loadRouting\(\{ force: true \}\)[\s\S]*loadClientExternalIpPair/,
+    refresh: /job:\s*\(action\) => action\?\.job\?\.job_id[\s\S]*confirmUserRouting\(subjectId, action, job, "GLOBAL"\)[\s\S]*loadClientExternalIpPair/,
   },
 ].forEach((action) => {
   assertMigratedAction(action);
@@ -188,7 +188,7 @@ assert.match(
 
 assert.match(
   bodyBetween(user, "async function saveUserMode", "async function switchUserMode"),
-  /if \(!currentSubjectId\) \{[\s\S]*setText\("routingState", t\("status\.error_prefix", \{ message: t\("user\.error\.device_not_detected"\) \}\)\);[\s\S]*return;/,
+  /requireCurrentSubject\(subjectId\);[\s\S]*catch \(e\) \{[\s\S]*setText\("routingState", t\("status\.error_prefix", \{ message: actionMessage\(e\) \}\)\);[\s\S]*return;/,
   "User mode save should show a visible missing-subject error before returning.",
 );
 assert.match(
@@ -198,9 +198,343 @@ assert.match(
 );
 assert.match(
   bodyBetween(user, "async function applyTarget", "async function forceRefreshIpsAfterSwitch"),
-  /if \(!currentSubjectId\) \{[\s\S]*throw new Error\(t\("user\.error\.device_not_detected"\)\);/,
+  /await loadCurrentWhoami\(\);[\s\S]*requireCurrentSubject\(subjectId\);/,
   "User server apply should surface missing subject through ActionManager failure handling.",
 );
+
+test("User identity rejects stale replies and does not reuse a prior subject on errors or null", async () => {
+  const replies = [];
+  const writes = [];
+  const forceOptions = [];
+  let cachedWhileForcing;
+  const getWhoami = ({ force }) => {
+    forceOptions.push(force);
+    if (!force && cachedWhileForcing) return Promise.resolve(cachedWhileForcing);
+    return replies.shift()();
+  };
+  const part = bodyBetween(user, "async function loadCurrentWhoami", "function subjectRoutingOf");
+  assert.match(bodyBetween(user, "async function loadServersBasic", "async function loadServersWithPing"),
+    /loadUserServerOverride\(\{ revalidateIdentity: options\.revalidateIdentity === true \}\)/);
+  assert.deepStrictEqual([...user.matchAll(/bindAccordionAction\("(\w+ReloadBtn)", \(\) => \{\s*loadServersBasic\(\{ revalidateIdentity: true \}\)/g)]
+    .map(([, id]) => id), ["vpnAutoReloadBtn", "allServersReloadBtn"]);
+  const apply = bodyBetween(user, "async function applyTarget", "async function forceRefreshIpsAfterSwitch");
+  const identity = vm.runInNewContext(`
+    let whoamiReadId = 0, acceptedWhoamiReadId = 0, failedAuthoritativeWhoamiReadId = 0, pendingForcedWhoami = null;
+    let currentSubjectId = "", currentClientIp = "", currentAdminMode = "GLOBAL", currentUserMode = "", currentUserModeSource = "";
+    let currentSubjectServerId = null, userServerOverride = "VPN-AUTO";
+    const syncSelectionStateFromOverride = () => {};
+    const dataStore = { getWhoami };
+    const t = (key) => key;
+    const adminModeOf = () => "GLOBAL";
+    const subjectRoutingOf = () => ({ mode: "", source: "" });
+    const syncModeSegment = () => {};
+    const setServerCurrentLabel = () => {};
+    const isUserPowerLockedByAdmin = () => false;
+    const fetchApiV2 = async (url, opts) => { writes.push([url, opts.method]); return {}; };
+    const waitForAppliedState = async (load, predicate) => { await load(); return predicate(); };
+    ${part}
+    ${apply}
+    ({ loadCurrentWhoami, loadWhoamiForOverride, applyTarget, confirmCurrentSubject, current: () => currentSubjectId });
+  `, { getWhoami, writes });
+  const subject = (id) => ({ whoami: { subject: id === null ? null : { subject_id: id } } });
+
+  replies.push(() => Promise.resolve(subject("lan:A")));
+  await identity.loadCurrentWhoami();
+  assert.equal(identity.current(), "lan:A");
+  replies.push(() => Promise.reject(new Error("temporary failure")), () => Promise.resolve({ whoami: {} }));
+  await assert.rejects(identity.applyTarget("VPN-AUTO"), /temporary failure/);
+  await assert.rejects(identity.applyTarget("VPN-AUTO"), /state\.apply_unconfirmed/);
+  assert.equal(identity.current(), "lan:A"); // Last known only, not an action target.
+  replies.push(() => Promise.resolve(subject(null)));
+  await assert.rejects(identity.applyTarget("VPN-AUTO"), /user\.error\.device_not_detected/);
+  assert.equal(identity.current(), "");
+
+  let release;
+  replies.push(() => new Promise((resolve) => { release = resolve; }), () => Promise.resolve(subject(null)));
+  const stale = identity.loadCurrentWhoami();
+  await identity.loadCurrentWhoami();
+  release(subject("lan:A"));
+  await assert.rejects(stale, /state\.apply_unconfirmed/);
+  assert.equal(identity.current(), "");
+  assert.deepStrictEqual(writes, []);
+
+  replies.push(() => Promise.resolve(subject("lan:A")));
+  await identity.loadCurrentWhoami();
+  const callsBeforeForce = forceOptions.length;
+  let releaseForced;
+  cachedWhileForcing = subject("lan:A"); // Fresh cache remains available until the forced reply.
+  replies.push(() => new Promise((resolve) => { releaseForced = resolve; }));
+  const forced = identity.loadCurrentWhoami({ force: true });
+  const duringForce = identity.applyTarget("VPN-AUTO");
+  assert.deepStrictEqual(forceOptions.slice(callsBeforeForce), [true]);
+  const rejected = assert.rejects(duringForce, /user\.error\.device_not_detected/);
+  cachedWhileForcing = null;
+  releaseForced(subject(null));
+  await forced;
+  await rejected;
+  assert.equal(identity.current(), "");
+  assert.deepStrictEqual(writes, []);
+
+  replies.push(() => Promise.resolve(subject("lan:A")), () => Promise.reject(new Error("refresh rejected")));
+  await identity.loadWhoamiForOverride({ revalidateIdentity: true });
+  assert.equal(forceOptions.at(-1), false);
+  cachedWhileForcing = subject("lan:A");
+  await assert.rejects(identity.loadCurrentWhoami({ force: true }), /refresh rejected/);
+  assert.equal(identity.current(), "lan:A"); // Preserve last-known identity but not action permission.
+  const callsBeforeCache = forceOptions.length;
+  await assert.rejects(identity.applyTarget("VPN-AUTO"), /state\.apply_unconfirmed/);
+  assert.deepStrictEqual(forceOptions.slice(callsBeforeCache), [false]);
+  assert.deepStrictEqual(writes, []);
+
+  replies.push(() => Promise.resolve(subject(null)));
+  await identity.loadWhoamiForOverride({ revalidateIdentity: true });
+  assert.equal(forceOptions.at(-1), true);
+  assert.equal(identity.current(), "");
+  assert.deepStrictEqual(writes, []);
+  replies.push(() => Promise.reject(new Error("refresh rejected")), () => Promise.resolve(subject("lan:B")));
+  await assert.rejects(identity.loadCurrentWhoami({ force: true }), /refresh rejected/);
+  await identity.loadWhoamiForOverride({ revalidateIdentity: true });
+  assert.equal(forceOptions.at(-1), true);
+  cachedWhileForcing = subject("lan:B");
+  const result = await identity.applyTarget("VPN-AUTO");
+  assert.equal(result.subjectId, "lan:B");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], "/subjects/lan%3AB/server-override");
+  assert.equal(writes[0][1], "DELETE");
+  await assert.rejects(
+    identity.confirmCurrentSubject("lan:B", async () => ({ subject_id: "lan:A" }), () => true),
+    /state\.apply_unconfirmed/,
+  );
+});
+
+async function userRoutingFixture(subject, override = null) {
+  const handlers = new Map();
+  const app = { subject, override, writes: [], reads: [], errors: [], probes: 0 };
+  const node = mode => ({
+    dataset: { mode }, classList: { items: new Set(),
+      contains(key) { return this.items.has(key); }, remove(...keys) { keys.forEach(key => this.items.delete(key)); },
+      add(key) { this.items.add(key); }, toggle(key, on) { if (on) this.add(key); else this.remove(key); },
+    },
+    setAttribute() {}, addEventListener(type, fn) { this[type] = fn; },
+  });
+  const nodes = Object.fromEntries(["globalMode", "modeSeg", "routingState", "serversState", "userStatus", "userStatusState",
+    "userStatusMode", "userStatusSource", "serverCurrentName", "userCurrentProvenance"].map(id => [id, node()]));
+  for (const [suffix, mode] of [["Direct", "DIRECT"], ["Selective", "SELECTIVE"], ["Tunnel", "VPN"], ["Global", "GLOBAL"]]) {
+    nodes[`mode${suffix}Btn`] = node(mode);
+  }
+  const document = { documentElement: { dataset: { view: "user" } }, getElementById: id => nodes[id],
+    querySelector: () => null, addEventListener(type, fn) { handlers.set(type, fn); } };
+  const router = { global_mode: "DIRECT", routing_apply_state: "clean", current_server_name: "Old VPN" };
+  const window = {
+    addEventListener(type, fn) { if (type === "focus") app.focus = fn; },
+    FwrouterI18n: { t: key => key },
+    FwrouterLabels: { safeHumanServerLabel: value => value || "routing.server_name_unavailable" },
+    FwrouterUserServers: { parseCurrentServerName: value => ({ full: value }), renderCurrentServerTitle: parsed => parsed.full,
+      preloadCurrentServerFlag() {} },
+    FwrouterIpCheck: { async loadClientExternalIpPair() { app.probes++; } },
+    FwrouterDataStore: {
+      async getWhoami({ force }) {
+        app.reads.push(force);
+        if (force && Object.hasOwn(app, "next")) app.subject = app.next;
+        return { whoami: { subject: app.subject } };
+      },
+      async getRouterSummary() { return { router }; },
+      async getServers() { return { servers: [
+        { server_id: "vpn-a", server_name: "Old VPN" }, { server_id: "vpn-b", server_name: "New fixed VPN" },
+      ] }; },
+      invalidate() {},
+    },
+    FwrouterUI: {
+      clearDynamicStatus() {}, setDynamicStatus() {}, actionMessage: error => error.message,
+      async fetchApiV2(url, opts) {
+        if (url.endsWith("/server-override")) {
+          const result = { server_override: app.override };
+          await app.beforeOverrideRead?.();
+          return result;
+        }
+        app.writes.push([url, opts.method]);
+        return app.missingJob ? {} : { job: { job_id: "r1" } };
+      },
+      async waitForAppliedState(load, applied) {
+        await load();
+        if (!applied()) throw new Error("state.apply_unconfirmed");
+      },
+      subscribeVisibleRouterSummary(fn) { app.summary = fn; },
+      renderCurrentAutoProvenance() {},
+    },
+    FwrouterUIAction: { async runAction(options) {
+      try {
+        const action = await options.action();
+        if (app.jobError) throw new Error(app.jobError);
+        const id = options.job(action);
+        await options.confirm(action, id && { job_id: id, status: "success" });
+        await options.refresh();
+        return { state: "SUCCESS" };
+      } catch (error) {
+        app.errors.push(error.message);
+        throw error;
+      }
+    } },
+  };
+  vm.runInNewContext(user, { document, window });
+  handlers.get("fwrouter:view")({ detail: { view: "user" } });
+  await new Promise(resolve => setImmediate(resolve));
+  return Object.assign(app, { nodes, router, click: suffix => nodes[`mode${suffix}Btn`].click(),
+    active: suffix => nodes[`mode${suffix}Btn`].classList.contains("is-active") });
+}
+
+const inheritedMode = (mode = "direct") => ({
+  subject_id: "lan:A", desired_mode: "global", applied_mode: "global", apply_state: "clean",
+  effective_state: { effective_mode: mode, mode_source: "global", user_override: null, server_override: null,
+    global_routing: { desired_mode: mode, applied_mode: mode, apply_state: "clean" },
+    scoped_runtime: { subject_id: "lan:A", dataplane_path: mode, status: mode === "direct" ? "not_applicable" : "applied",
+      applied: mode !== "direct" } },
+});
+const scopedMode = (mode) => ({
+  ...inheritedMode(mode), effective_state: { ...inheritedMode(mode).effective_state, mode_source: "user_override",
+    user_override: { subject_id: "lan:A", override_mode: mode } },
+});
+const subjectWithFixedServer = (subject, override) => ({
+  ...subject, effective_state: { ...subject.effective_state, server_override: override,
+    selected_server_source: "subject_override", selected_server_id: override.selected_server_id },
+});
+const emergencyDirect = (override) => ({
+  ...scopedMode("vpn"), effective_state: { ...scopedMode("vpn").effective_state, server_override: override,
+    effective_mode: "direct", mode_source: "emergency_direct", dataplane_path: "direct" },
+});
+
+test("Legacy User keeps observed mode on denied Apply and confirms a clean override with raw GLOBAL", async () => {
+  const app = await userRoutingFixture(inheritedMode());
+  assert.ok(app.active("Global") && !app.active("Tunnel"));
+  const probes = app.probes;
+  app.jobError = "denied";
+  await app.click("Tunnel");
+  assert.ok(app.active("Global") && !app.active("Tunnel"));
+  assert.strictEqual(app.nodes.userStatusMode.textContent, "mode.direct");
+  assert.strictEqual(app.probes, probes);
+  assert.deepStrictEqual(app.errors, ["denied"]);
+  app.jobError = "";
+  app.next = scopedMode("vpn");
+  await app.click("Tunnel");
+  assert.strictEqual(app.reads.at(-1), true);
+  assert.ok(app.active("Tunnel") && !app.active("Global"));
+  assert.strictEqual(app.nodes.userStatusMode.textContent, "VPN");
+  app.next = inheritedMode();
+  await app.click("Global");
+  assert.ok(app.active("Global") && !app.active("Tunnel"));
+  assert.deepStrictEqual(app.writes, [
+    ["/subjects/lan%3AA/mode", "POST"], ["/subjects/lan%3AA/mode", "POST"],
+    ["/subjects/lan%3AA/mode?requested_by=ui&run_now=false", "DELETE"],
+  ]);
+  assert.deepStrictEqual(app.errors, ["denied"]);
+});
+
+test("Legacy User does not confirm a requested mode from pending, failed, absent or another subject", async () => {
+  const target = scopedMode("selective");
+  for (const next of [
+    { ...target, apply_state: "pending" }, { ...target, apply_state: "failed" },
+    { ...target, applied_mode: null },
+    { ...target, effective_state: { ...target.effective_state, effective_mode: null } },
+    { ...target, effective_state: { ...target.effective_state, effective_mode: "unknown" } },
+    { ...inheritedMode(), subject_id: "lan:B" }, null,
+  ]) {
+    const app = await userRoutingFixture(inheritedMode());
+    app.next = next;
+    await app.click("Selective");
+    assert.deepStrictEqual(app.errors, ["state.apply_unconfirmed"]);
+    assert.ok(!app.active("Selective"));
+    app.summary({ ...app.router, global_mode: "SELECTIVE" });
+    assert.notStrictEqual(app.nodes.userStatusState.textContent, "user.status.active");
+    assert.notStrictEqual(app.nodes.serverCurrentName.innerHTML, "Old VPN");
+  }
+  const noReceipt = await userRoutingFixture(inheritedMode());
+  noReceipt.missingJob = true;
+  await noReceipt.click("Tunnel");
+  assert.deepStrictEqual(noReceipt.errors, ["state.apply_unconfirmed"]);
+  assert.ok(!noReceipt.reads.includes(true));
+});
+
+test("Legacy User does not announce Global without readback or paint a stored VPN during emergency Direct", async () => {
+  const global = inheritedMode("vpn");
+  const stale = await userRoutingFixture(scopedMode("selective"));
+  stale.next = { ...global, effective_state: { ...global.effective_state,
+    global_routing: { desired_mode: "vpn", applied_mode: null, apply_state: "pending" } } };
+  await stale.click("Global");
+  assert.deepStrictEqual(stale.errors, ["state.apply_unconfirmed"]);
+  assert.ok(!stale.active("Global"));
+  assert.strictEqual(stale.nodes.userStatus.textContent, "ux.state.unknown.summary");
+
+  const fixed = { subject_id: "lan:A", selected_server_id: "vpn-a", apply_state: "clean" };
+  const app = await userRoutingFixture(subjectWithFixedServer(scopedMode("vpn"), fixed), fixed);
+  assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "Old VPN");
+  // A matching persisted override does not confirm an Apply or reset during emergency Direct.
+  app.next = emergencyDirect(fixed);
+  await app.click("Tunnel");
+  await app.click("Global");
+  app.summary({ ...app.router, global_mode: "VPN" });
+  assert.deepStrictEqual(app.errors, ["state.apply_unconfirmed", "state.apply_unconfirmed"]);
+  assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "DIRECT");
+  assert.strictEqual(app.nodes.userStatus.textContent, "source.emergency_direct");
+  assert.notStrictEqual(app.nodes.userStatusState.textContent, "user.status.active");
+  assert.strictEqual(app.nodes.userCurrentProvenance.hidden, true);
+  assert.ok(!app.active("Global") && !app.active("Tunnel") && !app.active("Direct"));
+
+  app.next = subjectWithFixedServer(scopedMode("vpn"), fixed);
+  await app.click("Tunnel");
+  assert.ok(app.active("Tunnel"));
+  assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "Old VPN");
+});
+
+test("Legacy User cannot confirm a VPN/Selective route that whoami reports as not materialized", async () => {
+  for (const [mode, suffix] of [["vpn", "Tunnel"], ["selective", "Selective"]]) {
+    const target = scopedMode(mode);
+    for (const runtime of [undefined, ...["pending_missing_vpn_runtime", "pending_unresolved_subject_match", "pending_core_bypass"]
+      .map(status => ({ subject_id: "lan:A", dataplane_path: mode, applied: false, status })),
+      { ...target.effective_state.scoped_runtime, subject_id: "lan:B" }]) {
+      const app = await userRoutingFixture(inheritedMode());
+      app.next = { ...target, effective_state: { ...target.effective_state, scoped_runtime: runtime } };
+      await app.click(suffix);
+      app.summary({ ...app.router, global_mode: mode.toUpperCase() });
+      assert.deepStrictEqual(app.errors, ["state.apply_unconfirmed"]);
+      assert.ok(!app.active(suffix));
+      assert.strictEqual(app.nodes.userStatus.textContent, "ux.state.unknown.summary");
+      assert.notStrictEqual(app.nodes.serverCurrentName.innerHTML, "Old VPN");
+    }
+  }
+});
+
+test("Legacy User can confirm an explicitly untracked Global path from clean global evidence", async () => {
+  const app = await userRoutingFixture(scopedMode("selective"));
+  const inherited = inheritedMode("vpn");
+  app.next = { ...inherited, effective_state: { ...inherited.effective_state,
+    scoped_runtime: { subject_id: "lan:A", dataplane_path: "vpn", tracked: false, status: "not_applicable", applied: false },
+    runtime_enforcement: { supported_modes: { vpn: true } } } };
+  await app.click("Global");
+  assert.deepStrictEqual(app.errors, []);
+  assert.ok(app.active("Global"));
+});
+
+test("Legacy User keeps fresh fixed binding over a stale same-subject override and router summary", async () => {
+  const app = await userRoutingFixture(scopedMode("vpn"));
+  assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "Old VPN");
+  const started = Promise.withResolvers(), late = Promise.withResolvers();
+  app.beforeOverrideRead = () => { started.resolve(); return late.promise; };
+  const focus = app.focus();
+  try {
+    await started.promise;
+    const fixed = { subject_id: "lan:A", selected_server_id: "vpn-b", apply_state: "clean" };
+    app.next = subjectWithFixedServer(scopedMode("vpn"), fixed);
+    await app.click("Tunnel");
+    assert.deepStrictEqual(app.errors, []);
+    assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "New fixed VPN");
+    app.summary(app.router);
+    assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "New fixed VPN");
+  } finally {
+    late.resolve();
+    await focus;
+  }
+  assert.strictEqual(app.nodes.serverCurrentName.innerHTML, "New fixed VPN");
+});
 
 assert.match(admin, /router\.current_server_id, router\.server_mode/);
 assert.match(admin, /selectedAutolistServerKey === adminCurrentServerId/);
@@ -648,6 +982,26 @@ test("Admin cannot confirm from stale state, ambiguous identity or a display fal
   app.select("VPN");
   app.readback = { committed_desired_mode: undefined, effective_mode: "VPN" };
   assert.strictEqual(await app.save(), "TIMEOUT");
+
+  for (const [committedMode, expected] of [
+    [undefined, "TIMEOUT"], [null, "TIMEOUT"], ["GLOBAL", "SUCCESS"],
+  ]) {
+    const attempt = await deviceEditor({ supported_admin_modes: ["global", "disabled"] });
+    attempt.select("GLOBAL");
+    attempt.readInventory = ([item]) => {
+      const current = {
+        ...item, desired_mode: "GLOBAL", recorded_applied_mode: "DIRECT", apply_state: "pending",
+      };
+      if (committedMode === undefined) delete current.committed_desired_mode;
+      else current.committed_desired_mode = committedMode;
+      return [current];
+    };
+    assert.strictEqual(await attempt.save(), expected, `committed mode: ${String(committedMode)}`);
+    assert.deepStrictEqual(attempt.writes, [[
+      switchMode[0], switchMode[1], { ...switchMode[2], mode: "global" },
+    ]]);
+    assert.deepStrictEqual(attempt.jobs, ["job-1"]);
+  }
 });
 
 test("Admin preserves the latest neighbor edits during two reads confirming a different LAN save", async () => {

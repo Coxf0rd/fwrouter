@@ -27,7 +27,7 @@ from fwrouter_api.services.runtime_adapters import (
 )
 from fwrouter_api.services.subject_policy import enrich_subject_with_effective_state
 from fwrouter_api.services.subject_server_override_codec import project_row
-from fwrouter_api.services.subjects import get_subject, list_subjects
+from fwrouter_api.services.subjects import SUBJECT_PAGE_LIMIT, get_subject, list_subjects, list_subjects_page
 from fwrouter_api.services.external_source_observations import (
     cached_external_source_observations,
     resolve_unscoped_subject_observation,
@@ -589,10 +589,8 @@ def _subject_observation(
         evidence["external_source_observation"] = external_observation
         presence = str(external_observation.get("presence") or external_observation.get("runtime_state") or "unknown")
         observed_at = external_observation.get("observed_at")
-        if not observed_at and presence != "unknown":
-            observed_at = subject.get("last_seen_at") or subject.get("updated_at")
         staleness = compute_staleness(observed_at, stale_after_seconds=LIVE_PROBE_STALE_AFTER_SECONDS)
-        if presence == "unknown" or staleness["stale"]:
+        if presence not in {"online", "offline", "missing"} or staleness["age_seconds"] is None or staleness["stale"]:
             state = "unknown"
         elif presence == "online":
             state = "active" if is_active else "inactive"
@@ -621,10 +619,24 @@ def _subject_observation(
         except (AttributeError, TypeError, ValueError):
             inventory_interval = 3600
         stale_after_seconds = max(30, inventory_interval) + LAN_INVENTORY_STALE_GRACE_SECONDS
-    staleness = compute_staleness(
-        subject.get("last_seen_at") or subject.get("updated_at"),
-        stale_after_seconds=stale_after_seconds,
-    )
+    observed_at = subject.get("last_seen_at")
+    if (
+        lan_inventory_backed and is_active and state == "active"
+        and (scoped_runtime or {}).get("status") != "applied"
+    ):
+        now = datetime.now(UTC)
+        try:
+            lease_seen_at = _parse_timestamp(observed_at)
+        except OverflowError:
+            lease_seen_at = None
+        if lease_seen_at is None or lease_seen_at > now:
+            # An inventory edit cannot replace missing or invalid lease evidence.
+            observed_at = None
+            state = "unknown"
+        staleness = compute_staleness(observed_at, stale_after_seconds=stale_after_seconds, now=now)
+    else:
+        observed_at = observed_at or subject.get("updated_at")
+        staleness = compute_staleness(observed_at, stale_after_seconds=stale_after_seconds)
     if lan_inventory_backed:
         evidence["inventory_observation_source"] = inventory_source
     if lan_inventory_backed and staleness["stale"] and is_active:
@@ -632,7 +644,7 @@ def _subject_observation(
     return StateObservationDTO(
         state=state,
         source="database+scoped_runtime" if scoped_runtime else "database",
-        observed_at=subject.get("last_seen_at") or subject.get("updated_at"),
+        observed_at=observed_at,
         stale_after=staleness["stale_after"],
         stale=bool(staleness["stale"]) if is_active else False,
         evidence=evidence,
@@ -680,7 +692,7 @@ def _project_subject(
     external_observation_unconfirmed = (
         isinstance(external_observation, dict)
         and bool(subject.get("is_active"))
-        and (external_presence == "unknown" or observation.stale)
+        and observation.state == "unknown"
     )
     explicit_xray_client = (
         str(subject.get("subject_type") or "").strip().lower() == "explicit_external_client"
@@ -699,10 +711,7 @@ def _project_subject(
         and execution.state == "failed"
     ):
         reconcile = StateReconcileDTO(state="runtime_drift", reason_code="SUBJECT_APPLY_FAILED")
-    elif (
-        (isinstance(external_observation, dict) or explicit_xray_client)
-        and scoped_status in {"failed", "drift", "runtime_drift"}
-    ):
+    elif scoped_status in {"failed", "drift", "runtime_drift"}:
         reconcile = StateReconcileDTO(
             state="runtime_drift" if scoped_status != "failed" else "failed",
             reason_code=str((scoped_runtime or {}).get("reason_code") or scoped_status.upper()),
@@ -729,7 +738,7 @@ def _project_subject(
                 "live_status_observed_at": observation.observed_at,
             },
         )
-    elif scoped_status == "applied":
+    elif scoped_status == "applied" and execution.state not in ACTIVE_EXECUTION_STATES:
         reconcile = compute_reconcile_state(
             scoped_status=scoped_status,
             details={"scoped_runtime_status": scoped_status or None},
@@ -756,6 +765,12 @@ def _project_subject(
             state="legacy_ambiguous",
             reason_code="SUBJECT_APPLIED_MODE_MISSING",
         )
+    elif (
+        observation.state == "unknown"
+        and observation.observed_at is None
+        and (observation.evidence or {}).get("inventory_observation_source") == "dnsmasq_leases"
+    ):
+        reconcile = StateReconcileDTO(state="unknown", reason_code="RUNTIME_NOT_CONFIRMED")
     else:
         reconcile = StateReconcileDTO(state="in_sync")
     projection = _basic_projection(
@@ -765,6 +780,10 @@ def _project_subject(
         inactive=inactive,
         disabled=desired_mode == "disabled",
     )
+    # The resolver describes expected policy, not proof of execution or egress.
+    if execution.state != "idle" or not execution.applied_mode or reconcile.state != "in_sync":
+        execution.details["effective_mode"] = None
+        execution.details["dataplane_path"] = None
     if not inactive and desired_mode != "disabled" and is_unconfirmed_stale_explicit_xray(
         subject_role=subject.get("subject_role"),
         subject_type=subject.get("subject_type"),
@@ -838,11 +857,43 @@ def _project_subject(
     )
 
 
+def subject_projection_covers(projection: dict[str, Any], expected_ids: list[str]) -> bool:
+    """Check the inventory boundary and both directions of the typed ID join."""
+    items = projection.get("items")
+    summary = projection.get("summary", {})
+    if not isinstance(items, list) or not isinstance(summary, dict):
+        return False
+    if summary.get("inventory_complete", len(items) < SUBJECT_PAGE_LIMIT) is not True:
+        return False
+    if summary.get("total_count", len(items)) != len(items) or len(expected_ids) != len(items):
+        return False
+    projected_ids = {
+        str(item["entity"]["id"])
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("entity"), dict) and item["entity"].get("id")
+        and isinstance(item.get("observation"), dict)
+        and isinstance(item["observation"].get("evidence"), dict)
+        and isinstance(item["observation"]["evidence"].get("is_active"), bool)
+    }
+    return len(projected_ids) == len(items) and projected_ids == set(expected_ids)
+
+
+def subject_state_confirmed(item: dict[str, Any]) -> bool:
+    observation = item.get("observation") or {}
+    return bool(
+        (item.get("projection") or {}).get("state") in {"healthy", "inactive", "disabled"}
+        and (item.get("reconcile") or {}).get("state") in {"in_sync", "not_applicable"}
+        and (item.get("execution") or {}).get("state") == "idle"
+        and not observation.get("stale")
+        and observation.get("state") not in {None, "unknown", "unavailable"}
+    )
+
+
 def build_subject_state_projection(
     *,
     subject_id: str | None = None,
     include_deleted: bool = False,
-    limit: int = 500,
+    limit: int = SUBJECT_PAGE_LIMIT,
     include_legacy: bool = True,
     snapshot: StateSnapshot | None = None,
 ) -> dict[str, Any]:
@@ -852,10 +903,10 @@ def build_subject_state_projection(
             return {"subject": None}
         subjects = [raw]
     else:
-        subjects = (
-            snapshot.subjects(include_deleted=include_deleted, limit=limit)
+        subjects, inventory_complete = (
+            snapshot.subject_page(include_deleted=include_deleted, limit=limit)
             if snapshot
-            else list_subjects(include_deleted=include_deleted, limit=limit)
+            else list_subjects_page(include_deleted=include_deleted, limit=limit)
         )
 
     routing = (snapshot.routing_global_state() if snapshot else _read_routing_global_state_readonly()) or _routing_snapshot_readonly()
@@ -894,11 +945,8 @@ def build_subject_state_projection(
         )
         implementation_kind = str(enriched_subject.get("implementation_kind") or "").strip().lower()
         subject_key = str(enriched_subject.get("subject_id") or "")
-        if (
-            implementation_kind in external_source_states
-            and str(enriched_subject.get("subject_role") or "").strip().lower() == "external_network_source"
-        ):
-            provider_state = external_source_states[implementation_kind]
+        if str(enriched_subject.get("subject_role") or "").strip().lower() == "external_network_source":
+            provider_state = external_source_states.get(implementation_kind)
             metadata = enriched_subject.get("metadata")
             live_observation, resolution = resolve_unscoped_subject_observation(
                 implementation_kind,
@@ -906,9 +954,9 @@ def build_subject_state_projection(
                 metadata.get("connection_id") if isinstance(metadata, dict) else None,
                 provider_state,
             )
-            if resolution == "unconfirmed":
+            if resolution in {"unconfirmed", "unavailable"}:
                 unconfirmed_subject_ids.add(subject_key)
-            elif resolution == "missing":
+            elif resolution == "missing" and isinstance(provider_state, dict):
                 live_observation = {
                     "provider": implementation_kind,
                     "provider_connection_id": provider_state.get("provider_connection_id"),
@@ -939,7 +987,11 @@ def build_subject_state_projection(
         items.append(projected)
     if subject_id:
         return {"subject": items[0] if items else None}
-    return {"items": items, "summary": _summary(items)}
+    summary = _summary(items)
+    summary["inventory_complete"] = inventory_complete
+    if not summary["drift_count"] and (not inventory_complete or not all(map(subject_state_confirmed, items))):
+        summary["drift_count"] = None
+    return {"items": items, "summary": summary}
 
 
 def build_routing_state_projection(*, snapshot: StateSnapshot | None = None) -> dict[str, Any]:
@@ -1436,6 +1488,11 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
     )
     runtime_state = str(health.get("runtime_state") or "unknown")
     selected_server_id = routing.get("desired_fixed_server_id") or routing.get("active_auto_server_id")
+    intended_server_id = (
+        routing.get("desired_fixed_server_id")
+        if routing.get("server_mode") == "fixed"
+        else routing.get("active_auto_server_id")
+    )
     active_server_id = health.get("active_server_id")
     active_server_canonical_id = (
         _server_id_for_runtime_target(str(active_server_id))
@@ -1518,11 +1575,11 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
         intent=StateIntentDTO(
             state=("not_configured" if vpn_not_configured and not module else str(module.get("desired_state") or "disabled")),
             mode=(None if vpn_not_configured and routing_source is None else routing_mode),
-            target_id=routing.get("active_auto_server_id") or routing.get("desired_fixed_server_id"),
+            target_id=intended_server_id,
             source="configuration" if vpn_not_configured and not module and routing_source is None else "database",
             updated_at=module.get("updated_at"),
             details={
-                "selected_server_id": selected_server_id,
+                "selected_server_id": intended_server_id,
                 "server_mode": None if vpn_not_configured and routing_source is None else routing.get("server_mode"),
                 "policy_owner": "fwrouter",
                 "adapter_role": "egress_adapter",
@@ -1610,8 +1667,11 @@ def build_system_state_projection(*, snapshot: StateSnapshot | None = None) -> d
         xray["xray"],
         vpn["vpn"],
     ]
+    summary = _summary(items)
+    if not summary["drift_count"] and (subjects.get("summary") or {}).get("drift_count") is None:
+        summary["drift_count"] = None
     return {
-        "summary": _summary(items),
+        "summary": summary,
         "modules": modules,
         "subjects": subjects,
         "routing": routing["routing"],

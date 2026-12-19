@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.jobs.manager import JobManager
@@ -313,7 +313,11 @@ def run_subscription_refresh_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _source_delete_failure(*, job_id: str, source_ref: str, stage: str, code: str, message: str, result: dict[str, Any] | None = None, affected_server_id: str | None = None) -> dict[str, Any]:
+def _source_delete_failure(
+    *, job_id: str, source_ref: str, stage: str, code: str, message: str,
+    result: dict[str, Any] | None = None, affected_server_id: str | None = None,
+    reconcile_pending: bool = False,
+) -> dict[str, Any]:
     write_operational_event(
         severity="error", event_type="subscription_source_delete_apply_failed",
         event_code="subscription_source_delete_apply_failed",
@@ -328,7 +332,7 @@ def _source_delete_failure(*, job_id: str, source_ref: str, stage: str, code: st
         "affected_server_id": affected_server_id,
         "runtime_verified": False, "error_code": code, "error_message": message,
         "message": message,
-        "reconcile_pending": bool(result and result.get("intent_deleted")),
+        "reconcile_pending": reconcile_pending,
         "subscription": ({"stage": stage, "ok": False, "error": {"code": code, "message": message}} if result else None),
     }
 
@@ -380,6 +384,64 @@ def _prepare_source_delete(job: dict[str, Any]) -> dict[str, Any]:
     return intent
 
 
+_DeletePublicationStatus = Literal["published", "pending", "unconfirmed"]
+
+
+def _delete_publication_status(
+    job_id: str, source_ref: str, expected: tuple[str, int] | None,
+) -> _DeletePublicationStatus:
+    from fwrouter_api.services.subscription import (
+        _delete_registry_matches,
+        _delete_snapshot_matches,
+        _read_subscription_native_generation,
+    )
+
+    if expected is None:
+        return "unconfirmed"
+    try:
+        with db_session() as connection:
+            # Compare generation, selection and registry from the same snapshot as resume does.
+            connection.execute("BEGIN")
+            marker = _read_subscription_native_generation(connection)
+            if (marker["status"] == "verified" and "delete_owner" not in marker
+                    and (marker["verified_digest"], marker["verified_revision"]) == expected):
+                return "published"
+            if ((marker["candidate_digest"], marker["candidate_revision"]) == expected
+                    and _delete_snapshot_matches(connection, marker, source_ref, job_id)
+                    and _delete_registry_matches(connection, marker["delete_owner"])):
+                return "pending"
+    except Exception:
+        # An unreadable journal cannot establish that this deletion is still pending.
+        return "unconfirmed"
+    return "unconfirmed"
+
+
+def _delete_reconciliation_message(publication: _DeletePublicationStatus) -> str:
+    if publication == "pending":
+        return "The source was removed, but runtime reconciliation is still pending."
+    if publication == "published":
+        return "The source was removed and the inventory published, but runtime reconciliation could not be verified."
+    return "The source was removed, but runtime reconciliation could not be confirmed."
+
+
+def _verified_delete_replacement() -> dict[str, Any] | None:
+    from fwrouter_api.services.selector import get_vpn_auto_state
+
+    state = get_vpn_auto_state(read_only=True)
+    logical = state.get("active_auto_server_id")
+    if not logical or state.get("active_auto_server_valid") is not True:
+        return None
+    ids = state.get("auto_selectable_candidate_ids") or []
+    targets = state.get("auto_selectable_candidate_target_names") or []
+    if len(ids) != len(targets) or ids.count(logical) != 1:
+        return None
+    expected = targets[ids.index(logical)]
+    effective = str((state.get("selector_runtime") or {}).get("vpn_auto_now") or "").strip()
+    if not effective or effective != expected:
+        return None
+    return {"logical_server_id": logical, "effective_server_target": effective, "verified": True}
+
+
 def _reconcile_source_delete(job_id: str, source_ref: str, intent: dict[str, Any]) -> dict[str, Any]:
     from fwrouter_api.services.subscription import get_subscription_state
     from fwrouter_api.services.jobs import update_job_running_result
@@ -398,10 +460,23 @@ def _reconcile_source_delete(job_id: str, source_ref: str, intent: dict[str, Any
     }
     apply = apply_subscription_import_result(refresh_result)
     promotion = apply.get("inventory_generation_promotion")
-    if (apply.get("ok") is not True or apply.get("runtime_verified") is not True
-            or not isinstance(promotion, dict) or promotion.get("ok") is not True
-            or type(promotion.get("revision")) is not int
-            or (promotion.get("digest"), promotion["revision"]) != intent["_delete_generation"]):
+    reported_published = (
+        apply.get("ok") is True and apply.get("runtime_verified") is True
+        and isinstance(promotion, dict) and promotion.get("ok") is True
+        and type(promotion.get("revision")) is int
+        and (promotion.get("digest"), promotion["revision"]) == intent["_delete_generation"]
+    )
+    selection = None
+    if reported_published and intent["needs_auto_verification"]:
+        try:
+            selection = _verified_delete_replacement()
+        except Exception:
+            # A readback error is not an apply failure. Never copy the adapter exception into a job.
+            selection = None
+
+    # Confirm the exact durable generation after the unlocked selector read, not only the apply DTO.
+    publication = _delete_publication_status(job_id, source_ref, intent["_delete_generation"])
+    if not reported_published or publication != "published":
         error = apply.get("error") if isinstance(apply.get("error"), dict) else {}
         stage = str(apply.get("stage") or "apply_runtime")
         code = str(error.get("code") or apply.get("error_code") or "SUBSCRIPTION_SOURCE_DELETE_APPLY_FAILED")
@@ -410,36 +485,18 @@ def _reconcile_source_delete(job_id: str, source_ref: str, intent: dict[str, Any
             code = "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
         return _source_delete_failure(
             job_id=job_id, source_ref=source_ref, stage=stage, code=code,
-            message="The source was removed, but runtime reconciliation is still pending.",
-            result={"intent_deleted": True},
+            message=_delete_reconciliation_message(publication),
+            result={"intent_deleted": True}, reconcile_pending=publication == "pending",
         )
 
-    selection = None
-    if intent["needs_auto_verification"]:
-        from fwrouter_api.services.selector import get_vpn_auto_state
-        selection_state = get_vpn_auto_state(read_only=True)
-        logical = str(selection_state.get("active_auto_server_id") or "")
-        logical_ok = bool(logical and selection_state.get("active_auto_server_valid"))
-        candidate_map = dict(zip(
-            [str(value) for value in selection_state.get("auto_selectable_candidate_ids") or []],
-            [str(value) for value in selection_state.get("auto_selectable_candidate_target_names") or []],
-        ))
-        runtime_selectors = selection_state.get("selector_runtime") if isinstance(selection_state.get("selector_runtime"), dict) else {}
-        effective_now = str(runtime_selectors.get("vpn_auto_now") or "").strip()
-        expected_effective = candidate_map.get(logical) or logical
-        effective_ok = bool(logical and effective_now and effective_now == expected_effective)
-        selection = {
-            "logical_server_id": logical or None,
-            "effective_server_target": effective_now or None,
-            "verified": bool(logical_ok and effective_ok),
-        }
-        if not logical_ok or not effective_ok:
-            return _source_delete_failure(
-                job_id=job_id, source_ref=source_ref, stage="verify_selection",
-                code="SUBSCRIPTION_DELETE_AUTO_SELECTION_UNVERIFIED",
-                message="Subscription source was removed, but the replacement VPN-auto logical and effective target could not be verified.",
-                result={"intent_deleted": True, "apply": apply},
-            )
+    if intent["needs_auto_verification"] and selection is None:
+        # Promotion consumed the DELETE owner; there is no interrupted publication to resume.
+        return _source_delete_failure(
+            job_id=job_id, source_ref=source_ref, stage="verify_selection",
+            code="SUBSCRIPTION_DELETE_AUTO_SELECTION_UNVERIFIED",
+            message="The source was removed and the inventory published, but the replacement VPN-auto selection could not be verified.",
+            result={"intent_deleted": True},
+        )
 
     write_operational_event(
         severity="info", event_type="subscription_source_delete_applied",
@@ -468,21 +525,25 @@ def run_subscription_source_delete_job(job: dict[str, Any]) -> dict[str, Any]:
     """Keep unexpected provider/runtime diagnostics out of job DTOs."""
     job_id = str(job.get("job_id") or "")
     source_ref = str((job.get("input") or {}).get("source_ref") or "")
-    committed = False
+    intent: dict[str, Any] | None = None
     try:
-        intent = _prepare_source_delete(job)
-        if intent.get("ok") is not True:
-            return intent
-        committed = True
+        prepared = _prepare_source_delete(job)
+        if prepared.get("ok") is not True:
+            return prepared
+        intent = prepared
         return _reconcile_source_delete(job_id, source_ref, intent)
     except Exception:
+        publication = "unconfirmed"
+        stage = "delete"
+        if intent is not None:
+            publication = _delete_publication_status(job_id, source_ref, intent.get("_delete_generation"))
+            stage = "verify" if publication == "published" else "apply_runtime"
         return _source_delete_failure(
-            job_id=job_id, source_ref=source_ref,
-            stage="apply_runtime" if committed else "delete",
+            job_id=job_id, source_ref=source_ref, stage=stage,
             code="SUBSCRIPTION_SOURCE_DELETE_INTERNAL_ERROR",
-            message=("The source was removed, but runtime reconciliation is still pending." if committed
+            message=(_delete_reconciliation_message(publication) if intent is not None
                      else "The saved subscription source could not be deleted."),
-            result={"intent_deleted": committed},
+            result={"intent_deleted": intent is not None}, reconcile_pending=publication == "pending",
         )
 
 

@@ -144,10 +144,35 @@ def write_rules_candidate(
     download_metadata: dict[str, Any] | None = None,
     validations: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
+    # Preserve the original synchronous manual-apply contract.
+    paths = publish_rules_candidate_files(effective_artifact=effective_artifact, candidate_text=candidate_text)
+    write_rules_job_candidate(
+        job_id=job_id, effective_artifact=effective_artifact, candidate_text=candidate_text,
+        downloads=downloads, download_metadata=download_metadata, validations=validations,
+    )
+    return paths
+
+
+def publish_rules_candidate_files(*, effective_artifact: dict[str, Any], candidate_text: str) -> dict[str, str]:
     paths = _default_rules_paths()
     rules_service.atomic_write_json(paths["effective_candidate_json_path"], effective_artifact)
     rules_service.atomic_write_text(paths["effective_candidate_text_path"], candidate_text)
+    return {
+        "effective_candidate_json_path": str(paths["effective_candidate_json_path"]),
+        "effective_candidate_text_path": str(paths["effective_candidate_text_path"]),
+    }
 
+
+def write_rules_job_candidate(
+    *,
+    job_id: str,
+    effective_artifact: dict[str, Any],
+    candidate_text: str,
+    downloads: dict[str, str] | None = None,
+    download_metadata: dict[str, Any] | None = None,
+    validations: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Prepare only the caller's private artifacts, never the shared candidate pair."""
     rules_service.write_job_json_artifact(job_id, "rules/effective-rules.candidate.json", effective_artifact)
     rules_service.write_job_text_artifact(job_id, "rules/effective-rules.candidate.txt", candidate_text)
 
@@ -164,11 +189,6 @@ def write_rules_candidate(
             f"rules/validated/{name}.txt",
             str(validation.get("normalized_text") or ""),
         )
-
-    return {
-        "effective_candidate_json_path": str(paths["effective_candidate_json_path"]),
-        "effective_candidate_text_path": str(paths["effective_candidate_text_path"]),
-    }
 
 
 def write_active_rules_state(

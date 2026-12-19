@@ -123,15 +123,14 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     for name, row in value.get("health", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     lines.append(f"Result: {value.get('result', status)}")
-    identity_unverified = value.get("stages", {}).get("Identity", {}).get("status") in {"FAIL", "INCOMPLETE"}
+    identity_unverified = value.get("stages", {}).get("Identity", {}).get("status") != "PASS"
     if value.get("installed_version"):
         last = (value.get("deployment_identity") or {}).get("last_verified_install") or {}
         installed = last.get("base_git_sha") or last.get("base_sha") or last.get("git_sha") or value["installed_version"]
         suffix = " + local changes" if last.get("dirty") is True else ""
         installed_mode = last.get("mode")
-        label = f"Installed {installed_mode}" if installed_mode in {"STABLE", "DEV"} else "Installed version"
-        if identity_unverified and installed_mode == "STABLE":
-            label = "Last recorded STABLE"
+        prefix = "Last recorded" if identity_unverified else "Installed"
+        label = f"{prefix} {installed_mode}" if installed_mode in {"STABLE", "DEV"} else f"{prefix} version"
         lines.append(f"{label}: {installed[:12]}{suffix}")
     if value.get("previous_version"):
         previous = value.get("previous_base_git_sha") or value["previous_version"]
@@ -149,27 +148,31 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
         lines.append(f"Deployment backup: {backup['status']}{detail}")
     storage = value.get("storage")
     if isinstance(storage, dict):
-        stable = storage.get("stable_current") or "UNKNOWN"
+        identity = value.get("deployment_identity") or {}
+        stable = storage.get("stable_current", (identity.get("stable_current") or {}).get("source_sha")) or "UNKNOWN"
         rollback = storage.get("stable_rollback")
         if "stable_rollback" not in storage:
-            rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
-        identity = value.get("deployment_identity") or {}
-        active = (not identity_unverified and stable == value.get("installed_version")
-                  and _installed_stable_accepted(identity))
+            if identity:
+                rollback = (_rollback_target(identity) or {}).get("source_sha")
+            else:
+                rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
+        accepted = stable == value.get("installed_version") and _installed_stable_accepted(identity)
+        active = not identity_unverified and accepted
         label = "Active Stable" if active else "Last accepted Stable"
         if (identity.get("stable_current") or {}).get("native_acceptance") == "NOT_VERIFIED":
             label = "Historical Stable (acceptance not verified)"
         lines.append(f"{label}: {stable[:12] if stable != 'UNKNOWN' else stable}")
         installed_stable = (identity.get("last_verified_install") or {}).get("mode") == "STABLE"
         if "acceptance" in value and installed_stable:
-            if active and value["acceptance"]["status"] == "NOT_VERIFIED":
+            if accepted and value["acceptance"]["status"] == "NOT_VERIFIED":
                 lines.append("Recorded Stable acceptance: VERIFIED")
                 lines.append("Current attempt acceptance: NOT_VERIFIED")
             else:
                 label = "Recorded" if identity_unverified else "Installed"
                 lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
-        dev_current = storage.get("dev_current")
-        label = "Retained DEV" if dev_current and installed_stable else "Active DEV"
+        dev_current = storage.get("dev_current", identity.get("dev_current"))
+        label = ("Retained DEV" if dev_current and installed_stable else
+                 "Recorded DEV snapshot" if identity_unverified else "Active DEV")
         if isinstance(dev_current, dict):
             dev_sha = dev_current.get("base_git_sha") or dev_current.get("base_sha") or dev_current.get("git_sha") or "UNKNOWN"
             dev_current = dev_sha[:12] + (" (dirty)" if dev_current.get("dirty") else "")
@@ -3842,7 +3845,7 @@ def check(paths: Paths, source: Path, commit: str, *, engine_source: Path | None
 def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool = False,
           owner_driver: Callable[[object, str, Path, bool, Path, list[str]], subprocess.CompletedProcess] | None = None,
           system_driver: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
-          engine_source: Path | None = None) -> dict:
+          engine_source: Path | None = None, checked_recovery: tuple[dict, tuple[int, ...]] | None = None) -> dict:
     _assert_requested_source(paths, source, commit)
     initial_identity = _read_identity(paths)
     initial_operation = initial_identity.get("operation") if initial_identity.get("status") != "UNKNOWN" else None
@@ -4165,6 +4168,12 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                          else not any(lifecycle._is_active(unit) for unit in stopped_units))
         if not units_stopped:
             raise DeploymentError("lifecycle-owned units must remain stopped before source publication")
+        if checked_recovery is not None and installed_under_lock != selected_manifest:
+            # An interrupted copy can already contain some new bytes. The owner's
+            # transfer, not that partial tree, identifies the backend being replaced.
+            transitions = checkpoint_under_lock.get("source_transitions") or []
+            previous = transitions[-1]["from_manifest_sha256"] if transitions else installed_digest
+            _require_unchanged_recovery(paths, previous, checked_recovery)
         _record_operation(paths, lock_module, source, commit, lifecycle, ui, operation_id,
                           checkpoint_under_lock["status"], "PENDING", lock_held=True)
         if not resume_only:
@@ -4669,6 +4678,12 @@ def _recovery_backup_stamp(paths: Paths, policy: dict, old_manifest: str) -> tup
         return tuple(getattr(info, key) for key in _RECOVERY_FILE_FIELDS)
     except OSError as exc:
         raise DeploymentError("recovery backup could not be read safely") from exc
+
+
+def _require_unchanged_recovery(paths: Paths, backend: str, checked: tuple[dict, tuple[int, ...]]) -> None:
+    policy, stamp = checked
+    if _read_acceptance_policy(paths) != policy or _recovery_backup_stamp(paths, policy, backend) != stamp:
+        raise DeploymentIncomplete("The approved recovery evidence changed before backend publication.")
 
 
 def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest: str) -> dict:
@@ -5644,11 +5659,10 @@ def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rol
         if forward_digest is not None and (checked_recovery is not None or _unaccepted_stable_backend(record)):
             if checked_recovery is None or record != expected_identity:
                 raise DeploymentIncomplete("The unaccepted Stable identity changed before admission.")
-            policy, stamp = checked_recovery
             actual = lifecycle._manifest_digest(lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
-            if (actual != forward_digest or _read_acceptance_policy(paths) != policy
-                    or _recovery_backup_stamp(paths, policy, forward_digest) != stamp):
-                raise DeploymentIncomplete("The installed backend or its recovery evidence changed before admission.")
+            if actual != forward_digest:
+                raise DeploymentIncomplete("The installed backend changed before admission.")
+            _require_unchanged_recovery(paths, forward_digest, checked_recovery)
         record["stable_admission"] = selection.qualification
         if accepted is not None and not record.get("stable_current"):
             record["stable_current"] = accepted
@@ -6191,6 +6205,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         else:
             _stage(result, "Storage", "SKIP", "no publication is required")
         old_digest = None
+        checked_recovery = None
         if status not in {"NOOP", "UNHEALTHY_CURRENT_SOURCE"} or updater is not None:
             progress("Checking preflight and lifecycle recovery")
             schema_profile = _strict_database_preflight(selected, lifecycle, source.root, legacy_rollback=rollback)
@@ -6240,15 +6255,15 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                     and not _accepted_stable_pin(last) and not all(facts[:3])):
                 progress("Checking the installed Stable recovery baseline")
                 baseline = _discover_stable_baseline(selected, source, identity, lifecycle, ui)
-            forward_digest = None if paths.test_driver or rollback or recovery else old_digest
-            checked_recovery = None
+            forward_digest = None if paths.test_driver or rollback else old_digest
             if forward_digest is not None and (installed := _unaccepted_stable_backend(identity)) is not None:
                 if installed != forward_digest:
                     raise DeploymentIncomplete("The backend differs from the unaccepted Stable installation.")
-                # Check the external backup before committing to a forward-only recovery path.
-                # The stamp fences this check at admission; publication still requires full verification.
+                # New admissions require full verification before the durable pin.
+                # Both new and resumed operations verify the copy again below.
                 stamp = _recovery_backup_stamp(paths, raw_policy, installed)
-                _verify_backend_recovery(paths, lifecycle, raw_policy, installed)
+                if not recovery:
+                    _verify_backend_recovery(paths, lifecycle, raw_policy, installed)
                 checked_recovery = (raw_policy, stamp)
             _stage(result, "Preflight", "PASS", "schema admission and recoverable lifecycle source")
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
@@ -6278,10 +6293,13 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         deploying = status not in {"NOOP", "UNHEALTHY_CURRENT_SOURCE"}
         publication_error = None
         if deploying:
+            if checked_recovery is not None:
+                # A module transition can intervene between verification and lifecycle stop.
+                _require_unchanged_recovery(paths, old_digest, checked_recovery)
             progress(f"Applying {commit[:12]} through the deployment lifecycle")
             try:
                 outcome = apply(selected, source.root, commit, owner_driver=owner_driver,
-                                system_driver=system_driver,
+                                system_driver=system_driver, checked_recovery=checked_recovery,
                                 **({} if engine_source == source.root else {"engine_source": engine_source}))
                 result["install_status"] = outcome["status"]
             except (DeploymentError, RuntimeError, OSError, ValueError) as exc:
@@ -6315,14 +6333,19 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         else:
             _stage(result, "Install", "PASS" if deploying or updater is not None else "SKIP",
                    ", ".join(changed) + " updated" if changed else "component files already match")
-        _stage(result, "Identity", "PASS" if matches else "FAIL", "installed content comparison against qualified source")
         result["installed_content"] = "VERIFIED" if matches else "FAILED"
         result.setdefault("backup", {"status": "NOT_CREATED", "detail": "no backend content change"})
         _installed_version(result, _read_identity(paths))
-        _report_lifecycle(result, paths, lifecycle)
-        result["health"] = _read_health(paths, lifecycle, policy)
         selected_content = _source_content_identity(source.root, lifecycle, ui, selected)
         manifest = selected_content["backend_sha256"]
+        recorded = result["deployment_identity"].get("last_verified_install") or {}
+        if matches and recorded.get("mode") == "STABLE" and recorded["installed_content"] != selected_content:
+            # A same-SHA NOOP must not attach fresh proof to a different recorded manifest.
+            _stage(result, "Identity", "INCOMPLETE", "qualified files differ from the recorded Stable installation")
+        else:
+            _stage(result, "Identity", "PASS" if matches else "FAIL", "installed content comparison against qualified source")
+        _report_lifecycle(result, paths, lifecycle)
+        result["health"] = _read_health(paths, lifecycle, policy)
         progress("Verifying Stable health and native acceptance")
         proof = (_native_acceptance(paths, lifecycle, manifest, policy) if matches and not publication_error
                  else {"status": "NOT_VERIFIED", "reason": "component publication or lifecycle is incomplete"})
@@ -6348,19 +6371,20 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
             if deploying or rollback or needs_promotion:
                 _record_stable_acceptance(paths, result, commit, proof, lifecycle=lifecycle,
                                           owner_source=source.root)
-            if result["result"] in {"SUCCESS", "NOOP"}:
+            # A docs-only or updater-only match is not acceptance of the application.
+            if _installed_stable_accepted(result["deployment_identity"]):
                 _cleanup_retired_ui(paths, ui, result)
                 if not paths.test_driver:
                     _cleanup_retired_backup(paths, lifecycle, result)
                     _cleanup_dev_baseline_backup(paths, lifecycle, result)
                 if identity.get("dev_current") is not None:
                     _cleanup_development_snapshots(paths, result)
+                if not paths.test_driver:
+                    cleanup = _cleanup_expired_staging(paths)
+                    storage = result.setdefault("storage", {})
+                    storage["cleanup_reclaimed_bytes"] = storage.get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"]
+                    storage.setdefault("cleanup_failures", []).extend(cleanup["failures"])
         result["content_noop"] = not deploying
-        if not paths.test_driver and result["result"] in {"SUCCESS", "NOOP"}:
-            cleanup = _cleanup_expired_staging(paths)
-            storage = result.setdefault("storage", {})
-            storage["cleanup_reclaimed_bytes"] = storage.get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"]
-            storage.setdefault("cleanup_failures", []).extend(cleanup["failures"])
         try:
             result.setdefault("storage", {})["temporary_staging_bytes"] = _staging_space_bytes(source.root.parent)
         except (OSError, DeploymentError) as exc:
@@ -6460,6 +6484,11 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
     elif dev_recovery:
         _stage(result, "Recovery", "INCOMPLETE",
                f"rerun --dev to finish the captured snapshot from {dev_recovery['base_git_sha'][:12]}")
+    elif (identity.get("stable_previous") and (current := identity.get("stable_current"))
+          and (accepted := _accepted_stable_pin(last)) and current["source_sha"] == accepted["source_sha"]
+          and "proof_sha256" in current and current["proof_sha256"] != accepted["proof_sha256"]):
+        _stage(result, "Stable rollback", "INCOMPLETE",
+               "rollback blocked: installed Stable acceptance proof differs from its current pin")
     elif (not identity.get("rollback_admission") and last.get("mode") == "STABLE"
           and last["acceptance"]["status"] == "NOT_VERIFIED"
           and identity.get("stable_current") and _rollback_target(identity) == identity["stable_current"]

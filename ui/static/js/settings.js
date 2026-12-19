@@ -648,6 +648,8 @@
   function renderSettingsConnections() {
     const wrap = el("settingsClientsWrap");
     if (!wrap) return;
+    const meta = el("settingsClientsMeta");
+    if (meta) meta.textContent = t("settings.connections.meta");
     const systems = Array.isArray(settingsWorkspace?.display_systems)
       ? settingsWorkspace.display_systems.filter((system) => system?.show_in_connections !== false)
       : [];
@@ -1223,6 +1225,10 @@
     const root = el("providerManagedControls");
     const body = el("providerManagedBody");
     if (!root || !body) return;
+    if (body._providerEvidenceTimer !== undefined) {
+      window.clearTimeout(body._providerEvidenceTimer);
+      delete body._providerEvidenceTimer;
+    }
     const provider = settingsWorkspace?.subscription?.provider_managed || {};
     const bindings = Array.isArray(provider.bindings) ? provider.bindings : [];
     const selectedRef = String(el("vpnSubscriptionDeleteSource")?.value || vpnSubscriptionSources[0]?.source_ref || "");
@@ -1258,7 +1264,6 @@
     const currentProtocol = String(binding?.protocol || "");
     const protocolOptions = protocolList.includes(currentProtocol) ? protocolList : [currentProtocol, ...protocolList].filter(Boolean);
     const evidence = binding?.provider_evidence || {};
-    const providerStatus = ["up", "down", "unavailable"].includes(String(evidence.status || "")) ? String(evidence.status) : "unknown";
     const configRows = Array.isArray(binding?.available_configs)
       ? binding.available_configs.filter((item) => Number.isInteger(item?.resource_id) && item.resource_id > 0) : [];
     const configOptions = configRows.map((item) => `<option value="${escapeHtml(String(item.resource_id))}"${String(item.resource_id) === String(binding?.resource_id ?? "") ? " selected" : ""}>${escapeHtml(String(item.label || item.resource_id))}</option>`).join("");
@@ -1273,7 +1278,23 @@
       </div>`;
     const protocol = configured ? `<div class="settings-provider-protocol"><label>${escapeHtml(t("settings.provider.protocol"))}<select class="input" data-provider-protocol>${protocolOptions.map((value) => `<option value="${escapeHtml(value)}"${value === currentProtocol ? " selected" : ""}>${escapeHtml(t(`settings.provider.protocol_name.${value}`))}</option>`).join("")}</select></label><button class="btn" type="button" data-provider-action="protocol"${protocolOptions.length < 2 ? " disabled" : ""}>${escapeHtml(t("settings.provider.apply_protocol"))}</button></div>` : "";
     const apply = configured ? `<button class="btn" type="button" data-provider-action="enable"${hasResource ? "" : " disabled"}>${escapeHtml(t("settings.provider.apply"))}</button><button class="btn" type="button" data-provider-action="refresh"${hasResource ? "" : " disabled"}>${escapeHtml(t("settings.provider.refresh"))}</button>` : `<div class="muted">${escapeHtml(t("settings.provider.configure_first"))}</div>`;
-    body.innerHTML += `<div class="settings-provider-toolbar"><span>${escapeHtml(t("settings.provider.configured"))}: ${escapeHtml(t(configured ? "settings.provider.configured_yes" : "settings.provider.configured_no"))}</span><span>${escapeHtml(t("settings.provider.status"))}: ${escapeHtml(t(`settings.provider.evidence.${providerStatus}`))}</span></div>${details}${protocol}<div class="settings-provider-toolbar">${apply}</div>`;
+    const unknownLabel = t("settings.provider.evidence.unknown");
+    body.innerHTML += `<div class="settings-provider-toolbar"><span>${escapeHtml(t("settings.provider.configured"))}: ${escapeHtml(t(configured ? "settings.provider.configured_yes" : "settings.provider.configured_no"))}</span><span>${escapeHtml(t("settings.provider.status"))}: <span data-provider-evidence-status>${escapeHtml(unknownLabel)}</span></span></div>${details}${protocol}<div class="settings-provider-toolbar">${apply}</div>`;
+    if (evidence.fresh !== true || !["up", "down", "unavailable"].includes(evidence.status)) return;
+    const budget = evidence.valid_for_ms;
+    if (!Number.isSafeInteger(budget) || budget <= 0 || budget > 0x7fffffff) return;
+    // The local budget starts before the server assembled the response, so latency can only shorten it.
+    const started = window.FwrouterUI?.settingsProviderEvidenceStart?.(evidence);
+    const remaining = started + budget - window.performance?.now?.();
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    const statusNode = body.querySelector("[data-provider-evidence-status]");
+    if (!statusNode) return;
+    statusNode.textContent = t(`settings.provider.evidence.${evidence.status}`);
+    body._providerEvidenceTimer = window.setTimeout(() => {
+      if (body.querySelector("[data-provider-evidence-status]") !== statusNode) return;
+      delete body._providerEvidenceTimer;
+      statusNode.textContent = unknownLabel;
+    }, Math.ceil(remaining));
   }
 
   async function runProviderManagedAction(button) {
@@ -1425,7 +1446,8 @@
 
   async function reloadSubscriptionProjection() {
     invalidateSettingsCaches(["workspace"]);
-    const readWorkspace = () => fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const readWorkspace = () => window.FwrouterUI?.fetchSettingsWorkspace?.()
+      ?? fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
     let revision = settingsWorkspaceRevision;
     let response = await readWorkspace();
     if (revision !== settingsWorkspaceRevision) {
@@ -1606,7 +1628,6 @@
     syncSettingsExternalClientCreate();
 
     if (settingsClientsTab === "connections") {
-      if (meta) meta.textContent = t("settings.connections.meta");
       renderSettingsConnections();
       return;
     }
@@ -2088,7 +2109,8 @@
     try {
       const readWorkspace = () => dataStore
         ? dataStore.getSettingsWorkspace()
-        : fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+        : (window.FwrouterUI?.fetchSettingsWorkspace?.()
+          ?? fetchApiV2("/ui/settings/workspace", { cache: "no-store" }));
       let revision = settingsWorkspaceRevision;
       let j = await readWorkspace();
       // Invalidating the cache does not cancel a read already in flight.
@@ -2756,9 +2778,11 @@
     const next = manualSnapshot(rules);
     const input = el("rulesText");
     if (!next) rulesEditor.issue = "unknown";
-    else if (!rulesEditor.issue) {
+    else if (!rulesEditor.issue || rulesEditor.issue === "running") {
       if (sameManualSource(rulesEditor.base, next)) {
         rulesEditor.base = next;
+        // A fresh snapshot of the same draft clears the block when no job is running.
+        if (rulesEditor.issue === "running" && !next.running) rulesEditor.issue = "";
       } else if (rulesEditor.base || manualDirty() || document.activeElement === input) {
         rulesEditor.issue = "conflict";
       } else {
@@ -3110,7 +3134,11 @@
           setText("rulesState", t("status.error_prefix", { message: error.message }));
         }
       } else if (!rulesEditor.issue && editorUnchanged(start)) {
-        rulesEditor.issue = "unknown";
+        // Only a confirmed lock refusal can clear on a fresh read of the same draft.
+        const job = e.payload?.data?.active_job;
+        const locked = e.payload?.ok === false && e.payload.error?.code === "JOB_CONFLICT" &&
+          typeof job?.job_id === "string" && job.job_id.trim() !== "" && ["queued", "running"].includes(job.status);
+        rulesEditor.issue = locked ? "running" : "unknown";
       }
     }).finally(finishRulesAction);
   }
@@ -3500,19 +3528,27 @@
         }
         let trafficError;
         if (selectedTraffic) {
+          const displayRevision = settingsWorkspaceRevision;
+          const displayWorkspace = settingsWorkspace;
+          const displaySnapshot = displayWorkspace?.display_settings;
           const display = await saveTrafficPreference(normalized, selectedTraffic).catch((error) => {
             trafficError = error;
           });
-          if (display) {
-            settingsWorkspace = settingsWorkspace || {};
-            settingsWorkspace.display_settings = display;
+          // A locale repaint rebuilds the hidden-ID set without replacing the accepted snapshot.
+          if (display && displayRevision === settingsWorkspaceRevision
+              && displayWorkspace === settingsWorkspace && displaySnapshot === settingsWorkspace?.display_settings) {
+            settingsWorkspaceRevision += 1;
+            settingsWorkspace = { ...settingsWorkspace, display_settings: display };
             applyDisplaySettings();
             document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
               detail: { display_settings: display },
             }));
           }
         }
+        // Keep the confirmed display while the replacement workspace is pending or unavailable.
+        const workspace = settingsWorkspace;
         invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
+        settingsWorkspace = workspace;
         const currentMode = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
         if (!currentMode?.dataset.settingsModeDirty && (!trafficError || modeSaved)) {
           await loadSettingsWorkspace();
@@ -4683,8 +4719,7 @@
     renderProviderManagedControls();
     renderSubscriptionMeta();
     renderProxyList();
-    renderSettingsClients();
-    renderSettingsConnections();
+    if (settingsClientsTab !== "connections") renderSettingsInventoryPayload({ items: settingsInventoryItems });
     if (isJournalTab(settingsTab)) {
       if (settingsReadCache.events.payload) {
         renderSettingsLogsPayload(settingsReadCache.events.payload, settingsTab);

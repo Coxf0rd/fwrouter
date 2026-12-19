@@ -74,6 +74,34 @@ for (const unsupported of [[], null, "vpn"]) {
   assert.doesNotMatch(serviceRow("host_runtime", "direct", unsupported), /data-settings-power-toggle|data-mode="/);
 }
 
+const recordedRow = (fields) => inventory.renderSettingsClientsHtml([{
+  subject_id: "system", inventory_role: "docker_runtime", desired_mode: "VPN", committed_desired_mode: "VPN",
+  applied_mode: "VPN", effective_mode: "VPN", is_active: true, ...fields,
+}]);
+for (const [apply_state, recorded_applied_mode, expected] of [
+  ["clean", "DIRECT", "Direct"], ["clean", null, "—"], ["pending", "DIRECT", "—"],
+  ["failed", "DIRECT", "—"], ["clean", "UNKNOWN", "—"], [undefined, "DIRECT", "—"],
+]) {
+  const row = recordedRow({ apply_state, recorded_applied_mode });
+  assert.match(row, new RegExp(`Recorded applied mode</span>\\s*<strong >${expected}<`));
+  assert.match(row, /Policy<\/span>\s*<strong >VPN</);
+  assert.match(row, /data-settings-mode-original="vpn"/);
+}
+const aggregateMode = recordedRow({ inventory_role: "vless_client", implementation_kind: "xray", is_aggregate: true,
+  apply_state: "clean", recorded_applied_mode: "DIRECT", mode_support_state: "mixed" });
+assert.match(aggregateMode, /Recorded applied mode<\/span>\s*<strong >—</);
+assert.match(aggregateMode, /Policy<\/span>\s*<strong >Mixed profile modes</);
+assert.match(aggregateMode, /data-settings-mode-original="mixed"/);
+
+const singleXrayMode = recordedRow({
+  subject_id: "xray:alice", client_id: "alice", inventory_role: "vless_client", implementation_kind: "xray",
+  desired_mode: "ENABLED", committed_desired_mode: "ENABLED", applied_mode: "ENABLED",
+  apply_state: "clean", recorded_applied_mode: "ENABLED",
+});
+assert.match(singleXrayMode, /Recorded applied mode<\/span>\s*<strong >Enabled</);
+assert.match(singleXrayMode, /Policy<\/span>\s*<strong >VPN</);
+assert.match(singleXrayMode, /data-settings-mode-original="vpn"/);
+
 const html = inventory.renderSettingsClientsHtml([
   {
     subject_id: "xray:alice",

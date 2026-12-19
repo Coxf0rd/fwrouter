@@ -82,6 +82,24 @@ def list_ui_settings_inventory(
     )
 
 
+def read_ui_settings_inventory_snapshot(
+    *,
+    role: str = "all",
+    query: str = "",
+    limit: int = 200,
+    include_inactive: bool = False,
+    live_observations: bool = False,
+    display_settings: dict[str, Any] | None = None,
+    include_traffic: bool = True,
+) -> _inventory.InventorySnapshot:
+    _sync_common_hooks()
+    return _inventory.read_ui_settings_inventory_snapshot(
+        role=role, query=query, limit=limit, include_inactive=include_inactive,
+        live_observations=live_observations, display_settings=display_settings,
+        include_traffic=include_traffic,
+    )
+
+
 def get_router_self_subject() -> dict[str, Any] | None:
     return _summary.get_router_self_subject()
 
