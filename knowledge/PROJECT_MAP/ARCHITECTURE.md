@@ -47,10 +47,10 @@ Mihomo generation snapshot. The fingerprint, CAS/native fences and rejection
 of legitimate concurrent status/intent changes remain intact. See the Package G
 report for controlled reproduction and source-versus-qualified acceptance.
 
-Stage 6A is now **Unified CI & Test Architecture (PLANNED)**. Its canonical
-[design](/решения/roadmap/fwrouter/designs/STAGE6A_UNIFIED_CI_TEST_ARCHITECTURE.md)
-requires a reviewed audit before execution-contract work; no CI restructuring,
-component extraction or Docker migration is implemented by Stage 6.1 closure.
+The original [CI design](/решения/roadmap/fwrouter/designs/STAGE6A_UNIFIED_CI_TEST_ARCHITECTURE.md)
+uses the historical 6A label. The [roadmap](../ROADMAP.md) assigns CI and test
+architecture to Stage 6.2. Stage 6A covers measured performance and the
+server-wide Compose and service ownership audit.
 
 ## Historical approved target architecture — 2026-10-20 (planned, not extraction acceptance)
 
@@ -79,10 +79,8 @@ provider APIs, runtime configuration and lifecycle stay separate specialized
 adapters. No mandatory global canonical subscription/config model or universal
 parser is approved; unsupported fields cannot be silently discarded.
 
-The following historical Stage6A wording is preserved as its 2026-10-20 target
-snapshot. The 2026-11-03 canonical Unified CI & Test Architecture decision above
-supersedes its assignment of Compose design to the main Stage6A scope; the
-companion service-ownership audit remains backlog and migration stays deferred.
+The 2026-10-20 design below guides the Stage 6A ownership audit.
+Migration requires separate approval and recovery qualification.
 
 > Stage6A designs independent Compose projects by functional group, rather than
 > one server-wide stack or necessarily one project per container. Core and

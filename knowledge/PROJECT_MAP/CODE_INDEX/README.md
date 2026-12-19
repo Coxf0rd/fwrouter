@@ -26,8 +26,9 @@ The [endpoint matrix](../../audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHOR
 [all twelve finding dispositions](../../audits/stage6_1_package_g_2026-11-03/FINDING_DISPOSITIONS.md)
 and [closure report](../../audits/stage6_1_package_g_2026-11-03/REPORT.md) connect
 these owners to current evidence and limitations. Canonical planning remains
-owner-local at `/решения/roadmap/fwrouter/ROADMAP.md`; Stage 6A Unified CI & Test
-Architecture remains planned, not an implemented replacement for current CI.
+owner-local at `/решения/roadmap/fwrouter/ROADMAP.md`. The [repository mirror](../../ROADMAP.md)
+assigns CI and test architecture to Stage 6.2 and measured performance and
+the server-wide Compose audit to Stage 6A.
 
 Здесь лежат точечные описания ключевых файлов проекта. Индекс покрывает файлы, которые влияют на boot persistence, dataplane, generated configs, system orchestration и API entrypoints.
 
