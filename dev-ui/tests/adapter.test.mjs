@@ -1688,9 +1688,13 @@ test("read-only views interpret the actual facade projections", async (t) => {
         json({ ok: true, data: { window: "audit", complete: true, items: ids.map(row) } });
       search.value = "";
       search.oninput();
-      replies.push(windowOf(1, "wrong-general-window"));
+      // Restoring the general window does not grant access to the revoked audit window.
+      const beforeAudit = reads.length;
       select("audit");
       await new Promise(setImmediate);
+      assert.equal(reads.length, beforeAudit);
+      assert.match(status.textContent, /^Journal unavailable\.$/);
+      await manual(windowOf(1, "wrong-general-window"));
       assert.match(status.textContent, /does not support a separate audit window/);
       assert.doesNotMatch(table.innerHTML, /wrong-general-window/);
       await manual(auditOf());

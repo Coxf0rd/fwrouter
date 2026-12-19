@@ -192,8 +192,11 @@ def test_same_protocol_noop_requires_fresh_local_readback_without_provider_http(
 
     from fwrouter_api.adapters import xray_common
     from fwrouter_api.services import logical_topology, runtime_adapters, server_ping
+    from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
 
     conn, _, fake, _ = setup(monkeypatch)
+    selection_revision = advance_selection_revision(conn)
+    assert selection_revision is not None
     source_ref = "source-a"
     if case == "verified":
         conn.execute("UPDATE provider_bindings SET last_outcome=NULL WHERE source_ref=?", (source_ref,))
@@ -233,7 +236,7 @@ def test_same_protocol_noop_requires_fresh_local_readback_without_provider_http(
 
     def check_delay(target, *, source, checked_by, expected_selection_revision, _runtime):
         assert (target, source, checked_by) == (logical_id, "provider_validation", "provider_generation")
-        assert expected_selection_revision == server_ping._probe_revision(connection=conn)
+        assert expected_selection_revision == selection_revision
         assert _runtime.owner[0] == "provider-noop-test"
         steps.append("probe")
         publish_newer_test_state()
