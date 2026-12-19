@@ -840,6 +840,27 @@ def test_runtime_registry_resolves_active_adapter_by_role(monkeypatch) -> None:
     assert runtime_role_for_replacement_target("high-target") == RUNTIME_ROLE_VPN_DATAPLANE
 
 
+def test_runtime_registry_empty_role_does_not_resolve_any_adapter(monkeypatch) -> None:
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("unscoped role must not call another role's adapter")
+
+    for role, adapter_id in (("role-a", "a"), ("role-b", "b")):
+        register_runtime_adapter(RuntimeAdapterRegistration(
+            role=role, adapter_id=adapter_id, capabilities=frozenset(), priority=1,
+            replacement_targets=frozenset(), resolver=forbidden, operations_factory=forbidden))
+    assert len(registered_runtime_adapters()) == 2
+    assert [item.adapter_id for item in registered_runtime_adapters(" ROLE-A ")] == ["a"]
+    assert runtime_adapter_operations({"adapter_id": "a"}) is None
+    for role in (None, "", "   "):
+        adapter, registration = runtime_adapters.active_runtime_adapter_selection(role)
+        assert registration is None and adapter["adapter_id"] == "none"
+        assert runtime_adapter_operations({"role": role, "adapter_id": "a"}) is None
+
+
 def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None:
     from dataclasses import replace
 

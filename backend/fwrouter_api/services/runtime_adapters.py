@@ -88,11 +88,12 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
 
 
 def registered_runtime_adapters(role: str | None = None) -> list[RuntimeAdapterRegistration]:
+    # Only an unfiltered enumeration may span roles. Lookups normalize missing roles to "".
     normalized_role = _normalize_token(role)
     registrations = [
         item
         for item in _RUNTIME_ADAPTER_REGISTRY
-        if not normalized_role or item.role == normalized_role
+        if role is None or item.role == normalized_role
     ]
     return sorted(registrations, key=lambda item: (-item.priority, item.adapter_id))
 
