@@ -934,9 +934,17 @@ class GateContractTests(unittest.TestCase):
             with self.subTest(ref=ref, ack=ack, expected=expected), self.assertRaises(parallel_ci.gate.GateError):
                 resolve('workflow_dispatch', ref, acknowledge=ack, expected_sha=expected, actual_sha=sha)
         base = _first_parent_with_different_tree()
-        legacy_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
-        prepr_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
+        # created_utc participates in the digest. Give both plans the same
+        # clock input even when Git reads straddle a second boundary.
+        instant = gate.datetime(2026, 1, 1, tzinfo=gate.timezone.utc)
+        with mock.patch.object(gate, "datetime", wraps=gate.datetime) as clock:
+            clock.now.return_value = instant
+            legacy_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
+            prepr_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
         self.assertEqual(legacy_full, prepr_full)
+        self.assertEqual(legacy_full["created_utc"], instant.isoformat())
+        self.assertEqual(legacy_full["plan_digest"], gate.canonical_digest(
+            {key: value for key, value in legacy_full.items() if key != "plan_digest"}))
         self.assertTrue(legacy_full['mandatory_suite_required'])
         self.assertFalse(gate.make_plan(base, self.manifest, None, include_native=True)['mandatory_suite_required'])
         with mock.patch.object(parallel_ci.gate, 'git', return_value='ci:full-acceptance'):
