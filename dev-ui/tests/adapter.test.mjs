@@ -1720,8 +1720,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(6).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
-      ...Array(15).fill("/api/v2/ui-next/api/servers"),
-      ...Array(11).fill("/api/v2/ui-next/api/subscriptions"),
+      // Access lifecycle, selection states, then three latency-window reads.
+      ...Array(6 + 9 + 3).fill("/api/v2/ui-next/api/servers"),
+      // Access lifecycle, restricted sources, counted sources and empty sources.
+      ...Array(6 + 5 + 3 + 3).fill("/api/v2/ui-next/api/subscriptions"),
       ...Array(13).fill("/api/v2/ui-next/api/rules"),
       ...Array(6).fill("/api/v2/ui-next/api/modules"),
       "/api/v2/ui-next/api/traffic-monthly",
