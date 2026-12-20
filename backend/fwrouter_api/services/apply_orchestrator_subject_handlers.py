@@ -353,7 +353,8 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
 
     validation = _validate_subject_user_mode(subject, mode)
     if validation is not None:
-        result = _build_failure_result(
+        # Invalid requests never reached apply. Preserve any pending recovery.
+        return _build_failure_result(
             intent=INTENT_SET_SUBJECT_USER_MODE,
             job_id=str(job["job_id"]),
             requested_by=requested_by,
@@ -361,8 +362,6 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
             code=validation["code"],
             message=validation["message"],
         )
-        _persist_subject_failure(subject_id)
-        return result
 
     subject_type = str(subject.get("subject_type") or "").strip().lower()
     routing = get_routing_snapshot()

@@ -220,19 +220,6 @@ def _xray_effective_mode(
     return "disabled", "subject"
 
 
-def _user_override_gate(subject: dict[str, Any]) -> tuple[bool, str]:
-    subject_type = str(subject["subject_type"])
-    desired_mode = str(subject["desired_mode"])
-
-    if subject_follows_global_mode(subject_type):
-        return desired_mode == "global", "User override is allowed only while admin mode is global."
-
-    if is_explicit_external_client_subject_type(subject_type):
-        return False, "User mode changes are not allowed for explicit external client subjects."
-
-    return False, "User mode changes are allowed only for LAN and Tailscale-node subjects."
-
-
 def resolve_effective_capture_mode(
     subject: dict[str, Any],
     routing: dict[str, Any],
@@ -759,37 +746,53 @@ def _validate_subject_mode(
     actor_scope: str,
 ) -> dict[str, str] | None:
     subject_type = str(subject["subject_type"])
-
     if actor_scope == "user":
+        if is_explicit_external_client_subject_type(subject_type):
+            return {
+                "code": "SUBJECT_MODE_FORBIDDEN",
+                "message": "User mode changes are not allowed for explicit external client subjects.",
+            }
+        if subject_type not in ADMIN_MODES_BY_SUBJECT_TYPE:
+            return {
+                "code": "SUBJECT_TYPE_NOT_SUPPORTED",
+                "message": f"User mode control is not supported for subject type: {subject_type}.",
+            }
         if not subject_follows_global_mode(subject_type):
             return {
                 "code": "SUBJECT_MODE_FORBIDDEN",
-                "message": (
-                    "User mode changes are allowed only for LAN and managed external "
-                    "ingress subjects."
-                ),
-            }
-        override_allowed, locked_message = _user_override_gate(subject)
-        if not override_allowed:
-            return {
-                "code": "SUBJECT_MODE_ADMIN_LOCKED",
-                "message": locked_message,
+                "message": "User mode changes are allowed only for LAN and managed external ingress subjects.",
             }
         if mode not in USER_MODES:
             return {
                 "code": "SUBJECT_MODE_INVALID",
                 "message": f"User mode must be one of: {', '.join(sorted(USER_MODES))}.",
             }
+        if subject.get("desired_mode") != "global":
+            return {
+                "code": "SUBJECT_MODE_ADMIN_LOCKED",
+                "message": "User override is allowed only while admin mode is global.",
+            }
         return None
 
+    if (
+        is_explicit_external_client_subject_type(subject_type)
+        and str(subject.get("implementation_kind") or "").strip().lower() == "xray"
+        and mode not in {"vpn", "disabled", "enabled"}
+    ):
+        return {
+            "code": "SUBJECT_MODE_UNSUPPORTED",
+            "message": "Explicit Xray clients support only VPN or Disabled mode. Existing Direct mode remains enforced; legacy Selective mode is unsupported and blocked.",
+        }
+    if subject_type == "fwrouter" and mode != "direct":
+        return {
+            "code": "FWROUTER_DIRECT_ONLY",
+            "message": "FWRouter own traffic is pinned to direct as an architectural invariant. Use a separate technical subject/service contour for any future special-case egress.",
+        }
     allowed_modes = ADMIN_MODES_BY_SUBJECT_TYPE.get(subject_type, set())
     if mode not in allowed_modes:
         return {
             "code": "SUBJECT_MODE_INVALID",
-            "message": (
-                f"Mode {mode!r} is not allowed for subject type {subject_type}. "
-                f"Allowed: {', '.join(sorted(allowed_modes))}."
-            ),
+            "message": f"Admin mode {mode} is not allowed for subject type {subject_type}. Allowed: {', '.join(sorted(allowed_modes))}.",
         }
     return None
 

@@ -606,3 +606,32 @@ def test_expired_subject_server_override_is_ignored(monkeypatch, tmp_path: Path)
     state = subject["effective_state"]
     assert state["vpn_target_id"] == "vpn-global"
     assert state["vpn_target_source"] == "vpn_auto"
+
+
+@pytest.mark.parametrize("kind", ["lan", "external_network_client", "tailscale", "tailscale_node"])
+def test_user_modes_require_global_ingress_and_preserve_validation_order(kind):
+    from fwrouter_api.services.apply_orchestrator import _validate_subject_user_mode
+
+    subject = {"subject_type": kind, "desired_mode": "global"}
+    for mode in ("direct", "selective", "vpn"):
+        assert _validate_subject_user_mode(subject, mode) is None
+    for locked in ("disabled", "direct", None):
+        subject["desired_mode"] = locked
+        assert _validate_subject_user_mode(subject, "vpn")["code"] == "SUBJECT_MODE_ADMIN_LOCKED"
+        assert _validate_subject_user_mode(subject, "disabled")["code"] == "SUBJECT_MODE_INVALID"
+
+
+@pytest.mark.parametrize("kind", ["xray", "explicit_external_client"])
+def test_explicit_mode_validation_preserves_xray_and_other_provider_boundaries(kind):
+    from fwrouter_api.services.apply_orchestrator import _validate_subject_admin_mode, _validate_subject_user_mode
+
+    subject = {"subject_type": kind, "desired_mode": "enabled", "implementation_kind": "xray"}
+    assert _validate_subject_user_mode(subject, "vpn")["code"] == "SUBJECT_MODE_FORBIDDEN"
+    for mode in ("enabled", "vpn", "disabled"):
+        assert _validate_subject_admin_mode(subject, mode) is None
+    for mode in ("direct", "selective"):
+        assert _validate_subject_admin_mode(subject, mode)["code"] == "SUBJECT_MODE_UNSUPPORTED"
+    if kind == "explicit_external_client":
+        subject["implementation_kind"] = "provider-a"
+        assert _validate_subject_admin_mode(subject, "direct") is None
+        assert _validate_subject_user_mode(subject, "vpn")["code"] == "SUBJECT_MODE_FORBIDDEN"

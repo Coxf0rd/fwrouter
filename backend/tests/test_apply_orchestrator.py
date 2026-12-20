@@ -990,6 +990,32 @@ def test_core_only_direct_server_mode_commits_through_http_job_readback(
 def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
     monkeypatch, tmp_path, isolated_host_observations, kind, role, desired, applied, prior_state, requested, code,
 ):
+    _assert_rejected_mode_readback(
+        monkeypatch, tmp_path, "admin", kind, role, desired, applied, prior_state, requested, code,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "role", "desired", "applied", "prior_state", "requested", "code"),
+    [
+        ("host", "host_runtime", "direct", "direct", "clean", "vpn", "SUBJECT_MODE_FORBIDDEN"),
+        ("docker", "docker_runtime", "disabled", "direct", "pending", "vpn", "SUBJECT_MODE_FORBIDDEN"),
+        ("fwrouter", "router_core", "direct", "direct", "clean", "vpn", "SUBJECT_MODE_FORBIDDEN"),
+        ("lan", "lan_client", "disabled", "disabled", "clean", "vpn", "SUBJECT_MODE_ADMIN_LOCKED"),
+        ("lan", "lan_client", "global", "global", "clean", "disabled", "SUBJECT_MODE_INVALID"),
+    ],
+)
+def test_rejected_user_mode_keeps_subject_state_through_http_job_readback(
+    monkeypatch, tmp_path, isolated_host_observations, kind, role, desired, applied, prior_state, requested, code,
+):
+    _assert_rejected_mode_readback(
+        monkeypatch, tmp_path, "user", kind, role, desired, applied, prior_state, requested, code,
+    )
+
+
+def _assert_rejected_mode_readback(
+    monkeypatch, tmp_path, scope, kind, role, desired, applied, prior_state, requested, code,
+):
     from fastapi.testclient import TestClient
 
     from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
@@ -1001,7 +1027,7 @@ def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
     from fwrouter_api.services import dataplane_global, dnsmasq
 
     _seed_clean_direct_server_mode_intent()
-    subject_id = f"{kind}:admin-rejection"
+    subject_id = f"{kind}:{scope}-rejection"
     with db_session() as connection:
         connection.execute("DELETE FROM external_connections")
         connection.execute(
@@ -1036,9 +1062,9 @@ def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
     if kind == "lan":
         assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False
 
-    path = f"/api/v2/subjects/{kind}%3Aadmin-rejection"
+    path = f"/api/v2/subjects/{kind}%3A{scope}-rejection"
     response = client.post(f"{path}/mode", json={
-        "mode": requested, "actor_scope": "admin", "requested_by": "ui", "run_now": False,
+        "mode": requested, "actor_scope": scope, "requested_by": "ui", "run_now": False,
     })
     assert response.status_code == 200 and response.json()["ok"] is True
     job_id = response.json()["data"]["job"]["job_id"]
@@ -1059,6 +1085,9 @@ def test_rejected_admin_mode_keeps_subject_state_through_http_job_readback(
     assert calls == []
     with db_session() as connection:
         assert dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone()) == before
+        assert connection.execute(
+            "SELECT 1 FROM subject_user_overrides WHERE subject_id=?", (subject_id,),
+        ).fetchone() is None
         assert connection.execute("SELECT 1 FROM apply_versions WHERE job_id=?", (job_id,)).fetchone() is None
     if kind == "lan":
         assert common._server_mode_requires_mihomo_reconcile(public_api.get_routing_snapshot()) is False

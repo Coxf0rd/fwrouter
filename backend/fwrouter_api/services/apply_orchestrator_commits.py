@@ -11,82 +11,21 @@ from fwrouter_api.services.servers import (
     get_server,
 )
 from fwrouter_api.services.subject_policy import (
-    ADMIN_MODES_BY_SUBJECT_TYPE,
-    USER_MODES,
+    _validate_subject_mode,
     USER_OVERRIDE_TTL_DAYS,
 )
 from fwrouter_api.services.subject_taxonomy import (
     SERVER_OVERRIDE_SUBJECT_TYPES,
     explicit_external_client_subject_allows_virtual_vpn_auto,
-    is_explicit_external_client_subject_type,
-    subject_follows_global_mode,
 )
 
 
 def _validate_subject_user_mode(subject: dict[str, Any], mode: str) -> dict[str, str] | None:
-    subject_type = str(subject["subject_type"])
-    if is_explicit_external_client_subject_type(subject_type):
-        return {
-            "code": "SUBJECT_MODE_FORBIDDEN",
-            "message": "User mode changes are not allowed for explicit external client subjects.",
-        }
-    if subject_type not in ADMIN_MODES_BY_SUBJECT_TYPE:
-        return {
-            "code": "SUBJECT_TYPE_NOT_SUPPORTED",
-            "message": f"User mode control is not supported for subject type: {subject_type}.",
-        }
-    if mode not in USER_MODES:
-        return {
-            "code": "SUBJECT_MODE_INVALID",
-            "message": f"User mode must be one of: {', '.join(sorted(USER_MODES))}.",
-        }
-
-    desired_mode = str(subject.get("desired_mode") or "")
-    if (
-        subject_follows_global_mode(subject_type) and desired_mode != "global"
-    ):
-        return {
-            "code": "SUBJECT_MODE_ADMIN_LOCKED",
-            "message": "User override is allowed only while admin mode is global.",
-        }
-    if is_explicit_external_client_subject_type(subject_type) and desired_mode != "enabled":
-        return {
-            "code": "SUBJECT_MODE_ADMIN_LOCKED",
-            "message": "User override is allowed only while explicit external client admin mode is enabled.",
-        }
-
-    return None
+    return _validate_subject_mode(subject, mode=mode, actor_scope="user")
 
 
 def _validate_subject_admin_mode(subject: dict[str, Any], mode: str) -> dict[str, str] | None:
-    subject_type = str(subject["subject_type"])
-    if (
-        is_explicit_external_client_subject_type(subject_type)
-        and str(subject.get("implementation_kind") or "").strip().lower() == "xray"
-        and mode not in {"vpn", "disabled", "enabled"}
-    ):
-        return {
-            "code": "SUBJECT_MODE_UNSUPPORTED",
-            "message": "Explicit Xray clients support only VPN or Disabled mode. Existing Direct mode remains enforced; legacy Selective mode is unsupported and blocked.",
-        }
-    if subject_type == "fwrouter" and mode != "direct":
-        return {
-            "code": "FWROUTER_DIRECT_ONLY",
-            "message": (
-                "FWRouter own traffic is pinned to direct as an architectural invariant. "
-                "Use a separate technical subject/service contour for any future special-case egress."
-            ),
-        }
-    allowed_modes = ADMIN_MODES_BY_SUBJECT_TYPE.get(subject_type, set())
-    if mode not in allowed_modes:
-        return {
-            "code": "SUBJECT_MODE_INVALID",
-            "message": (
-                f"Admin mode {mode} is not allowed for subject type {subject_type}. "
-                f"Allowed: {', '.join(sorted(allowed_modes))}."
-            ),
-        }
-    return None
+    return _validate_subject_mode(subject, mode=mode, actor_scope="admin")
 
 
 def _validate_subject_server_override_request(
