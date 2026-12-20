@@ -26,6 +26,7 @@ from fwrouter_api.services.apply_orchestrator_results import (
 )
 from fwrouter_api.services.apply_orchestrator_state import (
     _load_server_override_map as _load_server_override_map,
+    _project_future_subjects,
     _load_user_override_map as _load_user_override_map,
     _persist_subject_failure as _persist_subject_failure,
     _sync_subject_server_override_statuses as _sync_subject_server_override_statuses,
@@ -47,6 +48,25 @@ from fwrouter_api.services.subjects import (
 )
 
 
+def _project_mode_change(
+    *,
+    routing: dict[str, Any],
+    user_overrides: dict[str, dict[str, Any]],
+    server_overrides: dict[str, dict[str, Any]],
+    desired_mode_updates: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    runtime_enforcement = build_runtime_enforcement_state()
+    bypass_state = get_core_bypass_state()
+    return _project_future_subjects(
+        current_subjects=list_subjects(include_deleted=False, limit=1000),
+        enrich=enrich_subject_with_effective_state,
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        runtime_enforcement=runtime_enforcement,
+        bypass_state=bypass_state,
+        desired_mode_updates=desired_mode_updates,
+    )
 
 
 def _execute_set_subject_admin_mode(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -241,25 +261,12 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             user_overrides.pop(current_subject_id, None)
     server_overrides = _load_server_override_map()
 
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    target_subject_ids = set(subject_ids)
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            (
-                {**dict(current_subject), "desired_mode": mode}
-                if str(current_subject["subject_id"]) in target_subject_ids
-                else dict(current_subject)
-            ),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        desired_mode_updates={current_subject_id: mode for current_subject_id in subject_ids},
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),
@@ -374,20 +381,11 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
     }
     server_overrides = _load_server_override_map()
 
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            dict(current_subject),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),
@@ -423,10 +421,6 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
 
     _commit_subject_user_mode(subject_id=subject_id, mode=mode, requested_by=requested_by)
     committed_subject = enrich_subject_with_effective_state(get_subject(subject_id) or subject, routing=routing)
-    future_subjects = [
-        committed_subject if str(item["subject_id"]) == subject_id else item
-        for item in future_subjects
-    ]
     _sync_subject_server_override_statuses([committed_subject])
     return _build_success_result(
         intent=INTENT_SET_SUBJECT_USER_MODE,
@@ -478,20 +472,11 @@ def _execute_clear_subject_user_mode(job: dict[str, Any], payload: dict[str, Any
 
     routing = get_routing_snapshot()
     server_overrides = _load_server_override_map()
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            dict(current_subject),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),

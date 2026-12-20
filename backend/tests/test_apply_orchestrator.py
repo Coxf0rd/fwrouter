@@ -1669,3 +1669,36 @@ def test_same_mode_without_policy_recheck_preserves_original_noop(selective_conv
     )
     assert non_boolean["ok"] is True and non_boolean["runtime_state_unchanged"] is True
     assert selective_convergence.runner.calls == []
+
+
+@pytest.mark.parametrize("group_update", [False, True])
+def test_future_subject_projection_keeps_inputs_and_matches_overrides_by_id(group_update):
+    from fwrouter_api.services.apply_orchestrator_state import _project_future_subjects
+
+    rows = [{"subject_id": key, "desired_mode": "global"} for key in ("b", "c", "a")]
+    user = {"c": {"override_mode": "selective"}}
+    server = {"a": {"selected_server_id": "server-a"}}
+    routing = {"desired_mode": "direct"}
+    enforcement = {"enforcement_level": "unknown"}
+    bypass = {"enabled": False}
+
+    def enrich(subject, **kwargs):
+        assert kwargs["routing"] is routing
+        assert kwargs["runtime_enforcement"] is enforcement
+        assert kwargs["bypass_state"] is bypass
+        subject["user"] = kwargs["user_override"]
+        subject["server"] = kwargs["server_override"]
+        return subject
+
+    projected = _project_future_subjects(
+        current_subjects=rows, enrich=enrich, routing=routing, user_overrides=user,
+        server_overrides=server, runtime_enforcement=enforcement, bypass_state=bypass,
+        desired_mode_updates={"a": "vpn", "b": "vpn"} if group_update else None,
+    )
+    target = "vpn" if group_update else "global"
+    assert projected == [
+        {"subject_id": "b", "desired_mode": target, "user": None, "server": None},
+        {"subject_id": "c", "desired_mode": "global", "user": user["c"], "server": None},
+        {"subject_id": "a", "desired_mode": target, "user": None, "server": server["a"]},
+    ]
+    assert rows == [{"subject_id": key, "desired_mode": "global"} for key in ("b", "c", "a")]

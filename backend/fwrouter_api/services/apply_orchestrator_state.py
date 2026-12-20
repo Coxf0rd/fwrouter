@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -61,6 +62,35 @@ def _load_server_override_map() -> dict[str, dict[str, Any]]:
     }
 
 
+def _project_future_subjects(
+    *,
+    current_subjects: list[dict[str, Any]],
+    enrich: Callable[..., dict[str, Any]],
+    routing: dict[str, Any],
+    user_overrides: dict[str, dict[str, Any]],
+    server_overrides: dict[str, dict[str, Any]],
+    runtime_enforcement: dict[str, Any],
+    bypass_state: dict[str, Any],
+    desired_mode_updates: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    updates = desired_mode_updates or {}
+    projected = []
+    for current_subject in current_subjects:
+        subject_id = str(current_subject["subject_id"])
+        subject = dict(current_subject)
+        if subject_id in updates:
+            subject["desired_mode"] = updates[subject_id]
+        projected.append(enrich(
+            subject,
+            routing=routing,
+            user_override=user_overrides.get(subject_id),
+            server_override=server_overrides.get(subject_id),
+            runtime_enforcement=runtime_enforcement,
+            bypass_state=bypass_state,
+        ))
+    return projected
+
+
 def _load_subjects_with_overrides(
     *,
     routing: dict[str, Any],
@@ -69,20 +99,15 @@ def _load_subjects_with_overrides(
 ) -> list[dict[str, Any]]:
     runtime_enforcement = build_runtime_enforcement_state()
     bypass_state = get_core_bypass_state()
-    
-    all_subjects = list_subjects(include_deleted=False, limit=1000)
-    
-    return [
-        enrich_subject_with_effective_state(
-            subject,
-            routing=routing,
-            user_override=user_overrides.get(str(subject["subject_id"])),
-            server_override=server_overrides.get(str(subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for subject in all_subjects
-    ]
+    return _project_future_subjects(
+        current_subjects=list_subjects(include_deleted=False, limit=1000),
+        enrich=enrich_subject_with_effective_state,
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        runtime_enforcement=runtime_enforcement,
+        bypass_state=bypass_state,
+    )
 
 
 def _subject_follows_global(subject: dict[str, Any]) -> bool:
