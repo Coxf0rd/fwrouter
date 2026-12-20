@@ -444,7 +444,7 @@ def _install_synthetic_generation_owner(monkeypatch, tmp_path: Path) -> None:
         if reservation is not None:
             with xray_writer_guard(timeout_seconds=30.0):
                 validated = generation_reservation_callback(
-                    mode="validate", reservation=reservation,
+                    mode="validate", operation_id=operation_id, reservation=reservation,
                     expected_selection_revision=revision,
                     candidate_config_hash=config_hash,
                     input_fingerprint_hash=reservation["input_fingerprint_hash"],
