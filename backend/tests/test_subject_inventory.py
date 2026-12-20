@@ -1138,3 +1138,32 @@ def test_subject_inventory_sync_imports_enriched_docker_runtime_details(
     assert subject["detail"]["source"]["NetworkMode"] == "host"
     assert subject["detail"]["source"]["ProcessUids"] == [0, 65532]
     assert subject["detail"]["source"]["Listeners"][0]["port"] == 8123
+
+
+def test_subject_type_filter_queries_only_canonical_and_its_legacy_rows(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """
+            INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                display_name, desired_mode, runtime_state, is_active, is_deleted
+            ) VALUES
+                ('ts:canonical', 'external_network_client', 'external_network_source', 'tailscale',
+                 'ts:canonical', 'Tailscale canonical', 'global', 'active', 1, 0),
+                ('ts:legacy', 'tailscale_node', 'external_network_source', 'tailscale',
+                 'ts:legacy', 'Tailscale legacy', 'global', 'active', 1, 0),
+                ('ts:other', 'tailscale', 'external_network_source', 'tailscale',
+                 'ts:other', 'Tailscale old', 'global', 'active', 1, 0),
+                ('xray:canonical', 'explicit_external_client', 'vless_client', 'xray',
+                 'xray:canonical', 'Xray canonical', 'enabled', 'active', 1, 0),
+                ('xray:legacy', 'xray', 'vless_client', 'xray',
+                 'xray:legacy', 'Xray legacy', 'enabled', 'active', 1, 0)
+            """
+        )
+    tailscale = list_subjects(subject_type="tailscale-nodes", limit=10)
+    assert {item["subject_id"] for item in tailscale} == {"ts:canonical", "ts:legacy", "ts:other"}
+    xray = list_subjects(subject_type="explicit_external_client", limit=10)
+    assert {item["subject_id"] for item in xray} == {"xray:canonical", "xray:legacy"}
+    assert not ({item["subject_id"] for item in tailscale} & {item["subject_id"] for item in xray})

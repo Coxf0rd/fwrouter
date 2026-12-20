@@ -18,7 +18,6 @@ from fwrouter_api.services.subject_policy import (
 from fwrouter_api.services.subjects import supports_expected_alias
 from fwrouter_api.services.ui_display_settings import _system_visible
 from fwrouter_api.services.ui_state_common import (
-    KINDS_BY_INVENTORY_ROLE,
     _active_user_override_modes,
     _activity_state,
     _aggregate_subject_health,
@@ -96,19 +95,14 @@ def read_ui_settings_inventory_snapshot(
     include_traffic: bool = True,
 ) -> InventorySnapshot:
     normalized_role = _normalize_inventory_role(role)
-    selected_kinds = set(KINDS_BY_INVENTORY_ROLE.get(normalized_role, set()))
     normalized_query = str(query or "").strip().lower()
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     health_by_subject = _subject_health_by_subject_for_ui(blocking=live_observations)
     health_cache_pending = not live_observations and not health_by_subject
     traffic_maps = _traffic_maps() if include_traffic else None
     subscription_map = _subscription_client_map()
-    if normalized_role != "all":
-        include_client_kinds = bool(selected_kinds & {"lan", "external_network_client", "explicit_external_client", "tailscale", "tailscale_node", "xray"})
-        include_system_kinds = bool(selected_kinds & {"docker", "host", "fwrouter"})
-    else:
-        include_client_kinds = True
-        include_system_kinds = True
+    include_client_kinds = normalized_role in {"all", "lan_client", "external_network_source", "vless_client"}
+    include_system_kinds = normalized_role in {"all", "docker_runtime", "host_runtime", "router_core"}
     routing = get_routing_global_state(expire_ttl=False) or {"desired_mode": "direct"}
     emergency = False
     if normalized_role in {"all", "lan_client", "external_network_source"}:
@@ -155,11 +149,7 @@ def read_ui_settings_inventory_snapshot(
     raw_limit_reached = False
     with db_session() as connection:
         if include_client_kinds:
-            wants_lan = (
-                (normalized_role != "all" and "lan" in selected_kinds)
-                or normalized_role == "all"
-            )
-            if wants_lan:
+            if normalized_role in {"all", "lan_client"}:
                 rows = connection.execute(
                     """
                     SELECT
@@ -207,11 +197,7 @@ def read_ui_settings_inventory_snapshot(
                         }
                     )
 
-            wants_external_network = (
-                (normalized_role != "all" and bool(selected_kinds & {"tailscale", "tailscale_node", "external_network_client"}))
-                or normalized_role == "all"
-            )
-            if wants_external_network:
+            if normalized_role in {"all", "external_network_source"}:
                 rows = connection.execute(
                     """
                     SELECT
@@ -299,11 +285,7 @@ def read_ui_settings_inventory_snapshot(
                         }
                     )
 
-            wants_vless = (
-                (normalized_role != "all" and "xray" in selected_kinds)
-                or normalized_role == "all"
-            )
-            if wants_vless:
+            if normalized_role in {"all", "vless_client"}:
                 rows = connection.execute(
                     """
                     SELECT
@@ -541,11 +523,7 @@ def read_ui_settings_inventory_snapshot(
                     )
 
         if include_system_kinds:
-            wants_docker = (
-                (normalized_role != "all" and "docker" in selected_kinds)
-                or normalized_role == "all"
-            )
-            if wants_docker:
+            if normalized_role in {"all", "docker_runtime"}:
                 rows = connection.execute(
                     """
                     SELECT
@@ -596,11 +574,7 @@ def read_ui_settings_inventory_snapshot(
                         }
                     )
 
-            wants_host = (
-                (normalized_role != "all" and "host" in selected_kinds)
-                or normalized_role == "all"
-            )
-            if wants_host:
+            if normalized_role in {"all", "host_runtime"}:
                 rows = connection.execute(
                     """
                     SELECT
@@ -651,11 +625,7 @@ def read_ui_settings_inventory_snapshot(
                         }
                     )
 
-            wants_router_core = (
-                (normalized_role != "all" and "fwrouter" in selected_kinds)
-                or normalized_role == "all"
-            )
-            if wants_router_core:
+            if normalized_role in {"all", "router_core"}:
                 rows = connection.execute(
                     """
                     SELECT

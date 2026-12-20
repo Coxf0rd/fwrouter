@@ -614,7 +614,21 @@ def _read_persisted_scoped_routing_subjects() -> list[dict[str, Any]]:
             FROM subjects
             WHERE is_active = 1
               AND is_deleted = 0
-              AND subject_type IN ('lan', 'tailscale', 'tailscale_node')
+              AND (
+                  subject_type = 'lan'
+                  OR subject_type IN ('tailscale', 'tailscale_node')
+                  OR (
+                      subject_type = 'external_network_client'
+                      AND subject_role = 'external_network_source'
+                      AND implementation_kind = 'tailscale'
+                      -- Reapplying a scoped admin mode clears user overrides.
+                      -- Leave conflicting persisted intent for its policy owner.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM subject_user_overrides AS overrides
+                          WHERE overrides.subject_id = subjects.subject_id
+                      )
+                  )
+              )
               AND desired_mode IN ('direct', 'selective', 'vpn')
             ORDER BY updated_at DESC, subject_id
             """

@@ -4,6 +4,13 @@ Source: main3f96e1e. Read-only source/reference/history audit, not runtime telem
 
 Summary: SAFE TO REMOVE — none confirmed; NEEDS MIGRATION — event/log surfaces, state legacy option, taxonomy and historical event data; KEEP — active facades, verified reconcile sentinel, migrations/upgrade/recovery/install safeguards; UNKNOWN — recovery alias external imports, unsupported/schema population and permission-call removal economics. Do not equate optional adapters with obsolete modules.
 
+## Stage 6.5 compatibility decisions
+
+- **Keep the subject filter contract.** `services/subject_taxonomy.py` owns the persisted aliases for Tailscale and Xray. URL spellings such as `tailscale-nodes` select a family of stored types. They do not identify additional database types. The UI maps these families to separate inventory roles.
+- **Keep startup normalization.** `bootstrap_backend()` runs it before scoped recovery. A normalized Tailscale row requires the external network source role and Tailscale implementation. A stored user override prevents automatic admin-mode reapplication for that row.
+- **Keep public projections and facades.** Settings and the local API CLI explicitly request `include_legacy=false`. The state route still defaults to the legacy projection. Both events and logs routers are registered. Watchdog and Xray still import their service facades and global apply still uses the Mihomo selective fast path.
+- **Recovery alias remains unknown outside the repository.** The bootstrap compatibility test still calls `recover_startup_routing_to_direct()`. Its absence from internal runtime callers does not establish that external consumers have migrated.
+
 ## Candidate registry
 
 | Candidate and exact source | Current call/reachability evidence | Classification | Required gate / resource evidence |

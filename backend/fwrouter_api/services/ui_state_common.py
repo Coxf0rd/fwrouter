@@ -8,7 +8,11 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.jobs import get_active_lock_lease, get_job_without_cleanup
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
-from fwrouter_api.services.subject_taxonomy import external_network_source_display_contract
+from fwrouter_api.services.subject_taxonomy import (
+    external_network_source_display_contract,
+    normalize_subject_type,
+    stored_subject_types_for_filter,
+)
 from fwrouter_api.services.subject_groups import XRAY_SUBSCRIPTION_GROUP_PREFIX, xray_subscription_group_from_row
 from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.health_contract import max_health, normalize_health_state
@@ -48,12 +52,8 @@ INVENTORY_ROLE_ALIASES = {
     "router_core": "router_core",
 }
 KINDS_BY_INVENTORY_ROLE = {
-    "lan_client": {"lan"},
-    "external_network_source": {"external_network_client", "tailscale", "tailscale_node"},
-    "vless_client": {"explicit_external_client", "xray"},
-    "docker_runtime": {"docker"},
-    "host_runtime": {"host"},
-    "router_core": {"fwrouter"},
+    role: set(stored_subject_types_for_filter(kind))
+    for kind, role in INVENTORY_ROLE_BY_KIND.items()
 }
 
 
@@ -82,12 +82,7 @@ __all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 
 
 
 def _inventory_role_for_kind(kind: Any) -> str:
-    normalized = str(kind or "").strip().lower()
-    if normalized in {"tailscale", "tailscale_node"}:
-        return "external_network_source"
-    if normalized == "xray":
-        return "vless_client"
-    return INVENTORY_ROLE_BY_KIND.get(normalized, "unknown")
+    return INVENTORY_ROLE_BY_KIND.get(normalize_subject_type(kind), "unknown")
 
 
 def _domain_category_for_inventory_role(role: Any) -> str:

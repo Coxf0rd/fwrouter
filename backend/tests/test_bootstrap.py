@@ -699,6 +699,107 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
     assert routing["error_message"] is None
 
 
+@pytest.mark.parametrize(
+    "subject_role, implementation_kind, mode, expected",
+    [
+        ("external_network_source", "tailscale", "selective", True),
+        ("external_network_source", "tailscale", "global", False),
+        ("external_network_source", "tailscale", "disabled", False),
+        ("external_network_source", "other", "selective", False),
+        ("vless_client", "tailscale", "selective", False),
+        ("unknown", "unknown", "selective", False),
+    ],
+)
+def test_scoped_startup_recovery_selects_only_normalized_tailscale_subjects(
+    monkeypatch, tmp_path: Path, subject_role, implementation_kind, mode, expected,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    subject_id = f"normalized:{implementation_kind}:{subject_role}"
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                   display_name, desired_mode, applied_mode, apply_state, runtime_state, is_active
+               ) VALUES (?, 'external_network_client', ?, ?, ?, ?, ?, ?, 'clean', 'active', 1)""",
+            (subject_id, subject_role, implementation_kind, subject_id, subject_id, mode, mode),
+        )
+    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {
+        "ok": True, "raw_chain": "", "error_code": None, "error_message": None,
+    })
+    applied = []
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        lambda sid, mode, requested_by="api": applied.append((sid, mode, requested_by)) or {"ok": True},
+    )
+    monkeypatch.setattr(bootstrap, "probe_live_global_mode", lambda: {"ok": False})
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **_kwargs: None)
+
+    result = recover_startup_scoped_subject_routing()
+
+    assert result["missing_subject_ids"] == ([subject_id] if expected else [])
+    assert applied == ([(subject_id, mode, "startup-scoped-subject-recovery")] if expected else [])
+
+
+def test_scoped_startup_recovery_finds_tailscale_after_taxonomy_normalization(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, stable_key, display_name, desired_mode,
+                   applied_mode, apply_state, runtime_state, is_active
+               ) VALUES ('legacy-ts-scoped', 'tailscale', 'legacy-ts-scoped', 'TS',
+                         'selective', 'selective', 'clean', 'active', 1)"""
+        )
+    bootstrap.normalize_subject_taxonomy()
+    with db_session() as connection:
+        row = connection.execute(
+            "SELECT subject_type, subject_role, implementation_kind FROM subjects WHERE subject_id=?",
+            ("legacy-ts-scoped",),
+        ).fetchone()
+    assert tuple(row) == ("external_network_client", "external_network_source", "tailscale")
+    assert bootstrap._read_persisted_scoped_routing_subjects() == [{
+        "subject_id": "legacy-ts-scoped", "subject_type": "external_network_client",
+        "desired_mode": "selective", "applied_mode": "selective", "apply_state": "clean",
+    }]
+
+
+def test_scoped_startup_preserves_tailscale_override_after_normalization(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, stable_key, display_name, desired_mode, runtime_state, is_active
+               ) VALUES ('ts-override', 'tailscale_node', 'ts-override', 'TS', 'vpn', 'active', 1)"""
+        )
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
+               VALUES ('ts-override', 'direct', datetime('now', '+1 day'), 'user')"""
+        )
+        before = dict(connection.execute("SELECT * FROM subject_user_overrides WHERE subject_id='ts-override'").fetchone())
+    bootstrap.normalize_subject_taxonomy()
+    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {"ok": True, "raw_chain": ""})
+    monkeypatch.setattr(
+        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        lambda *_args, **_kwargs: pytest.fail("startup must preserve conflicting override intent"),
+    )
+
+    result = recover_startup_scoped_subject_routing()
+
+    assert result["reapply_required"] is False
+    with db_session() as connection:
+        assert dict(connection.execute(
+            "SELECT * FROM subject_user_overrides WHERE subject_id='ts-override'"
+        ).fetchone()) == before
+        assert connection.execute(
+            "SELECT desired_mode FROM subjects WHERE subject_id='ts-override'"
+        ).fetchone()[0] == "vpn"
+
+
 def test_recover_startup_scoped_subject_routing_logs_failed_apply_as_warning(
     monkeypatch, tmp_path: Path,
 ) -> None:

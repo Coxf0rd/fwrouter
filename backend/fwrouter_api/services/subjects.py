@@ -6,7 +6,11 @@ from typing import Any
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.events import safe_human_label, write_audit_event
-from fwrouter_api.services.subject_taxonomy import normalize_subject_type
+from fwrouter_api.services.subject_taxonomy import (
+    SUBJECT_TYPE_URL_ALIASES,
+    normalize_subject_type,
+    stored_subject_types_for_filter,
+)
 
 
 SUBJECT_PAGE_LIMIT = 500
@@ -16,11 +20,7 @@ DETAIL_TABLE_BY_TYPE = {
     "host": "subject_host",
     "fwrouter": "subject_fwrouter",
 }
-SUBJECT_TYPE_FILTER_ALIASES = {
-    "tailscale-nodes": "tailscale_node",
-    "tailscale_nodes": "tailscale_node",
-    "tailscale-node": "tailscale_node",
-}
+SUBJECT_TYPE_FILTER_ALIASES = SUBJECT_TYPE_URL_ALIASES
 
 
 def canonical_subject_type(subject_type: str | None) -> str | None:
@@ -362,13 +362,10 @@ def list_subjects_page(
         normalized_subject_type = canonical_subject_type(subject_type)
         if normalized_subject_type is None:
             return [], True
-        legacy_values = {
-            "external_network_client": ("external_network_client", "tailscale", "tailscale_node"),
-            "explicit_external_client": ("explicit_external_client", "xray"),
-        }.get(normalized_subject_type, (normalized_subject_type,))
-        placeholders = ", ".join("?" for _ in legacy_values)
+        stored_types = stored_subject_types_for_filter(normalized_subject_type)
+        placeholders = ", ".join("?" for _ in stored_types)
         where.append(f"subject_type IN ({placeholders})")
-        params.extend(legacy_values)
+        params.extend(stored_types)
 
     if is_active is not None:
         where.append("is_active = ?")

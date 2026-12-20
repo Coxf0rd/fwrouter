@@ -44,6 +44,11 @@ LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES = frozenset(LEGACY_TRANSPARENT_INGRESS_
 LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES = frozenset(
     LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES
 )
+SUBJECT_TYPE_URL_ALIASES = {
+    "tailscale-nodes": "tailscale_node",
+    "tailscale_nodes": "tailscale_node",
+    "tailscale-node": "tailscale_node",
+}
 
 UI_ACTIVE_SUBJECT_TYPES = frozenset(
     {
@@ -134,6 +139,16 @@ def external_network_source_display_contract(subject_type: str | None) -> dict[s
         "refresh_mode": str(contract.get("refresh_mode") or "interval"),
         "collector_config": dict(contract.get("collector_config") or {}),
     }
+
+
+def stored_subject_types_for_filter(subject_type: str) -> tuple[str, ...]:
+    """Return canonical and legacy persisted types matching a canonical filter."""
+    canonical = normalize_subject_type(subject_type)
+    legacy = {
+        **LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES,
+        **LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES,
+    }
+    return (canonical, *(stored for stored, target in legacy.items() if target == canonical))
 
 
 def normalize_subject_type(subject_type: str | None) -> str:
