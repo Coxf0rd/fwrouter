@@ -3160,3 +3160,139 @@ def test_pending_fixed_restore_does_not_replay_stale_applied_target(monkeypatch)
     assert result.get("blocked") is True
     assert result.get("skip_reason") == "fixed_routing_intent_unsettled", result
     assert calls == []
+
+
+def _seed_expired_fixed_intent():
+    _seed_server("ttl-old", vpn_auto=False, global_list=False)
+    _seed_server("ttl-other", vpn_auto=False, global_list=False)
+    assert set_global_fixed_server("ttl-old", requested_by="pytest")["ok"]
+    with db_session() as connection:
+        connection.execute(
+            """UPDATE routing_global_state SET applied_fixed_server_id=NULL,
+               fixed_server_until='2001-01-01 00:00:00' WHERE id=1"""
+        )
+
+
+def _fixed_expiry_snapshot():
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row
+
+    with db_session() as connection:
+        routing = dict(connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone())
+        events = [json.loads(row[0]) for row in connection.execute(
+            "SELECT details_json FROM operational_logs WHERE event_type='global_fixed_server_expired'"
+        )]
+        return routing, read_selection_revision(connection), _load_row(connection), events
+
+
+@pytest.mark.parametrize("changed", ["desired", "applied", "deadline", "renewal"])
+def test_fixed_expiry_rejects_replaced_snapshot_before_apply(monkeypatch, changed):
+    from fwrouter_api.services import server_state, server_global_selection
+
+    _seed_expired_fixed_intent()
+    clear = server_state._clear_expired_global_fixed_server_state
+    replacement = []
+
+    def replace_before_clear(row):
+        with db_session() as connection:
+            connection.execute({
+                "desired": "UPDATE routing_global_state SET desired_fixed_server_id='ttl-other' WHERE id=1",
+                "applied": "UPDATE routing_global_state SET applied_fixed_server_id='ttl-old' WHERE id=1",
+                "deadline": "UPDATE routing_global_state SET fixed_server_until='2001-01-02 00:00:00' WHERE id=1",
+                "renewal": "UPDATE routing_global_state SET fixed_server_until=datetime('now', '+1 day') WHERE id=1",
+            }[changed])
+        replacement.append(_fixed_expiry_snapshot())
+        return clear(row)
+
+    monkeypatch.setattr(server_state, "_clear_expired_global_fixed_server_state", replace_before_clear)
+    monkeypatch.setattr(server_global_selection, "apply_global_auto_server",
+                        lambda **kwargs: pytest.fail("stale expiry attempted runtime apply"))
+    result = expire_global_fixed_server(dry_run=False, apply_runtime=True)
+    assert result["expired_global_fixed_server_count"] == 0
+    assert result["expired_global_fixed_server"] is None
+    assert result["runtime_apply"] == {"skipped": True, "reason": "fixed_intent_changed"}
+    assert replacement == [_fixed_expiry_snapshot()]
+
+
+@pytest.mark.parametrize("failure", ["none", "sqlite", "jsonl"])
+def test_fixed_expiry_event_and_recovery_commit_together(monkeypatch, failure):
+    import sqlite3
+    from contextlib import contextmanager
+    from fwrouter_api.services import logs, server_state
+
+    _seed_expired_fixed_intent()
+    before = _fixed_expiry_snapshot()
+    assert expire_global_fixed_server(dry_run=True)["expired_global_fixed_server_count"] == 1
+    assert _fixed_expiry_snapshot() == before
+    published = []
+
+    def mirror(path, payload):
+        if payload["event_type"] == "global_fixed_server_expired":
+            assert len(_fixed_expiry_snapshot()[3]) == 1
+            if failure == "jsonl":
+                raise OSError("private fixture path")
+            published.append(payload)
+
+    monkeypatch.setattr(logs, "_append_jsonl", mirror)
+
+    @contextmanager
+    def reject_event():
+        with db_session() as connection:
+            connection.execute(
+                """CREATE TEMP TRIGGER reject_fixed_expiry BEFORE INSERT ON main.operational_logs
+                   WHEN NEW.event_type='global_fixed_server_expired'
+                   BEGIN SELECT RAISE(ABORT, 'fixed expiry refused'); END"""
+            )
+            yield connection
+
+    if failure == "sqlite":
+        monkeypatch.setattr(server_state, "db_session", reject_event)
+        with pytest.raises(sqlite3.IntegrityError, match="fixed expiry refused"):
+            expire_global_fixed_server(dry_run=False)
+        assert _fixed_expiry_snapshot() == before
+        assert published == []
+        return
+    if failure == "jsonl":
+        with pytest.raises(RuntimeError, match="SQLite.*JSONL") as error:
+            expire_global_fixed_server(dry_run=False)
+        assert "private fixture path" not in str(error.value)
+        assert published == []
+    else:
+        assert expire_global_fixed_server(dry_run=False)["expired_global_fixed_server_count"] == 1
+
+    after = _fixed_expiry_snapshot()
+    routing, revision, marker, events = after
+    assert routing["server_mode"] == "auto" and routing["apply_state"] == "pending"
+    assert revision == before[1] + 1
+    assert marker["trigger"] == "global_fixed_server_ttl_expired" and marker.get("workflow") is None
+    assert len(events) == 1
+    assert events[0]["desired_fixed_server_id"] == "ttl-old"
+    assert events[0]["applied_fixed_server_id"] is None
+    assert events[0]["fixed_server_until"] == before[0]["fixed_server_until"]
+    if failure == "none":
+        assert [event["event_id"] for event in published] == [events[0]["event_id"]]
+    assert expire_global_fixed_server(dry_run=False)["expired_global_fixed_server_count"] == 0
+    assert _fixed_expiry_snapshot() == after
+
+
+def test_fixed_expiry_lazy_read_preserves_renewal(monkeypatch):
+    from fwrouter_api.services import server_state
+
+    _seed_expired_fixed_intent()
+    before = _fixed_expiry_snapshot()
+    clear = server_state._clear_expired_global_fixed_server_state
+    calls = []
+
+    def renew(row):
+        calls.append(row["fixed_server_until"])
+        with db_session() as connection:
+            connection.execute("UPDATE routing_global_state SET fixed_server_until=datetime('now', '+1 day') WHERE id=1")
+        return clear(row)
+
+    monkeypatch.setattr(server_state, "_clear_expired_global_fixed_server_state", renew)
+    assert get_routing_global_state(expire_ttl=False)["server_mode"] == "fixed"
+    assert not calls
+    routing = get_routing_global_state()
+    assert calls == [before[0]["fixed_server_until"]]
+    assert routing == get_routing_global_state(expire_ttl=False)
+    assert routing["server_mode"] == "fixed" and "fixed_expired" not in routing
+    assert _fixed_expiry_snapshot()[1:] == before[1:]
