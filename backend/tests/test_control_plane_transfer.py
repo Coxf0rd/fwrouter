@@ -679,3 +679,29 @@ def test_control_plane_import_legacy_subscription_state_creates_backend_registry
     refreshed_sources = refreshed_state["metadata"]["subscriptions"]["items"]
     assert [source["url"] for source in refreshed_sources] == [legacy_url]
     assert refreshed_state["url"] == legacy_url
+
+
+def test_transfer_normalizes_legacy_type_role_and_implementation_together() -> None:
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
+
+    for raw, canonical, role, implementation in (
+        (" Tailscale_Node ", "external_network_client", "external_network_source", "tailscale"),
+        ("TAILSCALE", "external_network_client", "external_network_source", "tailscale"),
+        (" XRay ", "explicit_external_client", "vless_client", "xray"),
+    ):
+        for source in ({"subject_type": raw}, {"subject_type": canonical, "stored_subject_type": raw}):
+            for reset in (True, False):
+                row = dict(source, desired_mode="vpn", applied_mode="vpn", apply_state="clean")
+                restored = _normalized_subject_row(row, normalize_runtime_state=reset)
+                assert restored == {
+                    **row, "subject_type": canonical, "subject_role": role, "implementation_kind": implementation,
+                    "applied_mode": None if reset else "vpn", "apply_state": "pending" if reset else "clean",
+                }
+
+
+def test_transfer_keeps_canonical_provider_identity_and_ignores_url_aliases() -> None:
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
+
+    for kind in ("external_network_client", "explicit_external_client", "tailscale-nodes"):
+        row = {"subject_type": kind, "subject_role": "custom", "implementation_kind": "provider-a"}
+        assert _normalized_subject_row(row, normalize_runtime_state=False) == row

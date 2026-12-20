@@ -12,12 +12,29 @@ from fwrouter_api.services.external_provider_registry import (
 NATIVE_INGRESS_SUBJECT_TYPES = frozenset({"lan"})
 EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE = "external_network_client"
 EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE = "explicit_external_client"
+SYSTEM_SUBJECT_ROLE_BY_TYPE = {
+    "docker": "docker_runtime",
+    "host": "host_runtime",
+    "fwrouter": "router_core",
+}
+SUBJECT_ROLE_BY_TYPE = {
+    "lan": "lan_client",
+    EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: "external_network_source",
+    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
+    **SYSTEM_SUBJECT_ROLE_BY_TYPE,
+}
+LEGACY_SUBJECT_IDENTITIES = {
+    "tailscale": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
+    "tailscale_node": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
+    "xray": (EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, "xray"),
+}
 LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES = {
-    "tailscale": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
-    "tailscale_node": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
+    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
 }
 LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES = {
-    "xray": EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
+    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE
 }
 
 EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset(

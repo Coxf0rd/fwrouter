@@ -1167,3 +1167,44 @@ def test_subject_type_filter_queries_only_canonical_and_its_legacy_rows(monkeypa
     xray = list_subjects(subject_type="explicit_external_client", limit=10)
     assert {item["subject_id"] for item in xray} == {"xray:canonical", "xray:legacy"}
     assert not ({item["subject_id"] for item in tailscale} & {item["subject_id"] for item in xray})
+
+
+def test_missing_subjects_respect_stored_aliases_and_connection_scope(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services.subject_inventory import _mark_missing_subjects
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ingress = "external_network_client"
+    explicit = "explicit_external_client"
+    rows = [
+        ("ts:seen", "tailscale_node", "a"),
+        ("ts:old", "tailscale", "a"),
+        ("ts:new", ingress, "a"),
+        ("ts:other", "tailscale_node", "b"),
+        ("xr:old", "xray", "a"),
+        ("xr:new", explicit, "a"),
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (
+                subject_id, subject_type, stable_key, display_name, desired_mode,
+                runtime_state, is_active, is_deleted, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, 'active', 1, 0, ?)""",
+            [(key, kind, key, key, "enabled" if key.startswith("xr:") else "global",
+              json.dumps({"connection_id": scope})) for key, kind, scope in rows],
+        )
+
+    def active():
+        with db_session() as connection:
+            return {row["subject_id"] for row in connection.execute(
+                "SELECT subject_id FROM subjects WHERE is_active = 1"
+            )} & {key for key, _, _ in rows}
+
+    assert _mark_missing_subjects(ingress, set(), connection_id=" ") == 0
+    assert active() == {key for key, _, _ in rows}
+    assert _mark_missing_subjects(ingress, {"ts:seen"}, connection_id="a") == 2
+    assert active() == {"ts:seen", "ts:other", "xr:old", "xr:new"}
+    _mark_missing_subjects(ingress, set(), connection_id="a")
+    assert active() == {"ts:other", "xr:old", "xr:new"}
+    assert _mark_missing_subjects(explicit, set(), connection_id="a") == 2
+    assert active() == {"ts:other"}

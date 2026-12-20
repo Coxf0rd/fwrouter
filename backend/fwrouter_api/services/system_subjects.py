@@ -6,6 +6,7 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.jobs.manager import get_default_job_manager
 from fwrouter_api.services.logs import write_operational_log
+from fwrouter_api.services.subject_taxonomy import SYSTEM_SUBJECT_ROLE_BY_TYPE
 from fwrouter_api.services.subject_policy import (
     get_subject_with_effective_state,
     list_subjects_effective_summaries,
@@ -15,11 +16,6 @@ from fwrouter_api.services.subject_policy import (
 
 SYSTEM_SUBJECT_TYPES = {"docker", "host", "fwrouter"}
 DELETABLE_SYSTEM_SUBJECT_TYPES = {"docker", "host"}
-SYSTEM_SUBJECT_ROLE_BY_TYPE = {
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
-}
 DEFAULT_FWROUTER_SUBJECTS = (
     {
         "subject_id": "fwrouter:global",

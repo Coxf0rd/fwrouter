@@ -18,6 +18,8 @@ from fwrouter_api.services.subject_taxonomy import (
     EXTERNAL_INGRESS_SUBJECT_TYPES,
     external_ingress_contract,
     normalize_subject_type,
+    SUBJECT_ROLE_BY_TYPE,
+    stored_subject_types_for_filter,
 )
 
 
@@ -44,14 +46,6 @@ INACTIVE_RUNTIME_BY_TYPE = {
     "docker": "missing",
     "host": "missing",
     "fwrouter": "missing",
-}
-SUBJECT_ROLE_BY_TYPE = {
-    "lan": "lan_client",
-    EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: "external_network_source",
-    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
 }
 
 
@@ -543,17 +537,7 @@ def _mark_missing_subjects(
     scoped_connection_id = str(connection_id or "").strip()
     if subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES and not scoped_connection_id:
         return 0
-    subject_types = {
-        EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: (
-            EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
-            "tailscale",
-            "tailscale_node",
-        ),
-        EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: (
-            EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
-            "xray",
-        ),
-    }.get(subject_type, (subject_type,))
+    subject_types = stored_subject_types_for_filter(subject_type)
     subject_type_placeholders = ", ".join("?" for _ in subject_types)
     with db_session() as connection:
         if seen_subject_ids:
