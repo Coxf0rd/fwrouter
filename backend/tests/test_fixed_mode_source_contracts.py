@@ -2288,8 +2288,12 @@ def test_fixed_apply_rejects_missing_or_mismatched_generation_receipt(
     assert get_routing_global_state(expire_ttl=False)["apply_state"] == "pending"
 
 
+@pytest.mark.parametrize("rejection", [
+    "foreign_job", "operation", "callback_revision", "before_revision", "after_revision",
+    "invalid_hash", "unchanged", "missing_flag", "checkpoint", "recovery",
+])
 def test_fixed_generation_reservation_receipt_and_resume_use_existing_sqlite_owner(
-    monkeypatch, tmp_path: Path,
+    monkeypatch, tmp_path: Path, rejection: str,
 ) -> None:
     """Exercise the real R -> R+1 handoff and durable receipt in isolated SQLite."""
     from fwrouter_api.adapters.xray_common import xray_writer_guard
@@ -2365,6 +2369,14 @@ def test_fixed_generation_reservation_receipt_and_resume_use_existing_sqlite_own
         resume_reservation, _resume_publish = server_global_selection._fixed_generation_callbacks(
             desired["routing"], resumed_reservation_token,
         )
+        if rejection == "operation":
+            assert resume_reservation(
+                mode="validate", operation_id="foreign-operation",
+                expected_selection_revision=source_revision + 1,
+                reservation=reservation, candidate_config_hash=candidate_hash,
+                input_fingerprint_hash="a" * 64, active_config_hash=reservation["before_active_config_hash"],
+                runtime_incarnation="reservation-runtime",
+            ) == {"ok": False}
         validation = resume_reservation(
             mode="validate",
             operation_id=operation_id,
@@ -2401,6 +2413,44 @@ def test_fixed_generation_reservation_receipt_and_resume_use_existing_sqlite_own
             "publication_verified": True,
             "unchanged_config": False,
         }
+        invalid = dict(receipt)
+        revision = source_revision + 1
+        if rejection == "foreign_job":
+            invalid["job_id"] = "foreign-job"
+        elif rejection == "operation":
+            invalid["operation_id"] = "foreign-operation"
+        elif rejection == "callback_revision":
+            revision = float(revision)
+        elif rejection == "before_revision":
+            invalid["before_revision"] = float(source_revision)
+        elif rejection == "after_revision":
+            invalid["selection_revision"] = float(revision)
+        elif rejection == "invalid_hash":
+            invalid["active_config_hash"] = []
+        elif rejection == "unchanged":
+            invalid["unchanged_config"] = True
+        elif rejection == "missing_flag":
+            del invalid["unchanged_config"]
+        elif rejection == "recovery":
+            _, publish = server_global_selection._fixed_generation_callbacks(
+                desired["routing"], resumed_reservation_token, expected_job_id="recovery-job",
+            )
+            receipt["job_id"] = "recovery-job"
+        with monkeypatch.context() as scoped:
+            if rejection == "checkpoint":
+                scoped.setattr(
+                    "fwrouter_api.services.mihomo_reconcile._fixed_generation_checkpoint_matches",
+                    lambda *_: False,
+                )
+            assert publish(
+                operation_id=operation_id, expected_selection_revision=revision, receipt=invalid,
+            ) == {"ok": False}
+        with db_session() as connection:
+            assert _load_row(connection) == marker
+            assert read_selection_revision(connection) == source_revision + 1
+        assert token["fixed_workflow_phase"] == resumed_reservation_token["fixed_workflow_phase"] == "mihomo_reserved"
+        assert "mihomo_generation_receipt" not in token
+        assert "mihomo_generation_receipt" not in resumed_reservation_token
         assert publish(
             operation_id=operation_id,
             expected_selection_revision=source_revision + 1,

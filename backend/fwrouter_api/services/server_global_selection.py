@@ -417,7 +417,9 @@ def _fixed_materialization_callback(routing: dict[str, Any], token: dict[str, An
     return verify
 
 
-def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
+def _fixed_generation_callbacks(
+    routing: dict[str, Any], token: dict[str, Any], *, expected_job_id: str | None = None,
+):
     """Bind reconcile reservation and verified publication to this fixed owner."""
     from fwrouter_api.services.core_intent import assert_core_intent_snapshot_current
     from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
@@ -464,7 +466,13 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
         *, mode: str, reservation: dict[str, Any], expected_selection_revision: int,
         **proof: Any,
     ) -> dict[str, Any]:
-        if not xray_writer_guard_is_held():
+        if (
+            not xray_writer_guard_is_held()
+            or not isinstance(reservation, dict)
+            or type(expected_selection_revision) is not int
+            or type(reservation.get("before_revision")) is not int
+            or type(reservation.get("selection_revision")) is not int
+        ):
             return {"ok": False}
         operation_id = reservation.get("operation_id")
         if not isinstance(operation_id, str) or not operation_id:
@@ -473,14 +481,15 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
             return {"ok": False}
         if mode == "validate":
             if (
-                expected_selection_revision != reservation.get("selection_revision")
+                proof.get("operation_id") != operation_id
+                or expected_selection_revision != reservation.get("selection_revision")
                 or reservation.get("before_revision") != source_revision
                 or proof.get("candidate_config_hash") != reservation.get("candidate_config_hash")
                 or proof.get("input_fingerprint_hash") != reservation.get("input_fingerprint_hash")
-                or proof.get("active_config_hash") not in {
+                or proof.get("active_config_hash") not in (
                     reservation.get("before_active_config_hash"),
                     reservation.get("candidate_config_hash"),
-                }
+                )
                 or not proof.get("runtime_incarnation")
             ):
                 return {"ok": False}
@@ -553,25 +562,12 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
         if (
             not xray_writer_guard_is_held()
             or not isinstance(reservation, dict)
+            or type(expected_selection_revision) is not int
+            or type(reservation.get("selection_revision")) is not int
             or operation_id != reservation.get("operation_id")
             or expected_selection_revision != reservation.get("selection_revision")
-            or receipt.get("operation_id") != operation_id
-            or receipt.get("before_revision") != reservation.get("before_revision")
-            or receipt.get("selection_revision") != expected_selection_revision
-            or receipt.get("input_fingerprint_hash") != reservation.get("input_fingerprint_hash")
-            or receipt.get("candidate_config_hash") != reservation.get("candidate_config_hash")
-            or receipt.get("active_config_hash") not in {
-                reservation.get("candidate_config_hash"),
-                reservation.get("before_active_config_hash"),
-            }
-            or receipt.get("schema") != "mihomo-fixed-generation-receipt/v1"
-            or not isinstance(receipt.get("runtime_incarnation"), str)
-            or not receipt.get("runtime_incarnation")
-            or receipt.get("native_udp_policy_verified") is not True
-            or receipt.get("native_top_level_rules_match") is not True
-            or receipt.get("native_selector_membership_matches") is not True
-            or receipt.get("guarded_rules_match") is not True
-            or receipt.get("publication_verified") is not True
+            or not _fixed_generation_receipt_valid(reservation, receipt)
+            or receipt.get("job_id") != (expected_job_id if expected_job_id is not None else reservation.get("job_id"))
         ):
             return {"ok": False}
         with db_session() as connection:
@@ -753,7 +749,9 @@ def _materialize_fixed_server_generation(
                 "error_message": "Fixed intent changed before managed generation began.",
                 "last_good_retained": True,
             }
-        reserve_generation, publish_generation = _fixed_generation_callbacks(routing, token)
+        reserve_generation, publish_generation = _fixed_generation_callbacks(
+            routing, token, expected_job_id=job_id,
+        )
         reservation = token.get("mihomo_generation_reservation")
         return reconcile_mihomo_runtime(
             routing=routing,
@@ -793,17 +791,23 @@ def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
     return bool(
         reservation.get("schema") == "mihomo-fixed-generation-reservation/v1"
         and isinstance(operation_id, str)
+        and bool(operation_id)
         and type(reservation.get("before_revision")) is int
         and type(reservation.get("selection_revision")) is int
+        and type(receipt.get("before_revision")) is int
+        and type(receipt.get("selection_revision")) is int
         and reservation.get("before_revision") + 1 == reservation.get("selection_revision")
         and _fixed_generation_checkpoint_matches(operation_id, reservation.get("checkpoint_ref"))
         and receipt.get("schema") == "mihomo-fixed-generation-receipt/v1"
+        and isinstance(receipt.get("job_id"), str) and bool(receipt["job_id"])
         and receipt.get("operation_id") == operation_id
         and receipt.get("before_revision") == reservation.get("before_revision")
         and receipt.get("selection_revision") == reservation.get("selection_revision")
         and receipt.get("input_fingerprint_hash") == reservation.get("input_fingerprint_hash")
         and receipt.get("candidate_config_hash") == reservation.get("candidate_config_hash")
+        and receipt.get("unchanged_config") is False
         and digest(reservation.get("candidate_config_hash"))
+        and digest(reservation.get("before_active_config_hash"))
         and digest(receipt.get("active_config_hash"))
         and receipt.get("active_config_hash") in {
             reservation.get("candidate_config_hash"),
