@@ -520,6 +520,7 @@ def _fixed_generation_callbacks(
         ):
             return {"ok": False}
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             owned = _owned_row(connection, source_revision)
             if owned is None:
                 return {"ok": False}
@@ -571,6 +572,7 @@ def _fixed_generation_callbacks(
         ):
             return {"ok": False}
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             owned = _owned_row(connection, expected_selection_revision)
             if owned is None:
                 return {"ok": False}
@@ -815,12 +817,9 @@ def _fixed_completion_workflow_matches(
     """Compare the durable snapshot and the generation originally acquired by this owner."""
     import json
 
-    expected = dict(workflow)
-    revision = expected.pop("pending_revision", None)
-    if type(revision) is not int or revision != token.get("pending_revision"):
-        return False
-    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
-    if json.dumps(saved, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    from fwrouter_api.services.xray_vpn_auto_pending import _fixed_workflow_snapshot_matches
+
+    if not _fixed_workflow_snapshot_matches(saved, workflow, token.get("pending_revision")):
         return False
     keys = ("mihomo_generation_reservation", "mihomo_generation_receipt")
     generation = [saved.get(key) for key in keys]
@@ -926,6 +925,7 @@ def _update_fixed_workflow(revision: int, **changes: Any) -> dict[str, Any] | No
     from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save_if_revision
 
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if (
             not isinstance(state, dict) or state.get("pending") is not True
@@ -1109,6 +1109,7 @@ def _fixed_xray_generation_callback(
             ):
                 return {"ok": False, "error_code": "FIXED_XRAY_MIHOMO_PROOF_FAILED"}
             with db_session() as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT desired_state, lifecycle_mode, apply_state FROM modules WHERE module_name='core'",
                 ).fetchone()
@@ -1357,6 +1358,7 @@ def _commit_fixed_mihomo_stage(
             server_id=server_id, fixed_until=fixed_until, token=token,
         ):
             return None
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT applied_fixed_server_id, apply_state FROM routing_global_state WHERE id=1",
         ).fetchone()

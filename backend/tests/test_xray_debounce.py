@@ -706,3 +706,61 @@ def test_subscription_publication_does_not_claim_fixed_owner(monkeypatch):
     assert result["ok"] and "pending_revision_cleared" not in result
     with db_session() as connection:
         assert pending._load_row(connection) == marker
+
+
+@pytest.mark.parametrize("change", ["private_receipt", "phase", "retry_deadline"])
+def test_fixed_attempt_rechecks_owner_and_retry_deadline_before_claim(monkeypatch, change):
+    from fwrouter_api.services import server_global_selection, xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    read_public = pending.get_xray_vpn_auto_pending_state
+    replacement = {}
+
+    def replace_after_public_read():
+        snapshot = read_public()
+        if replacement:
+            return snapshot
+        with db_session() as connection:
+            current = pending._load_row(connection)
+            if change == "private_receipt":
+                current["workflow"]["mihomo_generation_receipt"] = {"job_id": "other-owner"}
+            elif change == "phase":
+                current["workflow"]["phase"] = "xray_verified"
+            else:
+                current["status"] = "failed"
+                current["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+            pending._save(connection, current)
+            replacement.update(current)
+        return snapshot
+
+    monkeypatch.setattr(pending, "get_xray_vpn_auto_pending_state", replace_after_public_read)
+    monkeypatch.setattr(
+        server_global_selection, "resume_global_fixed_server_workflow",
+        lambda *_args, **_kwargs: pytest.fail("stale claim resumed the workflow"),
+    )
+    result = run_xray_vpn_auto_reconcile(
+        requested_by="pytest", bypass=True, expected_revision=marker["revision"],
+    )
+    assert result["pending"] is True and result["status"] == "pending"
+    assert replacement["revision"] == marker["revision"]
+    with db_session() as connection:
+        assert pending._load_row(connection) == replacement
+
+
+def test_pending_retry_writes_lock_before_reading_the_marker(monkeypatch):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    revision = _mark()["revision"]
+    load = pending._load_row
+    reads = []
+
+    def guarded_read(connection):
+        assert connection.in_transaction
+        reads.append(True)
+        return load(connection)
+
+    monkeypatch.setattr(pending, "_load_row", guarded_read)
+    assert pending._begin_attempt(revision)
+    assert pending._finish_revision(revision, ok=False)
+    assert pending._defer_revision(revision)
+    assert len(reads) == 3

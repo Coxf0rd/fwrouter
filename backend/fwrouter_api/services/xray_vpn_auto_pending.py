@@ -255,11 +255,37 @@ def pending_is_due(state: dict[str, Any], *, now: datetime | None = None, bypass
     return due is not None and current >= max(due, retry or due)
 
 
-def _begin_attempt(revision: int, *, now: datetime | None = None) -> dict[str, Any] | None:
+def _fixed_workflow_snapshot_matches(
+    saved: Any, expected: dict[str, Any], revision: int,
+) -> bool:
+    """Compare the exact persisted workflow without the synthetic outer revision."""
+    snapshot = dict(expected)
+    expected_revision = snapshot.pop("pending_revision", None)
+    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
+    return bool(
+        type(revision) is int and type(expected_revision) is int and expected_revision == revision
+        and isinstance(saved, dict) and json.dumps(saved, sort_keys=True) == json.dumps(snapshot, sort_keys=True)
+    )
+
+
+def _begin_attempt(
+    revision: int, *, now: datetime | None = None,
+    expected_workflow: dict[str, Any] | None = None, bypass: bool = False,
+) -> dict[str, Any] | None:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if not state or not _owns_pending_revision(state, revision):
+            return None
+        if expected_workflow is not None:
+            if (
+                not _pending_fixed_owner(state)
+                or not _fixed_workflow_snapshot_matches(state.get("workflow"), expected_workflow, revision)
+                or not pending_is_due(state, now=current, bypass=bypass)
+            ):
+                return None
+        elif _pending_fixed_owner(state):
             return None
         state.update(
             {
@@ -284,6 +310,7 @@ def _finish_revision(
 ) -> bool:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if not state or not _owns_pending_revision(state, revision):
             return False
@@ -317,6 +344,7 @@ def _finish_revision(
 def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if not state or not _owns_pending_revision(state, revision):
             return False
@@ -458,9 +486,14 @@ def run_xray_vpn_auto_reconcile(
                     "pending": True,
                     "revision": revision,
                 }
-        attempt = _begin_attempt(revision)
+        attempt = _begin_attempt(revision, expected_workflow=fixed_workflow, bypass=bypass)
         if attempt is None:
-            return {"ok": True, "status": "superseded", "pending": True}
+            current = get_xray_vpn_auto_pending_state()
+            still_pending = _owns_pending_revision(current, revision)
+            return {
+                "ok": True, "status": "pending" if still_pending else "superseded",
+                "pending": bool(current.get("pending")), "revision": current.get("revision"),
+            }
         from fwrouter_api.services.server_global_selection import resume_global_fixed_server_workflow
         try:
             result = resume_global_fixed_server_workflow(
