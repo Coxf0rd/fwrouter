@@ -601,6 +601,26 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
     return reserve_or_validate, publish_verified_receipt
 
 
+def _fixed_generation_jobs(
+    workflow: dict[str, Any], token: dict[str, Any], *, job_id: str | None, already_verified: bool,
+) -> tuple[str, str]:
+    """Return the executing job and the expected producer of its receipt."""
+    generation_job_id = workflow.get("owner_job_id") or job_id or "global-fixed-server"
+    expected_job_id = generation_job_id
+    # A completed generation may predate a jobless intent's recovery job.
+    # An unfinished reservation never supplies the identity for new work.
+    reservation = token.get("mihomo_generation_reservation")
+    saved_receipt = token.get("mihomo_generation_receipt")
+    if (
+        already_verified and not workflow.get("owner_job_id")
+        and isinstance(reservation, dict) and isinstance(saved_receipt, dict)
+        and isinstance(reservation.get("job_id"), str) and reservation["job_id"]
+        and saved_receipt.get("job_id") == reservation["job_id"]
+    ):
+        expected_job_id = reservation["job_id"]
+    return generation_job_id, expected_job_id
+
+
 def _valid_mihomo_reentry_generation_fence(
     materialized: dict[str, Any],
     *,
@@ -1854,18 +1874,16 @@ def apply_global_fixed_server(
         and workflow.get("xray_generation_operation_id")
     )
 
-    # A resumed generation may predate the recovery job. Its reservation
-    # identifies the original producer even for a jobless fixed intent.
-    reservation = token.get("mihomo_generation_reservation")
-    reserved_job = reservation.get("job_id") if isinstance(reservation, dict) else None
-    durable_job_id = workflow.get("owner_job_id") or reserved_job or job_id or "global-fixed-server"
+    generation_job_id, expected_job_id = _fixed_generation_jobs(
+        workflow, token, job_id=job_id, already_verified=fixed_generation_already_verified,
+    )
     materialized = _materialize_fixed_server_generation(
-        desired["routing"], token=token, job_id=durable_job_id,
+        desired["routing"], token=token, job_id=generation_job_id,
     )
     before_revision = token.get("source_selection_revision", token.get("selection_revision"))
     generation_fence = _valid_mihomo_reentry_generation_fence(
         materialized, expected_before_revision=before_revision,
-        expected_job_id=durable_job_id, token=token,
+        expected_job_id=expected_job_id, token=token,
     )
     if generation_fence is None:
         materialized = {**materialized, "ok": False, "error_code": "MIHOMO_GENERATION_RECEIPT_INVALID"}

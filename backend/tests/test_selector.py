@@ -4062,3 +4062,53 @@ def test_auto_rejects_unbound_generation_before_selector(monkeypatch, tmp_path, 
     routing = get_routing_global_state()
     assert routing["server_mode"] == "auto" and routing["apply_state"] == "pending"
     assert routing["active_auto_server_id"] == "srv-auto"
+
+
+def test_auto_accepts_changed_generation_for_current_job(monkeypatch, tmp_path):
+    import hashlib
+    from fwrouter_api.services import mihomo_reconcile
+    from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision, read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _install_synthetic_generation_owner(monkeypatch, tmp_path)
+    _seed_server("srv-auto")
+    _seed_global_auto_state("srv-auto")
+    switches = []
+
+    def changed_generation(*, routing, job_id, verification_callback):
+        assert job_id == "auto-change"
+        with db_session() as connection:
+            before = read_selection_revision(connection)
+            after = advance_selection_revision(connection, expected_revision=before)
+        assert after == before + 1
+        config = tmp_path / "managed-mihomo.yaml"
+        config.write_bytes(config.read_bytes() + b"# changed generation\n")
+        operation = "test-auto-change"
+        assert verification_callback(operation_id=operation, expected_selection_revision=after)["ok"]
+        return {
+            "ok": True, "operation_id": operation, "job_id": job_id,
+            "reentry_generation_fence": {
+                "schema": "mihomo-reentry-generation-fence/v1",
+                "operation_id": operation, "job_id": job_id,
+                "before_revision": before, "selection_revision": after,
+                "runtime_incarnation": "synthetic-test-incarnation",
+                "active_config_hash": hashlib.sha256(config.read_bytes()).hexdigest(),
+                "native_proof_verified": True, "publication_verified": True, "unchanged_config": False,
+            },
+        }
+
+    monkeypatch.setattr(mihomo_reconcile, "reconcile_mihomo_runtime", changed_generation)
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.mihomo.DEFAULT_MIHOMO_ADAPTER",
+        SimpleNamespace(
+            get_active_server_id=lambda: "srv-auto",
+            apply_server_to_selector=lambda selector, target: (
+                switches.append((selector, target)) or SimpleNamespace(ok=True, to_dict=lambda: {"ok": True})
+            ),
+        ),
+    )
+    result = apply_global_auto_server(requested_by="pytest", job_id="auto-change")
+    assert result["ok"] is True, result
+    assert switches == [("vpn-global", "vpn-auto")]
+    assert result["routing_after"]["apply_state"] == "clean"

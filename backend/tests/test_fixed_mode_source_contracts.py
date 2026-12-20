@@ -3303,3 +3303,20 @@ def test_fixed_expiry_lazy_read_preserves_renewal(monkeypatch):
     assert routing == get_routing_global_state(expire_ttl=False)
     assert routing["server_mode"] == "fixed" and "fixed_expired" not in routing
     assert _fixed_expiry_snapshot()[1:] == before[1:]
+
+
+@pytest.mark.parametrize(("owner", "verified", "producer", "expected"), [
+    (None, False, None, ("recovery", "recovery")),
+    (None, True, "original", ("recovery", "original")),
+    (None, True, "recovery", ("recovery", "recovery")),
+    ("owned", True, "original", ("owned", "owned")),
+])
+def test_fixed_generation_jobs_keep_recovery_and_saved_receipt_distinct(owner, verified, producer, expected):
+    from fwrouter_api.services.server_global_selection import _fixed_generation_jobs
+
+    token = {"mihomo_generation_reservation": {"job_id": "original"}}
+    if producer:
+        token["mihomo_generation_receipt"] = {"job_id": producer}
+    assert _fixed_generation_jobs(
+        {"owner_job_id": owner}, token, job_id="recovery", already_verified=verified,
+    ) == expected
