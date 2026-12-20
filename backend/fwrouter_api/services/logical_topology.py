@@ -19,6 +19,7 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_LIST_SERVERS,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter,
+    runtime_capabilities as _runtime_capabilities,
     runtime_adapter_operations,
 )
 from fwrouter_api.services.logs import write_operational_log_in_connection
@@ -41,7 +42,7 @@ _PROVIDER_VERIFICATION_DELAYS: ContextVar[tuple[str, str, str, set[int]] | None]
 def _runtime_context() -> tuple[dict[str, Any], Any | None, set[str]]:
     adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
     operations = runtime_adapter_operations(adapter)
-    capabilities = {str(item) for item in adapter.get("capabilities") or []}
+    capabilities = _runtime_capabilities(adapter)
     return adapter, operations, capabilities
 
 
@@ -1910,7 +1911,7 @@ def observe_active_member(
         adapter, operations, capabilities = _runtime_context()
     else:
         adapter, operations, _ = _bound_runtime
-        capabilities = set(adapter.get("capabilities") or ())
+        capabilities = _runtime_capabilities(adapter)
     with db_session() as connection:
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
     if _runtime_group_state_available(operations, capabilities):
@@ -2176,7 +2177,7 @@ def check_logical_server_delay(
         adapter, operations, capabilities = _runtime_context()
     else:
         adapter, operations, _ = _bound_runtime
-        capabilities = set(adapter.get("capabilities") or ())
+        capabilities = _runtime_capabilities(adapter)
     with db_session() as connection:
         logical_runtime_name = _logical_runtime_name(connection, logical_server_id)
         provider_scope = _provider_probe_scopes(connection, [logical_server_id]).get(logical_server_id)
@@ -2546,7 +2547,7 @@ def check_logical_server_delays(
         adapter, operations, capabilities = _runtime_context()
     else:
         adapter, operations, runtime_owner = _bound_runtime
-        capabilities = set(adapter.get("capabilities") or ())
+        capabilities = _runtime_capabilities(adapter)
     if not (
         _native_health_available(operations, capabilities)
         and RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY in capabilities

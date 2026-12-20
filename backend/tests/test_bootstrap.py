@@ -1150,6 +1150,23 @@ def test_startup_selector_preserves_registered_selector_adapter(
     assert result["writer_guard_held"] is True
 
 
+def test_startup_selector_rejects_mapping_even_when_all_keys_are_present(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    adapter = {
+        "adapter_id": "external-selector", "lifecycle_mode": "external", "ready": True,
+        "capabilities": {"health": False, "list_servers": False, "apply_selector": False},
+    }
+    monkeypatch.setattr("fwrouter_api.services.selector._active_selector_runtime", lambda: (adapter, object()))
+    monkeypatch.setattr(
+        "fwrouter_api.services.selector.restore_mihomo_selector_state",
+        lambda **_kwargs: pytest.fail("malformed capabilities must not authorize selector restore"),
+    )
+    result = recover_startup_mihomo_selector()
+    assert result["skip_reason"] == "vpn_selector_adapter_unavailable"
+    assert result["restored"] is False and result["changed"] is False
+
+
 def test_startup_selector_does_not_fall_back_from_external_adapter_without_operations(
     monkeypatch, tmp_path: Path
 ) -> None:

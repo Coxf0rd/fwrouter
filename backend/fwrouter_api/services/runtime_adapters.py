@@ -62,15 +62,32 @@ def _normalize_token(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+def declared_runtime_capabilities(value: Any) -> frozenset[str] | None:
+    """Validate the complete declaration without granting capabilities by coercion."""
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return None
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        return None
+    return frozenset(value)
+
+
+def runtime_capabilities(adapter: dict[str, Any]) -> set[str]:
+    """Invalid or absent descriptors grant no operations."""
+    return set(declared_runtime_capabilities(adapter.get("capabilities")) or ())
+
+
 def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
     role = _normalize_token(registration.role)
     adapter_id = _normalize_token(registration.adapter_id)
     if not role or not adapter_id:
         raise ValueError("Runtime adapter registration requires role and adapter_id.")
+    capabilities = declared_runtime_capabilities(registration.capabilities)
+    if capabilities is None:
+        raise ValueError("Runtime adapter capabilities must be a collection of strings.")
     normalized = RuntimeAdapterRegistration(
         role=role,
         adapter_id=adapter_id,
-        capabilities=frozenset(_normalize_token(item) for item in registration.capabilities if item),
+        capabilities=frozenset(_normalize_token(item) for item in capabilities),
         priority=int(registration.priority),
         replacement_targets=frozenset(
             _normalize_token(item) for item in registration.replacement_targets if item

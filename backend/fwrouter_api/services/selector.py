@@ -23,6 +23,7 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_LIST_SERVERS,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter,
+    runtime_capabilities as _runtime_capabilities,
     runtime_adapter_operations,
 )
 from fwrouter_api.services.server_ping import check_server_delay, check_server_delays
@@ -600,10 +601,6 @@ def _auto_selectable_candidates(candidates: list[dict[str, Any]]) -> list[dict[s
             provider_internal_member=candidate.get("provider_internal_member", False),
         )
     ]
-
-
-def _runtime_capabilities(adapter: dict[str, Any]) -> set[str]:
-    return {str(item) for item in adapter.get("capabilities") or []}
 
 
 def _runtime_apply_selector_available(adapter: dict[str, Any], operations: Any | None) -> bool:

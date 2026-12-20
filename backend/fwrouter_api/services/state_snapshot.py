@@ -24,6 +24,7 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter_selection,
+    runtime_capabilities,
     is_managed_mihomo_health_registration,
     runtime_adapter_operations,
     runtime_adapter_selection_is_current,
@@ -449,7 +450,7 @@ class StateSnapshot:
 
         adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
         operations = runtime_adapter_operations(adapter, registration=registration)
-        capabilities = set(adapter.get("capabilities") or ())
+        capabilities = runtime_capabilities(adapter)
         health_method = getattr(operations, "health", None) if operations is not None else None
         health_capable = RUNTIME_CAPABILITY_HEALTH in capabilities and callable(health_method)
         adapter_id = str(adapter.get("adapter_id") or "none")

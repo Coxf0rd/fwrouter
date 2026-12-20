@@ -3958,3 +3958,10 @@ def test_remove_non_active_vpn_auto_server_does_not_unnecessarily_reselect(monke
     assert result["ok"] is True
     assert result["auto_select"]["triggered"] is False
     assert called["value"] is False
+
+
+@pytest.mark.parametrize("declared", [{"apply_selector": False}, ["apply_selector", None], "apply_selector", 1])
+def test_selector_rejects_malformed_capabilities(declared) -> None:
+    operations = SimpleNamespace(apply_server_to_selector=lambda: pytest.fail("unexpected selector change"))
+    assert not selector_service._runtime_apply_selector_available({"capabilities": declared}, operations)
+    assert selector_service._runtime_apply_selector_available({"capabilities": ["apply_selector"]}, operations)

@@ -27,6 +27,26 @@ from fwrouter_api.services.runtime_adapters import (
 
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_malformed_capabilities_cannot_authorize_bulk_probe(monkeypatch, bound) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("malformed declarations must stop before database or runtime access")
+
+    adapter = {"capabilities": {
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE: False,
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE: False,
+        RUNTIME_CAPABILITY_LOGICAL_GROUP_PROBE_MANY: False,
+    }}
+    operations = SimpleNamespace(
+        get_logical_group_state=unexpected, probe_logical_group=unexpected, probe_logical_groups=unexpected,
+    )
+    monkeypatch.setattr(logical_topology, "db_session", unexpected)
+    monkeypatch.setattr(logical_topology, "active_runtime_adapter", lambda _role: adapter)
+    monkeypatch.setattr(logical_topology, "runtime_adapter_operations", lambda _adapter: operations)
+    runtime = (adapter, operations, ("test", "owner", "generation")) if bound else None
+    assert logical_topology.check_logical_server_delays(["test"], _bound_runtime=runtime) is None
+
+
 def _server(server_id: str, name: str, endpoints: list[tuple[str, int]]) -> dict:
     raw = {"name": name, "_fwrouter_runtime_name": name}
     if endpoints:

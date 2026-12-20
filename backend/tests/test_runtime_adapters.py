@@ -861,6 +861,47 @@ def test_runtime_registry_empty_role_does_not_resolve_any_adapter(monkeypatch) -
         assert runtime_adapter_operations({"role": role, "adapter_id": "a"}) is None
 
 
+@pytest.mark.parametrize("value", ["health", {"health": True}, {"health", None}, ["health", 3], ["health", ""], ["health", "  "]])
+def test_runtime_capability_normalizer_rejects_ambiguous_values(value) -> None:
+    from fwrouter_api.services.runtime_adapters import declared_runtime_capabilities
+
+    assert declared_runtime_capabilities(value) is None
+
+
+def test_runtime_capability_normalizer_accepts_declared_collection_types() -> None:
+    from fwrouter_api.services.runtime_adapters import declared_runtime_capabilities
+
+    for value in (["health", "list_servers"], ("health", "list_servers"),
+                  {"health", "list_servers"}, frozenset({"health", "list_servers"})):
+        assert declared_runtime_capabilities(value) == frozenset({"health", "list_servers"})
+
+
+def test_only_registration_normalizes_runtime_capability_names() -> None:
+    from fwrouter_api.services.runtime_adapters import runtime_capabilities
+
+    for raw in (" HEALTH ", "Health", "health "):
+        assert RUNTIME_CAPABILITY_HEALTH not in runtime_capabilities({"capabilities": [raw]})
+    assert runtime_capabilities({"capabilities": ["health"]}) == {RUNTIME_CAPABILITY_HEALTH}
+
+
+def test_runtime_registration_rejects_malformed_capabilities_without_replacing_prior(monkeypatch) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    prior = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="safe", capabilities=frozenset({"health"}),
+        priority=1, replacement_targets=frozenset(), resolver=lambda: None,
+    )
+    register_runtime_adapter(prior)
+    installed = registered_runtime_adapters()[0]
+    for malformed in ({"health": True}, "health", {"health", None}, ["health", 1], ["health", " "]):
+        with pytest.raises(ValueError):
+            register_runtime_adapter(replace(prior, capabilities=malformed))
+        assert runtime_adapters._RUNTIME_ADAPTER_REGISTRY == [prior]
+        assert registered_runtime_adapters()[0] is installed
+
+
 def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None:
     from dataclasses import replace
 

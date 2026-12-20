@@ -460,6 +460,12 @@ def recover_startup_mihomo_selector() -> dict[str, Any]:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.modules import get_module_state
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_CAPABILITY_APPLY_SELECTOR,
+        RUNTIME_CAPABILITY_HEALTH,
+        RUNTIME_CAPABILITY_LIST_SERVERS,
+        runtime_capabilities,
+    )
     from fwrouter_api.services.selector import _active_selector_runtime, restore_mihomo_selector_state
 
     try:
@@ -469,8 +475,10 @@ def recover_startup_mihomo_selector() -> dict[str, Any]:
         with xray_writer_guard(timeout_seconds=30.0):
             runtime_adapter, runtime_operations = _active_selector_runtime()
             adapter_id = str(runtime_adapter.get("adapter_id") or "").strip().lower()
-            capabilities = set(runtime_adapter.get("capabilities") or [])
-            selector_capabilities = {"health", "list_servers", "apply_selector"}
+            capabilities = runtime_capabilities(runtime_adapter)
+            selector_capabilities = {
+                RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS, RUNTIME_CAPABILITY_APPLY_SELECTOR,
+            }
             if adapter_id == "mihomo":
                 vpn_module = get_module_state("vpn")
                 allowed = bool(

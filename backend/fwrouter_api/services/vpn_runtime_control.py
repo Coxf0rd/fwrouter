@@ -24,6 +24,7 @@ from fwrouter_api.services.logical_topology import (
 from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH,
     RUNTIME_CAPABILITY_MEMBER_RESELECT,
+    declared_runtime_capabilities,
     runtime_adapter_operations,
 )
 from fwrouter_api.db.connection import db_session
@@ -124,12 +125,8 @@ class VpnRuntimeController:
 
     def _recovery_operation(self, capability: str, method: str) -> Any:
         if "capabilities" in self.vpn_adapter:
-            declared = self.vpn_adapter["capabilities"]
-            if (
-                not isinstance(declared, (list, tuple, set, frozenset))
-                or any(not isinstance(item, str) for item in declared)
-                or capability not in declared
-            ):
+            declared = declared_runtime_capabilities(self.vpn_adapter["capabilities"])
+            if declared is None or capability not in declared:
                 return None
         elif (
             str(self.vpn_adapter.get("lifecycle_mode") or "").strip().lower() == "managed"

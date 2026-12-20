@@ -343,6 +343,28 @@ def test_custom_vpn_without_declared_health_capability_is_unknown_without_probe(
     assert calls["health"] == 0
 
 
+@pytest.mark.parametrize("declared", [{"health": False}, ["health", None], "health", 42])
+def test_malformed_runtime_capabilities_cannot_authorize_health(monkeypatch, declared) -> None:
+    from types import SimpleNamespace
+    from fwrouter_api.services import state_snapshot
+
+    def unexpected_health():
+        pytest.fail("invalid capability declaration must not authorize a health probe")
+
+    _register_custom_vpn(monkeypatch, operations=SimpleNamespace(health=unexpected_health))
+    select = state_snapshot.active_runtime_adapter_selection
+
+    def malformed_selection(role):
+        adapter, registration = select(role)
+        return {**adapter, "capabilities": declared}, registration
+
+    monkeypatch.setattr(state_snapshot, "active_runtime_adapter_selection", malformed_selection)
+    observation = StateSnapshot().mihomo_health()
+    assert observation["runtime_state"] == "unknown"
+    assert observation["health_capable"] is False
+    assert observation["checked_at"] is None
+
+
 def test_unready_custom_vpn_is_unknown_without_probe(monkeypatch) -> None:
     from types import SimpleNamespace
 
