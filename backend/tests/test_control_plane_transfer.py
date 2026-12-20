@@ -712,6 +712,7 @@ def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    _seed_server("server-1")
     _seed_routing()
     rows = [
         ("transfer:ts", " Tailscale_Node ", "unknown", "unknown", "global"),
