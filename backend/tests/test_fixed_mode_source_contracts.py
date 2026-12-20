@@ -2652,6 +2652,49 @@ def test_fixed_reservation_revalidates_saved_checkpoint_on_resume(monkeypatch, t
         assert read_selection_revision(connection) == reservation["selection_revision"]
 
 
+def test_fixed_resume_rejects_inconsistent_generation_phases(monkeypatch, tmp_path):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services import server_global_selection as selection
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save
+
+    routing, token, reservation = _fixed_reservation_fixture(monkeypatch, tmp_path)
+
+    def rejected(marker, **changes):
+        snapshot = {**marker, "workflow": {**marker["workflow"], **changes}}
+        with db_session() as connection:
+            _save(connection, snapshot)
+            before = _load_row(connection)
+            revision = read_selection_revision(connection)
+        assert selection._capture_fixed_apply_context(routing) is None, changes
+        with db_session() as connection:
+            assert _load_row(connection) == before
+            assert read_selection_revision(connection) == revision
+
+    with db_session() as connection:
+        intent = _load_row(connection)
+    rejected(intent, mihomo_generation_reservation={})
+    rejected(intent, mihomo_generation_receipt={})
+    rejected(intent, mihomo_generation_mode="unchanged")
+    rejected(intent, selection_revision=float(token["selection_revision"]))
+    with db_session() as connection:
+        _save(connection, intent)
+    reserve, _ = selection._fixed_generation_callbacks(routing, token)
+    with xray_writer_guard(timeout_seconds=5):
+        assert reserve(
+            mode="reserve", reservation=reservation, expected_selection_revision=token["selection_revision"],
+        )["ok"]
+    with db_session() as connection:
+        reserved = _load_row(connection)
+    rejected(reserved, mihomo_generation_receipt={})
+    rejected(reserved, mihomo_generation_mode="unchanged")
+    stale = dict(reservation, before_revision=reservation["before_revision"] - 1,
+                 selection_revision=reservation["selection_revision"] - 1)
+    rejected(reserved, mihomo_generation_reservation=stale)
+    unchanged = dict(phase="mihomo_verified", mihomo_generation_mode="unchanged")
+    rejected(intent, **unchanged, selection_revision=token["selection_revision"], mihomo_generation_receipt={})
+    rejected(intent, **unchanged, selection_revision=token["selection_revision"], mihomo_generation_reservation=[])
+
+
 def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
     monkeypatch, tmp_path: Path,
 ) -> None:

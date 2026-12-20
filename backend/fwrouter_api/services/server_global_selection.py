@@ -183,6 +183,7 @@ def _capture_fixed_apply_context(routing: dict[str, Any]) -> dict[str, Any] | No
         if (
             not isinstance(pending, dict) or pending.get("pending") is not True
             or not isinstance(workflow, dict) or workflow.get("kind") != "global_fixed_server"
+            or type(workflow.get("selection_revision")) is not int
             or workflow.get("selection_revision") != revision
             or workflow.get("server_id") != routing.get("desired_fixed_server_id")
             or workflow.get("fixed_until") != routing.get("fixed_server_until")
@@ -194,33 +195,42 @@ def _capture_fixed_apply_context(routing: dict[str, Any]) -> dict[str, Any] | No
         phase = str(workflow.get("phase") or "")
         generation_reservation = workflow.get("mihomo_generation_reservation")
         generation_receipt = workflow.get("mihomo_generation_receipt")
-        if phase in {"mihomo_reserved", "mihomo_generation_verified", "mihomo_verified", "core_verified", "xray_verified"}:
-            expected_revision = (
-                generation_reservation.get("selection_revision")
-                if isinstance(generation_reservation, dict) else None
-            )
-            if phase == "mihomo_reserved":
-                if (
-                    not isinstance(generation_reservation, dict)
-                    or not _fixed_generation_reservation_valid(generation_reservation)
-                    or type(expected_revision) is not int or expected_revision > revision
-                    or workflow.get("selection_revision") != revision
-                ):
-                    return None
-            elif isinstance(generation_reservation, dict):
-                if (
-                    type(expected_revision) is not int or expected_revision > revision
-                    or workflow.get("selection_revision") != revision
-                    or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
-                ):
-                    return None
-            elif not (
-                phase in {"mihomo_verified", "core_verified", "xray_verified"}
-                and workflow.get("mihomo_generation_mode") == "unchanged"
-                and workflow.get("selection_revision") == revision
+        generation_mode = workflow.get("mihomo_generation_mode")
+        verified_phases = {"mihomo_verified", "core_verified", "xray_verified"}
+        if phase == "intent":
+            if any(value is not None for value in (
+                generation_reservation, generation_receipt, generation_mode,
+            )):
+                return None
+        elif phase == "mihomo_reserved":
+            if (
+                not isinstance(generation_reservation, dict)
+                or generation_receipt is not None
+                or generation_mode is not None
+                or not _fixed_generation_reservation_valid(generation_reservation)
+                or generation_reservation.get("selection_revision") != revision
             ):
                 return None
-        elif phase != "intent":
+        elif phase == "mihomo_generation_verified":
+            if (
+                not isinstance(generation_reservation, dict)
+                or generation_mode is not None
+                or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
+                or generation_reservation.get("selection_revision") != revision
+            ):
+                return None
+        elif phase in verified_phases:
+            if generation_mode == "unchanged":
+                if generation_reservation is not None or generation_receipt is not None:
+                    return None
+            elif (
+                not isinstance(generation_reservation, dict)
+                or generation_mode is not None
+                or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
+                or generation_reservation.get("selection_revision") > revision
+            ):
+                return None
+        else:
             return None
     fingerprint = current_mihomo_input_fingerprint(routing)
     if not isinstance(fingerprint, dict) or not fingerprint.get("hash"):
