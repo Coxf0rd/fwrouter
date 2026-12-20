@@ -3955,19 +3955,35 @@ class AcceptanceContractTests(unittest.TestCase):
                       if isinstance(node, ast.FunctionDef)
                       and node.name == "acceptance_provider_recovery_controller")
         calls = [node for node in ast.walk(helper) if isinstance(node, ast.Call)]
-        self.assertTrue(any(isinstance(call.func, ast.Attribute)
-                            and call.func.attr == "active_watchdog_vpn_adapter"
-                            and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps"
-                            for call in calls))
-        factory = next(call for call in calls if isinstance(call.func, ast.Attribute)
-                       and call.func.attr == "get_vpn_runtime_controller"
-                       and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps")
-        self.assertTrue(factory.args and isinstance(factory.args[0], ast.Name)
-                        and factory.args[0].id == "vpn_adapter")
-        routing = next(keyword.value for keyword in factory.keywords if keyword.arg == "routing")
-        self.assertIsInstance(routing, ast.Call)
-        self.assertIsInstance(routing.func, ast.Attribute)
-        self.assertEqual("load_routing_state", routing.func.attr)
+        factories = [call for call in calls if isinstance(call.func, ast.Attribute)
+                     and call.func.attr == "get_vpn_runtime_controller"
+                     and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps"]
+        self.assertEqual(len(factories), 1)
+        self.assertEqual(ast.unparse(factories[0]), "deps.get_vpn_runtime_controller(routing=deps.load_routing_state())")
+
+        # Selection now lives inside the production factory. Check both the
+        # dependency binding and the handoff of the exact selected registration.
+        watchdog_path = WORKER_PATH.parents[2] / "backend/fwrouter_api/services/watchdog.py"
+        watchdog = ast.parse(watchdog_path.read_text(encoding="utf-8"))
+        functions = {node.name: node for node in watchdog.body if isinstance(node, ast.FunctionDef)}
+        deps_call = next(node for node in ast.walk(functions["_watchdog_flow_deps"])
+                         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                         and node.func.id == "WatchdogFlowDeps")
+        binding = next(kw.value for kw in deps_call.keywords if kw.arg == "get_vpn_runtime_controller")
+        self.assertEqual(ast.unparse(binding), "_watchdog_runtime_controller")
+        production = functions["_watchdog_runtime_controller"]
+        selections = [node for node in ast.walk(production) if isinstance(node, ast.Assign)
+                      and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+                      and node.value.func.id == "active_runtime_adapter_selection"]
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(len(selections[0].targets), 1)
+        target = selections[0].targets[0]
+        self.assertIsInstance(target, ast.Tuple)
+        self.assertEqual([ast.unparse(item) for item in target.elts], ["adapter", "registration"])
+        self.assertEqual(ast.unparse(selections[0].value),
+                         "active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)")
+        self.assertEqual(ast.unparse(production.body[-1]),
+                         "return get_vpn_runtime_controller(adapter, routing=routing, registration=registration)")
         self.assertTrue(any(isinstance(call.func, ast.Name)
                             and call.func.id == "_capture_controller_selection_fence"
                             and call.args and isinstance(call.args[0], ast.Name)

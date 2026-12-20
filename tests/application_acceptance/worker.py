@@ -4629,8 +4629,7 @@ def build_app(socket_path: Path):
         from fwrouter_api.services.watchdog_auto_flow import _capture_controller_selection_fence
 
         deps = _watchdog_flow_deps()
-        vpn_adapter = deps.active_watchdog_vpn_adapter()
-        controller = deps.get_vpn_runtime_controller(vpn_adapter, routing=deps.load_routing_state())
+        controller = deps.get_vpn_runtime_controller(routing=deps.load_routing_state())
         _capture_controller_selection_fence(controller)
         if not callable(getattr(controller, "get_state", None)):
             raise RuntimeError("acceptance recovery requires the production Core runtime controller")
