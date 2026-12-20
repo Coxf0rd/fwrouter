@@ -263,6 +263,12 @@ retains pending/failed intent and existing recovery/last-good protections.
 This section describes the approved implementation contract, not completed
 native qualification, merge or production acceptance.
 
+Before reserving a fixed Mihomo generation, the owner checks the input
+fingerprint against the captured routing context. The operation's checkpoint
+must contain the exact configuration active before replacement. Reservation,
+resume and receipt validation check that binding. A failed check leaves the
+existing workflow and selection revision intact.
+
 The fixed Xray generation callback proves exact fail-closed REJECT/unselected
 Mihomo membership after its owned restart; it does not claim final fixed
 selection. It binds the captured runtime target separately from logical server

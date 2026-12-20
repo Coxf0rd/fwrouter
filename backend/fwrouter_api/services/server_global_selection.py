@@ -202,11 +202,9 @@ def _capture_fixed_apply_context(routing: dict[str, Any]) -> dict[str, Any] | No
             if phase == "mihomo_reserved":
                 if (
                     not isinstance(generation_reservation, dict)
+                    or not _fixed_generation_reservation_valid(generation_reservation)
                     or type(expected_revision) is not int or expected_revision > revision
-                    or type(generation_reservation.get("before_revision")) is not int
-                    or generation_reservation.get("before_revision") + 1 != expected_revision
                     or workflow.get("selection_revision") != revision
-                    or not isinstance(generation_reservation.get("operation_id"), str)
                 ):
                     return None
             elif isinstance(generation_reservation, dict):
@@ -422,7 +420,6 @@ def _fixed_generation_callbacks(
 ):
     """Bind reconcile reservation and verified publication to this fixed owner."""
     from fwrouter_api.services.core_intent import assert_core_intent_snapshot_current
-    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
     from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision, read_selection_revision
     from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save_if_revision
 
@@ -466,19 +463,11 @@ def _fixed_generation_callbacks(
         *, mode: str, reservation: dict[str, Any], expected_selection_revision: int,
         **proof: Any,
     ) -> dict[str, Any]:
-        if (
-            not xray_writer_guard_is_held()
-            or not isinstance(reservation, dict)
-            or type(expected_selection_revision) is not int
-            or type(reservation.get("before_revision")) is not int
-            or type(reservation.get("selection_revision")) is not int
-        ):
+        if not xray_writer_guard_is_held() or type(expected_selection_revision) is not int:
             return {"ok": False}
-        operation_id = reservation.get("operation_id")
-        if not isinstance(operation_id, str) or not operation_id:
+        if not _fixed_generation_reservation_valid(reservation):
             return {"ok": False}
-        if not _fixed_generation_checkpoint_matches(operation_id, reservation.get("checkpoint_ref")):
-            return {"ok": False}
+        operation_id = reservation["operation_id"]
         if mode == "validate":
             if (
                 proof.get("operation_id") != operation_id
@@ -517,6 +506,7 @@ def _fixed_generation_callbacks(
             or reservation.get("input_fingerprint_hash") is None
             or reservation.get("before_active_config_hash") != token.get("active_config_hash")
             or reservation.get("before_runtime_incarnation") != token.get("runtime_incarnation")
+            or reservation.get("input_fingerprint_hash") != token.get("input_hash")
         ):
             return {"ok": False}
         with db_session() as connection:
@@ -780,24 +770,12 @@ def _fixed_workflow_current(revision: int) -> dict[str, Any] | None:
 
 
 def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
-    if not isinstance(reservation, dict) or not isinstance(receipt, dict):
+    if not _fixed_generation_reservation_valid(reservation) or not isinstance(receipt, dict):
         return False
-    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
-
-    digest = lambda value: isinstance(value, str) and len(value) == 64 and all(  # noqa: E731
-        character in "0123456789abcdef" for character in value
-    )
-    operation_id = reservation.get("operation_id")
+    operation_id = reservation["operation_id"]
     return bool(
-        reservation.get("schema") == "mihomo-fixed-generation-reservation/v1"
-        and isinstance(operation_id, str)
-        and bool(operation_id)
-        and type(reservation.get("before_revision")) is int
-        and type(reservation.get("selection_revision")) is int
-        and type(receipt.get("before_revision")) is int
+        type(receipt.get("before_revision")) is int
         and type(receipt.get("selection_revision")) is int
-        and reservation.get("before_revision") + 1 == reservation.get("selection_revision")
-        and _fixed_generation_checkpoint_matches(operation_id, reservation.get("checkpoint_ref"))
         and receipt.get("schema") == "mihomo-fixed-generation-receipt/v1"
         and isinstance(receipt.get("job_id"), str) and bool(receipt["job_id"])
         and receipt.get("operation_id") == operation_id
@@ -806,9 +784,7 @@ def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
         and receipt.get("input_fingerprint_hash") == reservation.get("input_fingerprint_hash")
         and receipt.get("candidate_config_hash") == reservation.get("candidate_config_hash")
         and receipt.get("unchanged_config") is False
-        and digest(reservation.get("candidate_config_hash"))
-        and digest(reservation.get("before_active_config_hash"))
-        and digest(receipt.get("active_config_hash"))
+        and _fixed_generation_sha256(receipt.get("active_config_hash"))
         and receipt.get("active_config_hash") in {
             reservation.get("candidate_config_hash"),
             reservation.get("before_active_config_hash"),
@@ -820,6 +796,39 @@ def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
         and receipt.get("native_selector_membership_matches") is True
         and receipt.get("guarded_rules_match") is True
         and receipt.get("publication_verified") is True
+    )
+
+
+def _fixed_generation_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _fixed_generation_reservation_valid(reservation: Any) -> bool:
+    if not isinstance(reservation, dict):
+        return False
+    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
+
+    operation_id = reservation.get("operation_id")
+    before_revision = reservation.get("before_revision")
+    selection_revision = reservation.get("selection_revision")
+    checkpoint_ref = reservation.get("checkpoint_ref")
+    before_hash = reservation.get("before_active_config_hash")
+    incarnation = reservation.get("before_runtime_incarnation")
+    return bool(
+        reservation.get("schema") == "mihomo-fixed-generation-reservation/v1"
+        and isinstance(operation_id, str) and bool(operation_id)
+        and isinstance(incarnation, str) and bool(incarnation)
+        and type(before_revision) is int
+        and type(selection_revision) is int
+        and selection_revision == before_revision + 1
+        and _fixed_generation_sha256(reservation.get("candidate_config_hash"))
+        and _fixed_generation_sha256(before_hash)
+        and _fixed_generation_sha256(reservation.get("input_fingerprint_hash"))
+        and isinstance(checkpoint_ref, dict)
+        and checkpoint_ref.get("sha256") == before_hash
+        and _fixed_generation_checkpoint_matches(operation_id, checkpoint_ref)
     )
 
 

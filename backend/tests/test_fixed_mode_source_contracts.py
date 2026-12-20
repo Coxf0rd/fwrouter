@@ -2549,14 +2549,9 @@ def test_fixed_generation_checkpoint_accepts_generated_config_above_base_input_l
     assert mihomo_reconcile._fixed_generation_checkpoint_matches(accepted_id, reference)
 
 
-def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
-    monkeypatch, tmp_path: Path,
-) -> None:
-    from fwrouter_api.adapters.xray_common import xray_writer_guard
+def _fixed_reservation_fixture(monkeypatch, tmp_path, *, foreign_bytes=False):
     from fwrouter_api.services import core_intent, mihomo_config_paths, mihomo_runtime, server_global_selection
     from fwrouter_api.services.mihomo_reconcile import _write_fixed_generation_checkpoint
-    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
-    from fwrouter_api.services.xray_vpn_auto_pending import _load_row
 
     server_id = "fixed-reservation-cas-rollback"
     _seed_server(server_id, vpn_auto=False, global_list=False)
@@ -2574,7 +2569,9 @@ def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
     assert token is not None
     source_revision = token["selection_revision"]
     operation_id = "8ab7f539-32af-4cf9-acf3-b75d48b43b7d"
-    checkpoint = _write_fixed_generation_checkpoint(operation_id, base_config.read_bytes())
+    checkpoint = _write_fixed_generation_checkpoint(
+        operation_id, b"other config" if foreign_bytes else base_config.read_bytes(),
+    )
     assert checkpoint is not None
     reservation = {
         "schema": "mihomo-fixed-generation-reservation/v1",
@@ -2587,10 +2584,91 @@ def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
         "before_runtime_incarnation": token["runtime_incarnation"],
         "checkpoint_ref": checkpoint,
     }
-    from fwrouter_api.services import xray_vpn_auto_pending
+    return desired["routing"], token, reservation
 
-    monkeypatch.setattr(xray_vpn_auto_pending, "_save_if_revision", lambda *_args, **_kwargs: False)
-    reserve, _publish = server_global_selection._fixed_generation_callbacks(desired["routing"], token)
+
+@pytest.mark.parametrize("case", ["other_checkpoint", "stale_input", "bad_candidate", "wrong_schema", "revision"])
+def test_fixed_reservation_rejects_mismatched_inputs_before_advancing(monkeypatch, tmp_path, case):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services import server_global_selection as selection
+    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row
+
+    routing, token, reservation = _fixed_reservation_fixture(
+        monkeypatch, tmp_path, foreign_bytes=case == "other_checkpoint",
+    )
+    assert _fixed_generation_checkpoint_matches(reservation["operation_id"], reservation["checkpoint_ref"])
+    if case == "stale_input":
+        reservation["input_fingerprint_hash"] = "0" * 64
+        assert reservation["input_fingerprint_hash"] != token["input_hash"]
+    elif case == "bad_candidate":
+        reservation["candidate_config_hash"] = "z" * 64
+    elif case == "wrong_schema":
+        reservation["schema"] = "unexpected"
+    elif case == "revision":
+        reservation["selection_revision"] += 1
+    with db_session() as connection:
+        before = _load_row(connection)
+    reserve, _ = selection._fixed_generation_callbacks(routing, token)
+    with xray_writer_guard(timeout_seconds=5):
+        assert reserve(
+            mode="reserve", reservation=reservation, expected_selection_revision=token["selection_revision"],
+        ) == {"ok": False}
+    with db_session() as connection:
+        assert _load_row(connection) == before
+        assert read_selection_revision(connection) == reservation["before_revision"]
+    assert "mihomo_generation_reservation" not in token
+
+
+@pytest.mark.parametrize("case", ["missing_checkpoint", "altered_checkpoint", "wrong_preimage"])
+def test_fixed_reservation_revalidates_saved_checkpoint_on_resume(monkeypatch, tmp_path, case):
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services import server_global_selection as selection
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save
+
+    routing, token, reservation = _fixed_reservation_fixture(monkeypatch, tmp_path)
+    reserve, _ = selection._fixed_generation_callbacks(routing, token)
+    with xray_writer_guard(timeout_seconds=5):
+        assert reserve(
+            mode="reserve", reservation=reservation, expected_selection_revision=token["selection_revision"],
+        )["ok"]
+    assert selection._capture_fixed_apply_context(routing) is not None
+    checkpoint = Path(reservation["checkpoint_ref"]["path"])
+    assert checkpoint.resolve().is_relative_to(tmp_path.resolve())
+    if case == "missing_checkpoint":
+        checkpoint.unlink()
+    elif case == "altered_checkpoint":
+        checkpoint.write_bytes(b"altered")
+    else:
+        with db_session() as connection:
+            marker = _load_row(connection)
+            marker["workflow"]["mihomo_generation_reservation"]["before_active_config_hash"] = "f" * 64
+            _save(connection, marker)
+    with db_session() as connection:
+        before = _load_row(connection)
+    assert selection._capture_fixed_apply_context(routing) is None
+    with db_session() as connection:
+        assert _load_row(connection) == before
+        assert read_selection_revision(connection) == reservation["selection_revision"]
+
+
+def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services import server_global_selection, xray_vpn_auto_pending
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row
+
+    routing, token, reservation = _fixed_reservation_fixture(monkeypatch, tmp_path)
+    source_revision = token["selection_revision"]
+    attempts = []
+
+    def refuse_save(*args, **kwargs):
+        attempts.append(True)
+        return False
+
+    monkeypatch.setattr(xray_vpn_auto_pending, "_save_if_revision", refuse_save)
+    reserve, _publish = server_global_selection._fixed_generation_callbacks(routing, token)
     with xray_writer_guard(timeout_seconds=5):
         result = reserve(
             mode="reserve", reservation=reservation,
@@ -2599,6 +2677,7 @@ def test_fixed_generation_pending_cas_failure_rolls_back_selection_reservation(
     with db_session() as connection:
         assert read_selection_revision(connection) == source_revision
         marker = _load_row(connection)
+    assert attempts == [True]
     assert result == {"ok": False}
     assert marker["workflow"]["phase"] == "intent"
 
