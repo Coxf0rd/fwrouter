@@ -601,6 +601,52 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
     return reserve_or_validate, publish_verified_receipt
 
 
+def _valid_mihomo_reentry_generation_fence(
+    materialized: dict[str, Any],
+    *,
+    expected_before_revision: Any,
+    expected_job_id: str,
+    token: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Validate the common, source-bound receipt from Mihomo generation work."""
+    fence = materialized.get("reentry_generation_fence")
+    if not isinstance(fence, dict) or materialized.get("ok") is not True:
+        return None
+    operation_id = materialized.get("operation_id")
+    runtime_incarnation = fence.get("runtime_incarnation")
+    active_hash = fence.get("active_config_hash")
+    unchanged = fence.get("unchanged_config")
+    before_revision = fence.get("before_revision")
+    selection_revision = fence.get("selection_revision")
+    job_id = fence.get("job_id")
+    if not (
+        isinstance(operation_id, str) and operation_id
+        and fence.get("schema") == "mihomo-reentry-generation-fence/v1"
+        and fence.get("operation_id") == operation_id
+        and isinstance(expected_job_id, str) and expected_job_id
+        and materialized.get("job_id") == expected_job_id and job_id == expected_job_id
+        and type(expected_before_revision) is int
+        and type(before_revision) is int and before_revision == expected_before_revision
+        and type(selection_revision) is int
+        and type(unchanged) is bool
+        and selection_revision == before_revision + (0 if unchanged else 1)
+        and isinstance(runtime_incarnation, str) and runtime_incarnation
+        and isinstance(active_hash, str) and len(active_hash) == 64
+        and all(character in "0123456789abcdef" for character in active_hash)
+        and fence.get("native_proof_verified") is True
+        and fence.get("publication_verified") is True
+        and (
+            not unchanged
+            or (
+                runtime_incarnation == token.get("runtime_incarnation")
+                and active_hash == token.get("active_config_hash")
+            )
+        )
+    ):
+        return None
+    return fence
+
+
 def _materialize_fixed_server_generation(
     routing: dict[str, Any], *, token: dict[str, Any], job_id: str,
 ) -> dict[str, Any]:
@@ -1808,50 +1854,27 @@ def apply_global_fixed_server(
         and workflow.get("xray_generation_operation_id")
     )
 
+    # A resumed generation may predate the recovery job. Its reservation
+    # identifies the original producer even for a jobless fixed intent.
+    reservation = token.get("mihomo_generation_reservation")
+    reserved_job = reservation.get("job_id") if isinstance(reservation, dict) else None
+    durable_job_id = workflow.get("owner_job_id") or reserved_job or job_id or "global-fixed-server"
     materialized = _materialize_fixed_server_generation(
-        desired["routing"], token=token, job_id=job_id or "global-fixed-server",
+        desired["routing"], token=token, job_id=durable_job_id,
     )
-    generation_fence = materialized.get("reentry_generation_fence")
     before_revision = token.get("source_selection_revision", token.get("selection_revision"))
-    after_revision = generation_fence.get("selection_revision") if isinstance(generation_fence, dict) else None
-    unchanged_config = bool(generation_fence.get("unchanged_config")) if isinstance(generation_fence, dict) else False
-    active_hash = generation_fence.get("active_config_hash") if isinstance(generation_fence, dict) else None
-    receipt_valid = bool(
-        isinstance(generation_fence, dict)
-        and materialized.get("ok") is True
-        and isinstance(materialized.get("operation_id"), str)
-        and materialized.get("operation_id")
-        and generation_fence.get("schema") == "mihomo-reentry-generation-fence/v1"
-        and generation_fence.get("operation_id") == materialized.get("operation_id")
-        and generation_fence.get("job_id") == materialized.get("job_id")
-        and type(generation_fence.get("before_revision")) is int
-        and generation_fence.get("before_revision") == before_revision
-        and type(after_revision) is int
-        and after_revision == (before_revision if unchanged_config else before_revision + 1)
-        and isinstance(generation_fence.get("runtime_incarnation"), str)
-        and generation_fence.get("runtime_incarnation")
-        and isinstance(active_hash, str)
-        and len(active_hash) == 64
-        and all(char in "0123456789abcdef" for char in active_hash)
-        and generation_fence.get("native_proof_verified") is True
-        and generation_fence.get("publication_verified") is True
-        and (
-            not unchanged_config
-            or (
-                generation_fence.get("runtime_incarnation") == token.get("runtime_incarnation")
-                and active_hash == token.get("active_config_hash")
-            )
-        )
+    generation_fence = _valid_mihomo_reentry_generation_fence(
+        materialized, expected_before_revision=before_revision,
+        expected_job_id=durable_job_id, token=token,
     )
-    if not receipt_valid:
+    if generation_fence is None:
         materialized = {**materialized, "ok": False, "error_code": "MIHOMO_GENERATION_RECEIPT_INVALID"}
-    else:
-        if str(token.get("fixed_workflow_phase") or "") not in {"mihomo_verified", "core_verified", "xray_verified"}:
-            token.update({
-                "selection_revision": after_revision,
-                "runtime_incarnation": generation_fence["runtime_incarnation"],
-                "active_config_hash": active_hash,
-            })
+    elif not fixed_stage_already_committed:
+        token.update({
+            "selection_revision": generation_fence["selection_revision"],
+            "runtime_incarnation": generation_fence["runtime_incarnation"],
+            "active_config_hash": generation_fence["active_config_hash"],
+        })
     if materialized.get("stage") == "fixed_intent_revalidation":
         return {
             "ok": False, "requested_by": requested_by,
@@ -2804,33 +2827,17 @@ def apply_global_auto_server(
 
     from fwrouter_api.services.mihomo_reconcile import reconcile_mihomo_runtime
 
+    expected_auto_job_id = job_id or "global-auto-server"
     materialized = reconcile_mihomo_runtime(
-        routing=desired["routing"], job_id=job_id or "global-auto-server",
+        routing=desired["routing"], job_id=expected_auto_job_id,
         verification_callback=_global_auto_materialization_callback(token),
     )
-    receipt = materialized.get("reentry_generation_fence")
     before_revision = token.get("selection_revision")
-    unchanged_config = bool(receipt.get("unchanged_config")) if isinstance(receipt, dict) else False
-    after_revision = receipt.get("selection_revision") if isinstance(receipt, dict) else None
-    receipt_valid = bool(
-        materialized.get("ok") is True
-        and isinstance(materialized.get("operation_id"), str)
-        and materialized.get("operation_id")
-        and isinstance(receipt, dict)
-        and receipt.get("schema") == "mihomo-reentry-generation-fence/v1"
-        and receipt.get("operation_id") == materialized.get("operation_id")
-        and receipt.get("job_id") == materialized.get("job_id")
-        and type(receipt.get("before_revision")) is int
-        and receipt.get("before_revision") == before_revision
-        and type(after_revision) is int
-        and after_revision == (before_revision if unchanged_config else before_revision + 1)
-        and isinstance(receipt.get("runtime_incarnation"), str)
-        and receipt.get("runtime_incarnation")
-        and isinstance(receipt.get("active_config_hash"), str)
-        and receipt.get("native_proof_verified") is True
-        and receipt.get("publication_verified") is True
+    receipt = _valid_mihomo_reentry_generation_fence(
+        materialized, expected_before_revision=before_revision,
+        expected_job_id=expected_auto_job_id, token=token,
     )
-    if not receipt_valid:
+    if receipt is None:
         return {
             "ok": False, "requested_by": requested_by,
             "management_attribution": attribution,
@@ -2846,7 +2853,7 @@ def apply_global_auto_server(
             "error_message": "Auto selector membership could not be materialized and verified.",
         }
     token.update({
-        "selection_revision": after_revision,
+        "selection_revision": receipt["selection_revision"],
         "runtime_incarnation": receipt["runtime_incarnation"],
         "active_config_hash": receipt["active_config_hash"],
     })

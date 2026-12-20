@@ -2812,9 +2812,16 @@ def test_fixed_completion_cannot_overwrite_a_newer_auto_clear_or_native_drift(
                 "unchanged_config": False,
             }
         else:
-            active_config.write_bytes(candidate_bytes)
+            from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
+
+            unchanged = active_config.read_bytes() == candidate_bytes
             with db_session() as connection:
-                expected_revision = read_selection_revision(connection)
+                before_revision = read_selection_revision(connection)
+                expected_revision = before_revision
+                if not unchanged:
+                    expected_revision = advance_selection_revision(connection, expected_revision=before_revision)
+                    assert expected_revision == before_revision + 1
+                    active_config.write_bytes(candidate_bytes)
             operation_id = "synthetic-generation"
             verification = verification_callback(
                 operation_id=operation_id,
@@ -2824,13 +2831,13 @@ def test_fixed_completion_cannot_overwrite_a_newer_auto_clear_or_native_drift(
                 "schema": "mihomo-reentry-generation-fence/v1",
                 "operation_id": operation_id,
                 "job_id": job_id,
-                "before_revision": expected_revision,
+                "before_revision": before_revision,
                 "selection_revision": expected_revision,
                 "runtime_incarnation": "synthetic-incarnation",
                 "active_config_hash": hashlib.sha256(active_config.read_bytes()).hexdigest(),
                 "native_proof_verified": True,
                 "publication_verified": True,
-                "unchanged_config": True,
+                "unchanged_config": unchanged,
             }
         return {
             "ok": bool(verification.get("ok")),

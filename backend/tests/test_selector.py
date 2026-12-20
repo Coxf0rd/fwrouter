@@ -4002,3 +4002,63 @@ def test_runtime_consumers_do_not_bind_old_descriptor_to_replacement(monkeypatch
     else:
         assert provider_managed._active_provider_runtime_incarnation() is None
     assert calls == ["initial"]
+
+
+@pytest.mark.parametrize("case", [
+    "foreign_job", "missing_job", "wrong_operation", "string_flag", "missing_flag",
+    "changed_hash", "changed_runtime", "invalid_hash", "wrong_revision", "missing_proof",
+])
+def test_auto_rejects_unbound_generation_before_selector(monkeypatch, tmp_path, case):
+    from fwrouter_api.services import mihomo_reconcile
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _install_synthetic_generation_owner(monkeypatch, tmp_path)
+    _seed_server("srv-auto")
+    _seed_global_auto_state("srv-auto")
+    reconcile = mihomo_reconcile.reconcile_mihomo_runtime
+
+    def invalid_generation(**kwargs):
+        assert kwargs["job_id"] == "auto-request"
+        result = reconcile(**kwargs)
+        assert result["ok"] is True
+        receipt = result["reentry_generation_fence"]
+        assert receipt["unchanged_config"] is True
+        if case == "foreign_job":
+            result["job_id"] = receipt["job_id"] = "other-request"
+        elif case == "missing_job":
+            del result["job_id"], receipt["job_id"]
+        elif case == "wrong_operation":
+            receipt["operation_id"] = "other-operation"
+        elif case == "string_flag":
+            receipt["unchanged_config"] = "false"
+        elif case == "missing_flag":
+            del receipt["unchanged_config"]
+            receipt["selection_revision"] += 1
+        elif case == "changed_hash":
+            receipt["active_config_hash"] = "a" * 64
+        elif case == "changed_runtime":
+            receipt["runtime_incarnation"] = "replacement"
+        elif case == "invalid_hash":
+            receipt.update(unchanged_config=False, active_config_hash="z" * 64)
+            receipt["selection_revision"] += 1
+        elif case == "wrong_revision":
+            receipt["selection_revision"] += 1
+        elif case == "missing_proof":
+            receipt["publication_verified"] = False
+        return result
+
+    monkeypatch.setattr(mihomo_reconcile, "reconcile_mihomo_runtime", invalid_generation)
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.mihomo.DEFAULT_MIHOMO_ADAPTER",
+        SimpleNamespace(
+            get_active_server_id=lambda: "srv-auto",
+            apply_server_to_selector=lambda *_: pytest.fail("invalid confirmation reached selector"),
+        ),
+    )
+    result = apply_global_auto_server(requested_by="pytest", job_id="auto-request")
+    assert result["ok"] is False and result["error_code"] == "MIHOMO_RECONCILE_FAILED"
+    assert result["apply_result"] is None and result["rolled_back"] is False
+    routing = get_routing_global_state()
+    assert routing["server_mode"] == "auto" and routing["apply_state"] == "pending"
+    assert routing["active_auto_server_id"] == "srv-auto"
