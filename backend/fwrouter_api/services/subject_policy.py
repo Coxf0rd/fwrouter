@@ -11,7 +11,8 @@ from fwrouter_api.services.dataplane_status import (
     build_runtime_enforcement_state,
 )
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services.logs import write_operational_log
+from fwrouter_api.services.events import classify_event
+from fwrouter_api.services.logs import publish_committed_operational_event, write_operational_log_in_connection
 from fwrouter_api.services.scoped_egress import build_scoped_subject_runtime
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subject_taxonomy import (
@@ -815,24 +816,29 @@ def set_subject_mode(
 
 
 def expire_subject_overrides(*, dry_run: bool = True) -> dict[str, Any]:
+    events = []
     with db_session() as connection:
+        connection.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        cutoff = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
         expired_user_rows = connection.execute(
             """
             SELECT subject_id, override_mode, override_until
             FROM subject_user_overrides
             WHERE override_until IS NOT NULL
-              AND override_until <= CURRENT_TIMESTAMP
+              AND override_until <= ?
             ORDER BY override_until
-            """
+            """,
+            (cutoff,),
         ).fetchall()
         expired_server_rows = connection.execute(
             """
             SELECT subject_id, selected_server_id, selected_target_kind, selected_until
             FROM subject_server_overrides
             WHERE selected_until IS NOT NULL
-              AND selected_until <= CURRENT_TIMESTAMP
+              AND selected_until <= ?
             ORDER BY selected_until
-            """
+            """,
+            (cutoff,),
         ).fetchall()
 
         expired_user_overrides = [dict(row) for row in expired_user_rows]
@@ -846,33 +852,33 @@ def expire_subject_overrides(*, dry_run: bool = True) -> dict[str, Any]:
                     """
                     DELETE FROM subject_user_overrides
                     WHERE override_until IS NOT NULL
-                      AND override_until <= CURRENT_TIMESTAMP
-                    """
+                      AND override_until <= ?
+                    """,
+                    (cutoff,),
                 )
             if expired_server_overrides:
                 connection.execute(
                     """
                     DELETE FROM subject_server_overrides
                     WHERE selected_until IS NOT NULL
-                      AND selected_until <= CURRENT_TIMESTAMP
-                    """
+                      AND selected_until <= ?
+                    """,
+                    (cutoff,),
                 )
 
-    if not dry_run:
-        for override in expired_user_overrides:
-            write_operational_log(
-                event_type="subject_user_override_expired",
-                subject_id=str(override["subject_id"]),
-                message="User override expired and was cleared.",
-                details=override,
-            )
-        for override in expired_server_overrides:
-            write_operational_log(
-                event_type="subject_server_override_expired",
-                subject_id=str(override["subject_id"]),
-                message="Subject server override expired and was cleared.",
-                details=override,
-            )
+            for rows, event_type, message in (
+                (expired_user_overrides, "subject_user_override_expired", "User override expired and was cleared."),
+                (expired_server_overrides, "subject_server_override_expired", "Subject server override expired and was cleared."),
+            ):
+                for override in rows:
+                    events.append(write_operational_log_in_connection(
+                        connection, event_type=event_type, subject_id=str(override["subject_id"]),
+                        level="info", message=message, details=override, component="fwrouter-api",
+                        event_category=classify_event(event_type, details=override),
+                    ))
+
+    for event in events:
+        publish_committed_operational_event(event)
 
     return {
         "dry_run": dry_run,

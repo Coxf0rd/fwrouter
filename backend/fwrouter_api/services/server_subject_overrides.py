@@ -242,6 +242,7 @@ def clear_subject_server_override(
     """Clear manual server override and return subject to global/auto behavior."""
 
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row_before = connection.execute(
             """
             SELECT

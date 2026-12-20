@@ -635,3 +635,87 @@ def test_explicit_mode_validation_preserves_xray_and_other_provider_boundaries(k
         subject["implementation_kind"] = "provider-a"
         assert _validate_subject_admin_mode(subject, "direct") is None
         assert _validate_subject_user_mode(subject, "vpn")["code"] == "SUBJECT_MODE_FORBIDDEN"
+
+
+@pytest.mark.parametrize("reject_event", [False, True])
+def test_override_expiry_uses_one_cutoff_and_commits_events_with_deletions(monkeypatch, tmp_path, reject_event):
+    import json
+    import sqlite3
+    from contextlib import contextmanager
+
+    from fwrouter_api.core.config import get_settings
+    from fwrouter_api.services import subject_policy
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("fixed")
+    _seed_subject("lan:later")
+    _seed_subject("lan:expired")
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+               stable_key, desired_mode, runtime_state, is_active)
+               VALUES ('xr:expired', 'explicit_external_client', 'vless_client', 'xray',
+                       'xr:expired', 'enabled', 'active', 1)"""
+        )
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until) VALUES
+               ('lan:expired', 'vpn', '2026-01-01 00:00:00'), ('lan:later', 'direct', '2026-01-01 00:00:01')"""
+        )
+        connection.execute(
+            """INSERT INTO subject_server_overrides
+               (subject_id, selected_target_kind, selected_server_id, selected_until) VALUES
+               ('xr:expired', 'vpn_auto', NULL, '2026-01-01 00:00:00'),
+               ('lan:later', 'server', 'fixed', '2026-01-01 00:00:01')"""
+        )
+
+    @contextmanager
+    def expiry_session():
+        with db_session() as connection:
+            ticks = iter(["2026-01-01 00:00:00"])
+            connection.create_function("current_timestamp", 0, lambda: next(ticks, "2026-01-01 00:00:02"))
+            if reject_event:
+                connection.execute(
+                    """CREATE TEMP TRIGGER reject_expiry BEFORE INSERT ON main.operational_logs
+                       WHEN NEW.event_type = 'subject_server_override_expired'
+                       BEGIN SELECT RAISE(ABORT, 'expiry refused'); END"""
+                )
+            yield connection
+
+    monkeypatch.setattr(subject_policy, "db_session", expiry_session)
+    path = get_settings().paths.operational_events_path
+
+    def snapshot():
+        with db_session() as connection:
+            users = {r[0] for r in connection.execute("SELECT subject_id FROM subject_user_overrides")}
+            servers = {r[0] for r in connection.execute("SELECT subject_id FROM subject_server_overrides")}
+            logs = {r[0]: r[1] for r in connection.execute(
+                "SELECT event_id, subject_id FROM operational_logs WHERE event_type IN "
+                "('subject_server_override_expired', 'subject_user_override_expired')"
+            )}
+        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        mirrored = {r["event_id"]: r["subject_id"] for r in lines if r["event_type"] in {
+            "subject_server_override_expired", "subject_user_override_expired",
+        }}
+        assert mirrored == logs
+        return users, servers, logs
+
+    before = snapshot()
+    preview = subject_policy.expire_subject_overrides()
+    assert preview["expired_user_overrides_count"] == preview["expired_server_overrides_count"] == 1
+    assert preview["expired_server_overrides"][0]["selected_server_id"] == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID
+    assert snapshot() == before
+    if reject_event:
+        with pytest.raises(sqlite3.IntegrityError, match="expiry refused"):
+            subject_policy.expire_subject_overrides(dry_run=False)
+        assert snapshot() == before
+        return
+
+    result = subject_policy.expire_subject_overrides(dry_run=False)
+    assert result == {**preview, "dry_run": False}
+    users, servers, logs = snapshot()
+    assert users == servers == {"lan:later"}
+    assert sorted(logs.values()) == ["lan:expired", "xr:expired"]
+    repeated = subject_policy.expire_subject_overrides(dry_run=False)
+    assert repeated["expired_user_overrides_count"] == repeated["expired_server_overrides_count"] == 0
+    assert snapshot() == (users, servers, logs)

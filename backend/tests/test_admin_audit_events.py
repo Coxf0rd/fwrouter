@@ -1623,3 +1623,37 @@ def test_xray_client_delete_audit_preserves_legacy_type_without_client_id(monkey
     assert row["details"]["event_category"] == "audit"
     assert row["details"]["entity_id"] == expected_entity_id
     assert raw_client_id not in json.dumps(row["details"])
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_repeat_server_clear_audits_only_active_assignment(monkeypatch, active):
+    from contextlib import contextmanager
+    from fwrouter_api.services import server_subject_overrides
+
+    key = "lan:repeat-assignment"
+    _insert_subject(key)
+    with db_session() as connection:
+        connection.execute("INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('fixed', 'Fixed', 'active')")
+        connection.execute(
+            """INSERT INTO subject_server_overrides (subject_id, selected_server_id, selected_until)
+               VALUES (?, 'fixed', datetime('now', ?))""", (key, "+1 day" if active else "-1 day"),
+        )
+
+    statements = []
+
+    @contextmanager
+    def traced_session():
+        with db_session() as connection:
+            connection.set_trace_callback(lambda sql: statements.append(sql.strip().upper()))
+            yield connection
+
+    monkeypatch.setattr(server_subject_overrides, "db_session", traced_session)
+    first = clear_subject_server_override(key, requested_by="pytest")
+    assert first["cleared_override"]["selected_server_id"] == "fixed"
+    assert statements[0] == "BEGIN IMMEDIATE"
+    assert clear_subject_server_override(key, requested_by="pytest")["cleared_override"] is None
+    rows = _audit_rows("server.assignment_changed")
+    assert len(rows) == int(active)
+    if active:
+        assert rows[0]["details"]["previous_value"]["server_id"] == "fixed"
+        assert rows[0]["details"]["new_value"]["server_mode"] == "global"

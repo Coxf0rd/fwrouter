@@ -259,14 +259,31 @@ def write_operational_log(
         "created_at": stored_timestamp,
     }
     event = _row_to_event(row)
+    _publish_operational_event(event, canonical, timestamp, safe_component, category)
+    return event
+
+
+def publish_committed_operational_event(
+    event: dict[str, Any],
+) -> None:
+    """Mirror an event from write_operational_log_in_connection after commit."""
+    canonical = event["details"]
+    row = {**event, "created_at": database_timestamp(event["created_at"]), "details": sanitize_value(canonical)}
+    _publish_operational_event(row, canonical, event["created_at"], canonical["component"], canonical["event_category"])
+
+
+def _publish_operational_event(
+    event: dict[str, Any], canonical: dict[str, Any], timestamp: str, component: str, category: str,
+) -> None:
+    """Mirror an already committed operational row to JSONL."""
     _append_jsonl(
         get_settings().paths.operational_events_path,
         {
             "event_id": event["event_id"],
             "timestamp": timestamp,
-            "severity": level,
+            "severity": event["level"],
             "level": event["level"],
-            "component": safe_component,
+            "component": component,
             "event_category": category,
             "event_code": canonical["event_code"],
             "schema_version": canonical["schema_version"],
@@ -278,7 +295,6 @@ def write_operational_log(
             "created_at": event["created_at"],
         },
     )
-    return event
 
 
 def write_operational_log_in_connection(
@@ -290,6 +306,7 @@ def write_operational_log_in_connection(
     details: dict[str, Any],
     component: str,
     event_category: str = "diagnostic",
+    subject_id: str | None = None,
 ) -> dict[str, Any]:
     """Insert a canonical event in a caller-owned transaction without nesting DB sessions."""
     event_id = str(uuid4())
@@ -314,13 +331,13 @@ def write_operational_log_in_connection(
         """INSERT INTO operational_logs
         (event_id, level, event_type, subject_id, message, details_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (event_id, level, event_type, None, safe_message, _json_dumps(canonical), database_timestamp(timestamp)),
+        (event_id, level, event_type, subject_id, safe_message, _json_dumps(canonical), database_timestamp(timestamp)),
     )
     return {
         "event_id": event_id,
         "level": level,
         "event_type": event_type,
-        "subject_id": None,
+        "subject_id": subject_id,
         "message": safe_message,
         "details": canonical,
         "created_at": timestamp,
