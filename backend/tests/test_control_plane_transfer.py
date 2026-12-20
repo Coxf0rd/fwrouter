@@ -705,3 +705,48 @@ def test_transfer_keeps_canonical_provider_identity_and_ignores_url_aliases() ->
     for kind in ("external_network_client", "explicit_external_client", "tailscale-nodes"):
         row = {"subject_type": kind, "subject_role": "custom", "implementation_kind": "provider-a"}
         assert _normalized_subject_row(row, normalize_runtime_state=False) == row
+
+
+def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_routing()
+    rows = [
+        ("transfer:ts", " Tailscale_Node ", "unknown", "unknown", "global"),
+        ("transfer:xr", " XRAY ", "unknown", "unknown", "enabled"),
+        ("transfer:custom", "external_network_client", "external_network_source", "provider-a", "global"),
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, desired_mode,
+                stable_key, display_name, runtime_state, is_active, is_deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, 0)""",
+            [(*row, row[0], row[0]) for row in rows],
+        )
+    snapshot = export_control_plane_snapshot(include_secrets=False, write_file=False)["snapshot"]
+    exported = {row["subject_id"]: row for row in snapshot["state"]["subjects"]}
+    for key, stored_type, *_ in rows:
+        assert exported[key]["stored_subject_type"] == stored_type
+
+    with _maintenance_client(monkeypatch, tmp_path) as client:
+        response = client.post(
+            "/api/v2/transfer/control-plane/import",
+            json={"snapshot": snapshot, "normalize_runtime_state": True},
+        )
+    assert response.status_code == 200
+    with db_session() as connection:
+        restored = {
+            row["subject_id"]: (row["subject_type"], row["subject_role"], row["implementation_kind"])
+            for row in connection.execute(
+                "SELECT subject_id, subject_type, subject_role, implementation_kind FROM subjects "
+                "WHERE subject_id LIKE 'transfer:%'"
+            )
+        }
+    assert restored == {
+        "transfer:ts": ("external_network_client", "external_network_source", "tailscale"),
+        "transfer:xr": ("explicit_external_client", "vless_client", "xray"),
+        "transfer:custom": ("external_network_client", "external_network_source", "provider-a"),
+    }
