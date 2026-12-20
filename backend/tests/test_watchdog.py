@@ -1553,7 +1553,7 @@ def external_selector_exchange(monkeypatch):
         },
     }
 
-    def setup(steps, *, apply=True):
+    def setup(steps, *, apply=True, on_read=None):
         remaining = list(steps)
 
         def fake_open(request, *, timeout):
@@ -1577,6 +1577,8 @@ def external_selector_exchange(monkeypatch):
 
             def read(limit):
                 assert limit == 64 * 1024 + 1
+                if on_read is not None:
+                    on_read()
                 return body[:limit]
 
             return nullcontext(SimpleNamespace(status=200, read=read))
@@ -1585,6 +1587,42 @@ def external_selector_exchange(monkeypatch):
         return vpn_runtime_control.get_vpn_runtime_controller(adapter), remaining
 
     return setup
+
+
+@pytest.mark.parametrize("apply", [True, False])
+@pytest.mark.parametrize("replace_at", ["missing", "before", "state", "post", "readback", "stable"])
+def test_external_selector_keeps_selected_registration(monkeypatch, external_selector_exchange, apply, replace_at):
+    from fwrouter_api.services import runtime_adapters as registry
+
+    owner = next(item for item in registry.registered_runtime_adapters(registry.RUNTIME_ROLE_VPN_DATAPLANE)
+                 if item.adapter_id == "external_vpn_module")
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [owner])
+    steps = [
+        ("GET", {"mode": "auto", "active": "edge-A"}),
+        ("POST", {"ok": True, "applied": apply, "selected_target_id": "edge-B"}),
+        ("GET", {"mode": "auto", "active": "edge-B" if apply else "edge-A"}),
+    ]
+    count = {"missing": 0, "before": 0, "state": 1, "post": 2, "readback": 3, "stable": 3}[replace_at]
+
+    def on_read():
+        if not remaining and replace_at != "stable":
+            registry.register_runtime_adapter(owner)
+
+    controller, remaining = external_selector_exchange(steps[:count], apply=apply, on_read=on_read)
+    controller.registration = None if replace_at == "missing" else owner
+    if replace_at == "before":
+        registry.register_runtime_adapter(owner)
+    result = controller.failover(
+        apply=apply, reason="receipt-fixture", update_ping_state=False, candidate_limit=3, timeout_ms=4000,
+    )
+    assert remaining == []
+    assert result["ok"] is (replace_at == "stable")
+    assert result["applied"] is (replace_at == "stable" and apply)
+    if replace_at != "stable":
+        assert result["action"] == "none"
+        assert result["runtime_state"]["ready"] is False
+        assert result["runtime_state"]["active_target_id"] is None
+        assert result["runtime_state"]["selector_state"] is None
 
 
 @pytest.mark.parametrize("case", ["manual", "disabled", "invalid", "http-exception", "recursive-json"])

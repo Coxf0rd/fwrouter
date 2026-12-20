@@ -552,7 +552,7 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
         selector_state = None
         error_message = None
         supported = self._selector_supported()
-        if supported:
+        if supported and self._recovery_owner_current():
             try:
                 payload = self._read_selector_state()
                 if payload is None or ("ok" in payload and payload["ok"] is not True):
@@ -567,9 +567,13 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
                 selector_state = {"selection_mode": mode, "active_target_id": target}
             except (OSError, ValueError, HTTPException, RecursionError):
                 error_message = "External selector state is unavailable or invalid."
+        current = self._recovery_owner_current()
+        if not current:
+            selection_mode, active_target_id, selector_state = "unknown", None, None
+            error_message = "External selector registration is unavailable."
         return {
             "path_key": self._path_key(active_target_id=active_target_id),
-            "ready": bool(self.vpn_adapter.get("ready")) and (not supported or selection_mode in {"auto", "manual"}),
+            "ready": current and bool(self.vpn_adapter.get("ready")) and (not supported or selection_mode in {"auto", "manual"}),
             "selection_mode": selection_mode,
             "active_target_id": active_target_id,
             "active_target_valid": active_target_id is not None,
@@ -623,7 +627,11 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
             "timeout_ms": timeout_ms,
         }
         try:
+            if not self._recovery_owner_current():
+                return unconfirmed(self.get_state())
             response = self._post_selector_failover(payload)
+            if not self._recovery_owner_current():
+                return unconfirmed(self.get_state())
             applied, explicit_noop = response.get("applied"), response.get("noop", False)
             if response.get("ok") is not True or type(applied) is not bool or type(explicit_noop) is not bool:
                 return unconfirmed(state)
@@ -647,7 +655,7 @@ class ExternalVpnRuntimeController(VpnRuntimeController):
                     return unconfirmed(state)
                 noop = False
         except (OSError, ValueError, HTTPException, RecursionError):
-            return unconfirmed(state)
+            return unconfirmed(state if self._recovery_owner_current() else self.get_state())
 
         after = self.get_state()
         expected = selected if apply else before
