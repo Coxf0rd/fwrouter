@@ -1003,12 +1003,25 @@ def recover_startup_xray_subscription_profiles() -> dict[str, Any]:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.xray_vpn_auto_pending import (
+        _pending_fixed_owner,
         clear_pending_revision_after_success,
         get_xray_vpn_auto_pending_state,
     )
 
     with xray_writer_guard():
         pending = get_xray_vpn_auto_pending_state()
+        if _pending_fixed_owner(pending):
+            # Leave retry and completion to the fixed owner, but still surface
+            # any outstanding Xray checkpoint before reporting deferral.
+            from fwrouter_api.services.xray_subscription_service import (
+                subscription_inventory_checkpoint_write_gate,
+            )
+
+            checkpoint = subscription_inventory_checkpoint_write_gate()
+            if not checkpoint.get("ok"):
+                return checkpoint
+            return {"ok": False, "status": "pending", "reason": "fixed_owner_pending",
+                    "pending": True, "last_good_retained": True}
         revision = int(pending.get("revision") or 0) if pending.get("pending") else None
         result = _recover_startup_xray_subscription_profiles_under_guard()
         auto_result = result.get("vpn_auto_reconcile") if isinstance(result.get("vpn_auto_reconcile"), dict) else result

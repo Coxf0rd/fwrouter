@@ -2058,3 +2058,40 @@ def test_startup_native_staged_failure_does_not_skip_or_repeat_publication(monke
     assert result["status"] == "pending"
     assert result["error_code"] == "MIHOMO_UDP_POLICY_RECEIPT_UNCONFIRMED"
     assert calls == ["vpn-auto"]
+
+
+@pytest.mark.parametrize("checkpoint_clear", [False, True])
+def test_startup_preserves_pending_fixed_owner_and_checkpoint_gate(monkeypatch, tmp_path, checkpoint_clear):
+    from fwrouter_api.services import bootstrap, xray_subscription_service, xray_vpn_auto_pending as pending
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        marker = pending.mark_xray_vpn_auto_pending(
+            connection, trigger="global_fixed_server", immediate=True,
+            workflow={"kind": "global_fixed_server", "phase": "intent"},
+        )
+    checks = []
+
+    def checkpoint_gate():
+        assert xray_writer_guard_is_held()
+        checks.append(True)
+        if checkpoint_clear:
+            return {"ok": True}
+        return {"ok": False, "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"}
+
+    monkeypatch.setattr(xray_subscription_service, "subscription_inventory_checkpoint_write_gate", checkpoint_gate)
+    monkeypatch.setattr(
+        bootstrap, "_recover_startup_xray_subscription_profiles_under_guard",
+        lambda: pytest.fail("startup must leave the fixed workflow to its owner"),
+    )
+    result = recover_startup_xray_subscription_profiles()
+    assert checks == [True]
+    assert result["ok"] is False
+    if checkpoint_clear:
+        assert result["status"] == "pending" and result["reason"] == "fixed_owner_pending"
+    else:
+        assert result["error_code"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+    with db_session() as connection:
+        assert pending._load_row(connection) == marker

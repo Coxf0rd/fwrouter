@@ -1259,6 +1259,7 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.xray_vpn_auto_pending import (
+        _pending_fixed_owner,
         clear_pending_revision_after_success,
         get_xray_vpn_auto_pending_state,
     )
@@ -1297,7 +1298,11 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
         _write_subscription_terminal_event(blocked)
         return blocked
     pending = get_xray_vpn_auto_pending_state()
-    revision = int(pending.get("revision") or 0) if pending.get("pending") else None
+    revision = (
+        pending.get("revision")
+        if pending.get("pending") and not _pending_fixed_owner(pending)
+        and type(pending.get("revision")) is int else None
+    )
     from fwrouter_api.services.provider_managed import collect_provider_applied_receipts, record_verified_provider_material
 
     with collect_provider_applied_receipts(inventory_admission) as provider_receipts:

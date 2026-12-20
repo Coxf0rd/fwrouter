@@ -660,3 +660,49 @@ def test_invalid_fixed_revision_blocks_generic_and_owned_generation(invalid):
     assert pending.request_xray_vpn_auto_apply_now(requested_by="pytest") == result
     with db_session() as connection:
         assert pending._load_row(connection) == marker
+
+
+def test_scheduler_dispatches_due_fixed_owner_without_generic_inventory_probes(monkeypatch):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    now = datetime.fromisoformat(marker["due_at"].replace("Z", "+00:00"))
+    monkeypatch.setattr(pending, "_confirmed_applied_config_drift", lambda: pytest.fail("generic drift probe"))
+    monkeypatch.setattr(pending, "_inventory_and_runtime_authoritative", lambda: pytest.fail("generic inventory probe"))
+    calls = []
+    monkeypatch.setattr(pending, "submit_xray_vpn_auto_reconcile", lambda **kw: calls.append(kw) or {"ok": True, "status": "dispatched"})
+    result = pending.dispatch_due_xray_vpn_auto_reconcile(now=now)
+    assert result["status"] == "dispatched"
+    assert calls == [{"requested_by": "runtime_convergence_scheduler", "bypass": False, "expected_revision": marker["revision"]}]
+
+    assert _finish_revision(marker["revision"], ok=False, now=now)
+    retry = now + timedelta(seconds=XRAY_VPN_AUTO_RETRY_SECONDS)
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry - timedelta(seconds=1))["status"] == "not_due"
+    assert len(calls) == 1
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry)["status"] == "dispatched"
+    assert calls[1] == calls[0]
+    assert pending._defer_revision(marker["revision"], now=retry)
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry)["status"] == "dispatched"
+    assert calls[2] == calls[0]
+
+
+def test_subscription_publication_does_not_claim_fixed_owner(monkeypatch):
+    from fwrouter_api.services import subscription_pipeline, xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    monkeypatch.setattr(pending, "clear_pending_revision_after_success",
+                        lambda *_: pytest.fail("subscription cannot claim fixed completion"))
+    monkeypatch.setattr(
+        subscription_pipeline, "_apply_prepared_subscription_refresh_under_xray_guard",
+        lambda *_args, **_kwargs: {
+            "ok": True, "runtime_verified": True,
+            "xray_vpn_auto_reconcile": {"ok": True, "status": "success"},
+            "xray_profile_reconcile": {"ok": True, "status": "success"},
+            "final_mihomo_reconcile": {"ok": True},
+            "public_profile_promote": {"profiles_count": 1, "nodes_count": 2},
+        },
+    )
+    result = subscription_pipeline.apply_prepared_subscription_refresh({"ok": True})
+    assert result["ok"] and "pending_revision_cleared" not in result
+    with db_session() as connection:
+        assert pending._load_row(connection) == marker

@@ -630,13 +630,17 @@ def dispatch_due_xray_vpn_auto_reconcile(*, now: datetime | None = None) -> dict
     state = get_xray_vpn_auto_pending_state()
     if not bool(state.get("pending")):
         return {"ok": True, "status": "not_pending", "pending": False}
-    if _pending_fixed_owner(state) and type(state.get("revision")) is not int:
+    fixed_owner = _pending_fixed_owner(state)
+    if fixed_owner and type(state.get("revision")) is not int:
         return _invalid_fixed_revision()
-    critical_drift = _confirmed_applied_config_drift()
-    recovery_bypass = critical_drift or str(state.get("status") or "") == "deferred"
+    # Fixed recovery owns its own native checks. Optional Xray may have
+    # neither a managed runtime nor authoritative subscription inventory.
+    recovery_bypass = not fixed_owner and (
+        _confirmed_applied_config_drift() or state.get("status") == "deferred"
+    )
     if not pending_is_due(state, now=now, bypass=recovery_bypass):
         return {"ok": True, "status": "not_due", "pending": bool(state.get("pending")), "revision": state.get("revision")}
-    if not _inventory_and_runtime_authoritative():
+    if not fixed_owner and not _inventory_and_runtime_authoritative():
         revision = int(state.get("revision") or 0)
         _defer_revision(revision)
         return {"ok": True, "status": "deferred", "pending": True, "revision": revision}

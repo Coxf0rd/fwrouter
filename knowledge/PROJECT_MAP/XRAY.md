@@ -251,6 +251,14 @@ does not mean unified completion. Generic startup/generation and legacy admissio
 must not bypass an unfinished fixed workflow. Newer auto intent supersedes it
 through the same revisioned persistence mechanism.
 
+While a fixed workflow is pending, startup checks for an outstanding Xray
+checkpoint and leaves convergence to the fixed owner. Generic subscription
+publication cannot consume that revision. The scheduler respects the retry
+deadline and dispatches the existing fixed revision even when optional Xray
+has no authoritative inventory. The fixed owner still checks runtime
+applicability and native evidence. An invalid revision blocks dispatch and
+generation without discarding the marker.
+
 Fresh source/artifact/active/native proof may avoid an unnecessary Xray apply.
 Confirmed readable binding drift is reconciled by the existing staged generation
 owner; missing or UNKNOWN proof does not authorize a speculative reload. Original
