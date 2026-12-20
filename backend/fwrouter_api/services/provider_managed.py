@@ -403,8 +403,9 @@ def _check_mutation_fences(binding: dict[str, Any], *, selection_revision: int,
 
 def _active_provider_runtime_incarnation() -> str | None:
     try:
-        from fwrouter_api.services.runtime_adapters import active_runtime_adapter, runtime_adapter_operations, RUNTIME_ROLE_VPN_DATAPLANE
-        operations = runtime_adapter_operations(active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE))
+        from fwrouter_api.services.runtime_adapters import RUNTIME_ROLE_VPN_DATAPLANE, active_runtime_with_operations
+
+        _, operations = active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
         reader = getattr(operations, "runtime_incarnation", None)
         return str(reader(timeout_seconds=2.0) or "") if callable(reader) else None
     except Exception:

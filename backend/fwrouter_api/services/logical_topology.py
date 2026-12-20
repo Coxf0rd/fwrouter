@@ -18,9 +18,8 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_LOGICAL_MEMBER_PROBE,
     RUNTIME_CAPABILITY_LIST_SERVERS,
     RUNTIME_ROLE_VPN_DATAPLANE,
-    active_runtime_adapter,
+    active_runtime_with_operations,
     runtime_capabilities as _runtime_capabilities,
-    runtime_adapter_operations,
 )
 from fwrouter_api.services.logs import write_operational_log_in_connection
 from fwrouter_api.services.events import safe_human_label
@@ -40,8 +39,7 @@ _PROVIDER_VERIFICATION_DELAYS: ContextVar[tuple[str, str, str, set[int]] | None]
 
 
 def _runtime_context() -> tuple[dict[str, Any], Any | None, set[str]]:
-    adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
-    operations = runtime_adapter_operations(adapter)
+    adapter, operations = active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
     capabilities = _runtime_capabilities(adapter)
     return adapter, operations, capabilities
 

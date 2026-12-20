@@ -467,19 +467,31 @@ def runtime_adapter_operations(
     *,
     registration: RuntimeAdapterRegistration | None = None,
 ) -> Any | None:
-    if registration is not None:
-        if registration.role != _normalize_token(adapter.get("role")) or registration.adapter_id != _normalize_token(adapter.get("adapter_id")):
-            return None
-        return registration.operations_factory(adapter) if registration.operations_factory else None
     role = _normalize_token(adapter.get("role"))
     adapter_id = _normalize_token(adapter.get("adapter_id"))
-    for registration in registered_runtime_adapters(role):
-        if registration.adapter_id != adapter_id:
-            continue
-        if registration.operations_factory is None:
-            return None
-        return registration.operations_factory(adapter)
-    return None
+    if not role or not adapter_id or adapter_id == "none":
+        return None
+    if registration is None:
+        registration = next(
+            (item for item in registered_runtime_adapters(role) if item.adapter_id == adapter_id), None
+        )
+    if registration is None or registration.role != role or registration.adapter_id != adapter_id:
+        return None
+    # Re-registration can produce an equal record with a different owner.
+    # A factory may itself replace its registration while creating operations.
+    factory = registration.operations_factory
+    if factory is None or not any(item is registration for item in _RUNTIME_ADAPTER_REGISTRY):
+        return None
+    operations = factory(adapter)
+    return operations if any(item is registration for item in _RUNTIME_ADAPTER_REGISTRY) else None
+
+
+def active_runtime_with_operations(role: str) -> tuple[dict[str, Any], Any | None]:
+    """Resolve one adapter and obtain operations from that exact registration."""
+    adapter, registration = active_runtime_adapter_selection(role)
+    if registration is None:
+        return adapter, None
+    return adapter, runtime_adapter_operations(adapter, registration=registration)
 
 
 def runtime_adapter_selection_is_current(

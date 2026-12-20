@@ -996,6 +996,75 @@ def test_runtime_registry_allows_role_implementation_switch(monkeypatch) -> None
     assert calls == ["resolver", "factory", "resolver", "factory"]
 
 
+def test_stale_registration_with_same_id_cannot_create_operations(monkeypatch) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    old = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="same", capabilities=frozenset(), priority=1,
+        replacement_targets=frozenset(), resolver=lambda: {"source": {"kind": "old"}},
+        operations_factory=lambda _adapter: calls.append("old") or object(),
+    )
+    register_runtime_adapter(old)
+    adapter, selected = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert selected is not None
+    register_runtime_adapter(replace(old))
+    replacement = registered_runtime_adapters()[0]
+    assert replacement == selected and replacement is not selected
+    assert runtime_adapter_operations(adapter, registration=selected) is None
+    assert calls == []
+
+
+def test_active_runtime_with_operations_uses_one_exact_registration(monkeypatch) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    operations = object()
+
+    def factory(adapter):
+        calls.append(("factory", adapter["source"]))
+        return operations
+
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="active", capabilities=frozenset(), priority=1,
+        replacement_targets=frozenset(), resolver=lambda: calls.append(("resolver",)) or {"source": {"owner": "a"}},
+        operations_factory=factory,
+    ))
+    adapter, resolved = runtime_adapters.active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert adapter["adapter_id"] == "active" and resolved is operations
+    assert calls == [("resolver",), ("factory", {"owner": "a"})]
+
+    stale = runtime_adapters._RUNTIME_ADAPTER_REGISTRY[0]
+    calls.clear()
+
+    def replace_in_factory(_adapter):
+        runtime_adapters.register_runtime_adapter(replace(stale, resolver=lambda: {"owner": "b"}))
+        return operations
+
+    register_runtime_adapter(replace(stale, operations_factory=replace_in_factory))
+    _, result = runtime_adapters.active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert result is None
+    assert calls == [("resolver",)]
+
+
+def test_absent_runtime_does_not_bind_to_reserved_none_id(monkeypatch) -> None:
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="none", capabilities=frozenset(), priority=1,
+        replacement_targets=frozenset(), resolver=lambda: None,
+        operations_factory=lambda _: pytest.fail("unselected registration must not supply operations"),
+    ))
+    adapter, operations = runtime_adapters.active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert adapter["adapter_id"] == "none" and operations is None
+    assert runtime_adapter_operations(adapter) is None
+
+
 def test_runtime_adapter_exposes_external_explicit_client_replacement(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

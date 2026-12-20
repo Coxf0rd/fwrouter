@@ -22,9 +22,8 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LIST_SERVERS,
     RUNTIME_ROLE_VPN_DATAPLANE,
-    active_runtime_adapter,
+    active_runtime_with_operations,
     runtime_capabilities as _runtime_capabilities,
-    runtime_adapter_operations,
 )
 from fwrouter_api.services.server_ping import check_server_delay, check_server_delays
 from fwrouter_api.services.auto_eligibility import auto_eligible_sql, is_auto_eligible
@@ -612,8 +611,7 @@ def _runtime_apply_selector_available(adapter: dict[str, Any], operations: Any |
 
 
 def _active_selector_runtime() -> tuple[dict[str, Any], Any | None]:
-    adapter = active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE)
-    return adapter, runtime_adapter_operations(adapter)
+    return active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
 
 
 def _runtime_health_or_error(

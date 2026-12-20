@@ -3965,3 +3965,40 @@ def test_selector_rejects_malformed_capabilities(declared) -> None:
     operations = SimpleNamespace(apply_server_to_selector=lambda: pytest.fail("unexpected selector change"))
     assert not selector_service._runtime_apply_selector_available({"capabilities": declared}, operations)
     assert selector_service._runtime_apply_selector_available({"capabilities": ["apply_selector"]}, operations)
+
+
+@pytest.mark.parametrize("consumer", ["selector", "logical_topology", "provider"])
+def test_runtime_consumers_do_not_bind_old_descriptor_to_replacement(monkeypatch, consumer) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import logical_topology, provider_managed, runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+
+    def unexpected_factory(_adapter):
+        pytest.fail("the old selection cannot acquire either implementation")
+
+    def initial_resolver():
+        calls.append("initial")
+        register_runtime_adapter(replace(
+            initial, resolver=lambda: {"ready": True, "source": {"kind": "new"}},
+            operations_factory=unexpected_factory,
+        ))
+        return {"ready": True, "source": {"kind": "old"}}
+
+    initial = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="same-id",
+        capabilities=frozenset({RUNTIME_CAPABILITY_HEALTH}), priority=1,
+        replacement_targets=frozenset(), resolver=initial_resolver,
+        operations_factory=unexpected_factory,
+    )
+    register_runtime_adapter(initial)
+    if consumer == "selector":
+        _, operations = selector_service._active_selector_runtime()
+        assert operations is None
+    elif consumer == "logical_topology":
+        _, operations, _ = logical_topology._runtime_context()
+        assert operations is None
+    else:
+        assert provider_managed._active_provider_runtime_incarnation() is None
+    assert calls == ["initial"]

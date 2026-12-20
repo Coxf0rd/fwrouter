@@ -41,8 +41,7 @@ def test_malformed_capabilities_cannot_authorize_bulk_probe(monkeypatch, bound) 
         get_logical_group_state=unexpected, probe_logical_group=unexpected, probe_logical_groups=unexpected,
     )
     monkeypatch.setattr(logical_topology, "db_session", unexpected)
-    monkeypatch.setattr(logical_topology, "active_runtime_adapter", lambda _role: adapter)
-    monkeypatch.setattr(logical_topology, "runtime_adapter_operations", lambda _adapter: operations)
+    monkeypatch.setattr(logical_topology, "active_runtime_with_operations", lambda _role: (adapter, operations))
     runtime = (adapter, operations, ("test", "owner", "generation")) if bound else None
     assert logical_topology.check_logical_server_delays(["test"], _bound_runtime=runtime) is None
 
