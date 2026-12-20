@@ -1874,3 +1874,31 @@ def test_fixed_generation_jobs_keep_recovery_and_saved_receipt_distinct(owner, v
     assert _fixed_generation_jobs(
         {"owner_job_id": owner}, token, job_id="recovery", already_verified=verified,
     ) == expected
+
+
+def test_fixed_completion_requires_original_generation_even_when_saved_snapshot_matches():
+    from fwrouter_api.services.server_global_selection import _fixed_completion_workflow_matches
+
+    token = {"pending_revision": 5}
+    unchanged = {"phase": "xray_verified", "mihomo_generation_mode": "unchanged"}
+    workflow = dict(unchanged, pending_revision=5)
+    assert _fixed_completion_workflow_matches(unchanged, workflow, token)
+    assert not _fixed_completion_workflow_matches(workflow, workflow, token)
+    assert not _fixed_completion_workflow_matches(unchanged, workflow, {"pending_revision": 6})
+    changed = {
+        "phase": "xray_verified",
+        "mihomo_generation_reservation": {"operation_id": "original"},
+        "mihomo_generation_receipt": {"publication_verified": True},
+    }
+    changed_workflow = dict(changed, pending_revision=5)
+    assert not _fixed_completion_workflow_matches(changed, changed_workflow, token)
+    token.update(changed)
+    assert not _fixed_completion_workflow_matches(unchanged, workflow, token)
+    assert _fixed_completion_workflow_matches(changed, changed_workflow, token)
+    for replacement in (
+        {"mihomo_generation_mode": "unchanged"},
+        {"mihomo_generation_reservation": {"operation_id": "replacement"}},
+        {"mihomo_generation_receipt": {"publication_verified": 1}},
+    ):
+        swapped = {**changed, **replacement}
+        assert not _fixed_completion_workflow_matches(swapped, dict(swapped, pending_revision=5), token)

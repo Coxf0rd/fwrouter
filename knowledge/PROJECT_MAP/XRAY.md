@@ -277,6 +277,12 @@ must contain the exact configuration active before replacement. Reservation,
 resume and receipt validation check that binding. A failed check leaves the
 existing workflow and selection revision intact.
 
+Final fixed completion rechecks the checkpoint under the writer guard before
+opening the SQLite write transaction. Inside that transaction the complete
+stored workflow must match the verified snapshot, including the original
+Mihomo reservation and receipt. A same-revision replacement leaves the
+marker pending and does not authorize checkpoint cleanup.
+
 The fixed Xray generation callback proves exact fail-closed REJECT/unselected
 Mihomo membership after its owned restart; it does not claim final fixed
 selection. It binds the captured runtime target separately from logical server

@@ -2549,7 +2549,7 @@ def test_global_fixed_server_expires_after_backend_ttl(monkeypatch, tmp_path: Pa
     assert routing["apply_state"] == "pending"
 
 
-def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path: Path) -> None:
+def _prepare_fixed_completion(monkeypatch, tmp_path: Path):
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     with db_session() as connection:
@@ -2622,6 +2622,57 @@ def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path:
         },
     )
 
+    return client, applied_targets
+
+
+@pytest.mark.parametrize("drift", ["receipt", "operation", "core_mode", "typed_revision", "checkpoint"])
+def test_fixed_completion_retains_pending_on_same_revision_drift(monkeypatch, tmp_path, drift):
+    from fwrouter_api.services import mihomo_reconcile, server_global_selection as selection
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save
+
+    _, applied_targets = _prepare_fixed_completion(monkeypatch, tmp_path)
+    original_readback = selection._fixed_xray_readback
+    snapshots = []
+
+    def final_readback():
+        proof = original_readback()
+        with db_session() as connection:
+            marker = _load_row(connection)
+            workflow = marker["workflow"]
+            if workflow["phase"] != "xray_verified":
+                return proof
+            if drift == "receipt":
+                workflow["mihomo_generation_receipt"]["job_id"] = "other-producer"
+            elif drift == "operation":
+                workflow["xray_generation_operation_id"] = "foreign-operation"
+            elif drift == "core_mode":
+                workflow["core_live_mode"] = "vpn"
+            elif drift == "typed_revision":
+                workflow["selection_revision"] = float(workflow["selection_revision"])
+            else:
+                monkeypatch.setattr(mihomo_reconcile, "_fixed_generation_checkpoint_matches", lambda *_: False)
+            if drift != "checkpoint":
+                _save(connection, marker)
+            snapshots.append(marker)
+        return proof
+
+    monkeypatch.setattr(selection, "_fixed_xray_readback", final_readback)
+    monkeypatch.setattr(mihomo_reconcile, "_cleanup_fixed_generation_checkpoint",
+                        lambda *_: pytest.fail("unsettled checkpoint must be retained"))
+    result = selection.apply_global_fixed_server("sub:fixed", requested_by="pytest", job_id="fixed-test")
+    assert len(snapshots) == 1, result
+    assert applied_targets == [("vpn-global", "Fixed Display [ab12cd34]")]
+    assert result["ok"] is False
+    assert result["error_code"] == (
+        "GLOBAL_FIXED_SERVER_FINAL_PROOF_FAILED" if drift == "checkpoint" else "GLOBAL_FIXED_SERVER_STALE"
+    )
+    with db_session() as connection:
+        assert _load_row(connection) == snapshots[0]
+    assert snapshots[0]["pending"] is True
+
+
+def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path: Path) -> None:
+    client, applied_targets = _prepare_fixed_completion(monkeypatch, tmp_path)
     response = client.post(
         "/api/v2/routing/global/fixed-server",
         json={"server_id": "sub:fixed", "requested_by": "ui", "confirm_switch": True},

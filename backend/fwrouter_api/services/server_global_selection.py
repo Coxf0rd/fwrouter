@@ -809,6 +809,29 @@ def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
     )
 
 
+def _fixed_completion_workflow_matches(
+    saved: dict[str, Any], workflow: dict[str, Any], token: dict[str, Any],
+) -> bool:
+    """Compare the durable snapshot and the generation originally acquired by this owner."""
+    import json
+
+    expected = dict(workflow)
+    revision = expected.pop("pending_revision", None)
+    if type(revision) is not int or revision != token.get("pending_revision"):
+        return False
+    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
+    if json.dumps(saved, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        return False
+    keys = ("mihomo_generation_reservation", "mihomo_generation_receipt")
+    generation = [saved.get(key) for key in keys]
+    if generation == [None, None]:
+        if saved.get("mihomo_generation_mode") != "unchanged":
+            return False
+    elif saved.get("mihomo_generation_mode") is not None or not all(isinstance(v, dict) for v in generation):
+        return False
+    return json.dumps(generation, sort_keys=True) == json.dumps([token.get(key) for key in keys], sort_keys=True)
+
+
 def _fixed_generation_sha256(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(
         character in "0123456789abcdef" for character in value
@@ -2424,7 +2447,11 @@ def apply_global_fixed_server(
         final_core_proof = _fixed_core_readback()
         final_xray_proof = _fixed_xray_readback()
         if (
-            not final_native_proof.get("ok")
+            (isinstance(generation_reservation, dict)
+             and not _fixed_generation_receipt_valid(
+                 generation_reservation, workflow.get("mihomo_generation_receipt"),
+             ))
+            or not final_native_proof.get("ok")
             or final_native_proof.get("fixed_runtime_target") != mihomo_target
             or final_core_proof.get("ok") is not True
             or final_core_proof.get("apply_id") != workflow.get("core_apply_id")
@@ -2463,6 +2490,7 @@ def apply_global_fixed_server(
         )
 
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             route = connection.execute(
                 """SELECT server_mode, desired_fixed_server_id, applied_fixed_server_id,
                           fixed_server_until, apply_state, error_code, error_message,
@@ -2491,7 +2519,7 @@ def apply_global_fixed_server(
                     != tuple(token.get("core_snapshot") or ())
                 or tuple(token.get("core_snapshot") or ())[:2] != ("enabled", "managed")
                 or not isinstance(pending, dict) or pending.get("pending") is not True
-                or pending.get("revision") != pending_revision
+                or type(pending.get("revision")) is not int or pending.get("revision") != pending_revision
                 or not isinstance(saved_workflow, dict)
                 or saved_workflow.get("kind") != "global_fixed_server"
                 or saved_workflow.get("phase") != "xray_verified"
@@ -2506,6 +2534,7 @@ def apply_global_fixed_server(
                 or saved_workflow.get("xray_config_sha256") != final_xray_proof.get("active_config_sha256")
                 or saved_workflow.get("xray_runtime_incarnation") != final_xray_proof.get("runtime_incarnation")
                 or saved_workflow.get("xray_artifact_sha256") != final_xray_proof.get("artifact_sha256")
+                or not _fixed_completion_workflow_matches(saved_workflow, workflow, token)
                 or not _complete_revision_in_connection(connection, pending_revision)
             ):
                 connection.rollback()
