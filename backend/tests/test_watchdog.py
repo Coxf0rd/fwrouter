@@ -1747,6 +1747,14 @@ def test_external_selector_preview_keeps_candidate_separate_from_readback(
         }
 
 
+def _select_external_watchdog_adapter(monkeypatch, adapter):
+    from fwrouter_api.services import runtime_adapters as registry
+
+    owner = next(item for item in registry.registered_runtime_adapters(registry.RUNTIME_ROLE_VPN_DATAPLANE)
+                 if item.adapter_id == adapter["adapter_id"])
+    monkeypatch.setattr(watchdog_service, "active_runtime_adapter_selection", lambda _role: (adapter, owner))
+
+
 def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -1767,7 +1775,7 @@ def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_pa
         "contour": {"adapter": "external_vpn_module"},
         "reason": "external_vpn_module_ready",
     }
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
+    _select_external_watchdog_adapter(monkeypatch, external_adapter)
     monkeypatch.setattr(
         "fwrouter_api.services.vpn_runtime_control.get_vpn_auto_state",
         lambda: (_ for _ in ()).throw(AssertionError("external adapter must not read vpn-auto state")),
@@ -1814,7 +1822,7 @@ def test_watchdog_external_vpn_adapter_reports_missing_failover_adapter(monkeypa
         "contour": {"adapter": "external_vpn_module"},
         "reason": "external_vpn_module_ready",
     }
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
+    _select_external_watchdog_adapter(monkeypatch, external_adapter)
     monkeypatch.setattr(
         "fwrouter_api.services.vpn_runtime_control.select_vpn_auto_server",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("external adapter must not switch Mihomo selector")),
@@ -1906,7 +1914,7 @@ def test_watchdog_external_selector_only_adapter_waits_for_health_refresh(monkey
             return FakeResponse({"ok": True, "applied": True, "active_after": "external-b"})
         raise AssertionError(f"unexpected url: {url}")
 
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
+    _select_external_watchdog_adapter(monkeypatch, external_adapter)
     monkeypatch.setattr("fwrouter_api.services.vpn_runtime_control.urlopen", fake_urlopen)
     monkeypatch.setattr("fwrouter_api.services.watchdog._has_scoped_vpn_subjects", lambda: False)
     monkeypatch.setattr(
