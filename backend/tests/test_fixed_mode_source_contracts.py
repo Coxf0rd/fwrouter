@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import hashlib
 from pathlib import Path
-from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
 
