@@ -1384,8 +1384,8 @@ def test_manual_watchdog_requires_confirmation_before_runtime(monkeypatch) -> No
     from fwrouter_api.routes.watchdog import VpnWatchdogCheckRequest, check_vpn_watchdog_endpoint
 
     monkeypatch.setattr(
-        watchdog_service, "_active_watchdog_vpn_adapter",
-        lambda: pytest.fail("Unconfirmed switch reached runtime selection"),
+        watchdog_service, "active_runtime_adapter_selection",
+        lambda _role: pytest.fail("Unconfirmed switch reached runtime selection"),
     )
     response = check_vpn_watchdog_endpoint(VpnWatchdogCheckRequest(allow_switch=True))
 
@@ -1729,7 +1729,7 @@ def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_pa
         "contour": {"adapter": "external_vpn_module"},
         "reason": "external_vpn_module_ready",
     }
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_vpn_dataplane_adapter", lambda: external_adapter)
+    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
     monkeypatch.setattr(
         "fwrouter_api.services.vpn_runtime_control.get_vpn_auto_state",
         lambda: (_ for _ in ()).throw(AssertionError("external adapter must not read vpn-auto state")),
@@ -1776,7 +1776,7 @@ def test_watchdog_external_vpn_adapter_reports_missing_failover_adapter(monkeypa
         "contour": {"adapter": "external_vpn_module"},
         "reason": "external_vpn_module_ready",
     }
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_vpn_dataplane_adapter", lambda: external_adapter)
+    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
     monkeypatch.setattr(
         "fwrouter_api.services.vpn_runtime_control.select_vpn_auto_server",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("external adapter must not switch Mihomo selector")),
@@ -1868,7 +1868,7 @@ def test_watchdog_external_selector_only_adapter_waits_for_health_refresh(monkey
             return FakeResponse({"ok": True, "applied": True, "active_after": "external-b"})
         raise AssertionError(f"unexpected url: {url}")
 
-    monkeypatch.setattr("fwrouter_api.services.watchdog.active_vpn_dataplane_adapter", lambda: external_adapter)
+    monkeypatch.setattr("fwrouter_api.services.watchdog.active_runtime_adapter_selection", lambda _role: (external_adapter, None))
     monkeypatch.setattr("fwrouter_api.services.vpn_runtime_control.urlopen", fake_urlopen)
     monkeypatch.setattr("fwrouter_api.services.watchdog._has_scoped_vpn_subjects", lambda: False)
     monkeypatch.setattr(
@@ -3672,8 +3672,8 @@ def test_watchdog_does_not_initial_select_mapped_target_without_auto_health(
         ),
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.watchdog._active_watchdog_vpn_adapter",
-        lambda: {"adapter_id": "mihomo", "ready": True},
+        "fwrouter_api.services.watchdog.active_runtime_adapter_selection",
+        lambda _role: ({"adapter_id": "mihomo", "ready": True}, None),
     )
     monkeypatch.setattr(
         "fwrouter_api.services.watchdog.detect_recent_vpn_traffic_attempts",
@@ -3726,8 +3726,8 @@ def test_watchdog_initial_selects_when_structural_target_is_invalid(
         },
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.watchdog._active_watchdog_vpn_adapter",
-        lambda: {"adapter_id": "mihomo", "ready": True},
+        "fwrouter_api.services.watchdog.active_runtime_adapter_selection",
+        lambda _role: ({"adapter_id": "mihomo", "ready": True}, None),
     )
     monkeypatch.setattr("fwrouter_api.services.watchdog._has_scoped_vpn_subjects", lambda: False)
     calls: list[dict[str, object]] = []
@@ -4623,3 +4623,77 @@ def test_watchdog_defers_failover_when_probe_health_is_unknown(monkeypatch, tmp_
     assert result["active_check"]["status"] == "unknown"
     assert result["allow_switch"] is False
     assert result["selector"] is None
+
+
+@pytest.mark.parametrize("operation", ["member", "refresh"])
+@pytest.mark.parametrize("timing", ["before", "during", "stable"])
+def test_watchdog_recovery_keeps_selected_registration(monkeypatch, operation, timing) -> None:
+    from fwrouter_api.services import runtime_adapters as registry, vpn_runtime_control as control
+
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+
+    def switch():
+        if timing == "during":
+            registry.register_runtime_adapter(owner)
+
+    def reselect(target, **_kwargs):
+        calls.append(("member", target))
+        switch()
+        return {"ok": True, "logical_runtime_target": target, "active_member_runtime_identity": "next"}
+
+    def refresh(target, **_kwargs):
+        calls.append(("refresh", target))
+        switch()
+        return {"ok": True}
+
+    def publish(server, _snapshot, **_kwargs):
+        calls.append(("publish", server))
+        return {"ok": True}
+
+    operations = SimpleNamespace(request_member_reselection=reselect, request_group_health_refresh=refresh)
+    owner = registry.RuntimeAdapterRegistration(
+        role=registry.RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="watchdog-test", priority=1,
+        capabilities=frozenset({registry.RUNTIME_CAPABILITY_MEMBER_RESELECT,
+                                registry.RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH}),
+        replacement_targets=frozenset(), resolver=lambda: {"ready": True, "source": {"kind": "test"}},
+        operations_factory=lambda _adapter: operations,
+    )
+    registry.register_runtime_adapter(owner)
+    controller = watchdog_service._watchdog_flow_deps().get_vpn_runtime_controller(routing={})
+    assert "registration" not in controller.vpn_adapter
+    monkeypatch.setattr(control, "get_logical_runtime_name", lambda _server: "first")
+    monkeypatch.setattr(control, "list_recovery_vpn_auto_targets", lambda: [("a", "first"), ("b", "second")])
+    monkeypatch.setattr(control, "capture_provider_observation_scopes", lambda _servers: {})
+    monkeypatch.setattr(control, "import_runtime_health_snapshot", publish)
+    if timing == "before":
+        registry.register_runtime_adapter(owner)
+    if operation == "member":
+        result = controller.request_member_reselection(logical_server_id="a")
+    else:
+        result = controller.full_health_refresh(timeout_ms=1000)
+    assert result["ok"] is (timing == "stable")
+    expected = [] if timing == "before" else [(operation, "first")]
+    if operation == "refresh" and timing == "stable":
+        expected.extend([("publish", "a"), ("refresh", "second"), ("publish", "b")])
+    assert calls == expected
+
+
+@pytest.mark.parametrize("selection_error", [False, True])
+def test_watchdog_without_selected_owner_cannot_rebind_by_id(monkeypatch, selection_error) -> None:
+    from fwrouter_api.services import vpn_runtime_control as control
+
+    def choose(_role):
+        if selection_error:
+            raise RuntimeError("selection unavailable")
+        return {"adapter_id": "unselected", "role": "vpn_dataplane", "ready": False}, None
+
+    monkeypatch.setattr(watchdog_service, "active_runtime_adapter_selection", choose)
+    monkeypatch.setattr(
+        control, "runtime_adapter_operations",
+        lambda *_args, **_kwargs: pytest.fail("unselected owner must not resolve operations by ID"),
+    )
+    controller = watchdog_service._watchdog_runtime_controller(routing={})
+    assert controller.vpn_adapter["ready"] is False
+    assert controller.request_member_reselection(logical_server_id="a")["supported"] is False
+    assert controller.full_health_refresh(timeout_ms=1000)["supported"] is False

@@ -462,6 +462,11 @@ def active_runtime_adapter(role: str) -> dict[str, Any]:
     return active_runtime_adapter_selection(role)[0]
 
 
+def runtime_registration_is_current(registration: RuntimeAdapterRegistration) -> bool:
+    """Check registration identity without resolving or probing a runtime again."""
+    return any(item is registration for item in _RUNTIME_ADAPTER_REGISTRY)
+
+
 def runtime_adapter_operations(
     adapter: dict[str, Any],
     *,
@@ -480,10 +485,10 @@ def runtime_adapter_operations(
     # Re-registration can produce an equal record with a different owner.
     # A factory may itself replace its registration while creating operations.
     factory = registration.operations_factory
-    if factory is None or not any(item is registration for item in _RUNTIME_ADAPTER_REGISTRY):
+    if factory is None or not runtime_registration_is_current(registration):
         return None
     operations = factory(adapter)
-    return operations if any(item is registration for item in _RUNTIME_ADAPTER_REGISTRY) else None
+    return operations if runtime_registration_is_current(registration) else None
 
 
 def active_runtime_with_operations(role: str) -> tuple[dict[str, Any], Any | None]:

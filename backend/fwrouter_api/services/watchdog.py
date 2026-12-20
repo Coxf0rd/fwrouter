@@ -8,9 +8,9 @@ from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.core_bypass import is_core_bypass_enabled
 from fwrouter_api.services.logs import write_technical_log
 from fwrouter_api.services.runtime_convergence import get_last_runtime_convergence_status
-from fwrouter_api.services.runtime_adapters import active_vpn_dataplane_adapter
+from fwrouter_api.services.runtime_adapters import RUNTIME_ROLE_VPN_DATAPLANE, active_runtime_adapter_selection
 from fwrouter_api.services.servers import set_global_mode
-from fwrouter_api.services.vpn_runtime_control import get_vpn_runtime_controller
+from fwrouter_api.services.vpn_runtime_control import VpnRuntimeController, get_vpn_runtime_controller
 from fwrouter_api.services.watchdog_active_quality import (
     active_quality_degraded as _watchdog_active_quality_degraded,
     degraded_active_check as _watchdog_degraded_active_check,
@@ -83,11 +83,12 @@ WATCHDOG_FAILURE_LOG_SUPPRESSION_SECONDS = 300
 _WATCHDOG_TRAFFIC_FAILURE_CANDIDATE: dict[str, Any] | None = None
 
 
-def _active_watchdog_vpn_adapter() -> dict[str, Any]:
+def _watchdog_runtime_controller(*, routing: dict[str, Any] | None) -> VpnRuntimeController:
     try:
-        return active_vpn_dataplane_adapter()
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
     except Exception as exc:
-        return {
+        registration = None
+        adapter = {
             "role": "vpn_dataplane",
             "adapter_id": "unknown",
             "lifecycle_mode": "unknown",
@@ -96,6 +97,7 @@ def _active_watchdog_vpn_adapter() -> dict[str, Any]:
             "reason": "vpn_adapter_probe_failed",
             "error_message": str(exc),
         }
+    return get_vpn_runtime_controller(adapter, routing=routing, registration=registration)
 
 
 def _watchdog_adapter_subject(adapter: dict[str, Any], routing: dict[str, Any] | None = None) -> str | None:
@@ -329,7 +331,6 @@ def _write_watchdog_decision_log(
 
 def _watchdog_flow_deps() -> WatchdogFlowDeps:
     return WatchdogFlowDeps(
-        active_watchdog_vpn_adapter=_active_watchdog_vpn_adapter,
         active_quality_degraded_confirmation=_watchdog_active_quality_degraded_confirmation,
         active_quality_degraded=_watchdog_active_quality_degraded,
         active_quality_recovery_confirmation=_watchdog_active_quality_recovery_confirmation,
@@ -339,7 +340,7 @@ def _watchdog_flow_deps() -> WatchdogFlowDeps:
         failover_cooldown_status=_watchdog_failover_cooldown_status,
         get_last_runtime_convergence_status=get_last_runtime_convergence_status,
         get_settings=get_settings,
-        get_vpn_runtime_controller=get_vpn_runtime_controller,
+        get_vpn_runtime_controller=_watchdog_runtime_controller,
         has_scoped_vpn_subjects=_has_scoped_vpn_subjects,
         idle_active_failure_confirmation=_watchdog_idle_active_failure_confirmation,
         idle_probe_due=_watchdog_idle_probe_due,

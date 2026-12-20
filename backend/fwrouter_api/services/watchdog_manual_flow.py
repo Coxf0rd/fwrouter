@@ -34,8 +34,8 @@ def run_vpn_watchdog_check(
     adapter it never calls Mihomo selector APIs.
     """
 
-    vpn_adapter = deps.active_watchdog_vpn_adapter()
-    runtime_controller = deps.get_vpn_runtime_controller(vpn_adapter, routing=deps.load_routing_state())
+    runtime_controller = deps.get_vpn_runtime_controller(routing=deps.load_routing_state())
+    vpn_adapter = runtime_controller.vpn_adapter
     if expected_selection_revision is not None:
         runtime_controller.selection_revision_snapshot = expected_selection_revision
         runtime_controller.selection_active_snapshot = expected_active_server_id
