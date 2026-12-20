@@ -719,3 +719,62 @@ def test_override_expiry_uses_one_cutoff_and_commits_events_with_deletions(monke
     repeated = subject_policy.expire_subject_overrides(dry_run=False)
     assert repeated["expired_user_overrides_count"] == repeated["expired_server_overrides_count"] == 0
     assert snapshot() == (users, servers, logs)
+
+
+@pytest.mark.parametrize("failure", ["commit", "mirror"])
+def test_override_expiry_distinguishes_commit_and_mirror_failure(monkeypatch, tmp_path, failure):
+    import sqlite3
+    from contextlib import contextmanager
+
+    from fwrouter_api.services import logs, subject_policy
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    key = "lan:expiry-failure"
+    _seed_subject(key)
+    _seed_user_override(key, override_mode="vpn", ttl_hours=-1)
+    attempts = []
+
+    @contextmanager
+    def reject_commit():
+        with db_session() as connection:
+            yield connection
+            assert connection.in_transaction
+            assert connection.execute(
+                "SELECT 1 FROM operational_logs WHERE event_type='subject_user_override_expired' AND subject_id=?",
+                (key,),
+            ).fetchone()
+            connection.set_authorizer(
+                lambda action, op, *_: sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_TRANSACTION and op == "COMMIT" else sqlite3.SQLITE_OK
+            )
+
+    def fail_append(path, payload):
+        attempts.append(payload["event_id"])
+        raise OSError("private fixture path")
+
+    monkeypatch.setattr(logs, "_append_jsonl", fail_append)
+    if failure == "commit":
+        monkeypatch.setattr(subject_policy, "db_session", reject_commit)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            subject_policy.expire_subject_overrides(dry_run=False)
+    else:
+        with pytest.raises(RuntimeError, match="committed in SQLite.*JSONL publication incomplete") as error:
+            subject_policy.expire_subject_overrides(dry_run=False)
+        assert "private fixture path" not in str(error.value)
+
+    with db_session() as connection:
+        remaining = connection.execute(
+            "SELECT override_mode FROM subject_user_overrides WHERE subject_id=?", (key,),
+        ).fetchone()
+        recorded = [row[0] for row in connection.execute(
+            "SELECT event_id FROM operational_logs WHERE event_type='subject_user_override_expired' AND subject_id=?",
+            (key,),
+        )]
+    assert attempts == recorded
+    if failure == "commit":
+        assert remaining["override_mode"] == "vpn" and not recorded
+    else:
+        assert remaining is None and len(recorded) == 1
+        assert subject_policy.expire_subject_overrides(dry_run=False)["expired_user_overrides_count"] == 0
+        assert attempts == recorded

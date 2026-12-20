@@ -877,8 +877,16 @@ def expire_subject_overrides(*, dry_run: bool = True) -> dict[str, Any]:
                         event_category=classify_event(event_type, details=override),
                     ))
 
-    for event in events:
-        publish_committed_operational_event(event)
+    for published, event in enumerate(events):
+        try:
+            publish_committed_operational_event(event)
+        except OSError as exc:
+            # An interrupted append may already have written bytes. Blind
+            # replay could duplicate events or extend a partial JSONL record.
+            raise RuntimeError(
+                f"Override expiry committed in SQLite ({len(events)} events). "
+                f"JSONL publication incomplete after {published} confirmed appends."
+            ) from exc
 
     return {
         "dry_run": dry_run,
