@@ -70,8 +70,9 @@ def _save_if_revision(connection: Any, value: dict[str, Any], revision: int) -> 
         UPDATE settings
         SET value_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE key = ?
-          AND CAST(json_extract(value_json, '$.revision') AS INTEGER) = ?
-          AND json_extract(value_json, '$.pending') = 1
+          AND json_type(value_json, '$.revision') = 'integer'
+          AND json_extract(value_json, '$.revision') = ?
+          AND json_type(value_json, '$.pending') = 'true'
         """,
         (
             json.dumps(value, ensure_ascii=False, sort_keys=True),
@@ -310,7 +311,10 @@ def _finish_revision(
 ) -> bool:
     current = _now(now)
     with db_session() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+        # Generic success must allow a newer intent to win before the SQL
+        # revision CAS. Only a failure can update an in-flight fixed workflow.
+        if not ok:
+            connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if not state or not _owns_pending_revision(state, revision):
             return False

@@ -764,3 +764,27 @@ def test_pending_retry_writes_lock_before_reading_the_marker(monkeypatch):
     assert pending._finish_revision(revision, ok=False)
     assert pending._defer_revision(revision)
     assert len(reads) == 3
+
+
+@pytest.mark.parametrize("field,value", [("revision", "1"), ("revision", True), ("revision", 1.0), ("pending", 1)])
+def test_generic_success_cas_rejects_retyped_marker_after_read(monkeypatch, field, value):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark()
+    revision = marker["revision"]
+    assert revision == 1
+    save = pending._save_if_revision
+
+    def replace_before_save(connection, updated, expected):
+        assert not connection.in_transaction
+        marker[field] = value
+        with db_session() as other:
+            pending._save(other, marker)
+        return save(connection, updated, expected)
+
+    monkeypatch.setattr(pending, "_save_if_revision", replace_before_save)
+    assert not clear_pending_revision_after_success(revision)
+    with db_session() as connection:
+        current = pending._load_row(connection)
+    assert current == marker
+    assert type(current[field]) is type(value)
