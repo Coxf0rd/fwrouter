@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
+from fwrouter_api.adapters.xray_common import xray_writer_guard
 from fwrouter_api.services import rules as rules_service
+from fwrouter_api.services.apply_orchestrator_constants import JOB_TYPE_APPLY_MUTATION, LOCK_APPLY
 from fwrouter_api.services.rules_state_files import get_manual_rules_texts
 from fwrouter_api.services.rules_state_store import (
     _json_dumps,
@@ -56,6 +60,19 @@ def list_rules_metadata() -> list[dict[str, Any]]:
         for row in rows
     ]
 
+def _metadata_session(connection: Any | None):
+    return nullcontext(connection) if connection is not None else rules_service.db_session()
+
+
+def _metadata_paths(connection: Any | None) -> dict[str, Any]:
+    if connection is None:
+        return get_manual_rules_texts()
+    # The full-update transaction already pins the published paths.
+    # Do not open a second session or reload the large active files.
+    state = get_rules_state(connection)
+    return {**state, "active_path": state["manual_active_path"]}
+
+
 def _upsert_ruleset_metadata(
     *,
     ruleset_type: str,
@@ -67,10 +84,11 @@ def _upsert_ruleset_metadata(
     source_urls: list[str] | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    connection: Any | None = None,
 ) -> None:
     now = rules_service._utc_now_iso()
     source_url = ",".join(source_urls or [])
-    with rules_service.db_session() as connection:
+    with _metadata_session(connection) as connection:
         connection.execute(
             """
             INSERT INTO rules_metadata (
@@ -135,8 +153,9 @@ def update_rules_metadata_records(
     status: str = "active",
     error_code: str | None = None,
     error_message: str | None = None,
+    connection: Any | None = None,
 ) -> None:
-    paths = get_manual_rules_texts()
+    paths = _metadata_paths(connection)
     counts = effective_artifact.get("source_counts", {})
     effective_counts = effective_artifact.get("effective_counts", {})
     urls = source_urls or {}
@@ -179,6 +198,7 @@ def update_rules_metadata_records(
             source_urls=urls.get(ruleset_type, []),
             error_code=error_code,
             error_message=error_message,
+            connection=connection,
         )
 
 
@@ -187,10 +207,11 @@ def mark_rules_metadata_update_failed(
     job_id: str,
     code: str,
     message: str,
+    connection: Any | None = None,
 ) -> None:
     """Record a failed update without replacing last known active metadata."""
     now = rules_service._utc_now_iso()
-    paths = get_manual_rules_texts()
+    paths = _metadata_paths(connection)
     rows = [
         (rules_service.RULESET_MANUAL, str(paths["active_path"]), ""),
         (rules_service.RULESET_STATIC_DIRECT, str(paths["static_direct_path"]), ""),
@@ -207,7 +228,7 @@ def mark_rules_metadata_update_failed(
         (rules_service.RULESET_EFFECTIVE, str(paths["effective_json_path"]), ""),
     ]
 
-    with rules_service.db_session() as connection:
+    with _metadata_session(connection) as connection:
         for ruleset_type, active_path, source_url in rows:
             existing = connection.execute(
                 "SELECT status FROM rules_metadata WHERE ruleset_id = ?",
@@ -276,14 +297,91 @@ def mark_rules_metadata_update_failed(
             )
 
 
+class StaleRulesUpdate(RuntimeError):
+    """The full-update worker no longer owns this shared publication."""
+
+
+def _terminal_rules_job(connection: Any, job_id: str | None, job_type: str) -> bool:
+    row = connection.execute(
+        """
+        SELECT lock_key FROM jobs WHERE job_id = ? AND job_type = ?
+          AND status IN ('success', 'failed', 'cancelled')
+          AND datetime(started_at) = started_at AND datetime(finished_at) = finished_at
+        """,
+        (job_id, job_type),
+    ).fetchone()
+    # last_apply_job_id may also describe a completed selective-default change.
+    return row is not None and (
+        row["lock_key"] == rules_service.LOCK_RULES_APPLY
+        or (job_type == JOB_TYPE_APPLY_MUTATION and row["lock_key"] == LOCK_APPLY)
+    )
+
+
+def require_full_update_owner(
+    connection: Any, job_id: str, *, stage: str, starting: bool = False,
+    expected_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read the job and its projection in the same guarded transaction."""
+    active = connection.execute(
+        """
+        SELECT 1 FROM jobs WHERE job_id = ? AND job_type = ?
+          AND status = 'running' AND lock_key = ?
+          AND datetime(started_at) = started_at AND finished_at IS NULL
+        """,
+        (job_id, rules_service.JOB_TYPE_RULES_FULL_UPDATE, rules_service.LOCK_RULES_APPLY),
+    ).fetchone()
+    state = get_rules_state(connection)
+    if active is None or (expected_state is not None and state != expected_state):
+        raise StaleRulesUpdate(stage)
+    if not starting:
+        if state["status"] != "running" or state["last_update_job_id"] != job_id:
+            raise StaleRulesUpdate(stage)
+        return state
+
+    previous = state["last_update_job_id"]
+    if previous == job_id or state["status"] == "applying":
+        raise StaleRulesUpdate(stage)
+    if state["status"] == "running":
+        # A headless refresh must not depend on GET repairing a stale projection.
+        # Both ids can survive earlier operations. Never guess an unknown owner
+        # or assume a terminal job's worker has stopped: every subsequent effect
+        # takes this same guard and revalidates its own job and saved owner.
+        if not _terminal_rules_job(connection, previous, rules_service.JOB_TYPE_RULES_FULL_UPDATE):
+            raise StaleRulesUpdate(stage)
+        manual = state["last_apply_job_id"]
+        if manual is not None and not _terminal_rules_job(connection, manual, JOB_TYPE_APPLY_MUTATION):
+            raise StaleRulesUpdate(stage)
+    return state
+
+
+@contextmanager
+def owned_full_update_write(
+    job_id: str, *, stage: str, starting: bool = False, expected_state: dict[str, Any] | None = None,
+) -> Iterator[tuple[Any, dict[str, Any]]]:
+    # Guard before SQLite. Cleanup and settlement serialize with these DB writes.
+    with xray_writer_guard(), rules_service.db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        state = require_full_update_owner(
+            connection, job_id, stage=stage, starting=starting, expected_state=expected_state,
+        )
+        yield connection, state
+
+
 def mark_rules_job_running(*, job_id: str, update_type: str) -> dict[str, Any]:
+    if update_type == "full_update":
+        with owned_full_update_write(job_id, stage="start", starting=True) as (connection, state):
+            return _upsert_rules_state_record(
+                {**state, "status": "running", "last_update_job_id": job_id,
+                 "error_code": None, "error_message": None},
+                connection=connection,
+            )
+
     state = get_rules_state()
     return _upsert_rules_state_record(
         {
             **state,
             "status": "running",
             "last_apply_job_id": job_id if update_type == "manual_apply" else state["last_apply_job_id"],
-            "last_update_job_id": job_id if update_type == "full_update" else state["last_update_job_id"],
             "error_code": None,
             "error_message": None,
         }
@@ -296,20 +394,41 @@ def _repair_stale_running_rules_state(state: dict[str, Any]) -> dict[str, Any]:
 
     from fwrouter_api.services import jobs as jobs_service
 
-    active_job = jobs_service.find_active_lock_conflict(rules_service.LOCK_RULES_APPLY)
-    if active_job is not None:
-        return state
+    # Keep the existing housekeeping probe outside the writer/SQLite section.
+    # Its negative answer is not authority to overwrite a later start or Save.
+    lock = rules_service.LOCK_RULES_APPLY
+    if jobs_service.find_active_lock_conflict(lock) is not None:
+        return get_rules_state()
 
-    now = rules_service._utc_now_iso()
-    return _upsert_rules_state_record(
-        {
-            **state,
-            "status": "failed",
-            "last_failed_at": now,
-            "error_code": "RULES_JOB_STALE",
-            "error_message": "Rules state was running, but no active rules job exists.",
-        }
-    )
+    with xray_writer_guard(), rules_service.db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = get_rules_state(connection)
+        if current != state:
+            return current
+        if jobs_service._find_active_lock_conflict(connection, jobs_service._lock_tokens(lock)) is not None:
+            return current
+
+        # No dedicated revision column: compare the full projection above, then
+        # pin both ids and updated_at. Even a malformed active lock is not proof
+        # that the saved owner or a newly queued full update has gone away.
+        connection.execute(
+            """
+            UPDATE rules_state SET status = 'failed', last_failed_at = ?,
+                error_code = 'RULES_JOB_STALE', error_message = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = 1 AND status = 'running' AND last_update_job_id IS ?
+              AND last_apply_job_id IS ? AND updated_at IS ?
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
+                  AND (job_type = ? OR job_id IN (rules_state.last_update_job_id, rules_state.last_apply_job_id))
+              )
+            """,
+            (
+                rules_service._utc_now_iso(), "Rules state was running, but no active rules job exists.",
+                state["last_update_job_id"], state["last_apply_job_id"], state["updated_at"],
+                rules_service.JOB_TYPE_RULES_FULL_UPDATE,
+            ),
+        )
+        return get_rules_state(connection)
 
 
 def mark_rules_job_failed(
@@ -341,13 +460,34 @@ def mark_rules_job_failed(
         mark_rules_metadata_update_failed(job_id=job_id, code=code, message=message)
         return get_rules_state()
 
-    state = get_rules_state()
-    updated = _upsert_rules_state_record(
-        {**state, "status": "failed", "last_failed_at": now, "error_code": code, "error_message": message}
-    )
-    del effective_artifact, source_urls, fetch_summary
-    mark_rules_metadata_update_failed(job_id=job_id, code=code, message=message)
-    return updated
+    with owned_full_update_write(job_id, stage="failure") as (connection, state):
+        updated = _upsert_rules_state_record(
+            {**state, "status": "failed", "last_failed_at": now, "error_code": code, "error_message": message},
+            connection=connection,
+        )
+        mark_rules_metadata_update_failed(job_id=job_id, code=code, message=message, connection=connection)
+        return updated
+
+
+def mark_owned_rules_version_noop_success(*, job_id: str) -> dict[str, Any] | None:
+    """Publish only the fast version-noop result of the current full-update owner."""
+    now = rules_service._utc_now_iso()
+    with rules_service.db_session() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE rules_state
+            SET status = 'success', last_success_at = ?, error_code = NULL,
+                error_message = NULL, updated_at = CURRENT_TIMESTAMP
+            WHERE id = 1 AND status = 'running' AND last_update_job_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM jobs
+                  WHERE job_id = rules_state.last_update_job_id
+                    AND job_type = ? AND status = 'running' AND lock_key = ?
+              )
+            """,
+            (now, job_id, rules_service.JOB_TYPE_RULES_FULL_UPDATE, rules_service.LOCK_RULES_APPLY),
+        )
+        return get_rules_state(connection) if cursor.rowcount == 1 else None
 
 
 def mark_rules_job_success(
@@ -355,9 +495,10 @@ def mark_rules_job_success(
     job_id: str,
     update_type: str,
     audit_change: dict[str, Any] | None = None,
+    connection: Any | None = None,
 ) -> dict[str, Any]:
     now = rules_service._utc_now_iso()
-    with rules_service.db_session() as connection:
+    with _metadata_session(connection) as connection:
         state = get_rules_state(connection)
         updated = _upsert_rules_state_record(
             {
@@ -394,7 +535,7 @@ def mark_rules_job_success(
                     apply_id=str(audit_change.get("apply_id") or "") or None,
                     entity_id=entity_id,
                 ),
-                details={"outcome": "intent_committed"},
+                details={"entity_type": "rules", "outcome": "intent_committed"},
                 connection=connection,
             )
     return updated

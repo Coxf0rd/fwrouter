@@ -5,7 +5,6 @@ import json
 import os
 import stat
 import re
-from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,8 +46,28 @@ def _print_reconcile_check() -> int:
     response = build_reconcile_response()
     results = response.entities
     summary = response.summary
-    system_ok = summary["drift"] == 0 and summary["stale"] == 0 and summary["failed"] == 0
-    print("SYSTEM OK" if system_ok else "SYSTEM DRIFT")
+    unknown_count = subject_unknown_count = 0
+    inventory_incomplete = False
+    for result in results:
+        if result.reconcile_state == "unknown":
+            unknown_count += 1
+            if result.entity_type == "subject":
+                subject_unknown_count += 1
+        elif (
+            result.entity_type == "subject_inventory"
+            and result.reconcile_state == "stale"
+            and result.reason == "SUBJECT_INVENTORY_INCOMPLETE"
+        ):
+            inventory_incomplete = True
+
+    # The incomplete inventory contributes one stale entry, but is not stale device evidence.
+    if summary["drift"] or summary["failed"] or summary["stale"] > int(inventory_incomplete):
+        status = "DRIFT"
+    elif subject_unknown_count or inventory_incomplete:
+        status = "UNKNOWN"
+    else:
+        status = "OK"
+    print(f"SYSTEM {status}")
     print()
 
     print("XRay:")
@@ -64,15 +83,19 @@ def _print_reconcile_check() -> int:
     print(f"  rules={routing_state}")
     print(f"  dataplane={dataplane_state}")
 
-    extra = Counter(result.reconcile_state for result in results)
-    if not system_ok:
+    if status != "OK":
         print()
         print("Summary:")
-        for state in ("drift", "stale", "failed", "unknown"):
-            count = extra.get(state, 0)
-            if count:
-                print(f"  {state}={count}")
-    return 0 if system_ok else 1
+        for state in ("drift", "stale", "failed"):
+            if summary[state]:
+                print(f"  {state}={summary[state]}")
+        if unknown_count:
+            print(f"  unknown={unknown_count}")
+        if subject_unknown_count:
+            print(f"  subjects_unknown={subject_unknown_count}")
+        if inventory_incomplete:
+            print("  subject_inventory=incomplete")
+    return 0 if status == "OK" else 1
 
 
 def _print_diagnose(*, json_output: bool = False) -> int:
@@ -410,6 +433,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # importing lifecycle, diagnostic, or domain mutation services.
         from fwrouter_api.services.config_cli import main as config_main
         return config_main(arguments[1:])
+    if arguments and arguments[0] in {"status", "modules", "routing", "events", "rules", "clients"}:
+        from fwrouter_api.services.local_api_cli import main as read_main
+
+        return read_main(arguments[0], arguments[1:])
     if arguments[:2] == ["core", "ip-receipt-reattest"] and not _is_root_process():
         print(json.dumps({"status": "BLOCKED", "reason": "CORE_IP_RECEIPT_REATTEST_ROOT_REQUIRED"}))
         return 1
@@ -420,6 +447,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fwrouter")
     subparsers = parser.add_subparsers(dest="command")
     subparsers.add_parser("config", help="Read or conditionally update presentation configuration through the API.")
+    subparsers.add_parser("status", help="Read API and SQLite health through the local API.")
+    subparsers.add_parser("modules", help="List module states through the local API.")
+    subparsers.add_parser("routing", help="Read global routing state through the local API.")
+    subparsers.add_parser("events", help="Count a bounded sample of operational events through the local API.")
+    subparsers.add_parser("rules", help="Read rules state through the local API.")
+    subparsers.add_parser(
+        "clients", help="Summarize one client sample; the local API may run probes, including DNS.",
+    )
     subparsers.add_parser("api-clients", help="Manage protected host-owned API client credentials.")
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_subparsers = reconcile_parser.add_subparsers(dest="reconcile_command")

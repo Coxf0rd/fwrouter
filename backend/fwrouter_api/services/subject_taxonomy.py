@@ -12,12 +12,29 @@ from fwrouter_api.services.external_provider_registry import (
 NATIVE_INGRESS_SUBJECT_TYPES = frozenset({"lan"})
 EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE = "external_network_client"
 EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE = "explicit_external_client"
+SYSTEM_SUBJECT_ROLE_BY_TYPE = {
+    "docker": "docker_runtime",
+    "host": "host_runtime",
+    "fwrouter": "router_core",
+}
+SUBJECT_ROLE_BY_TYPE = {
+    "lan": "lan_client",
+    EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: "external_network_source",
+    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
+    **SYSTEM_SUBJECT_ROLE_BY_TYPE,
+}
+LEGACY_SUBJECT_IDENTITIES = {
+    "tailscale": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
+    "tailscale_node": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
+    "xray": (EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, "xray"),
+}
 LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES = {
-    "tailscale": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
-    "tailscale_node": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
+    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
 }
 LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES = {
-    "xray": EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
+    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE
 }
 
 EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset(
@@ -44,6 +61,11 @@ LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES = frozenset(LEGACY_TRANSPARENT_INGRESS_
 LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES = frozenset(
     LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES
 )
+SUBJECT_TYPE_URL_ALIASES = {
+    "tailscale-nodes": "tailscale_node",
+    "tailscale_nodes": "tailscale_node",
+    "tailscale-node": "tailscale_node",
+}
 
 UI_ACTIVE_SUBJECT_TYPES = frozenset(
     {
@@ -134,6 +156,16 @@ def external_network_source_display_contract(subject_type: str | None) -> dict[s
         "refresh_mode": str(contract.get("refresh_mode") or "interval"),
         "collector_config": dict(contract.get("collector_config") or {}),
     }
+
+
+def stored_subject_types_for_filter(subject_type: str) -> tuple[str, ...]:
+    """Return canonical and legacy persisted types matching a canonical filter."""
+    canonical = normalize_subject_type(subject_type)
+    legacy = {
+        **LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES,
+        **LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES,
+    }
+    return (canonical, *(stored for stored, target in legacy.items() if target == canonical))
 
 
 def normalize_subject_type(subject_type: str | None) -> str:

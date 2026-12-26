@@ -28,7 +28,7 @@ from fwrouter_api.services.ui_state import (
     list_ui_clients,
     save_ui_display_settings,
 )
-from fwrouter_api.services.ui_state_settings import get_ui_display_snapshot
+from fwrouter_api.services.ui_state_settings import get_ui_display_snapshot, save_ui_visibility_update
 from fwrouter_api.services.api_client_attribution import redact_http_attribution
 from fwrouter_api.services.presentation_client_list_admission import (
     PresentationAdmissionError,
@@ -273,6 +273,10 @@ def get_client_list_settings_endpoint(request: Request) -> Response:
                         "code": "CLIENT_LIST_PRECONDITION_REQUIRED",
                         "message": "Client-list settings request was not accepted.",
                     }}}}}},
+            },
+            "429": {
+                **_CLIENT_LIST_ERROR_RESPONSE,
+                "description": "The registered client has exhausted its shared one-minute request budget.",
             },
             "503": {
                 **_CLIENT_LIST_ERROR_RESPONSE,
@@ -583,10 +587,22 @@ def collect_ui_external_connection_endpoint(connection_id: str, request: Externa
 
 @router.get("/ui/settings/display", response_model=ApiResponse, summary='Get UI Display Settings')
 def get_ui_display_settings_endpoint() -> ApiResponse:
-    return ApiResponse(ok=True, data={"display_settings": get_ui_display_settings()})
+    return ApiResponse(ok=True, data={
+        "display_settings": get_ui_display_settings(),
+        "supports_traffic_pair_update": True,
+    })
 
 
-@router.put("/ui/settings/display", response_model=ApiResponse, summary='Save UI Display Settings')
+@router.put(
+    "/ui/settings/display", response_model=ApiResponse, summary="Save UI Display Settings",
+    openapi_extra={"responses": {
+        "429": {
+            **_CLIENT_LIST_ERROR_RESPONSE,
+            "description": "A registry-protected display request exhausted the shared client quota.",
+        },
+        "503": _CLIENT_LIST_ERROR_RESPONSE,
+    }},
+)
 async def save_ui_display_settings_endpoint(request: Request) -> Response:
     raw_payload: dict[str, Any] = {}
     try:
@@ -624,6 +640,14 @@ async def save_ui_display_settings_endpoint(request: Request) -> Response:
                             exc.code, conflict=exc.status_code in {409, 412, 428}, error=exc,
                         )
                     raise
+        elif isinstance(raw_payload.get("subject_traffic_preferences"), list):
+            # A single-row update is intentionally invalid under the legacy whole-map schema.
+            result = save_ui_display_settings(raw_payload)
+        elif isinstance(raw_payload.get("system_visibility"), list) or (
+            isinstance(hidden := raw_payload.get("hidden_subject_ids"), list)
+            and hidden and isinstance(hidden[0], dict)
+        ):
+            result = save_ui_visibility_update(raw_payload)
         else:
             payload = UiDisplaySettingsRequest.model_validate(raw_payload).model_dump(exclude_none=True)
             result = save_ui_display_settings(payload)

@@ -1132,3 +1132,49 @@ def test_system_summary_exposes_scoped_egress_blocked_warning(
         warning["code"] == "FWROUTER_SCOPED_EGRESS_BLOCKED"
         for warning in summary["warnings"]
     )
+
+
+@pytest.mark.parametrize("endpoint", ["mode", "server-override"])
+def test_repeat_clear_without_override_preserves_pending_recovery(
+    monkeypatch, tmp_path: Path, isolated_host_observations, endpoint: str,
+) -> None:
+    from fwrouter_api.services import apply_orchestrator_server_handlers as servers
+    from fwrouter_api.services import apply_orchestrator_subject_handlers as subjects
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    register_extended_handlers(get_default_job_manager())
+    _patch_runtime(monkeypatch)
+    _seed_routing_state(desired_mode="vpn")
+    subject_id = "lan-repeat-clear"
+    _seed_lan_subject(subject_id, desired_mode="global", ip_address="192.168.30.19")
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE subjects SET apply_state='pending', updated_at='2000-01-01 00:00:00' WHERE subject_id=?",
+            (subject_id,),
+        )
+        before = dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Clearing an absent override must not apply, switch selectors or write policy")
+
+    monkeypatch.setattr(servers, "_switch_subject_mihomo_selector", unexpected)
+    monkeypatch.setattr(servers, "clear_subject_server_override", unexpected)
+    monkeypatch.setattr(subjects, "_run_pipeline_for_state", unexpected)
+    monkeypatch.setattr(subjects, "_clear_subject_user_mode", unexpected)
+    with _client() as client:
+        for _ in range(2):
+            response = client.delete(f"/api/v2/subjects/{subject_id}/{endpoint}")
+            assert response.status_code == 200 and response.json()["ok"] is True
+            job = response.json()["data"]["job"]
+            mutation = job["result"]["mutation"]
+            assert mutation["ok"] is True and mutation["runtime_state_unchanged"] is True
+            assert mutation["apply_id"] is None and "audit_context" not in mutation
+            assert mutation["subject"]["apply_state"] == "pending"
+            with db_session() as connection:
+                assert dict(connection.execute(
+                    "SELECT * FROM subjects WHERE subject_id=?", (subject_id,),
+                ).fetchone()) == before
+                assert connection.execute(
+                    "SELECT 1 FROM apply_versions WHERE job_id=?", (job["job_id"],),
+                ).fetchone() is None

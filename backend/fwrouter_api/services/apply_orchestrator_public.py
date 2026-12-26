@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
+from fwrouter_api.adapters.xray_common import xray_writer_guard
 from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_APPLY_MANUAL_RULES,
     INTENT_CLEAR_SUBJECT_USER_MODE,
@@ -13,7 +15,8 @@ from fwrouter_api.services.apply_orchestrator_constants import (
     JOB_TYPE_APPLY_MUTATION,
 )
 from fwrouter_api.services.apply_orchestrator_jobs import _lock_for_intent
-from fwrouter_api.services.jobs import JobLockConflictError
+from fwrouter_api.services.rules_state_files import ManualDraftConflict, _read_manual_pair
+from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.apply_orchestrator_drift import (
     _current_routing_drift as _current_routing_drift,
 )
@@ -81,7 +84,16 @@ def submit_apply_mutation(
     run_now: bool = True,
 ) -> dict[str, Any]:
     manager = _job_manager()
-    try:
+    manual = intent == INTENT_APPLY_MANUAL_RULES
+    with xray_writer_guard() if manual else nullcontext():
+        if manual:
+            current = _read_manual_pair(get_rules_state())
+            if "expected_draft_version" in payload and (
+                not current["draft_present"] or payload["expected_draft_version"] != current["draft_version"]
+            ):
+                raise ManualDraftConflict
+            # Legacy omission can still select a missing draft (the empty candidate).
+            payload = {"draft_version": current["draft_version"]}
         job = manager.create(
             JOB_TYPE_APPLY_MUTATION,
             lock_key=_lock_for_intent(intent),
@@ -91,8 +103,6 @@ def submit_apply_mutation(
                 "payload": payload,
             },
         )
-    except JobLockConflictError:
-        raise
 
     if run_now:
         job = manager.start_job_and_wait(job["job_id"]) or job

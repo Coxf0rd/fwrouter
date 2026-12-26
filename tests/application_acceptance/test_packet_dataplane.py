@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import ipaddress
 import ctypes
 import hashlib
@@ -67,6 +68,26 @@ ROUTER_GUARD_TABLE = "fwrouter_packet_guard"
 MAX_CORE_NFT_JSON = 1024 * 1024
 MAX_PHASE_DIAGNOSTIC_BYTES = 4096
 _DIAGNOSTIC_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>]+")
+
+
+def _mihomo_receipt_versions() -> tuple[int, int]:
+    """Read the selected source's version declarations without importing backend code."""
+    source = (Path(__file__).resolve().parents[2] / "backend" / "fwrouter_api" / "services"
+              / "mihomo_reconcile_fingerprint.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    names = ("FINGERPRINT_VERSION", "UDP_POLICY_RECEIPT_VERSION")
+    values: dict[str, int] = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names):
+            name = node.targets[0].id
+            if (name in values or not isinstance(node.value, ast.Constant)
+                    or type(node.value.value) is not int or node.value.value < 1):
+                raise AssertionError("Invalid Mihomo receipt version declaration")
+            values[name] = node.value.value
+    if set(values) != set(names):
+        raise AssertionError("Missing Mihomo receipt version declaration")
+    return values[names[0]], values[names[1]]
 
 
 def _xray_bindings_startup_projection(payload: Any) -> tuple[dict[str, Any], list[tuple[str, datetime]]]:
@@ -1761,21 +1782,69 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert (state / "xray" / ".generation" / "generation-checkpoint.json").exists() is False
         receipt_path = state / "generated" / "mihomo" / "reconcile-state.json"
 
-        def mihomo_receipt_semantics() -> dict[str, Any]:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        def mihomo_receipt_semantics() -> tuple[str, ...]:
+            from fwrouter_api.db.connection import db_session, get_db_path, readonly_db_session_scope
+            from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+            from fwrouter_api.services import native_proof, subscription, xray_generation_observation
+
+            if (get_db_path() != state / "fwrouter.db" or fingerprints._state_path() != receipt_path
+                    or receipt_path.resolve(strict=True) != receipt_path
+                    or (state / "xray" / ".generation" / "generation-checkpoint.json").exists()):
+                raise AssertionError("startup receipt paths or checkpoint state differ from the packet fixture")
+            raw = receipt_path.read_bytes()
+            receipt = json.loads(raw)
             incarnation = native.rpc("mihomo_incarnation", {}).get("details", {}).get("stdout", "").strip()
-            return {
-                "active_config_hash": receipt.get("active_config_hash"),
-                "runtime_incarnation": receipt.get("runtime_incarnation"),
-                "version": receipt.get("version"),
-                "udp_policy_version": receipt.get("udp_policy_version"),
-                "native_proof": (
-                    receipt.get("native_top_level_rules_match"),
-                    receipt.get("native_selector_membership_match"),
-                    receipt.get("subrule_config_guard_match"),
-                ),
-                "runtime_incarnation_readback": incarnation,
-            }
+            active = hashlib.sha256((receipt_path.parent / "config.yaml").read_bytes()).hexdigest()
+            if (not incarnation or receipt.get("runtime_incarnation") != incarnation
+                    or receipt.get("active_config_hash") != active
+                    or type(receipt.get("version")) is not int or receipt["version"] != fingerprints.FINGERPRINT_VERSION
+                    or type(receipt.get("udp_policy_version")) is not int
+                    or receipt["udp_policy_version"] != fingerprints.UDP_POLICY_RECEIPT_VERSION
+                    or receipt.get("native_top_level_rules_match") is not True
+                    or receipt.get("native_selector_membership_match") is not True
+                    or receipt.get("subrule_config_guard_match") is not True):
+                raise AssertionError("startup Mihomo receipt does not attest the loaded configuration")
+
+            # Recompute the proof-only input, not a profile selected by the receipt.
+            # The process fixture may lack Docker attestation; a present tuple must be valid.
+            with readonly_db_session_scope(), db_session() as connection:
+                selection = xray_generation_observation.capture_generation_selection()
+                routing = selection["routing"]
+                if len(routing) != 10 or routing["server_mode"] != ("fixed" if fixed_target else "auto"):
+                    raise AssertionError("unexpected startup generation routing profile")
+                current = fingerprints.current_mihomo_input_fingerprint(routing)["hash"]
+                recorded = receipt.get("fingerprint_hash")
+                row = connection.execute(
+                    "SELECT value_json, updated_at FROM settings WHERE key=?",
+                    (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,),
+                ).fetchone()
+                if (row is None or not re.fullmatch(r"[0-9a-f]{64}", current) or current != recorded
+                        or selection != xray_generation_observation.capture_generation_selection()
+                        or receipt_path.read_bytes() != raw):
+                    raise AssertionError("startup Mihomo input and runtime receipt do not match")
+                marker = json.loads(row["value_json"])
+                if "native_proof" in marker:
+                    proof = marker["native_proof"]
+                    if (not native_proof._valid_native_generation_proof(
+                            proof, generation=marker, inventory_digest=expected_digest)
+                            or proof["mihomo"]["input_fingerprint_sha256"] != current
+                            or proof["mihomo"]["runtime_receipt_fingerprint_sha256"] != recorded
+                            or proof["mihomo"]["config_sha256"] != active
+                            or proof["mihomo"]["runtime_receipt_config_sha256"] != active):
+                        raise AssertionError("startup native generation receipt does not match Mihomo")
+                return current, recorded, active, incarnation, row["value_json"], row["updated_at"]
+
+        def assert_staged_startup(recovery: dict[str, Any]) -> None:
+            if (recovery.get("status") != "success" or recovery.get("inventory_authority") != "persisted_success"
+                    or recovery.get("staged_publication_receipt") != {"schema": 1, "staged_native_publication_complete": True}
+                    or recovery.get("generation_apply", {}).get("final_mihomo", {}).get("ok") is not True
+                    or recovery.get("final_mihomo_reconcile") != {
+                        "ok": True, "skipped": True, "reason": "staged_publication_native_proof_complete",
+                    }):
+                raise AssertionError("normal startup did not complete staged publication")
+            # Do not let pytest display private receipt or marker values on mismatch.
+            if mihomo_receipt_semantics() != receipt_before_startup:
+                raise AssertionError("normal startup changed the admitted generation or its input profile")
 
         receipt_before_startup = mihomo_receipt_semantics()
         before_startup_native, before_startup_bindings = startup_native_snapshot()
@@ -1828,15 +1897,6 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert source.snapshot_requests() == requests_before_admission
         assert_native_matches_active(native, state / "xray" / "config.json")
         assert_mihomo_launch_matches_active(native, state / "generated" / "mihomo" / "config.yaml")
-        assert mihomo_receipt_semantics() == receipt_before_startup
-        receipt_after_startup = mihomo_receipt_semantics()
-        assert receipt_after_startup.get("active_config_hash") == hashlib.sha256(
-            (state / "generated" / "mihomo" / "config.yaml").read_bytes()
-        ).hexdigest(), receipt_after_startup
-        assert receipt_after_startup.get("runtime_incarnation") == receipt_after_startup.get(
-            "runtime_incarnation_readback",
-        ), receipt_after_startup
-        assert receipt_after_startup.get("native_proof") == (True, True, True), receipt_after_startup
         report_code, bootstrap_report = http_json(
             f"{restarted_api}/__acceptance/bootstrap/report",
         )
@@ -1860,6 +1920,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert (xray_recovery.get("ok") is True
                 and xray_recovery.get("status") in {"success", "noop", "skipped"}
                 and xray_recovery.get("error_code") is None), xray_recovery
+        assert_staged_startup(xray_recovery)
         assert (isinstance(profile_promotion, dict)
                 and type(profile_promotion.get("profiles_count")) is int
                 and profile_promotion.get("profiles_count") >= 0
@@ -1932,6 +1993,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert (second_xray.get("ok") is True
                 and second_xray.get("status") in {"success", "noop", "skipped"}
                 and second_xray.get("error_code") is None), second_xray
+        assert_staged_startup(second_xray)
         assert (isinstance(second_profile_promotion, dict)
                 and type(second_profile_promotion.get("profiles_count")) is int
                 and second_profile_promotion.get("profiles_count") >= 0
@@ -2203,7 +2265,8 @@ def _packet_refresh_native_proof(stack: dict[str, Any]) -> dict[str, Any]:
                         and hashlib.sha256(receipt["runtime_incarnation"].strip().encode("utf-8")).hexdigest()
                         == proof.get("native_incarnation_sha256")
                     ),
-                    "version_supported": receipt.get("udp_policy_version") == 1,
+                    "version_supported": (type(receipt.get("udp_policy_version")) is int
+                                          and receipt["udp_policy_version"] == _mihomo_receipt_versions()[1]),
                 }
     except (OSError, ValueError, TypeError):
         pass
@@ -3722,6 +3785,7 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                 incarnation_sha256 = hashlib.sha256(raw_incarnation.strip().encode("utf-8")).hexdigest()
         except Exception:
             pass
+        expected_fingerprint_version, expected_udp_policy_version = _mihomo_receipt_versions()
         reconcile_state = {
             "receipt_present": False,
             "shape_valid": False,
@@ -3774,8 +3838,8 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                                 runtime_shape and hashlib.sha256(runtime_incarnation.strip().encode("utf-8")).hexdigest()
                                 == incarnation_sha256
                             ),
-                            "version_matches": (version_shape and fingerprint_version == 2
-                                                and udp_policy_version == 1),
+                            "version_matches": (version_shape and fingerprint_version == expected_fingerprint_version
+                                                and udp_policy_version == expected_udp_policy_version),
                             "native_top_level_rules_match": native_flags[0] is True,
                             "native_selector_membership_match": native_flags[1] is True,
                             "subrule_config_guard_match": native_flags[2] is True,

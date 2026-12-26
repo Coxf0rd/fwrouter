@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import time
+from threading import Lock
 import unicodedata
 from typing import Any, Iterator
 from urllib.parse import urlsplit
@@ -46,6 +47,42 @@ CREDENTIAL_KEYS = {"credential_id", "token_sha256", "status", "scopes"}
 LEGACY_SELECTOR_KEYS = {"schema_version", "principal", "scopes", "token_sha256", "canonical_origin"}
 PENDING_KEYS = {"schema_version", "target", "previous_sha256", "prepared_sha256",
                 "prepared_b64", "policy_revision"}
+
+
+# One process-local fixed-window budget shared by all registry admissions.
+# The registry bounds simultaneously active clients; retain a hard bound even
+# when clients are replaced during a window.
+_RATE_LOCK = Lock()
+_RATE_WINDOW: int | None = None
+_RATE_COUNTS: dict[str, int] = {}
+_RATE_ENV = "FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE"
+_RATE_MAX = 100000
+
+
+def _rate_clock() -> float:
+    return time.monotonic()
+
+
+def admit_client_request(client_id: str) -> None:
+    """Charge one authenticated, authorized request to its stable client ID."""
+    global _RATE_WINDOW
+    raw = os.environ.get(_RATE_ENV, "120")
+    if (len(raw) > 6 or not re.fullmatch(r"[1-9][0-9]{0,5}", raw)
+            or int(raw) > _RATE_MAX or not isinstance(client_id, str)
+            or not ID_RE.fullmatch(client_id)):
+        raise RegistryError("API_CLIENT_RATE_CONFIG_UNAVAILABLE")
+    limit = int(raw)
+    with _RATE_LOCK:
+        window = int(_rate_clock() // 60)
+        if _RATE_WINDOW != window:
+            _RATE_COUNTS.clear()
+            _RATE_WINDOW = window
+        count = _RATE_COUNTS.get(client_id, 0)
+        if count >= limit:
+            raise RegistryError("API_CLIENT_RATE_LIMITED")
+        if client_id not in _RATE_COUNTS and len(_RATE_COUNTS) >= MAX_CLIENTS:
+            raise RegistryError("API_CLIENT_RATE_CONFIG_UNAVAILABLE")
+        _RATE_COUNTS[client_id] = count + 1
 
 
 class RegistryError(ValueError):

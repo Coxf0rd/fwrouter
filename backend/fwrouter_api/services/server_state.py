@@ -28,6 +28,7 @@ def get_routing_global_state(*, expire_ttl: bool = True) -> dict[str, Any] | Non
                 desired_fixed_server_id,
                 applied_fixed_server_id,
                 fixed_server_until,
+                fixed_server_until <= CURRENT_TIMESTAMP AS fixed_expired,
                 active_auto_server_id,
                 apply_state,
                 error_code,
@@ -40,20 +41,10 @@ def get_routing_global_state(*, expire_ttl: bool = True) -> dict[str, Any] | Non
 
     if row is None:
         return None
-    if expire_ttl and row["server_mode"] == "fixed" and row["fixed_server_until"] is not None:
-        # Do not compare against local process time; SQLite CURRENT_TIMESTAMP is
-        # the same clock used when writing the TTL.
-        with db_session() as connection:
-            expired_now = connection.execute(
-                """
-                SELECT fixed_server_until <= CURRENT_TIMESTAMP
-                FROM routing_global_state
-                WHERE id = 1
-                """
-            ).fetchone()
-        if expired_now is not None and bool(expired_now[0]):
-            _clear_expired_global_fixed_server_state(row)
-            return get_routing_global_state()
+    if expire_ttl and row["server_mode"] == "fixed" and row["fixed_expired"]:
+        # SQLite evaluated the deadline on the same row we pass to the writer.
+        _clear_expired_global_fixed_server_state(row)
+        return get_routing_global_state()
 
     return {
         "desired_mode": row["desired_mode"],
@@ -78,57 +69,51 @@ def _clear_expired_global_fixed_server_state(row: Any) -> bool:
         "fixed_server_until": row["fixed_server_until"],
     }
     from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision, read_selection_revision
+    from fwrouter_api.services.events import classify_event
+    from fwrouter_api.services.logs import publish_committed_operational_event, write_operational_log_in_connection
+
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         revision = read_selection_revision(connection)
         changed = connection.execute(
             """
             UPDATE routing_global_state
-            SET
-                server_mode = 'auto',
-                desired_fixed_server_id = NULL,
-                applied_fixed_server_id = NULL,
-                fixed_server_until = NULL,
-                apply_state = 'pending',
-                error_code = NULL,
-                error_message = NULL,
+            SET server_mode = 'auto', desired_fixed_server_id = NULL,
+                applied_fixed_server_id = NULL, fixed_server_until = NULL,
+                apply_state = 'pending', error_code = NULL, error_message = NULL,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = 1
-              AND server_mode = 'fixed'
-              AND fixed_server_until IS NOT NULL
-              AND fixed_server_until <= CURRENT_TIMESTAMP
-            """
+            WHERE id = 1 AND server_mode = 'fixed'
+              AND fixed_server_until IS NOT NULL AND fixed_server_until <= CURRENT_TIMESTAMP
+              AND desired_fixed_server_id IS ? AND applied_fixed_server_id IS ? AND fixed_server_until IS ?
+            """,
+            (row["desired_fixed_server_id"], row["applied_fixed_server_id"], row["fixed_server_until"]),
         )
-        if changed.rowcount == 1:
-            if advance_selection_revision(connection, expected_revision=revision) is None:
-                raise RuntimeError("VPN-auto selection revision changed during fixed-mode TTL expiry.")
-            from fwrouter_api.services.xray_vpn_auto_pending import mark_xray_vpn_auto_pending
+        if changed.rowcount != 1:
+            return False
+        if advance_selection_revision(connection, expected_revision=revision) is None:
+            raise RuntimeError("VPN-auto selection revision changed during fixed-mode TTL expiry.")
+        from fwrouter_api.services.xray_vpn_auto_pending import mark_xray_vpn_auto_pending
 
-            mark_xray_vpn_auto_pending(
-                connection,
-                trigger="global_fixed_server_ttl_expired",
-                immediate=True,
-                supersede_fixed_workflow=True,
-            )
-        cleared = changed.rowcount == 1
-
-    if not cleared:
-        return False
-
-    from fwrouter_api.services.logs import write_operational_log
-
-    write_operational_log(
-        event_type="global_fixed_server_expired",
-        message="Global fixed server TTL expired and desired state was returned to auto.",
-        details=write_details,
-    )
+        mark_xray_vpn_auto_pending(
+            connection,
+            trigger="global_fixed_server_ttl_expired",
+            immediate=True,
+            supersede_fixed_workflow=True,
+        )
+        event = write_operational_log_in_connection(
+            connection, event_type="global_fixed_server_expired",
+            message="Global fixed server TTL expired and desired state was returned to auto.",
+            level="info", details=write_details, component="fwrouter-api",
+            event_category=classify_event("global_fixed_server_expired", details=write_details),
+        )
+    try:
+        publish_committed_operational_event(event)
+    except OSError as exc:
+        raise RuntimeError("Global fixed server expiry committed in SQLite. JSONL publication incomplete.") from exc
     return True
 
 
-def expire_global_fixed_server(
-    *,
-    dry_run: bool = True,
-    apply_runtime: bool = False,
-) -> dict[str, Any]:
+def _expired_fixed_assignment() -> dict[str, Any] | None:
     with db_session() as connection:
         row = connection.execute(
             """
@@ -144,27 +129,28 @@ def expire_global_fixed_server(
             """
         ).fetchone()
 
-        expired = dict(row) if row is not None else None
+        return dict(row) if row is not None else None
 
+
+def expire_global_fixed_server(
+    *,
+    dry_run: bool = True,
+    apply_runtime: bool = False,
+) -> dict[str, Any]:
+    expired = _expired_fixed_assignment()
     if expired is not None and not dry_run:
         from fwrouter_api.adapters.xray_common import xray_writer_guard
 
         with xray_writer_guard(timeout_seconds=30.0):
             # Re-read under the same writer fence; a renewal may have replaced
             # the row after the initial scheduler scan.
-            with db_session() as connection:
-                current = connection.execute(
-                    """SELECT desired_fixed_server_id, applied_fixed_server_id, fixed_server_until
-                       FROM routing_global_state WHERE id=1 AND server_mode='fixed'
-                         AND fixed_server_until IS NOT NULL
-                         AND fixed_server_until <= CURRENT_TIMESTAMP"""
-                ).fetchone()
+            current = _expired_fixed_assignment()
             if current is None:
                 expired = None
                 runtime_apply = {"skipped": True, "reason": "fixed_intent_renewed"}
             else:
-                expired = dict(current)
-                cleared = _clear_expired_global_fixed_server_state(expired)
+                cleared = _clear_expired_global_fixed_server_state(current)
+                expired = current if cleared else None
                 if cleared and apply_runtime:
                     from fwrouter_api.services.server_global_selection import apply_global_auto_server
 

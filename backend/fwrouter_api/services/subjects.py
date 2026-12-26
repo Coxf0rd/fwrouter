@@ -1,24 +1,26 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.events import safe_human_label, write_audit_event
-from fwrouter_api.services.subject_taxonomy import normalize_subject_type
+from fwrouter_api.services.subject_taxonomy import (
+    SUBJECT_TYPE_URL_ALIASES,
+    normalize_subject_type,
+    stored_subject_types_for_filter,
+)
 
 
+SUBJECT_PAGE_LIMIT = 500
 DETAIL_TABLE_BY_TYPE = {
     "lan": "subject_lan",
     "docker": "subject_docker",
     "host": "subject_host",
     "fwrouter": "subject_fwrouter",
 }
-SUBJECT_TYPE_FILTER_ALIASES = {
-    "tailscale-nodes": "tailscale_node",
-    "tailscale_nodes": "tailscale_node",
-    "tailscale-node": "tailscale_node",
-}
+SUBJECT_TYPE_FILTER_ALIASES = SUBJECT_TYPE_URL_ALIASES
 
 
 def canonical_subject_type(subject_type: str | None) -> str | None:
@@ -217,14 +219,35 @@ def find_subject_by_ip(ip_address: str) -> dict[str, Any] | None:
     return None
 
 
+_ALIAS_UNSET = object()
+
+
+class SubjectAliasRejected(ValueError):
+    """The protected alias request no longer matches an eligible LAN row."""
+
+
+def supports_expected_alias(row: Any, mac: str | None) -> bool:
+    # Only a MAC-derived inventory key is stable across address or hostname changes.
+    return (
+        row["subject_type"] == "lan" and row["subject_role"] == "lan_client"
+        and row["implementation_kind"] == "lan" and row["is_active"] == 1 and row["is_deleted"] == 0
+        and isinstance(mac, str) and re.fullmatch(r"[0-9a-fA-F]{2}([:-])(?:[0-9a-fA-F]{2}\1){4}[0-9a-fA-F]{2}", mac) is not None
+        and row["subject_id"] == row["stable_key"] == "lan:" + mac.lower().replace(":", "-")
+    )
+
+
 def update_subject_alias(
     subject_id: str,
     alias: str | None,
     *,
     requested_by: str = "api",
+    expected_alias: str | None | object = _ALIAS_UNSET,
 ) -> dict[str, Any] | None:
+    guarded = expected_alias is not _ALIAS_UNSET
     normalized_alias = str(alias or "").strip() or None
     if str(subject_id or "").strip().lower().startswith("xray-subscription:"):
+        if guarded:
+            raise SubjectAliasRejected("SUBJECT_ALIAS_UNSUPPORTED")
         from fwrouter_api.services.subscription_profiles import set_xray_subscription_group_alias
 
         return set_xray_subscription_group_alias(
@@ -234,15 +257,27 @@ def update_subject_alias(
         )
 
     with db_session() as connection:
+        if guarded:
+            connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT subject_id, alias FROM subjects WHERE subject_id = ?",
+            "SELECT subject_id, alias, subject_type, subject_role, implementation_kind, stable_key, "
+            "is_active, is_deleted FROM subjects WHERE subject_id = ?",
             (subject_id,),
         ).fetchone()
         if row is None:
             return None
 
         previous_alias = row["alias"]
-        if str(previous_alias or "").strip() != str(normalized_alias or "").strip():
+        if guarded:
+            detail = connection.execute("SELECT * FROM subject_lan WHERE subject_id = ?", (subject_id,)).fetchone()
+            if detail is None or not supports_expected_alias(row, detail["mac_address"]):
+                raise SubjectAliasRejected("SUBJECT_ALIAS_UNSUPPORTED")
+            changed = previous_alias != normalized_alias
+            if changed and previous_alias != expected_alias:
+                raise SubjectAliasRejected("SUBJECT_ALIAS_CONFLICT")
+        else:
+            changed = str(previous_alias or "").strip() != str(normalized_alias or "").strip()
+        if changed:
             safe_previous_alias = safe_human_label(previous_alias, entity_id=subject_id)
             safe_new_alias = safe_human_label(normalized_alias, entity_id=subject_id)
             connection.execute(
@@ -275,6 +310,11 @@ def update_subject_alias(
                 },
                 connection=connection,
             )
+        if guarded:
+            saved = connection.execute("SELECT * FROM subjects WHERE subject_id = ?", (subject_id,)).fetchone()
+            subject = _row_to_subject(saved)
+            subject["detail"] = _row_to_detail(detail)
+            return subject
 
     return get_subject(subject_id)
 
@@ -293,7 +333,27 @@ def list_subjects(
     This is read-only and does not run discovery.
     """
 
-    safe_limit = max(1, min(limit, 500))
+    return list_subjects_page(
+        subject_type=subject_type,
+        is_active=is_active,
+        include_deleted=include_deleted,
+        include_detail=include_detail,
+        limit=limit,
+        after_subject_id=after_subject_id,
+    )[0]
+
+
+def list_subjects_page(
+    *,
+    subject_type: str | None = None,
+    is_active: bool | None = None,
+    include_deleted: bool = False,
+    include_detail: bool = True,
+    limit: int = 100,
+    after_subject_id: str | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return the bounded page and whether it exhausts the matching rows."""
+    safe_limit = max(1, min(limit, SUBJECT_PAGE_LIMIT))
 
     where: list[str] = []
     params: list[Any] = []
@@ -301,14 +361,11 @@ def list_subjects(
     if subject_type:
         normalized_subject_type = canonical_subject_type(subject_type)
         if normalized_subject_type is None:
-            return []
-        legacy_values = {
-            "external_network_client": ("external_network_client", "tailscale", "tailscale_node"),
-            "explicit_external_client": ("explicit_external_client", "xray"),
-        }.get(normalized_subject_type, (normalized_subject_type,))
-        placeholders = ", ".join("?" for _ in legacy_values)
+            return [], True
+        stored_types = stored_subject_types_for_filter(normalized_subject_type)
+        placeholders = ", ".join("?" for _ in stored_types)
         where.append(f"subject_type IN ({placeholders})")
-        params.extend(legacy_values)
+        params.extend(stored_types)
 
     if is_active is not None:
         where.append("is_active = ?")
@@ -334,14 +391,16 @@ def list_subjects(
             ORDER BY {order}
             LIMIT ?
             """,
-            (*params, safe_limit),
+            (*params, safe_limit + 1),
         ).fetchall()
 
-    subjects = [_row_to_subject(row) for row in rows]
+    # Look ahead in the same SELECT, without decoding or enriching the extra row.
+    complete = len(rows) <= safe_limit
+    subjects = [_row_to_subject(row) for row in rows[:safe_limit]]
     if not include_detail:
-        return subjects
+        return subjects, complete
 
     details = _load_subject_details(subjects)
     for subject in subjects:
         subject["detail"] = details.get(str(subject["subject_id"]))
-    return subjects
+    return subjects, complete

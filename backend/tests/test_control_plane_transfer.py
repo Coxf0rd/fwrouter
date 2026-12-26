@@ -679,3 +679,75 @@ def test_control_plane_import_legacy_subscription_state_creates_backend_registry
     refreshed_sources = refreshed_state["metadata"]["subscriptions"]["items"]
     assert [source["url"] for source in refreshed_sources] == [legacy_url]
     assert refreshed_state["url"] == legacy_url
+
+
+def test_transfer_normalizes_legacy_type_role_and_implementation_together() -> None:
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
+
+    for raw, canonical, role, implementation in (
+        (" Tailscale_Node ", "external_network_client", "external_network_source", "tailscale"),
+        ("TAILSCALE", "external_network_client", "external_network_source", "tailscale"),
+        (" XRay ", "explicit_external_client", "vless_client", "xray"),
+    ):
+        for source in ({"subject_type": raw}, {"subject_type": canonical, "stored_subject_type": raw}):
+            for reset in (True, False):
+                row = dict(source, desired_mode="vpn", applied_mode="vpn", apply_state="clean")
+                restored = _normalized_subject_row(row, normalize_runtime_state=reset)
+                assert restored == {
+                    **row, "subject_type": canonical, "subject_role": role, "implementation_kind": implementation,
+                    "applied_mode": None if reset else "vpn", "apply_state": "pending" if reset else "clean",
+                }
+
+
+def test_transfer_keeps_canonical_provider_identity_and_ignores_url_aliases() -> None:
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
+
+    for kind in ("external_network_client", "explicit_external_client", "tailscale-nodes"):
+        row = {"subject_type": kind, "subject_role": "custom", "implementation_kind": "provider-a"}
+        assert _normalized_subject_row(row, normalize_runtime_state=False) == row
+
+
+def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
+    monkeypatch, tmp_path: Path, isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("server-1")
+    _seed_routing()
+    rows = [
+        ("transfer:ts", " Tailscale_Node ", "unknown", "unknown", "global"),
+        ("transfer:xr", " XRAY ", "unknown", "unknown", "enabled"),
+        ("transfer:custom", "external_network_client", "external_network_source", "provider-a", "global"),
+    ]
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, desired_mode,
+                stable_key, display_name, runtime_state, is_active, is_deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, 0)""",
+            [(*row, row[0], row[0]) for row in rows],
+        )
+    snapshot = export_control_plane_snapshot(include_secrets=False, write_file=False)["snapshot"]
+    exported = {row["subject_id"]: row for row in snapshot["state"]["subjects"]}
+    for key, stored_type, *_ in rows:
+        assert exported[key]["stored_subject_type"] == stored_type
+
+    with _maintenance_client(monkeypatch, tmp_path) as client:
+        response = client.post(
+            "/api/v2/transfer/control-plane/import",
+            json={"snapshot": snapshot, "normalize_runtime_state": True},
+        )
+    assert response.status_code == 200
+    with db_session() as connection:
+        restored = {
+            row["subject_id"]: (row["subject_type"], row["subject_role"], row["implementation_kind"])
+            for row in connection.execute(
+                "SELECT subject_id, subject_type, subject_role, implementation_kind FROM subjects "
+                "WHERE subject_id LIKE 'transfer:%'"
+            )
+        }
+    assert restored == {
+        "transfer:ts": ("external_network_client", "external_network_source", "tailscale"),
+        "transfer:xr": ("explicit_external_client", "vless_client", "xray"),
+        "transfer:custom": ("external_network_client", "external_network_source", "provider-a"),
+    }

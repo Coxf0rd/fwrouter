@@ -88,3 +88,28 @@ def test_watchdog_counter_prefixes_are_taxonomy_derived() -> None:
     assert "tailscale_node_" not in prefixes
     assert "tailscale_" not in prefixes
     assert "xray_" not in prefixes
+
+
+def test_stored_subject_types_for_filter_uses_canonical_legacy_registry() -> None:
+    assert taxonomy.stored_subject_types_for_filter("external_network_client") == (
+        "external_network_client", "tailscale", "tailscale_node")
+    assert taxonomy.stored_subject_types_for_filter("explicit_external_client") == (
+        "explicit_external_client", "xray")
+    assert taxonomy.stored_subject_types_for_filter("lan") == ("lan",)
+
+
+def test_ui_inventory_roles_match_stored_subject_types_without_url_aliases() -> None:
+    from fwrouter_api.services import ui_state_common as ui
+
+    assert ui.INVENTORY_ROLE_BY_KIND == taxonomy.SUBJECT_ROLE_BY_TYPE
+    for canonical, role in ui.INVENTORY_ROLE_BY_KIND.items():
+        kinds = ui.KINDS_BY_INVENTORY_ROLE[role]
+        assert kinds == set(taxonomy.stored_subject_types_for_filter(canonical))
+        for kind in kinds:
+            assert ui._inventory_role_for_kind(kind) == role
+    assert ui._inventory_role_for_kind("tailscale-nodes") == "unknown"
+    assert ui._inventory_role_for_kind(" XRAY ") == "vless_client"
+    assert ui._normalize_inventory_role(" external_network ") == "external_network_source"
+    assert ui._normalize_inventory_role("client_core") == "vless_client"
+    assert ui._normalize_inventory_role("") == "all"
+    assert ui._normalize_inventory_role("unknown") not in ui.KINDS_BY_INVENTORY_ROLE

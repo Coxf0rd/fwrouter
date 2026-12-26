@@ -415,6 +415,96 @@ def test_diagnose_healthy_system_status_healthy(monkeypatch) -> None:
     assert report.status == "healthy"
     assert report.summary["overall_status"] == "healthy"
     assert report.problems == []
+    assert report.sections["subjects"]["drift_count"] == 0
+    assert report.sections["subjects"]["summary"]["drift_count"] == 0
+
+
+@pytest.mark.parametrize("source", ["build_subject_state_projection", "build_reconcile_response"])
+def test_subject_source_failure_keeps_failed_status_and_unknown_drift(monkeypatch, source) -> None:
+    def unavailable():
+        raise RuntimeError("source unavailable")
+
+    _healthy_projection_loaders(monkeypatch)
+    monkeypatch.setattr(diagnostics, "_check_database", lambda: ({"status": "healthy"}, []))
+    monkeypatch.setattr(diagnostics, "list_external_connections", lambda **kwargs: [])
+    monkeypatch.setattr(diagnostics, "build_reconcile_response", _healthy_reconcile)
+    monkeypatch.setattr(diagnostics, source, unavailable)
+
+    report = diagnostics.build_diagnostic_report(include_history=False)
+    section = report.sections["subjects"]
+    assert report.status == section["status"] == "failed"
+    assert section["drift_count"] is None
+    assert section["summary"]["drift_count"] is None
+    assert section["affected_entity_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [(None, "unknown"), ("unknown", "unknown"), ("stale", "warning"), ("failed", "failed")],
+)
+def test_incomplete_subject_reconcile_cannot_confirm_zero_drift(state, expected) -> None:
+    item = _projection_item("subject", "lan:a", role="lan_client", evidence={"is_active": True})
+    projection = {"items": [item], "summary": {"drift_count": 0}}
+    results = [ReconcileResult(entity_type="subject", entity_id="lan:b", reconcile_state="in_sync")]
+    if state:
+        results.append(ReconcileResult(entity_type="subject", entity_id="lan:a", reconcile_state=state))
+
+    section, _ = diagnostics._build_subjects_section(projection, results)
+    assert section["status"] == expected
+    assert section["drift_count"] is None
+    assert section["summary"]["drift_count"] is None
+    assert projection["summary"]["drift_count"] == 0
+
+
+def test_subject_projection_distinguishes_empty_missing_and_delayed() -> None:
+    empty, _ = diagnostics._build_subjects_section({"items": []}, [])
+    assert empty["status"] == "healthy"
+    assert empty["drift_count"] == empty["summary"]["drift_count"] == 0
+    incomplete, _ = diagnostics._build_subjects_section(
+        {"items": []},
+        [ReconcileResult(entity_type="subject_inventory", entity_id="subjects", reconcile_state="stale")],
+    )
+    assert incomplete["status"] == "unknown"
+    assert incomplete["drift_count"] is None and incomplete["total"] == 0
+    missing, _ = diagnostics._build_subjects_section({}, [])
+    assert missing["status"] == "unknown"
+    assert missing["drift_count"] is None
+
+    item = _projection_item("subject", "lan:a", role="lan_client", evidence={"is_active": True})
+    result = ReconcileResult(entity_type="subject", entity_id="lan:a", reconcile_state="in_sync")
+    for partial in (
+        {"items": []},  # The typed projection lost a row still present in reconcile.
+        {"items": [None]},
+        {"items": [{**item, "observation": {}}]},
+        {"items": [item], "summary": {"total_count": 2}},
+    ):
+        section, _ = diagnostics._build_subjects_section(partial, [result])
+        assert section["status"] == "unknown"
+        assert section["drift_count"] is None
+    item["observation"]["stale"] = True
+    delayed, _ = diagnostics._build_subjects_section({"items": [item]}, [result])
+    assert delayed["status"] == "unknown"
+    assert delayed["drift_count"] is None
+
+
+def test_partial_subject_reconcile_retains_distinct_confirmed_drift() -> None:
+    items = [
+        _projection_item(
+            "subject", key, role="lan_client", evidence={"is_active": True},
+            projection_state="degraded", reconcile_state="runtime_drift",
+        )
+        for key in ("lan:a", "lan:b")
+    ]
+    items.append(_projection_item("subject", "lan:c", role="lan_client", evidence={"is_active": True}))
+    results = [
+        ReconcileResult(entity_type="subject", entity_id=key, reconcile_state="drift")
+        for key in ("lan:a", "lan:c")
+    ]
+    section, _ = diagnostics._build_subjects_section(
+        {"items": items, "summary": {"inventory_complete": False}}, results,
+    )
+    assert section["status"] == "degraded"
+    assert section["drift_count"] == section["summary"]["drift_count"] == 3
 
 
 def test_diagnose_xray_pending_db_runtime_applied_is_warning_not_failed(monkeypatch) -> None:
@@ -718,12 +808,23 @@ def test_diagnose_technical_subject_inventory_stale_does_not_warn_system(monkeyp
             "summary": {"total_count": 2, "warning_count": 2},
         },
     )
-    monkeypatch.setattr(diagnostics, "build_reconcile_response", _healthy_reconcile)
+
+    def reconcile_technical_inventory():
+        response = _healthy_reconcile()
+        response.entities = [item for item in response.entities if item.entity_type != "subject"]
+        response.entities.extend(
+            ReconcileResult(entity_type="subject", entity_id=key, reconcile_state="stale")
+            for key in ("host:svc", "docker:svc")
+        )
+        return response
+
+    monkeypatch.setattr(diagnostics, "build_reconcile_response", reconcile_technical_inventory)
 
     report = diagnostics.build_diagnostic_report()
 
     assert report.sections["subjects"]["status"] == "healthy"
     assert report.sections["subjects"]["technical_stale_count"] == 2
+    assert report.sections["subjects"]["drift_count"] is None
     assert report.status == "healthy"
 
 

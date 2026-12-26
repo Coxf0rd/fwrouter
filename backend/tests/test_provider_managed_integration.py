@@ -603,12 +603,17 @@ def test_provider_observed_member_and_runtime_applied_member_are_separate(monkey
     assert current["applied_at"] == 200
 
 
-def test_projection_is_backend_safe_and_does_not_expose_resource_or_material(monkeypatch) -> None:
-    conn = _db(monkeypatch)
-    _binding(conn)
-    store.record_discovery(conn, "source-a", 1, 6, "hysteria2", [
-        {"server_id": 901, "ip": "192.0.2.9", "available_slots": 2},
-    ], observed_at=100)
+def test_projection_is_backend_safe_and_does_not_expose_resource_or_material(monkeypatch, tmp_path) -> None:
+    from _test_support import configure_test_state_dir_without_schedulers
+    from fwrouter_api.db.connection import db_session, initialize_database
+
+    configure_test_state_dir_without_schedulers(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as conn:
+        _binding(conn)
+        store.record_discovery(conn, "source-a", 1, 6, "hysteria2", [
+            {"server_id": 901, "ip": "192.0.2.9", "available_slots": 2},
+        ], observed_at=100)
     monkeypatch.setattr(provider_managed.time, "time", lambda: 101)
     monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", lambda: {})
     monkeypatch.setattr("fwrouter_api.services.provider_recovery.emergency_override", lambda: None)
@@ -720,6 +725,27 @@ def test_provider_job_logs_only_safe_error_code_on_unexpected_exception(monkeypa
     assert recorded[0]["details"]["error_code"] == "PROVIDER_OPERATION_FAILED"
 
 
+def _install_provider_readback_runtime(monkeypatch, conn, logical_id, operations) -> None:
+    from fwrouter_api.services import logical_topology, runtime_adapters, server_ping
+
+    conn.execute(
+        "INSERT INTO servers (server_id, server_name) VALUES (?, 'provider-group-runtime')", (logical_id,),
+    )
+    monkeypatch.setattr(logical_topology, "db_session", provider_managed.db_session)
+    monkeypatch.setattr(server_ping, "db_session", provider_managed.db_session)
+    monkeypatch.setattr(runtime_adapters, "get_module_state", lambda name: (
+        {"desired_state": "enabled", "lifecycle_mode": "managed"} if name == "vpn" else None
+    ))
+    monkeypatch.setattr(runtime_adapters, "DEFAULT_MIHOMO_ADAPTER", operations)
+
+
+def _provider_measurement(member_id):
+    return {
+        "ok": True, "status": "success", "latency_ms": 37, "member_id": member_id,
+        "member_runtime_name": "provider-member-runtime", "runtime_adapter_id": "mihomo",
+    }
+
+
 def test_provider_material_is_only_used_by_canonical_verification_callback(monkeypatch) -> None:
     conn = _db(monkeypatch)
     binding = _binding(conn)
@@ -737,11 +763,10 @@ def test_provider_material_is_only_used_by_canonical_verification_callback(monke
         def get_logical_group_state(self, _name):
             return {"effective_member_runtime_identity": "provider-member-runtime"}
 
-    runtime = Runtime()
-    monkeypatch.setattr("fwrouter_api.services.logical_topology.get_logical_runtime_name", lambda _logical: "provider-group-runtime")
-    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.active_runtime_adapter", lambda _role: {})
-    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.runtime_adapter_operations", lambda _adapter: runtime)
-    monkeypatch.setattr("fwrouter_api.services.server_ping.check_server_delay", lambda *_args, **_kwargs: {"ok": True})
+    _install_provider_readback_runtime(monkeypatch, conn, binding["logical_server_id"], Runtime())
+    monkeypatch.setattr(
+        "fwrouter_api.services.server_ping.check_logical_server_delay", lambda *a, **kw: _provider_measurement(member_id),
+    )
     secret = "transient-connection-url-secret"
 
     with provider_managed.material_handoff(binding, {
@@ -752,6 +777,270 @@ def test_provider_material_is_only_used_by_canonical_verification_callback(monke
     assert result == {"ok": True, "error_code": None}
     assert secret not in repr(result)
     assert store.latest_evidence(conn, "source-a", "config") is None
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "readback_steps"),
+    [
+        ("missing-capability", "local", ("select",)),
+        ("selection-error-noop", "local", ("select", "writer")),
+        ("factory-error", "local", ("select", "factory")),
+        ("no-operations", "local", ("select", "factory")),
+        ("noncallable-group", "local", ("select", "factory", "group-get")),
+        ("group-getter-error", "local", ("select", "factory", "group-get")),
+        ("group-call-error", "local", ("select", "factory", "group-get", "group")),
+        ("non-object", "local", ("select", "factory", "group-get", "group")),
+        ("nonboolean-ok", "local", ("select", "factory", "group-get", "group")),
+        ("explicit-refusal", "member", ("select", "factory", "group-get", "group")),
+        ("explicit-error", "member", ("select", "factory", "group-get", "group")),
+        ("wrong-target", "member", ("select", "factory", "group-get", "group")),
+        ("wrong-member", "member", ("select", "factory", "group-get", "group", "sqlite-member")),
+        ("missing-active", "local", ("select", "factory", "group-get", "group", "active-get")),
+        ("connectivity-refused", "connectivity", (
+            "select", "factory", "group-get", "group", "sqlite-member",
+            "select", "factory", "probe", "select", "factory",
+        )),
+        ("verified-selected", None, (
+            "select", "factory", "group-get", "group", "active-get", "active", "sqlite-member",
+            "select", "factory", "probe", "select", "factory",
+        )),
+    ],
+    ids=[
+        "missing-capability", "selection-error-noop", "factory-error", "no-operations", "noncallable-group",
+        "group-getter-error", "group-call-error", "non-object", "nonboolean-ok", "explicit-refusal", "explicit-error",
+        "wrong-target", "wrong-member", "missing-active", "connectivity-refused", "verified-selected",
+    ],
+)
+def test_provider_handoff_requires_declared_consistent_readback(monkeypatch, case, error, readback_steps) -> None:
+    from dataclasses import replace
+
+    from fwrouter_api.adapters import xray_common
+    from fwrouter_api.services import runtime_adapters, server_ping
+
+    conn, binding, fake = _operation_setup(monkeypatch)
+    logical_id = binding["logical_server_id"]
+    material = {"server_id": 900, "location_id": 6, "protocol": "hysteria2"}
+    store.record_config(conn, "source-a", binding["binding_revision"], material, observed_at=100.0)
+    store.record_applied(conn, "source-a", revision=binding["binding_revision"], member_id=900, protocol="hysteria2")
+    binding = store.get_binding(conn, "source-a")
+    member_id = provider_managed.provider_runtime_member_id(binding, 900, "hysteria2")
+    conn.execute(
+        "INSERT INTO logical_server_members VALUES (?, ?, 'provider-member-runtime', 1)", (logical_id, member_id),
+    )
+    steps = []
+    fault = "private synthetic readback failure"
+
+    def read_group(target):
+        assert target == "provider-group-runtime"
+        steps.append("group")
+        if case == "group-call-error":
+            raise RuntimeError(fault)
+        if case == "non-object":
+            return []
+        return {
+            "ok": 1 if case == "nonboolean-ok" else case != "explicit-refusal",
+            "logical_runtime_target": "other-group" if case == "wrong-target" else target,
+            "effective_member_runtime_identity": "old-member" if case == "wrong-member" else "provider-member-runtime",
+            "error_code": "RUNTIME_UNAVAILABLE" if case == "explicit-error" else None,
+        }
+
+    def read_active():
+        steps.append("active")
+        return "provider-group-runtime"
+
+    def check_delay(target, *, probe_lane, probe_reason, _bound_runtime, **kwargs):
+        assert (target, probe_lane, probe_reason) == (logical_id, "provider_validation", "provider_generation")
+        assert _bound_runtime[1] is runtime_adapters.DEFAULT_MIHOMO_ADAPTER
+        assert kwargs["persist_observation"] is False
+        assert kwargs["expected_selection_revision"] == 0
+        steps.append("probe")
+        return {**_provider_measurement(member_id), "ok": case != "connectivity-refused"}
+
+    class Runtime:
+        @property
+        def get_logical_group_state(self):
+            steps.append("group-get")
+            if case == "group-getter-error":
+                raise RuntimeError(fault)
+            return "not-callable" if case == "noncallable-group" else read_group
+
+        @property
+        def get_active_server_id(self):
+            steps.append("active-get")
+            return None if case == "missing-active" else read_active
+
+    _install_provider_readback_runtime(
+        monkeypatch, conn, logical_id, None if case == "no-operations" else Runtime(),
+    )
+    registrations = runtime_adapters._RUNTIME_ADAPTER_REGISTRY
+    builtin = next(
+        item for item in registrations if item.role == runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE and item.adapter_id == "mihomo"
+    )
+
+    def resolve():
+        steps.append("select")
+        if case == "selection-error-noop":
+            raise RuntimeError(fault)
+        return builtin.resolver()
+
+    def factory(adapter):
+        steps.append("factory")
+        if case == "factory-error":
+            raise RuntimeError(fault)
+        return builtin.operations_factory(adapter)
+
+    capabilities = builtin.capabilities
+    if case == "missing-capability":
+        capabilities = capabilities - {runtime_adapters.RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE}
+    registration = replace(builtin, resolver=resolve, operations_factory=factory, capabilities=capabilities)
+    monkeypatch.setattr(
+        runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [registration if item is builtin else item for item in registrations],
+    )
+    monkeypatch.setattr(server_ping, "check_logical_server_delay", check_delay)
+
+    @contextmanager
+    def writer_guard(*, timeout_seconds):
+        assert timeout_seconds == 5.0
+        steps.append("writer")
+        yield
+
+    import re
+
+    def trace(sql):
+        match = re.fullmatch(
+            r"\s*select\s+member_runtime_name\s+from\s+logical_server_members\s+where\s+"
+            r"logical_server_id\s*=\s*'((?:[^']|'')*)'\s+and\s+member_id\s*=\s*'((?:[^']|'')*)'"
+            r"\s+and\s+is_active\s*=\s*1\s*;?\s*",
+            sql,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            bound_ids = tuple(value.replace("''", "'") for value in match.groups())
+            steps.append("sqlite-member" if bound_ids == (logical_id, member_id) else "sqlite-member-mismatch")
+
+    writes = conn.total_changes
+    conn.set_trace_callback(trace)
+    try:
+        if case == "selection-error-noop":
+            monkeypatch.setattr(xray_common, "xray_writer_guard", writer_guard)
+            with provider_managed.provider_operation_reservation_already_owned():
+                result = provider_managed.execute_provider_operation("source-a", "protocol", protocol="hysteria2", _adapter=fake)
+        else:
+            with provider_managed.material_handoff(
+                binding, material, select_logical=case in {"explicit-refusal", "missing-active", "verified-selected"},
+            ):
+                result = provider_managed.verify_provider_handoff()
+    finally:
+        conn.set_trace_callback(None)
+
+    assert steps == list(readback_steps)
+    assert result["ok"] is (error is None)
+    assert result["error_code"] == {
+        None: None, "local": "PROVIDER_LOCAL_VERIFICATION_FAILED",
+        "member": "PROVIDER_MEMBER_READBACK_UNCONFIRMED", "connectivity": "PROVIDER_CONNECTIVITY_UNCONFIRMED",
+    }[error]
+    current = store.get_binding(conn, "source-a")
+    if case == "selection-error-noop":
+        assert result["outcome"] == "failed" and result["last_good_retained"] is True
+        assert current == {**binding, "last_outcome": "failed"} and conn.total_changes == writes + 1
+    else:
+        assert current == binding and conn.total_changes == writes
+    assert fake.calls == [] and fault not in repr(result)
+
+
+@pytest.mark.parametrize("case", [
+    "registration", "operations", "incarnation", "handoff-incarnation", "revision", "member", "name",
+    "old-measurement", "wrong-measured-target", "stable",
+])
+def test_provider_group_and_measurement_share_one_owner(monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+
+    from fwrouter_api.services import runtime_adapters, server_ping
+    from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
+
+    conn, binding, fake = _operation_setup(monkeypatch)
+    monkeypatch.setattr(
+        runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", list(runtime_adapters._RUNTIME_ADAPTER_REGISTRY),
+    )
+    material = {"server_id": 900, "location_id": 6, "protocol": "hysteria2"}
+    store.record_config(conn, "source-a", binding["binding_revision"], material, observed_at=100.0)
+    binding = store.get_binding(conn, "source-a")
+    logical_id = binding["logical_server_id"]
+    member_id = provider_managed.provider_runtime_member_id(binding, 900, "hysteria2")
+    conn.execute(
+        "INSERT INTO logical_server_members VALUES (?, ?, 'provider-member-runtime', 1)", (logical_id, member_id),
+    )
+    calls = []
+
+    class Runtime:
+        incarnation = "start"
+
+        def runtime_incarnation(self):
+            return self.incarnation
+
+        def get_logical_group_state(self, target):
+            calls.append("group")
+            if case == "registration":
+                _, selected = runtime_adapters.active_runtime_adapter_selection(runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE)
+                runtime_adapters.register_runtime_adapter(selected)
+            elif case == "operations":
+                monkeypatch.setattr(runtime_adapters, "DEFAULT_MIHOMO_ADAPTER", Runtime())
+            return {"logical_runtime_target": target, "effective_member_runtime_identity": "provider-member-runtime"}
+
+    runtime = Runtime()
+    _install_provider_readback_runtime(monkeypatch, conn, logical_id, runtime)
+
+    def measure(target, *, _bound_runtime, **kwargs):
+        calls.append("probe")
+        assert target == logical_id and _bound_runtime[1] is runtime
+        assert kwargs["persist_observation"] is False
+        if case == "incarnation":
+            runtime.incarnation = "replacement"
+        elif case == "revision":
+            advance_selection_revision(conn, expected_revision=0)
+        sample = _provider_measurement(member_id)
+        if case == "member":
+            sample["member_id"] = "different-member"
+        elif case == "name":
+            sample["member_runtime_name"] = "different-runtime-name"
+        if case in {"stable", "old-measurement", "wrong-measured-target"}:
+            stamp = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+            sample["pending_observation"] = {
+                "kind": "runtime_snapshot",
+                "snapshot": {
+                    "ok": True,
+                    "logical_runtime_target": (
+                        "another-group" if case == "wrong-measured-target" else "provider-group-runtime"
+                    ),
+                    "effective_member_runtime_identity": "provider-member-runtime",
+                    "observed_at": stamp,
+                    "members": [{
+                        "runtime_identity": "provider-member-runtime", "status": "healthy", "latency_ms": 37,
+                        "checked_at": "2000-01-01T00:00:00+00:00" if case == "old-measurement" else stamp,
+                    }],
+                },
+            }
+        return sample
+
+    monkeypatch.setattr(server_ping, "check_logical_server_delay", measure)
+    writes = conn.total_changes
+    expected_incarnation = "other" if case == "handoff-incarnation" else "start"
+    with provider_managed.material_handoff(binding, material, runtime_incarnation=expected_incarnation):
+        result = provider_managed.verify_provider_handoff()
+    if case == "handoff-incarnation":
+        assert calls == [] and result["error_code"] == "PROVIDER_LOCAL_VERIFICATION_FAILED"
+    elif case in {"registration", "operations"}:
+        assert calls == ["group"] and result["error_code"] == "PROVIDER_CONNECTIVITY_UNCONFIRMED"
+    else:
+        assert calls == ["group", "probe"]
+        if case in {"member", "name"}:
+            assert result["error_code"] == "PROVIDER_MEMBER_READBACK_UNCONFIRMED"
+        elif case in {"incarnation", "revision", "old-measurement", "wrong-measured-target"}:
+            assert result["error_code"] == "PROVIDER_CONNECTIVITY_UNCONFIRMED"
+    assert result["ok"] is (case == "stable")
+    if case in {"stable", "old-measurement", "wrong-measured-target"}:
+        assert conn.total_changes == writes
+    assert fake.calls == [] and store.get_binding(conn, "source-a") == binding
 
 
 def test_provider_handoff_rejects_newer_same_identity_observation(monkeypatch) -> None:
@@ -881,10 +1170,10 @@ def test_prepared_subscription_handoff_includes_current_location(monkeypatch) ->
     class Runtime:
         def get_logical_group_state(self, _name):
             return {"effective_member_runtime_identity": "provider-member-runtime"}
-    monkeypatch.setattr("fwrouter_api.services.logical_topology.get_logical_runtime_name", lambda _logical: "provider-group-runtime")
-    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.active_runtime_adapter", lambda _role: {})
-    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.runtime_adapter_operations", lambda _adapter: Runtime())
-    monkeypatch.setattr("fwrouter_api.services.server_ping.check_server_delay", lambda *_args, **_kwargs: {"ok": True})
+    _install_provider_readback_runtime(monkeypatch, conn, binding["logical_server_id"], Runtime())
+    monkeypatch.setattr(
+        "fwrouter_api.services.server_ping.check_logical_server_delay", lambda *a, **kw: _provider_measurement(member_id),
+    )
 
     result = provider_managed.verify_provider_handoff({"refresh": {"batch": {"items": [
         {"url": "prepared-source-url", "ok": True},

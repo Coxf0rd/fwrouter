@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-REVIEWED_AUTHORITY_SHA256 = "29f03630c2fd8992f01b452481980139640a670f6d612f062f0dfae15d611254"
+REVIEWED_AUTHORITY_SHA256 = "1f7a21ab70c6999d8f9aefa4fc95c36053574fb11988b5389f9251e02844e0ef"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",
@@ -684,7 +684,9 @@ def test_client_list_conditional_request_and_responses(schema):
     assert shape["required"] == ["show_inactive"]
     assert shape["properties"]["show_inactive"]["type"] == "boolean"
     assert shape["additionalProperties"] is False
-    assert {"400", "401", "403", "412", "413", "415", "422", "428"} <= patch["responses"].keys()
+    display = operation(schema, "/api/v2/ui/settings/display", "put")
+    assert {"429", "503"} <= display["responses"].keys()
+    assert {"400", "401", "403", "412", "413", "415", "422", "428", "429"} <= patch["responses"].keys()
 
 
 @pytest.mark.parametrize("method", ["get", "post"])
@@ -695,7 +697,7 @@ def test_secure_event_parameters_and_errors(schema, method):
         "limit", "category", "event_code", "since", "cursor",
     }
     assert ("header", "origin") in parameters(spec)
-    for status in ("400", "401", "403"):
+    for status in ("400", "401", "403", "429"):
         assert "application/json" in spec["responses"][status]["content"]
 
 

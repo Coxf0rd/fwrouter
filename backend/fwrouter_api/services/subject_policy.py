@@ -11,7 +11,8 @@ from fwrouter_api.services.dataplane_status import (
     build_runtime_enforcement_state,
 )
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services.logs import write_operational_log
+from fwrouter_api.services.events import classify_event
+from fwrouter_api.services.logs import publish_committed_operational_event, write_operational_log_in_connection
 from fwrouter_api.services.scoped_egress import build_scoped_subject_runtime
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subject_taxonomy import (
@@ -218,19 +219,6 @@ def _xray_effective_mode(
         return desired_mode, "admin_locked"
 
     return "disabled", "subject"
-
-
-def _user_override_gate(subject: dict[str, Any]) -> tuple[bool, str]:
-    subject_type = str(subject["subject_type"])
-    desired_mode = str(subject["desired_mode"])
-
-    if subject_follows_global_mode(subject_type):
-        return desired_mode == "global", "User override is allowed only while admin mode is global."
-
-    if is_explicit_external_client_subject_type(subject_type):
-        return False, "User mode changes are not allowed for explicit external client subjects."
-
-    return False, "User mode changes are allowed only for LAN and Tailscale-node subjects."
 
 
 def resolve_effective_capture_mode(
@@ -443,35 +431,23 @@ def _effective_binding(
     }
 
 
-def enrich_subject_with_effective_state(
+def project_emergency_mode(effective_mode: str, mode_source: str, *, emergency: bool) -> tuple[str, str]:
+    """Project the temporary policy without changing intent or consulting runtime."""
+    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
+        return "direct", "emergency_direct"
+    return effective_mode, mode_source
+
+
+def _resolve_subject_policy(
     subject: dict[str, Any],
     *,
-    routing: dict[str, Any] | None = None,
-    user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
-    server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
-    runtime_enforcement: dict[str, Any] | None = None,
-    bypass_state: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    routing_snapshot = routing or _routing_snapshot()
-    resolved_user_override = (
-        user_override
-        if user_override is not _OVERRIDE_NOT_PROVIDED
-        else _load_active_user_override(subject["subject_id"])
-    )
-    resolved_server_override = (
-        server_override
-        if server_override is not _OVERRIDE_NOT_PROVIDED
-        else _load_active_server_override(subject["subject_id"])
-    )
-    resolved_bypass_state = bypass_state or get_core_bypass_state()
-    resolved_runtime_enforcement = (
-        runtime_enforcement
-        if runtime_enforcement is not None
-        else _default_subject_runtime_enforcement(
-            routing=routing_snapshot,
-            bypass_state=resolved_bypass_state,
-        )
-    )
+    routing_snapshot: dict[str, Any],
+    resolved_user_override: dict[str, Any] | None | object,
+    resolved_server_override: dict[str, Any] | None | object,
+    resolved_runtime_enforcement: dict[str, Any],
+    resolved_bypass_state: dict[str, Any],
+    emergency: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
     effective_mode, mode_source = _effective_mode_with_override(
         subject,
         routing_snapshot,
@@ -484,10 +460,13 @@ def enrich_subject_with_effective_state(
         routing=routing_snapshot,
         runtime_enforcement=resolved_runtime_enforcement,
     )
-    from fwrouter_api.services.provider_recovery import emergency_override
-    emergency = emergency_override()
-    if emergency and effective_mode in {"vpn", "forced_vpn", "selective"}:
-        effective_mode, mode_source = "direct", "emergency_direct"
+    if emergency is _OVERRIDE_NOT_PROVIDED:
+        from fwrouter_api.services.provider_recovery import emergency_override
+
+        emergency = emergency_override()
+    bound_mode = effective_mode
+    effective_mode, mode_source = project_emergency_mode(bound_mode, mode_source, emergency=bool(emergency))
+    if effective_mode != bound_mode:
         binding = _effective_binding(
             effective_mode, subject_type=str(subject.get("subject_type") or ""),
             subject_server_override=None, routing=routing_snapshot,
@@ -522,6 +501,46 @@ def enrich_subject_with_effective_state(
             (resolved_runtime_enforcement.get("supported_modes") or {}).get("vpn", False)
         ),
         bypass_enabled=bool(resolved_bypass_state.get("enabled")),
+    )
+    return effective_mode, mode_source, binding, scoped_runtime
+
+
+def enrich_subject_with_effective_state(
+    subject: dict[str, Any],
+    *,
+    routing: dict[str, Any] | None = None,
+    user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    runtime_enforcement: dict[str, Any] | None = None,
+    bypass_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    routing_snapshot = routing or _routing_snapshot()
+    resolved_user_override = (
+        user_override
+        if user_override is not _OVERRIDE_NOT_PROVIDED
+        else _load_active_user_override(subject["subject_id"])
+    )
+    resolved_server_override = (
+        server_override
+        if server_override is not _OVERRIDE_NOT_PROVIDED
+        else _load_active_server_override(subject["subject_id"])
+    )
+    resolved_bypass_state = bypass_state or get_core_bypass_state()
+    resolved_runtime_enforcement = (
+        runtime_enforcement
+        if runtime_enforcement is not None
+        else _default_subject_runtime_enforcement(
+            routing=routing_snapshot,
+            bypass_state=resolved_bypass_state,
+        )
+    )
+    effective_mode, mode_source, binding, scoped_runtime = _resolve_subject_policy(
+        subject,
+        routing_snapshot=routing_snapshot,
+        resolved_user_override=resolved_user_override,
+        resolved_server_override=resolved_server_override,
+        resolved_runtime_enforcement=resolved_runtime_enforcement,
+        resolved_bypass_state=resolved_bypass_state,
     )
 
     enriched = dict(subject)
@@ -559,6 +578,7 @@ def _subject_effective_state_summary(
     bypass_state: dict[str, Any],
     user_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
     server_override: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
+    emergency: dict[str, Any] | None | object = _OVERRIDE_NOT_PROVIDED,
 ) -> dict[str, Any]:
     resolved_user_override = (
         user_override
@@ -570,48 +590,14 @@ def _subject_effective_state_summary(
         if server_override is not _OVERRIDE_NOT_PROVIDED
         else _load_active_server_override(subject["subject_id"])
     )
-    effective_mode, mode_source = _effective_mode_with_override(
+    effective_mode, mode_source, binding, scoped_runtime = _resolve_subject_policy(
         subject,
-        routing,
-        user_override=resolved_user_override if isinstance(resolved_user_override, dict) else None,
-    )
-    binding = _effective_binding(
-        effective_mode,
-        subject_type=str(subject.get("subject_type") or ""),
-        subject_server_override=resolved_server_override if isinstance(resolved_server_override, dict) else None,
-        routing=routing,
-        runtime_enforcement=runtime_enforcement,
-    )
-    from fwrouter_api.services.provider_recovery import emergency_override
-    scoped_runtime = build_scoped_subject_runtime(
-        subject,
-        dataplane_path=str(binding["dataplane_path"]),
-        global_mode="direct" if emergency_override() else str(routing.get("desired_mode") or "direct"),
-        selected_server_id=(
-            str(binding["selected_server_id"])
-            if binding.get("selected_server_id") is not None
-            else None
-        ),
-        selected_server_source=(
-            str(binding["selected_server_source"])
-            if binding.get("selected_server_source") is not None
-            else None
-        ),
-        vpn_target_id=(
-            str(binding["vpn_target_id"])
-            if binding.get("vpn_target_id") is not None
-            else None
-        ),
-        vpn_target_source=(
-            str(binding["vpn_target_source"])
-            if binding.get("vpn_target_source") is not None
-            else None
-        ),
-        server_override=resolved_server_override if isinstance(resolved_server_override, dict) else None,
-        vpn_supported=bool(
-            (runtime_enforcement.get("supported_modes") or {}).get("vpn", False)
-        ),
-        bypass_enabled=bool(bypass_state.get("enabled")),
+        routing_snapshot=routing,
+        resolved_user_override=resolved_user_override,
+        resolved_server_override=resolved_server_override,
+        resolved_runtime_enforcement=runtime_enforcement,
+        resolved_bypass_state=bypass_state,
+        emergency=emergency,
     )
     return {
         "subject_id": subject["subject_id"],
@@ -714,15 +700,22 @@ def list_subjects_effective_summaries(
         include_detail=True,
         limit=limit,
     )
+    if not subjects:
+        return []
+
+    from fwrouter_api.services.provider_recovery import emergency_override
+
     subject_ids = [str(subject["subject_id"]) for subject in subjects]
     user_overrides = _load_active_user_overrides(subject_ids)
     server_overrides = _load_active_server_overrides(subject_ids)
+    emergency = emergency_override()
     return [
         _subject_effective_state_summary(
             subject,
             routing=routing,
             runtime_enforcement=resolved_runtime_enforcement,
             bypass_state=resolved_bypass_state,
+            emergency=emergency,
             user_override=user_overrides.get(str(subject["subject_id"])),
             server_override=server_overrides.get(str(subject["subject_id"])),
         )
@@ -754,37 +747,53 @@ def _validate_subject_mode(
     actor_scope: str,
 ) -> dict[str, str] | None:
     subject_type = str(subject["subject_type"])
-
     if actor_scope == "user":
+        if is_explicit_external_client_subject_type(subject_type):
+            return {
+                "code": "SUBJECT_MODE_FORBIDDEN",
+                "message": "User mode changes are not allowed for explicit external client subjects.",
+            }
+        if subject_type not in ADMIN_MODES_BY_SUBJECT_TYPE:
+            return {
+                "code": "SUBJECT_TYPE_NOT_SUPPORTED",
+                "message": f"User mode control is not supported for subject type: {subject_type}.",
+            }
         if not subject_follows_global_mode(subject_type):
             return {
                 "code": "SUBJECT_MODE_FORBIDDEN",
-                "message": (
-                    "User mode changes are allowed only for LAN and managed external "
-                    "ingress subjects."
-                ),
-            }
-        override_allowed, locked_message = _user_override_gate(subject)
-        if not override_allowed:
-            return {
-                "code": "SUBJECT_MODE_ADMIN_LOCKED",
-                "message": locked_message,
+                "message": "User mode changes are allowed only for LAN and managed external ingress subjects.",
             }
         if mode not in USER_MODES:
             return {
                 "code": "SUBJECT_MODE_INVALID",
                 "message": f"User mode must be one of: {', '.join(sorted(USER_MODES))}.",
             }
+        if subject.get("desired_mode") != "global":
+            return {
+                "code": "SUBJECT_MODE_ADMIN_LOCKED",
+                "message": "User override is allowed only while admin mode is global.",
+            }
         return None
 
+    if (
+        is_explicit_external_client_subject_type(subject_type)
+        and str(subject.get("implementation_kind") or "").strip().lower() == "xray"
+        and mode not in {"vpn", "disabled", "enabled"}
+    ):
+        return {
+            "code": "SUBJECT_MODE_UNSUPPORTED",
+            "message": "Explicit Xray clients support only VPN or Disabled mode. Existing Direct mode remains enforced; legacy Selective mode is unsupported and blocked.",
+        }
+    if subject_type == "fwrouter" and mode != "direct":
+        return {
+            "code": "FWROUTER_DIRECT_ONLY",
+            "message": "FWRouter own traffic is pinned to direct as an architectural invariant. Use a separate technical subject/service contour for any future special-case egress.",
+        }
     allowed_modes = ADMIN_MODES_BY_SUBJECT_TYPE.get(subject_type, set())
     if mode not in allowed_modes:
         return {
             "code": "SUBJECT_MODE_INVALID",
-            "message": (
-                f"Mode {mode!r} is not allowed for subject type {subject_type}. "
-                f"Allowed: {', '.join(sorted(allowed_modes))}."
-            ),
+            "message": f"Admin mode {mode} is not allowed for subject type {subject_type}. Allowed: {', '.join(sorted(allowed_modes))}.",
         }
     return None
 
@@ -807,24 +816,29 @@ def set_subject_mode(
 
 
 def expire_subject_overrides(*, dry_run: bool = True) -> dict[str, Any]:
+    events = []
     with db_session() as connection:
+        connection.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        cutoff = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
         expired_user_rows = connection.execute(
             """
             SELECT subject_id, override_mode, override_until
             FROM subject_user_overrides
             WHERE override_until IS NOT NULL
-              AND override_until <= CURRENT_TIMESTAMP
+              AND override_until <= ?
             ORDER BY override_until
-            """
+            """,
+            (cutoff,),
         ).fetchall()
         expired_server_rows = connection.execute(
             """
             SELECT subject_id, selected_server_id, selected_target_kind, selected_until
             FROM subject_server_overrides
             WHERE selected_until IS NOT NULL
-              AND selected_until <= CURRENT_TIMESTAMP
+              AND selected_until <= ?
             ORDER BY selected_until
-            """
+            """,
+            (cutoff,),
         ).fetchall()
 
         expired_user_overrides = [dict(row) for row in expired_user_rows]
@@ -838,33 +852,41 @@ def expire_subject_overrides(*, dry_run: bool = True) -> dict[str, Any]:
                     """
                     DELETE FROM subject_user_overrides
                     WHERE override_until IS NOT NULL
-                      AND override_until <= CURRENT_TIMESTAMP
-                    """
+                      AND override_until <= ?
+                    """,
+                    (cutoff,),
                 )
             if expired_server_overrides:
                 connection.execute(
                     """
                     DELETE FROM subject_server_overrides
                     WHERE selected_until IS NOT NULL
-                      AND selected_until <= CURRENT_TIMESTAMP
-                    """
+                      AND selected_until <= ?
+                    """,
+                    (cutoff,),
                 )
 
-    if not dry_run:
-        for override in expired_user_overrides:
-            write_operational_log(
-                event_type="subject_user_override_expired",
-                subject_id=str(override["subject_id"]),
-                message="User override expired and was cleared.",
-                details=override,
-            )
-        for override in expired_server_overrides:
-            write_operational_log(
-                event_type="subject_server_override_expired",
-                subject_id=str(override["subject_id"]),
-                message="Subject server override expired and was cleared.",
-                details=override,
-            )
+            for rows, event_type, message in (
+                (expired_user_overrides, "subject_user_override_expired", "User override expired and was cleared."),
+                (expired_server_overrides, "subject_server_override_expired", "Subject server override expired and was cleared."),
+            ):
+                for override in rows:
+                    events.append(write_operational_log_in_connection(
+                        connection, event_type=event_type, subject_id=str(override["subject_id"]),
+                        level="info", message=message, details=override, component="fwrouter-api",
+                        event_category=classify_event(event_type, details=override),
+                    ))
+
+    for published, event in enumerate(events):
+        try:
+            publish_committed_operational_event(event)
+        except OSError as exc:
+            # An interrupted append may already have written bytes. Blind
+            # replay could duplicate events or extend a partial JSONL record.
+            raise RuntimeError(
+                f"Override expiry committed in SQLite ({len(events)} events). "
+                f"JSONL publication incomplete after {published} confirmed appends."
+            ) from exc
 
     return {
         "dry_run": dry_run,

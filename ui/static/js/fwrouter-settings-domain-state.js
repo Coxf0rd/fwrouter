@@ -26,10 +26,17 @@
     return t("routing.policy.destination.direct");
   }
 
+  function isEmergencyDirect(subject) {
+    return subject?.effective?.mode === "direct" && subject.effective.mode_source === "emergency_direct";
+  }
+
   function routingReasonFor(subject, routing) {
+    if (isEmergencyDirect(subject)) {
+      return t("routing.policy.reason.provider_emergency_direct");
+    }
     const reason = subject?.reason || {};
     const code = String(reason.code || reason.mode_source || "").toLowerCase();
-    if (code) {
+    if (code && code !== "provider_emergency_direct" && code !== "emergency_direct") {
       const key = `routing.policy.reason.${code}`;
       const translated = t(key);
       if (translated !== key) return translated;
@@ -217,26 +224,119 @@
     return key ? t(key) : "";
   }
 
+  function policyEvidence(payload, subjects) {
+    const unknown = t("ux.state.unknown");
+    const results = new Map();
+    const drift = new Set();
+    const states = new Set();
+    const subjectStates = new Map();
+    const entities = payload?.reconcile?.entities;
+    // The subject endpoint caps its own slice at 500, not the whole inventory.
+    let knownSubjects = Array.isArray(payload?.subjects?.items);
+    let complete = knownSubjects && subjects.length < 500 && Array.isArray(entities);
+    for (const result of Array.isArray(entities) ? entities : []) {
+      const type = result?.entity_type;
+      const id = result?.entity_id;
+      if (["module", "vpn", "xray", "watchdog"].includes(type)) continue;
+      if (!(type === "subject" && typeof id === "string" && id.trim())
+          && !(type === "routing" && id === "global") && !(type === "rules" && id === "rules")) {
+        complete = false;
+        continue;
+      }
+      const key = `${type}:${id}`;
+      const state = result.reconcile_state;
+      if (results.has(key)) {
+        complete = false;
+        results.set(key, state === "failed" || results.get(key) === "failed" ? "failed" : "unknown");
+      } else {
+        results.set(key, state);
+      }
+      if (state === "drift") drift.add(key);
+      if (state === "failed") states.add("failed");
+      if (state === "stale") states.add("warning");
+    }
+
+    function include(item, type, id) {
+      if (item?.entity?.type !== type || item.entity.id !== id || typeof id !== "string" || !id.trim()) {
+        complete = false;
+        if (type === "subject") knownSubjects = false;
+        return;
+      }
+      const key = `${type}:${id}`;
+      const projected = item.projection?.state;
+      const reconciled = item.reconcile?.state;
+      const execution = item.execution?.state;
+      const observed = item.observation?.state;
+      const current = item.observation?.stale === false;
+      const mismatch = reconciled === "runtime_drift";
+      if (mismatch) drift.add(key);
+      // Rules have their own typed projection, but no dedicated reconciler.
+      const result = results.get(key);
+      const agrees = (type === "rules" && !results.has(key)) || result === (mismatch ? "drift" : "in_sync");
+      results.delete(key);
+      const exempt = type === "subject" && ["inactive", "disabled"].includes(projected);
+      const observedNow = ["active", "running"].includes(observed)
+        || (type === "routing" && mismatch && observed === "degraded");
+      const confirmed = exempt
+        ? ["in_sync", "not_applicable"].includes(reconciled)
+          && (observedNow || ["inactive", "disabled", "stopped", "paused"].includes(observed))
+        : observedNow && (mismatch ? projected === "degraded" : projected === "healthy" && reconciled === "in_sync");
+      // Routing and subjects are fetched independently; either may see the override first.
+      const emergency = type === "subject" && isEmergencyDirect(item);
+      const verified = !emergency && agrees && confirmed && current && execution === "idle";
+      const failed = [projected, reconciled, execution, observed, result].includes("failed");
+      const warning = emergency || projected === "warning" || result === "stale" || ["pending", "running"].includes(execution)
+        || ["observation_stale", "intent_newer_than_runtime"].includes(reconciled);
+      const state = failed ? "failed"
+        : drift.has(key) || projected === "degraded" ? "degraded"
+        : warning ? "warning"
+        : verified ? projected : "unknown";
+      if (!verified || failed) complete = false;
+      states.add(state);
+      if (type === "subject") {
+        if (subjectStates.has(id)) {
+          knownSubjects = false;
+          complete = false;
+          subjectStates.set(id, failed || subjectStates.get(id) === "failed" ? "failed" : "unknown");
+        } else {
+          subjectStates.set(id, state);
+        }
+      }
+    }
+
+    include(payload?.routing?.routing, "routing", "global");
+    include(payload?.rules?.rules, "rules", "rules");
+    for (const subject of subjects) include(subject, "subject", subject?.entity?.id);
+    if (results.size) complete = false;
+    // The initial summary-only response uses [] until typed subjects arrive.
+    if (!subjects.length && !complete) knownSubjects = false;
+    const state = states.has("failed") ? "failed"
+      : drift.size || states.has("degraded") ? "degraded"
+      : states.has("warning") ? "warning"
+      : complete ? "healthy" : "unknown";
+    return {
+      subjectStates,
+      count: !knownSubjects ? unknown : subjects.length >= 500 ? `≥${subjects.length}` : subjects.length,
+      drift: complete ? drift.size : drift.size ? `≥${drift.size}` : unknown,
+      state,
+    };
+  }
+
   function renderRoutingPolicyHtml(payload) {
     const subjects = Array.isArray(payload?.subjects?.items) ? payload.subjects.items : [];
     const routing = payload?.routing?.routing || payload?.routing || {};
-    const reconcile = Array.isArray(payload?.reconcile?.entities) ? payload.reconcile.entities : [];
-    const policyReconcile = reconcile.filter((item) => {
-      const type = String(item?.entity_type || "").toLowerCase();
-      return type === "routing" || type === "rules" || type === "subject";
-    });
-    const driftCount = policyReconcile.filter((item) => ["drift", "failed"].includes(String(item.reconcile_state || "").toLowerCase())).length;
-    const routingState = presentationState(driftCount ? "drift" : (routing.projection?.state || routing.reconcile?.state || "ok"));
+    const policy = policyEvidence(payload, subjects);
+    const routingState = presentationState(policy.state);
     const summary = rulesSummaryFromPayload(payload);
     const ruleRows = ruleRowsFromSummary(summary);
-    const rows = subjects.slice(0, 80).map((subject) => {
+    const rows = subjects.slice(0, 80).filter((item) => policy.subjectStates.has(item?.entity?.id)).map((subject) => {
       const entity = subject.entity || {};
       const label = subject.identity?.display_name || entity.label || entity.id || t("subject.kind.client");
       const category = domainCategoryLabel(subjectDomainCategory(entity.role || subject.intent?.details?.implementation_kind));
       const destination = routingDestinationFor(subject);
       const decision = settingsModeLabel(subject.effective?.mode || subject.intent?.mode || "");
       const reason = routingReasonFor(subject, routing);
-      const state = presentationState(subject.projection?.state || subject.reconcile?.state || "unknown");
+      const state = presentationState(policy.subjectStates.get(entity.id));
       return `
         <div class="settings-domain-row settings-domain-row--subject">
           <div class="settings-domain-cell" title="${escapeHtml(label)}">
@@ -295,19 +395,19 @@
       </div>
     `;
     }).join("");
-    const totalRules = Number(
-      summary?.metadata?.find?.((item) => String(item.ruleset_type || "") === "effective")?.metadata_json?.effective_counts?.total
-      || summary?.manual?.effective?.effective_counts?.total
-      || ruleRows.length
-      || 0
-    );
+    const effectiveTotal = summary?.metadata?.find?.((item) => String(item.ruleset_type || "") === "effective")
+      ?.metadata_json?.effective_counts?.total;
+    const manualTotal = summary?.manual?.effective?.effective_counts?.total;
+    const totalRules = Number.isFinite(effectiveTotal) ? effectiveTotal
+      : Number.isFinite(manualTotal) ? manualTotal
+        : ruleRows.filter((rule) => rule.kind !== "default").length;
 
     return `
       <div class="settings-domain-panel">
         <div class="settings-domain-panel__head">
           <div>
             <div class="label">${escapeHtml(t("routing.policy.title"))}</div>
-            <div class="muted">${escapeHtml(t("routing.policy.meta", { count: subjects.length, drift: driftCount }))}</div>
+            <div class="muted">${escapeHtml(t("routing.policy.meta", { count: policy.count, drift: policy.drift }))}</div>
             <div class="muted">${escapeHtml(t("routing.rules.meta", { count: formatLocaleNumber(totalRules) }))}</div>
           </div>
           <span class="pill settings-event__level--${escapeHtml(presentationLevelClass(routingState))}">
@@ -321,7 +421,7 @@
         <details class="admin-advanced settings-advanced-collapse settings-policy-decisions">
           <summary class="admin-advanced__summary settings-advanced-collapse__summary">${escapeHtml(t("routing.policy.subjects_title"))}</summary>
           <div class="settings-domain-list">
-            ${rows || `<div class="settings-events__empty muted">${escapeHtml(t("routing.policy.empty"))}</div>`}
+            ${rows || `<div class="settings-events__empty muted">${escapeHtml(t(policy.count === 0 ? "routing.policy.empty" : "ux.state.unknown"))}</div>`}
           </div>
         </details>
       </div>

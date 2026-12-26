@@ -70,8 +70,9 @@ def _save_if_revision(connection: Any, value: dict[str, Any], revision: int) -> 
         UPDATE settings
         SET value_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE key = ?
-          AND CAST(json_extract(value_json, '$.revision') AS INTEGER) = ?
-          AND json_extract(value_json, '$.pending') = 1
+          AND json_type(value_json, '$.revision') = 'integer'
+          AND json_extract(value_json, '$.revision') = ?
+          AND json_type(value_json, '$.pending') = 'true'
         """,
         (
             json.dumps(value, ensure_ascii=False, sort_keys=True),
@@ -173,27 +174,40 @@ def get_xray_vpn_auto_pending_state() -> dict[str, Any]:
     }
 
 
+def _pending_fixed_owner(state: dict[str, Any] | None) -> bool:
+    workflow = state.get("workflow") if state else None
+    return bool(
+        state and state.get("pending") and isinstance(workflow, dict)
+        and workflow.get("kind") == "global_fixed_server"
+    )
+
+
+def _invalid_fixed_revision() -> dict[str, Any]:
+    return {"ok": False, "status": "blocked", "pending": True,
+            "error_code": "GLOBAL_FIXED_SERVER_REVISION_INVALID"}
+
+
 def pending_fixed_workflow_state() -> dict[str, Any] | None:
-    """Return the internal fixed workflow, including private recovery refs."""
+    """Keep corrupted owners visible without granting them a usable revision."""
     with db_session() as connection:
         state = _load_row(connection)
-    workflow = state.get("workflow") if isinstance(state, dict) else None
-    if (
-        not isinstance(state, dict) or not state.get("pending")
-        or not isinstance(workflow, dict)
-        or workflow.get("kind") != "global_fixed_server"
-        or type(state.get("revision")) is not int
-    ):
+    if not state or not _pending_fixed_owner(state):
         return None
-    return {**workflow, "pending_revision": int(state["revision"])}
+    revision = state.get("revision")
+    return {**state["workflow"], "pending_revision": revision if type(revision) is int else None}
+
+
+def _owns_pending_revision(state: dict[str, Any] | None, revision: int) -> bool:
+    return bool(
+        state and state.get("pending") is True
+        and type(revision) is int and type(state.get("revision")) is int
+        and state["revision"] == revision
+    )
 
 
 def _complete_revision_in_connection(connection: Any, revision: int) -> bool:
     state = _load_row(connection)
-    if (
-        not state or not bool(state.get("pending"))
-        or int(state.get("revision") or 0) != int(revision)
-    ):
+    if not state or not _owns_pending_revision(state, revision):
         return False
     state.update({
         "pending": False,
@@ -211,12 +225,7 @@ def _complete_revision_in_connection(connection: Any, revision: int) -> bool:
 def _admission_fixed_workflow_pending(connection: Any | None = None) -> bool:
     """Fail closed at legacy admission while a unified fixed workflow is pending."""
     if connection is not None:
-        state = _load_row(connection)
-        workflow = state.get("workflow") if isinstance(state, dict) else None
-        return bool(
-            isinstance(state, dict) and state.get("pending")
-            and isinstance(workflow, dict) and workflow.get("kind") == "global_fixed_server"
-        )
+        return _pending_fixed_owner(_load_row(connection))
     return pending_fixed_workflow_state() is not None
 
 
@@ -247,11 +256,37 @@ def pending_is_due(state: dict[str, Any], *, now: datetime | None = None, bypass
     return due is not None and current >= max(due, retry or due)
 
 
-def _begin_attempt(revision: int, *, now: datetime | None = None) -> dict[str, Any] | None:
+def _fixed_workflow_snapshot_matches(
+    saved: Any, expected: dict[str, Any], revision: int,
+) -> bool:
+    """Compare the exact persisted workflow without the synthetic outer revision."""
+    snapshot = dict(expected)
+    expected_revision = snapshot.pop("pending_revision", None)
+    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
+    return bool(
+        type(revision) is int and type(expected_revision) is int and expected_revision == revision
+        and isinstance(saved, dict) and json.dumps(saved, sort_keys=True) == json.dumps(snapshot, sort_keys=True)
+    )
+
+
+def _begin_attempt(
+    revision: int, *, now: datetime | None = None,
+    expected_workflow: dict[str, Any] | None = None, bypass: bool = False,
+) -> dict[str, Any] | None:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
+            return None
+        if expected_workflow is not None:
+            if (
+                not _pending_fixed_owner(state)
+                or not _fixed_workflow_snapshot_matches(state.get("workflow"), expected_workflow, revision)
+                or not pending_is_due(state, now=current, bypass=bypass)
+            ):
+                return None
+        elif _pending_fixed_owner(state):
             return None
         state.update(
             {
@@ -276,8 +311,14 @@ def _finish_revision(
 ) -> bool:
     current = _now(now)
     with db_session() as connection:
+        # Generic success must allow a newer intent to win before the SQL
+        # revision CAS. Only a failure can update an in-flight fixed workflow.
+        if not ok:
+            connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
+            return False
+        if ok and _pending_fixed_owner(state):
             return False
         state["updated_at"] = _timestamp(current)
         if ok:
@@ -307,8 +348,9 @@ def _finish_revision(
 def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
             return False
         state.update(
             {
@@ -427,7 +469,12 @@ def run_xray_vpn_auto_reconcile(
     fixed_workflow = pending_fixed_workflow_state()
     if fixed_workflow is not None:
         state = get_xray_vpn_auto_pending_state()
-        revision = int(state.get("revision") or 0)
+        revision = fixed_workflow["pending_revision"]
+        if revision is None:
+            return _invalid_fixed_revision()
+        if type(state.get("revision")) is not int or state.get("revision") != revision:
+            return {"ok": True, "status": "superseded", "pending": bool(state.get("pending")),
+                    "revision": state.get("revision")}
         if expected_revision is not None and int(expected_revision) != revision:
             return {"ok": True, "status": "superseded", "pending": True, "revision": revision}
         if not pending_is_due(state, bypass=bypass or str(state.get("status") or "") == "deferred"):
@@ -443,9 +490,14 @@ def run_xray_vpn_auto_reconcile(
                     "pending": True,
                     "revision": revision,
                 }
-        attempt = _begin_attempt(revision)
+        attempt = _begin_attempt(revision, expected_workflow=fixed_workflow, bypass=bypass)
         if attempt is None:
-            return {"ok": True, "status": "superseded", "pending": True}
+            current = get_xray_vpn_auto_pending_state()
+            still_pending = _owns_pending_revision(current, revision)
+            return {
+                "ok": True, "status": "pending" if still_pending else "superseded",
+                "pending": bool(current.get("pending")), "revision": current.get("revision"),
+            }
         from fwrouter_api.services.server_global_selection import resume_global_fixed_server_workflow
         try:
             result = resume_global_fixed_server_workflow(
@@ -478,6 +530,8 @@ def run_xray_vpn_auto_reconcile(
         state = get_xray_vpn_auto_pending_state()
         if not bool(state.get("pending")):
             return {"ok": True, "status": "idle", "pending": False}
+        if _pending_fixed_owner(state) and type(state.get("revision")) is not int:
+            return _invalid_fixed_revision()
         revision = int(state.get("revision") or 0)
         workflow = state.get("workflow")
         if isinstance(workflow, dict) and workflow.get("kind") == "global_fixed_server":
@@ -593,6 +647,8 @@ def request_xray_vpn_auto_apply_now(*, requested_by: str) -> dict[str, Any]:
         ):
             # Reuse the existing durable owner revision; never replace it with
             # a generic inventory job that could resume the wrong workflow.
+            if type(current.get("revision")) is not int:
+                return _invalid_fixed_revision()
             state = current
         else:
             state = mark_xray_vpn_auto_pending(
@@ -611,11 +667,17 @@ def dispatch_due_xray_vpn_auto_reconcile(*, now: datetime | None = None) -> dict
     state = get_xray_vpn_auto_pending_state()
     if not bool(state.get("pending")):
         return {"ok": True, "status": "not_pending", "pending": False}
-    critical_drift = _confirmed_applied_config_drift()
-    recovery_bypass = critical_drift or str(state.get("status") or "") == "deferred"
+    fixed_owner = _pending_fixed_owner(state)
+    if fixed_owner and type(state.get("revision")) is not int:
+        return _invalid_fixed_revision()
+    # Fixed recovery owns its own native checks. Optional Xray may have
+    # neither a managed runtime nor authoritative subscription inventory.
+    recovery_bypass = not fixed_owner and (
+        _confirmed_applied_config_drift() or state.get("status") == "deferred"
+    )
     if not pending_is_due(state, now=now, bypass=recovery_bypass):
         return {"ok": True, "status": "not_due", "pending": bool(state.get("pending")), "revision": state.get("revision")}
-    if not _inventory_and_runtime_authoritative():
+    if not fixed_owner and not _inventory_and_runtime_authoritative():
         revision = int(state.get("revision") or 0)
         _defer_revision(revision)
         return {"ok": True, "status": "deferred", "pending": True, "revision": revision}

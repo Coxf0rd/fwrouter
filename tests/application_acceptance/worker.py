@@ -3295,8 +3295,11 @@ def _install_acceptance_xray_generation_rollback_observer() -> None:
 
     def observed_publish(*, expected_mihomo_runtime: str, expected_mihomo_sha: str,
                          reconcile_reason: str, operation_id: str, owner_matches: Any,
-                         routing_snapshot: dict[str, Any] | None = None) -> bool:
+                         routing_snapshot: dict[str, Any] | None = None,
+                         read_staged_profile: Any = None) -> bool:
         routing_arguments = {"routing_snapshot": routing_snapshot} if routing_snapshot is not None else {}
+        if read_staged_profile is not None:
+            routing_arguments["read_staged_profile"] = read_staged_profile
         if not getattr(local, "rollback", False) or reconcile_reason != "xray_generation_rollback":
             return original_publish(
                 expected_mihomo_runtime=expected_mihomo_runtime,
@@ -4626,8 +4629,7 @@ def build_app(socket_path: Path):
         from fwrouter_api.services.watchdog_auto_flow import _capture_controller_selection_fence
 
         deps = _watchdog_flow_deps()
-        vpn_adapter = deps.active_watchdog_vpn_adapter()
-        controller = deps.get_vpn_runtime_controller(vpn_adapter, routing=deps.load_routing_state())
+        controller = deps.get_vpn_runtime_controller(routing=deps.load_routing_state())
         _capture_controller_selection_fence(controller)
         if not callable(getattr(controller, "get_state", None)):
             raise RuntimeError("acceptance recovery requires the production Core runtime controller")

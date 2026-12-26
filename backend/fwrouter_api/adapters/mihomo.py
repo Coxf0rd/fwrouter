@@ -1614,32 +1614,54 @@ class MihomoHttpAdapter(MihomoAdapter):
         return self.get_logical_group_state(logical_runtime_target)
 
     def request_member_reselection(
-        self, logical_runtime_target: str, *, exclude_member_runtime_identity: str | None = None
+        self, logical_runtime_target: str, *, exclude_member_runtime_identity: str | None = None,
     ) -> dict[str, Any]:
-        snapshot = self.get_logical_group_state(logical_runtime_target)
-        members = [
-            str(item.get("runtime_identity") or "")
-            for item in snapshot.get("members", [])
-            if isinstance(item, dict) and item.get("runtime_identity")
-        ]
-        current = str(snapshot.get("effective_member_runtime_identity") or "")
-        excluded = {str(exclude_member_runtime_identity or ""), current}
-        candidate = next((item for item in members if item not in excluded), None)
-        if candidate is None:
-            return {"ok": False, "logical_runtime_target": logical_runtime_target, "error_code": "NO_ALTERNATE_MEMBER"}
+        def failure(code: str = "MEMBER_RESELECTION_FAILED") -> dict[str, Any]:
+            return {"ok": False, "logical_runtime_target": logical_runtime_target, "error_code": code}
+
+        def read_selector(group: Any, proxies: dict[str, Any]) -> tuple[str, list[str]] | None:
+            if not isinstance(group, dict):
+                return None
+            current, roster = group.get("now"), group.get("all")
+            if (
+                not isinstance(current, str) or not current.strip() or not isinstance(roster, list)
+                or any(not isinstance(name, str) or not name.strip() for name in roster) or current not in roster
+                or not isinstance(proxies.get(current), dict)
+            ):
+                return None
+            return current, roster
+
         try:
+            proxies = self._proxies()
+            group = proxies.get(logical_runtime_target)
+            if isinstance(group, dict) and "all" not in group and "now" not in group:
+                proxy_type = group.get("type")
+                if isinstance(proxy_type, str) and proxy_type and proxy_type not in GROUP_PROXY_TYPES:
+                    return failure("NO_ALTERNATE_MEMBER")
+            before = read_selector(group, proxies)
+            if before is None:
+                return failure()
+            current, roster = before
+            excluded = {exclude_member_runtime_identity, current}
+            candidate = next((name for name in roster if name not in excluded and isinstance(proxies.get(name), dict)), None)
+            if candidate is None:
+                return failure("NO_ALTERNATE_MEMBER")
+
             self._put_json(f"/proxies/{quote(logical_runtime_target, safe='')}", {"name": candidate})
-            refreshed = self.get_logical_group_state(logical_runtime_target)
+            proxies = self._proxies()
+            after = read_selector(proxies.get(logical_runtime_target), proxies)
+            if after is None or after[0] != candidate:
+                return failure()
             return {
                 "ok": True,
                 "logical_runtime_target": logical_runtime_target,
-                "previous_member_runtime_identity": current or None,
-                "active_member_runtime_identity": refreshed.get("effective_member_runtime_identity") or candidate,
-                "checked_at": refreshed.get("observed_at"),
+                "previous_member_runtime_identity": current,
+                "active_member_runtime_identity": after[0],
+                "checked_at": datetime.now(timezone.utc).isoformat(),
                 "source": "runtime_native",
             }
         except (httpx.HTTPError, OSError, ValueError, yaml.YAMLError) as exc:
-            return {"ok": False, "logical_runtime_target": logical_runtime_target, "error_code": "MEMBER_RESELECTION_FAILED", "error_message": str(exc)}
+            return {**failure(), "error_message": str(exc)}
 
     def get_logical_groups_state(
         self,
@@ -1657,13 +1679,16 @@ class MihomoHttpAdapter(MihomoAdapter):
         delays: dict[str, Any],
         *,
         checked_at: str,
+        strict_recovery: bool = False,
     ) -> dict[str, Any]:
         updated = dict(snapshot)
         members: list[dict[str, Any]] = []
+        measured = False
         for member in snapshot.get("members") or []:
             item = dict(member)
             delay = delays.get(str(item.get("runtime_identity") or ""))
             if type(delay) is int and 0 <= delay <= 65535:
+                measured = True
                 status = "healthy"
                 latency_ms = delay
                 runtime_timestamp_matches = bool(
@@ -1673,11 +1698,18 @@ class MihomoHttpAdapter(MihomoAdapter):
                 )
                 item["status"] = status
                 item["latency_ms"] = latency_ms
-                if not runtime_timestamp_matches:
+                # Strict recovery has a new measurement even when its value is unchanged.
+                if strict_recovery or not runtime_timestamp_matches:
                     item["checked_at"] = checked_at
                 item["error_code"] = None
                 item["error_message"] = None
             members.append(item)
+        # A successful inventory read can contain only history, not a refresh.
+        if strict_recovery and snapshot.get("ok") and not measured:
+            return {
+                "ok": False, "logical_runtime_target": snapshot.get("logical_runtime_target"),
+                "error_code": "RUNTIME_INVALID_HEALTH_REFRESH",
+            }
         updated["members"] = members
         updated["observed_at"] = checked_at
         return updated
@@ -1689,6 +1721,22 @@ class MihomoHttpAdapter(MihomoAdapter):
         test_url: str = "https://www.gstatic.com/generate_204",
         timeout_ms: int = 5000,
     ) -> dict[str, Any]:
+        return self._probe_logical_group(logical_runtime_target, test_url=test_url, timeout_ms=timeout_ms)
+
+    def request_group_health_refresh(
+        self,
+        logical_runtime_target: str,
+        *,
+        test_url: str = "https://www.gstatic.com/generate_204",
+        timeout_ms: int = 5000,
+    ) -> dict[str, Any]:
+        return self._probe_logical_group(
+            logical_runtime_target, test_url=test_url, timeout_ms=timeout_ms, strict_recovery=True,
+        )
+
+    def _probe_logical_group(
+        self, logical_runtime_target: str, *, test_url: str, timeout_ms: int, strict_recovery: bool = False,
+    ) -> dict[str, Any]:
         try:
             encoded = quote(logical_runtime_target, safe="")
             request_timeout = max(self.timeout_seconds, timeout_ms / 1000 + 2)
@@ -1699,13 +1747,24 @@ class MihomoHttpAdapter(MihomoAdapter):
                     params={"timeout": timeout_ms, "url": test_url},
                 )
                 response.raise_for_status()
-                delays = response.json()
+                try:
+                    delays = response.json()
+                except ValueError:
+                    if not strict_recovery:
+                        raise
+                    delays = None
+            if strict_recovery and not isinstance(delays, dict):
+                return {
+                    "ok": False, "logical_runtime_target": logical_runtime_target,
+                    "error_code": "RUNTIME_INVALID_HEALTH_REFRESH",
+                }
             checked_at = datetime.now(timezone.utc).isoformat()
             snapshot = self.get_logical_group_state(logical_runtime_target)
             return self._apply_probe_delays(
                 snapshot,
                 delays if isinstance(delays, dict) else {},
                 checked_at=checked_at,
+                strict_recovery=strict_recovery,
             )
         except (httpx.HTTPError, OSError, ValueError, yaml.YAMLError) as exc:
             return {
@@ -1785,7 +1844,9 @@ class MihomoHttpAdapter(MihomoAdapter):
                     else:
                         response.raise_for_status()
                         payload = response.json()
-                        return target, payload if isinstance(payload, dict) else {}, None, None
+                        if not isinstance(payload, dict):
+                            raise ValueError("Logical group delay response must be a JSON object.")
+                        return target, payload, None, None
             except (httpx.HTTPError, OSError, ValueError, yaml.YAMLError) as exc:
                 return target, None, {
                     "ok": False,
@@ -1794,7 +1855,11 @@ class MihomoHttpAdapter(MihomoAdapter):
                     "observed_at": datetime.now(timezone.utc).isoformat(),
                     "evidence_source": "runtime_native",
                     "members": [],
-                    "error_code": "RUNTIME_LOGICAL_GROUP_PROBE_FAILED",
+                    "error_code": (
+                        "RUNTIME_LOGICAL_GROUP_PROBE_TIMEOUT"
+                        if isinstance(exc, (httpx.TimeoutException, TimeoutError)) and not isinstance(exc, httpx.PoolTimeout)
+                        else "RUNTIME_LOGICAL_GROUP_PROBE_FAILED"
+                    ),
                     "error_message": str(exc),
                 }, None
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mihomo-group-probe") as executor:

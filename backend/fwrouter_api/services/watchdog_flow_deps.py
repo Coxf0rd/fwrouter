@@ -13,7 +13,6 @@ WATCHDOG_RUNTIME_DEGRADED = "degraded"
 
 @dataclass(frozen=True)
 class WatchdogFlowDeps:
-    active_watchdog_vpn_adapter: Callable[[], dict[str, Any]]
     active_quality_degraded_confirmation: Callable[..., dict[str, Any]]
     active_quality_degraded: Callable[[dict[str, Any] | None], bool]
     active_quality_recovery_confirmation: Callable[..., dict[str, Any]]

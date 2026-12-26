@@ -21,7 +21,11 @@ from fwrouter_api.services.control_plane_import_admission import (
 from fwrouter_api.services.logs import write_operational_log
 from fwrouter_api.services.rules import get_rules_state
 from fwrouter_api.services.runtime import get_scoped_egress_runtime_summary
-from fwrouter_api.services.subject_taxonomy import normalize_subject_type
+from fwrouter_api.services.subject_taxonomy import (
+    LEGACY_SUBJECT_IDENTITIES,
+    SUBJECT_ROLE_BY_TYPE,
+    normalize_subject_type,
+)
 from fwrouter_api.services.system_summary import build_system_summary
 
 
@@ -60,15 +64,14 @@ def _normalized_routing_row(row: dict[str, Any] | None, *, normalize_runtime_sta
 def _normalized_subject_row(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
     normalized = dict(row)
     subject_id = str(normalized.get("subject_id") or "")
-    raw_subject_type = str(normalized.get("stored_subject_type") or normalized.get("subject_type") or "")
+    stored_type = str(normalized.get("stored_subject_type") or "").strip()
+    raw_subject_type = (stored_type or str(normalized.get("subject_type") or "")).strip().lower()
     subject_type = normalize_subject_type(raw_subject_type)
     normalized["subject_type"] = subject_type
-    if raw_subject_type in {"tailscale", "tailscale_node"}:
-        normalized["subject_role"] = "external_network_source"
-        normalized["implementation_kind"] = "tailscale"
-    elif raw_subject_type == "xray":
-        normalized["subject_role"] = "vless_client"
-        normalized["implementation_kind"] = "xray"
+    legacy = LEGACY_SUBJECT_IDENTITIES.get(raw_subject_type)
+    if legacy is not None:
+        normalized["subject_role"] = SUBJECT_ROLE_BY_TYPE[subject_type]
+        normalized["implementation_kind"] = legacy[1]
 
     if subject_id == "fwrouter:global" or subject_type == "fwrouter":
         normalized["desired_mode"] = "direct"

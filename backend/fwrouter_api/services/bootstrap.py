@@ -232,38 +232,69 @@ def _runtime_state_value(value: Any) -> str:
 
 def _startup_vpn_dataplane_ready_once() -> dict[str, Any]:
     from fwrouter_api.services.runtime_adapters import (
-        active_vpn_dataplane_adapter,
+        RUNTIME_CAPABILITY_HEALTH,
+        RUNTIME_CAPABILITY_TRANSPARENT_PROXY,
+        RUNTIME_ROLE_VPN_DATAPLANE,
+        active_runtime_adapter_selection,
         runtime_adapter_operations,
     )
 
-    adapter = active_vpn_dataplane_adapter()
     result: dict[str, Any] = {
         "ready": False,
-        "adapter": adapter,
+        "adapter": None,
         "runtime_state": None,
         "message": None,
     }
+    try:
+        adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    except Exception:
+        result["reason"] = "adapter_lookup_failed"
+        return result
+
+    result["adapter"] = adapter
     if not bool(adapter.get("ready")):
         result["reason"] = "adapter_not_ready"
         return result
 
-    operations = runtime_adapter_operations(adapter)
-    if operations is None or not hasattr(operations, "health"):
-        result["ready"] = True
-        result["reason"] = "adapter_ready_without_health_probe"
+    result["reason"] = "adapter_health_probe_unavailable"
+    capabilities = adapter.get("capabilities")
+    if registration is None or not isinstance(capabilities, list) or any(
+        not isinstance(capability, str) for capability in capabilities
+    ):
+        return result
+    declares_health = RUNTIME_CAPABILITY_HEALTH in capabilities
+    external_transparent = (
+        adapter.get("lifecycle_mode") == "external" and RUNTIME_CAPABILITY_TRANSPARENT_PROXY in capabilities
+    )
+    if not declares_health and not external_transparent:
+        return result
+    try:
+        operations = runtime_adapter_operations(adapter, registration=registration)
+    except Exception:
+        result["reason"] = "adapter_operations_lookup_failed"
+        return result
+
+    if not declares_health:
+        if operations is None:
+            result["ready"] = True
+            result["reason"] = "adapter_ready_without_health_probe"
         return result
 
     try:
-        health = operations.health()
-    except Exception as exc:  # pragma: no cover - defensive startup path
+        health_probe = getattr(operations, "health", None)
+        if not callable(health_probe):
+            return result
+        health = health_probe()
+        runtime_state = _runtime_state_value(getattr(health, "runtime_state", None))
+        message = getattr(health, "message", None)
+        details = getattr(health, "details", None)
+    except Exception:
         result["reason"] = "adapter_health_probe_failed"
-        result["message"] = str(exc)
         return result
 
-    runtime_state = _runtime_state_value(getattr(health, "runtime_state", None))
     result["runtime_state"] = runtime_state
-    result["message"] = getattr(health, "message", None)
-    result["details"] = getattr(health, "details", None)
+    result["message"] = message
+    result["details"] = details
     result["ready"] = runtime_state == "running"
     result["reason"] = "adapter_runtime_running" if result["ready"] else "adapter_runtime_not_running"
     return result
@@ -429,6 +460,12 @@ def recover_startup_mihomo_selector() -> dict[str, Any]:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.modules import get_module_state
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_CAPABILITY_APPLY_SELECTOR,
+        RUNTIME_CAPABILITY_HEALTH,
+        RUNTIME_CAPABILITY_LIST_SERVERS,
+        runtime_capabilities,
+    )
     from fwrouter_api.services.selector import _active_selector_runtime, restore_mihomo_selector_state
 
     try:
@@ -438,8 +475,10 @@ def recover_startup_mihomo_selector() -> dict[str, Any]:
         with xray_writer_guard(timeout_seconds=30.0):
             runtime_adapter, runtime_operations = _active_selector_runtime()
             adapter_id = str(runtime_adapter.get("adapter_id") or "").strip().lower()
-            capabilities = set(runtime_adapter.get("capabilities") or [])
-            selector_capabilities = {"health", "list_servers", "apply_selector"}
+            capabilities = runtime_capabilities(runtime_adapter)
+            selector_capabilities = {
+                RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS, RUNTIME_CAPABILITY_APPLY_SELECTOR,
+            }
             if adapter_id == "mihomo":
                 vpn_module = get_module_state("vpn")
                 allowed = bool(
@@ -583,7 +622,21 @@ def _read_persisted_scoped_routing_subjects() -> list[dict[str, Any]]:
             FROM subjects
             WHERE is_active = 1
               AND is_deleted = 0
-              AND subject_type IN ('lan', 'tailscale', 'tailscale_node')
+              AND (
+                  subject_type = 'lan'
+                  OR subject_type IN ('tailscale', 'tailscale_node')
+                  OR (
+                      subject_type = 'external_network_client'
+                      AND subject_role = 'external_network_source'
+                      AND implementation_kind = 'tailscale'
+                      -- Reapplying a scoped admin mode clears user overrides.
+                      -- Leave conflicting persisted intent for its policy owner.
+                      AND NOT EXISTS (
+                          SELECT 1 FROM subject_user_overrides AS overrides
+                          WHERE overrides.subject_id = subjects.subject_id
+                      )
+                  )
+              )
               AND desired_mode IN ('direct', 'selective', 'vpn')
             ORDER BY updated_at DESC, subject_id
             """
@@ -950,12 +1003,25 @@ def recover_startup_xray_subscription_profiles() -> dict[str, Any]:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.xray_vpn_auto_pending import (
+        _pending_fixed_owner,
         clear_pending_revision_after_success,
         get_xray_vpn_auto_pending_state,
     )
 
     with xray_writer_guard():
         pending = get_xray_vpn_auto_pending_state()
+        if _pending_fixed_owner(pending):
+            # Leave retry and completion to the fixed owner, but still surface
+            # any outstanding Xray checkpoint before reporting deferral.
+            from fwrouter_api.services.xray_subscription_service import (
+                subscription_inventory_checkpoint_write_gate,
+            )
+
+            checkpoint = subscription_inventory_checkpoint_write_gate()
+            if not checkpoint.get("ok"):
+                return checkpoint
+            return {"ok": False, "status": "pending", "reason": "fixed_owner_pending",
+                    "pending": True, "last_good_retained": True}
         revision = int(pending.get("revision") or 0) if pending.get("pending") else None
         result = _recover_startup_xray_subscription_profiles_under_guard()
         auto_result = result.get("vpn_auto_reconcile") if isinstance(result.get("vpn_auto_reconcile"), dict) else result

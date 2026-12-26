@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import wraps
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Any, Iterator
 from uuid import uuid4
@@ -17,6 +18,7 @@ from fwrouter_api.services.provider_adapters import provider_adapter, configured
 
 _MATERIAL: ContextVar[dict[str, Any] | None] = ContextVar("provider_material", default=None)
 _PROVIDER_OPERATION_RESERVED: ContextVar[bool] = ContextVar("provider_operation_reserved", default=False)
+_PROVIDER_VERIFIED_SOURCES: ContextVar[set[str] | None] = ContextVar("provider_verified_sources", default=None)
 
 
 @contextmanager
@@ -238,44 +240,63 @@ def fetch_provider_subscription(source_ref: str) -> Any | None:
 
 def _member_available(binding: dict[str, Any], member: dict[str, Any], now: float) -> bool:
     return bool(member["advertised"] and member["last_seen_revision"] == binding["binding_revision"]
-                and now-member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
+                and 0 <= now - member["last_seen_at"] <= 10 and member["protocol"] == binding["protocol"]
                 and member["location_id"] == binding["current_location_id"] and member["available_slots"]
                 and store.provider_status_allows_candidate(member.get("provider_status")))
 
 
 def provider_projection() -> dict[str, Any]:
-    from fwrouter_api.services.provider_recovery import emergency_override
+    from fwrouter_api.services.logical_topology import get_logical_topologies
+    from fwrouter_api.services.provider_recovery import _provider_down_evidence_is_fresh, emergency_override
     now = time.time()
     with db_session() as conn:
         bindings = []
-        for binding in store.list_bindings(conn):
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        stored = store.list_bindings(conn)
+        local_topologies = get_logical_topologies([b["logical_server_id"] for b in stored], _connection=conn)
+        for binding in stored:
             members = []
+            member_id = binding["current_member_id"]
+            protocol = binding["observed_protocol"]
+            resolved = bool(binding["enabled"] and binding["resource_id"] and member_id
+                            and protocol and protocol == binding["protocol"])
             for member in store.list_members(conn, binding["source_ref"]):
-                fresh = bool(member["advertised"] and member["last_seen_revision"] == binding["binding_revision"] and now - member["last_seen_at"] <= 10)
+                in_scope = (resolved and member["protocol"] == protocol
+                            and member["location_id"] == binding["current_location_id"])
+                fresh = bool(in_scope and member["advertised"] and member["last_seen_revision"] == binding["binding_revision"]
+                             and 0 <= now - member["last_seen_at"] <= 10)
                 members.append({"member_id": member["provider_member_id"], "label": f"VPN {member['provider_member_id']}",
                                 "location_id": member["location_id"], "protocol": member["protocol"],
-                                "available_slots": member["available_slots"], "fresh": fresh,
+                                "available_slots": member["available_slots"] if fresh else None, "fresh": fresh,
                                 "auto": bool(member.get("auto_enabled", True)), "priority": member.get("priority", 0),
-                                "current": member["provider_member_id"] == binding["current_member_id"],
+                                "current": in_scope and member["provider_member_id"] == member_id,
                                 "local_health": "unknown", "latency_ms": None,
-                                "switch_eligible": bool(binding["enabled"] and _member_available(binding, member, now) and member["provider_member_id"] != binding["current_member_id"])})
-            from fwrouter_api.services.logical_topology import get_logical_topology
-            topology = get_logical_topology(binding["logical_server_id"])
+                                "switch_eligible": fresh and _member_available(binding, member, now) and member["provider_member_id"] != member_id})
+            topology = local_topologies.get(binding["logical_server_id"])
             expected = provider_runtime_member_id(binding, binding["current_member_id"], binding["observed_protocol"])
             local = next((m for m in (topology or {}).get("members", []) if m.get("member_id") == expected and m.get("is_active")), None)
             if local and binding["applied_member_id"] == binding["current_member_id"] and binding["applied_protocol"] == binding["observed_protocol"] and binding["applied_revision"] == binding["binding_revision"]:
-                current = next((m for m in members if m["current"] and m["protocol"] == binding["observed_protocol"]), None)
+                current = next((m for m in members if m["current"]), None)
                 if current is not None:
                     current["local_health"] = local.get("status", "unknown")
                     current["latency_ms"] = local.get("latency_ms") if local.get("status") == "healthy" and local.get("freshness") == "fresh" else None
             status_evidence = store.latest_evidence(conn, binding["source_ref"], "recovery_status")
             public = {k: binding[k] for k in ("source_ref", "enabled", "binding_revision", "protocol", "current_member_id", "current_location_id", "observed_protocol", "observed_at", "last_outcome", "applied_member_id", "applied_protocol", "applied_at", "applied_revision")}
             public["allow_automatic_member_switch"] = bool(binding.get("allow_automatic_member_switch", False))
-            status_matches = bool(status_evidence and status_evidence["data"].get("member_id") == binding["current_member_id"] and status_evidence["data"].get("protocol") == binding["observed_protocol"])
+            data = (status_evidence or {}).get("data", {})
+            status_matches = bool(
+                resolved and status_evidence and status_evidence["outcome"] == "success"
+                and status_evidence["binding_revision"] == binding["binding_revision"]
+                and status_evidence["scope_key"] == f"{member_id}:{protocol}"
+                and data.get("member_id") == member_id and data.get("protocol") == protocol
+                and data.get("status") in ("up", "down", "unavailable")
+                and _provider_down_evidence_is_fresh(status_evidence["observed_at"], now=now)
+            )
             public.update(members=members, supported_protocols=list(SUPPORTED_PROTOCOLS.get(binding["provider_id"], ())),
-                          provider_evidence={"status": (status_evidence or {}).get("data", {}).get("status", "unknown"),
+                          provider_evidence={"status": data["status"] if status_matches else "unknown",
                                              "observed_at": (status_evidence or {}).get("observed_at"),
-                                             "fresh": bool(status_matches and status_evidence["binding_revision"] == binding["binding_revision"] and now-status_evidence["observed_at"] <= 15)})
+                                             "fresh": status_matches})
             public.update(public_binding_configuration(conn, binding))
             bindings.append(public)
     from fwrouter_api.services.subscription import get_subscription_state, _subscription_sources, _source_id
@@ -382,8 +403,9 @@ def _check_mutation_fences(binding: dict[str, Any], *, selection_revision: int,
 
 def _active_provider_runtime_incarnation() -> str | None:
     try:
-        from fwrouter_api.services.runtime_adapters import active_runtime_adapter, runtime_adapter_operations, RUNTIME_ROLE_VPN_DATAPLANE
-        operations = runtime_adapter_operations(active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE))
+        from fwrouter_api.services.runtime_adapters import RUNTIME_ROLE_VPN_DATAPLANE, active_runtime_with_operations
+
+        _, operations = active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
         reader = getattr(operations, "runtime_incarnation", None)
         return str(reader(timeout_seconds=2.0) or "") if callable(reader) else None
     except Exception:
@@ -700,14 +722,44 @@ def execute_provider_operation(source_ref: str, action: str, *, member_id: str |
                 if (protocol == binding["protocol"] and protocol == binding["observed_protocol"]
                         and binding["applied_revision"] == binding["binding_revision"]):
                     with material_handoff(binding, {"server_id": binding["current_member_id"],
+                                                   "location_id": binding["current_location_id"],
                                                    "protocol": binding["observed_protocol"]},
                                           select_logical=_select_logical):
                         readback = verify_provider_handoff()
-                    if not readback.get("ok"):
-                        raise ProviderError(readback.get("error_code") or "PROVIDER_LOCAL_VERIFICATION_FAILED")
-                    outcome = "noop"
-                    with db_session() as conn:
-                        conn.execute("UPDATE provider_bindings SET last_outcome=? WHERE source_ref=?", (outcome, source_ref))
+                    failure = {
+                        "ok": False, "last_good_retained": True, "requested_member_id": member_id,
+                        "mutation_attempted": False, "switch_attempted": False,
+                        "provider_status_code": None, "retry_after_seconds": None, "not_before": None,
+                    }
+                    if not isinstance(readback, dict) or type(readback.get("ok")) is not bool:
+                        outcome = "failed"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+                    verified_outcome = "noop" if readback["ok"] else "failed"
+                    # Keep publication under the existing writer, not the readback. A failure
+                    # here must not fall through to the general operation outcome writer.
+                    published = False
+                    try:
+                        with xray_writer_guard(timeout_seconds=5.0):
+                            if _provider_binding_is_current(binding):
+                                with db_session() as conn:
+                                    updated = conn.execute(
+                                        """UPDATE provider_bindings SET last_outcome=?
+                                           WHERE source_ref=? AND binding_revision=?
+                                             AND last_outcome IS ? AND applied_revision IS ?""",
+                                        (verified_outcome, source_ref, binding["binding_revision"],
+                                         binding["last_outcome"], binding["applied_revision"]),
+                                    )
+                                    published = updated.rowcount == 1
+                    except Exception:
+                        outcome = "failed"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_OPERATION_FAILED"}
+                    if not published:
+                        outcome = "deferred"
+                        return {**failure, "outcome": outcome, "error_code": "PROVIDER_BINDING_REVISION_CONFLICT"}
+                    outcome = verified_outcome
+                    if not readback["ok"]:
+                        return {**failure, "outcome": outcome,
+                                "error_code": readback.get("error_code") or "PROVIDER_LOCAL_VERIFICATION_FAILED"}
                     return {"ok": True, "outcome": outcome, "changed": False, "runtime_verified": True}
                 from fwrouter_api.services.provider_adapters import validate_provider_protocol_change
                 configs = adapter.get_configs(int(binding["resource_id"]), budget=budget, max_age_s=0)
@@ -948,26 +1000,90 @@ def verify_provider_handoff(prepared: dict[str, Any] | None = None) -> dict[str,
             and binding.get("observed_at") != handoff["observed_receipt"])
     ):
         return {"ok": False, "error_code": "PROVIDER_MATERIAL_HANDOFF_STALE"}
-    from fwrouter_api.services.logical_topology import get_logical_runtime_name
-    from fwrouter_api.services.runtime_adapters import active_runtime_adapter, runtime_adapter_operations, RUNTIME_ROLE_VPN_DATAPLANE
-    from fwrouter_api.services.server_ping import check_server_delay
-    operations = runtime_adapter_operations(active_runtime_adapter(RUNTIME_ROLE_VPN_DATAPLANE))
-    runtime_name = get_logical_runtime_name(binding["logical_server_id"])
-    expected = provider_runtime_member_id(binding, handoff["config"]["server_id"], handoff["config"]["protocol"])
+    from fwrouter_api.services.logical_topology import _PROVIDER_VERIFICATION_DELAYS, get_logical_runtime_name
+    from fwrouter_api.services.runtime_adapters import RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE
+    from fwrouter_api.services.server_ping import _ping_runtime, _probe_revision, check_server_delay
+
+    unavailable = {"ok": False, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+    unconfirmed = {"ok": False, "error_code": "PROVIDER_MEMBER_READBACK_UNCONFIRMED"}
     try:
-        state = operations.get_logical_group_state(runtime_name)
-        if handoff.get("select_logical") and operations.get_active_server_id() != runtime_name:
-            return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
+        runtime = _ping_runtime(RUNTIME_CAPABILITY_LOGICAL_GROUP_STATE)
+        if runtime is None or runtime.owner is None:
+            return unavailable
+        if handoff.get("runtime_incarnation") is not None and (
+            not runtime.owner[2] or runtime.owner[2] != handoff["runtime_incarnation"]
+        ):
+            return unavailable
+        operations = runtime.operations
+        read_group = getattr(operations, "get_logical_group_state", None)
+        if not callable(read_group):
+            return unavailable
+
+        # The generation may already have advanced selection. Bind both reads
+        # to the current post-selection fence, not the earlier import revision.
+        with db_session() as conn:
+            revision = _probe_revision(connection=conn)
+        if revision is None:
+            return unavailable
+        runtime_name = get_logical_runtime_name(binding["logical_server_id"])
+        expected = provider_runtime_member_id(binding, handoff["config"]["server_id"], handoff["config"]["protocol"])
+        state = read_group(runtime_name)
+        if not isinstance(state, dict):
+            return unavailable
+
+        confirmed = state.get("ok", True)
+        target = state.get("logical_runtime_target", runtime_name)
+        actual = state.get("effective_member_runtime_identity")
+        errors = (state.get("error_code"), state.get("error_message"))
+        if (
+            type(confirmed) is not bool or not isinstance(target, str)
+            or (actual is not None and not isinstance(actual, str))
+            or any(error is not None and not isinstance(error, str) for error in errors)
+        ):
+            return unavailable
+        if not confirmed or target != runtime_name or not actual or any(error and error.strip() for error in errors):
+            return unconfirmed
+        if handoff.get("select_logical"):
+            read_active = getattr(operations, "get_active_server_id", None)
+            if not callable(read_active):
+                return unavailable
+            if read_active() != runtime_name:
+                return {"ok": False, "error_code": "PROVIDER_EFFECTIVE_TARGET_UNCONFIRMED"}
         with db_session() as conn:
             row = conn.execute("SELECT member_runtime_name FROM logical_server_members WHERE logical_server_id=? AND member_id=? AND is_active=1",
                                (binding["logical_server_id"], expected)).fetchone()
-        actual = state.get("effective_member_runtime_identity")
         if row is None or actual != row["member_runtime_name"]:
-            return {"ok": False, "error_code": "PROVIDER_MEMBER_READBACK_UNCONFIRMED"}
-        probe = check_server_delay(binding["logical_server_id"], source="provider_validation", checked_by="provider_generation")
-        return {"ok": bool(probe.get("ok")), "error_code": None if probe.get("ok") else "PROVIDER_CONNECTIVITY_UNCONFIRMED"}
+            return unconfirmed
+        verified_sources = _PROVIDER_VERIFIED_SOURCES.get()
+        measured: set[int] = set()
+        token = _PROVIDER_VERIFICATION_DELAYS.set(
+            (binding["logical_server_id"], runtime_name, actual, measured),
+        ) if verified_sources is not None else None
+        try:
+            probe = check_server_delay(
+                binding["logical_server_id"], source="provider_validation", checked_by="provider_generation",
+                expected_selection_revision=revision, _runtime=runtime,
+            )
+        finally:
+            if token is not None:
+                _PROVIDER_VERIFICATION_DELAYS.reset(token)
+        if probe.get("ok") is not True or probe.get("stale_observation"):
+            return {"ok": False, "error_code": "PROVIDER_CONNECTIVITY_UNCONFIRMED"}
+        if (
+            probe.get("server_id") != binding["logical_server_id"]
+            or probe.get("runtime_target") != runtime_name
+            or probe.get("runtime_adapter_id") != runtime.owner[0]
+            or probe.get("active_member_id") != expected
+            or probe.get("active_member_runtime_name") != actual
+        ):
+            return unconfirmed
+        latency = probe.get("latency_ms")
+        if (verified_sources is not None and probe.get("probe_cache_reused") is False
+                and type(latency) is int and latency in measured):
+            verified_sources.add(handoff["source_ref"])
+        return {"ok": True, "error_code": None}
     except Exception:
-        return {"ok": False, "error_code": "PROVIDER_LOCAL_VERIFICATION_FAILED"}
+        return unavailable
 
 
 def _record_discovery_revisioned(
@@ -1011,6 +1127,174 @@ def record_provider_applied(prepared: dict[str, Any]) -> None:
                                      expected_binding_revision=binding["binding_revision"])
 
 
+@dataclass(frozen=True)
+class _ProviderAppliedReceipt:
+    operation_id: str
+    generation_digest: str
+    generation_revision: int
+    source_ref: str
+    binding_revision: int
+    material: str
+
+
+_PROVIDER_VERIFIED_APPLY: ContextVar[tuple[str, int, list[_ProviderAppliedReceipt]] | None] = ContextVar(
+    "provider_verified_apply", default=None,
+)
+
+
+@contextmanager
+def collect_provider_applied_receipts(admission: Any) -> Iterator[list[_ProviderAppliedReceipt]]:
+    receipts: list[_ProviderAppliedReceipt] = []
+    digest, revision = getattr(admission, "digest", None), getattr(admission, "revision", None)
+    scope = (digest, revision, receipts) if isinstance(digest, str) and type(revision) is int else None
+    token = _PROVIDER_VERIFIED_APPLY.set(scope)
+    try:
+        yield receipts
+    finally:
+        _PROVIDER_VERIFIED_APPLY.reset(token)
+
+
+def _provider_source_materials(connection: Any, refs: set[str]) -> dict[str, tuple[Any, str]]:
+    from fwrouter_api.services.logical_topology import _json, _provider_material_digest, _provider_material_rows
+
+    bindings = [binding for binding in store.list_bindings(connection) if binding["source_ref"] in refs and binding["enabled"]]
+    rows = _provider_material_rows(connection, list(dict.fromkeys(b["logical_server_id"] for b in bindings)), verified_raw=True)
+    materials = {}
+    for binding in bindings:
+        matches = rows.get(binding["logical_server_id"], [])
+        if len(matches) != 1:
+            continue
+        row = matches[0]
+        material = _provider_material_digest(row)
+        if not material or row["source_ref"] != binding["source_ref"] or not row["source_member"]:
+            continue
+        expected = provider_runtime_member_id(binding, binding["current_member_id"], binding["observed_protocol"])
+        raw = _json(row["raw_json"])
+        if raw.get("_fwrouter_parser_format") != "provider_managed" or raw.get("_fwrouter_server_id") != row["logical_server_id"]:
+            continue
+        topology = raw.get("_fwrouter_topology")
+        endpoints = topology.get("endpoints") if isinstance(topology, dict) else None
+        endpoint = endpoints[0] if isinstance(endpoints, list) and len(endpoints) == 1 else None
+        logical_name = raw.get("_fwrouter_runtime_name") if isinstance(raw, dict) else None
+        if (
+            not isinstance(topology, dict) or topology.get("source_semantic") != "provider_managed"
+            or not isinstance(endpoint, dict) or endpoint.get("identity") != expected or row["member_id"] != expected
+            or not isinstance(endpoint.get("runtime"), dict) or not isinstance(logical_name, str)
+            or row["runtime_name"] != f"{logical_name} :: {expected.removeprefix('sub:')[:12]}"
+        ):
+            continue
+        encoded = json.dumps(endpoint["runtime"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if hashlib.sha256(encoded.encode()).hexdigest() == row["transport_fingerprint"]:
+            materials[row["source_ref"]] = (row, material)
+    return materials
+
+
+def _provider_material_candidates(prepared: dict[str, Any], digest: str, revision: int) -> dict[str, tuple[int, str]]:
+    from fwrouter_api.services.subscription import _read_subscription_native_generation, _source_id
+
+    handoff = _MATERIAL.get()
+    items = ((prepared.get("refresh") or {}).get("batch") or {}).get("items") or []
+    refs = {handoff["source_ref"]} if handoff else {_source_id(item["url"]) for item in items if item.get("ok") and item.get("url")}
+    if not refs:
+        return {}
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        marker = _read_subscription_native_generation(connection)
+        if (marker["status"] not in {"pending", "verified"} or marker["candidate_digest"] != digest
+                or marker["candidate_revision"] != revision or marker["inventory_digest"] != digest):
+            return {}
+        return {
+            ref: (row["binding_revision"], material)
+            for ref, (row, material) in _provider_source_materials(connection, refs).items()
+        }
+
+
+def verify_provider_handoff_for_apply(prepared: dict[str, Any], *, operation_id: str) -> dict[str, Any]:
+    """Collect a private receipt without modifying the verifier's verdict or writing."""
+    scope = _PROVIDER_VERIFIED_APPLY.get()
+    if scope is None:
+        return verify_provider_handoff(prepared)
+    digest, revision, receipts = scope
+    receipts.clear()
+    before = {}
+    if isinstance(operation_id, str) and operation_id.strip():
+        try:
+            before = _provider_material_candidates(prepared, digest, revision)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            pass
+    verified_sources: set[str] = set()
+    token = _PROVIDER_VERIFIED_SOURCES.set(verified_sources if before else None)
+    try:
+        verdict = verify_provider_handoff(prepared)
+    finally:
+        _PROVIDER_VERIFIED_SOURCES.reset(token)
+    if verified_sources and verdict.get("ok") is True and not verdict.get("skipped"):
+        try:
+            after = _provider_material_candidates(prepared, digest, revision)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            return verdict
+        receipts.extend(
+            _ProviderAppliedReceipt(operation_id, digest, revision, ref, binding_revision, material)
+            for ref, (binding_revision, material) in before.items()
+            if ref in verified_sources and after.get(ref) == (binding_revision, material)
+        )
+    return verdict
+
+
+def record_verified_provider_material(receipts: tuple[_ProviderAppliedReceipt, ...], promotion: dict[str, Any]) -> None:
+    """Optional proof on the existing apply owner, never a new application or a success condition."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.services.logical_topology import _PROVIDER_APPLIED_MATERIAL, _json, _provider_applied_row
+    from fwrouter_api.services.subscription import _read_subscription_native_generation
+
+    if not receipts or promotion.get("ok") is not True or not xray_writer_guard_is_held():
+        return
+    digest, revision = promotion.get("digest"), promotion.get("revision")
+    if not isinstance(digest, str) or type(revision) is not int:
+        return
+    if len({receipt.operation_id for receipt in receipts}) != 1 or any(
+        receipt.generation_digest != digest or receipt.generation_revision != revision for receipt in receipts
+    ):
+        return
+    try:
+        with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            marker = _read_subscription_native_generation(connection)
+            if (marker["status"] != "verified" or marker["verified_digest"] != digest
+                    or marker["inventory_digest"] != digest or marker["verified_revision"] != revision):
+                return
+            current = _provider_source_materials(connection, {receipt.source_ref for receipt in receipts})
+            for receipt in receipts:
+                match = current.get(receipt.source_ref)
+                if match is None:
+                    continue
+                row, material = match
+                if (row["binding_revision"] != receipt.binding_revision or material != receipt.material
+                        or not _provider_applied_row(row)):
+                    continue
+                if row["receipt_revision"] == receipt.binding_revision and _json(row["receipt_json"]).get("material") == material:
+                    continue
+                value = json.dumps({
+                    "material": material, "verified_digest": digest, "verified_revision": revision,
+                    "operation_id": receipt.operation_id,
+                }, separators=(",", ":"))
+                now = time.time()
+                updated = connection.execute(
+                    "UPDATE provider_evidence SET binding_revision=?, observed_at=?, safe_json=?, outcome='success' "
+                    "WHERE source_ref=? AND evidence_kind=? AND scope_key='current'",
+                    (receipt.binding_revision, now, value, receipt.source_ref, _PROVIDER_APPLIED_MATERIAL),
+                )
+                if not updated.rowcount:
+                    connection.execute(
+                        "INSERT INTO provider_evidence(source_ref,evidence_kind,scope_key,binding_revision,observed_at,safe_json,outcome) "
+                        "VALUES (?,?,'current',?,?,?,'success')",
+                        (receipt.source_ref, _PROVIDER_APPLIED_MATERIAL, receipt.binding_revision, now, value),
+                    )
+    except (OSError, sqlite3.Error, KeyError, RuntimeError, TypeError, ValueError):
+        # The verified application already completed. Missing evidence is local Health unknown.
+        return
+
+
 def provider_runtime_member_id(binding: dict[str, Any], member_id: Any, protocol: Any) -> str:
     """Concrete runtime identity is scoped to subscription/account, not provider ID alone."""
     return "sub:" + hashlib.sha256(f"provider:{binding['provider_id']}:{binding['source_ref']}:{member_id}:{protocol}".encode()).hexdigest()
@@ -1024,6 +1308,27 @@ def public_binding_configuration(conn: Any, binding: dict[str, Any]) -> dict[str
             "available_configs": json.loads(binding.get("available_configs_json") or "[]"),
             "binding_revision": binding["binding_revision"], "protocol": binding["protocol"],
             "supported_protocols": list(SUPPORTED_PROTOCOLS.get(binding["provider_id"], ()))}
+
+
+def _save_member_switch_policy(conn: Any, binding: dict[str, Any], requested: bool | None) -> tuple[dict[str, Any], bool]:
+    old_value = bool(binding.get("allow_automatic_member_switch", False))
+    new_value = old_value if requested is None else bool(requested)
+    if old_value == new_value:
+        return public_binding_configuration(conn, binding), False
+    source_ref = binding["source_ref"]
+    conn.execute(
+        "UPDATE provider_bindings SET allow_automatic_member_switch=?, updated_at=? WHERE source_ref=?",
+        (int(new_value), time.time(), source_ref),
+    )
+    from fwrouter_api.services.events import write_audit_event
+    write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
+        action="provider_automatic_member_switch_policy_changed",
+        event_code="subscription.provider_auto_switch_policy_changed",
+        entity_type="subscription", entity_id=source_ref,
+        previous_value={"allow_automatic_member_switch": old_value},
+        new_value={"allow_automatic_member_switch": new_value},
+        connection=conn)
+    return public_binding_configuration(conn, store.get_binding(conn, source_ref)), True
 
 
 def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
@@ -1048,68 +1353,61 @@ def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
             policy_only = (allow_automatic_member_switch is not None and enabled is None
                            and provider_id is None and api_key is None and resource_id is None
                            and protocol is None)
+            if not policy_only:
+                provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
+                if provider not in SUPPORTED_PROTOCOLS:
+                    raise ProviderError("PROVIDER_NOT_CONFIGURED")
+                selected_protocol = protocol or (previous or {}).get("protocol") or SUPPORTED_PROTOCOLS[provider][0]
+                if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
+                    raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
+                chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))
+                selected_enabled = enabled if enabled is not None else bool((previous or {}).get("enabled", False))
+                effective_before = (
+                    bool((previous or {}).get("enabled")),
+                    str((previous or {}).get("provider_id") or ""),
+                    str((previous or {}).get("resource_id") or ""),
+                    str((previous or {}).get("protocol") or ""),
+                )
+                effective_after = (selected_enabled, provider, chosen_resource, selected_protocol)
+                # A supplied key always replaces the credential, even when the selection is unchanged.
+                policy_only = previous is not None and api_key is None and effective_before == effective_after
             if policy_only:
                 if previous is None:
                     raise ProviderError("PROVIDER_BINDING_NOT_FOUND")
-                old_value = bool(previous.get("allow_automatic_member_switch", False))
-                new_value = bool(allow_automatic_member_switch)
-                if old_value != new_value:
-                    conn.execute(
-                        "UPDATE provider_bindings SET allow_automatic_member_switch=?, updated_at=? WHERE source_ref=?",
-                        (int(new_value), time.time(), source_ref),
-                    )
-                    from fwrouter_api.services.events import write_audit_event
-                    write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
-                        action="provider_automatic_member_switch_policy_changed",
-                        event_code="subscription.provider_auto_switch_policy_changed",
-                        entity_type="subscription", entity_id=source_ref,
-                        previous_value={"allow_automatic_member_switch": old_value},
-                        new_value={"allow_automatic_member_switch": new_value},
-                        connection=conn)
-                return public_binding_configuration(conn, store.get_binding(conn, source_ref))
-            provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
-            if provider not in SUPPORTED_PROTOCOLS:
-                raise ProviderError("PROVIDER_NOT_CONFIGURED")
-            selected_protocol = protocol or (previous or {}).get("protocol") or SUPPORTED_PROTOCOLS[provider][0]
-            if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
-                raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
-            chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))
-            binding = store.save_binding(conn, source_ref, provider, chosen_resource,
-                (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
-                selected_protocol, enabled if enabled is not None else bool((previous or {}).get("enabled", False)))
-            if allow_automatic_member_switch is not None:
-                conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
-                             (int(bool(allow_automatic_member_switch)), source_ref))
-                binding = store.get_binding(conn, source_ref)
-            effective_before = (
-                bool((previous or {}).get("enabled")),
-                str((previous or {}).get("provider_id") or ""),
-                str((previous or {}).get("resource_id") or ""),
-                str((previous or {}).get("protocol") or ""),
+                public, policy_changed = _save_member_switch_policy(conn, previous, allow_automatic_member_switch)
+            else:
+                store.save_binding(conn, source_ref, provider, chosen_resource,
+                    (previous or {}).get("logical_server_id") or "provider:"+hashlib.sha256(source_ref.encode()).hexdigest(),
+                    selected_protocol, selected_enabled)
+                if allow_automatic_member_switch is not None:
+                    conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=? WHERE source_ref=?",
+                                 (int(bool(allow_automatic_member_switch)), source_ref))
+                if effective_before != effective_after:
+                    advance_selection_revision(conn)
+                account_changed = api_key is not None or bool(previous and (previous["provider_id"] != provider or previous["resource_id"] != chosen_resource))
+                if account_changed:
+                    conn.execute("UPDATE provider_bindings SET current_member_id=NULL,current_location_id=NULL,observed_protocol=NULL,observed_at=NULL WHERE source_ref=?", (source_ref,))
+                    _mark_members_unadvertised(conn, source_ref)
+                if api_key is not None:
+                    store.set_credential(conn, source_ref, api_key)
+                    conn.execute("UPDATE provider_bindings SET available_configs_json='[]' WHERE source_ref=?", (source_ref,))
+                public = public_binding_configuration(conn, store.get_binding(conn, source_ref))
+                from fwrouter_api.services.events import write_audit_event
+                write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
+                    action="provider_configuration_changed", event_code="subscription.provider_configuration_changed",
+                    entity_type="subscription", entity_id=source_ref,
+                    previous_value={k: (previous or {}).get(k) for k in ("enabled", "provider_id", "resource_id", "protocol")},
+                    new_value={k: public.get(k) for k in ("enabled", "provider_id", "resource_id", "protocol", "configured")},
+                    details={"credential_replaced": api_key is not None}, connection=conn)
+        if not policy_only:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+            clear_live_probe_cache()
+        elif policy_changed:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
+            clear_live_probe_cache_matching(
+                lambda key: key == "ui_state.settings_workspace"
+                or key.startswith("ui_state.settings_workspace.")
             )
-            effective_after = (
-                bool(binding.get("enabled")), str(binding.get("provider_id") or ""),
-                str(binding.get("resource_id") or ""), str(binding.get("protocol") or ""),
-            )
-            if effective_before != effective_after:
-                advance_selection_revision(conn)
-            account_changed = api_key is not None or bool(previous and (previous["provider_id"] != provider or previous["resource_id"] != chosen_resource))
-            if account_changed:
-                conn.execute("UPDATE provider_bindings SET current_member_id=NULL,current_location_id=NULL,observed_protocol=NULL,observed_at=NULL WHERE source_ref=?", (source_ref,))
-                _mark_members_unadvertised(conn, source_ref)
-            if api_key is not None:
-                store.set_credential(conn, source_ref, api_key)
-                conn.execute("UPDATE provider_bindings SET available_configs_json='[]' WHERE source_ref=?", (source_ref,))
-            public = public_binding_configuration(conn, store.get_binding(conn, source_ref))
-            from fwrouter_api.services.events import write_audit_event
-            write_audit_event(actor="api.subscription.provider", actor_attribution="caller_supplied", source="api",
-                action="provider_configuration_changed", event_code="subscription.provider_configuration_changed",
-                entity_type="subscription", entity_id=source_ref,
-                previous_value={k: (previous or {}).get(k) for k in ("enabled", "provider_id", "resource_id", "protocol")},
-                new_value={k: public.get(k) for k in ("enabled", "provider_id", "resource_id", "protocol", "configured")},
-                details={"credential_replaced": api_key is not None}, connection=conn)
-        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
-        clear_live_probe_cache()
         return public
 
 
@@ -1151,25 +1449,28 @@ def discover_provider_configs(source_ref: str, *, _adapter: Any = None) -> dict[
                 current = store.get_binding(conn, source_ref)
                 if current is None or current["binding_revision"] != binding["binding_revision"] or not current["enabled"]:
                     raise ProviderError("PROVIDER_BINDING_REVISION_CONFLICT")
-                previous_eligibility = (current["enabled"], current["provider_id"], current["resource_id"],
-                                        current["protocol"], current["logical_server_id"])
+                selected = current["resource_id"]
                 if len(public) == 1:
-                    current = store.save_binding(conn, source_ref, current["provider_id"], public[0]["resource_id"], current["logical_server_id"], current["protocol"], True, expected_revision=current["binding_revision"])
-                elif current["resource_id"] and not any(str(c["resource_id"]) == current["resource_id"] for c in public):
-                    current = store.save_binding(conn, source_ref, current["provider_id"], "", current["logical_server_id"], current["protocol"], True, expected_revision=current["binding_revision"])
-                conn.execute("UPDATE provider_bindings SET available_configs_json=? WHERE source_ref=?", (json.dumps(public), source_ref))
-                current = store.get_binding(conn, source_ref)
-                current_eligibility = (current["enabled"], current["provider_id"], current["resource_id"],
-                                       current["protocol"], current["logical_server_id"])
-                selection_revision = expected_selection_revision
-                if current_eligibility != previous_eligibility:
-                    selection_revision = advance_selection_revision(conn, expected_revision=expected_selection_revision)
-                    if selection_revision is None:
-                        raise ProviderError("VPN_AUTO_SELECTION_STALE_STATE", retryable=True)
-                result = {"configs": public, "selected_resource_id": int(current["resource_id"]) if current["resource_id"] else None}
-        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
-        clear_live_probe_cache()
-        return result
+                    selected = str(public[0]["resource_id"])
+                elif not any(str(c["resource_id"]) == selected for c in public):
+                    selected = ""
+                changed = selected != current["resource_id"]
+                if changed:
+                    store.save_binding(conn, source_ref, current["provider_id"], selected, current["logical_server_id"],
+                                       current["protocol"], True, expected_revision=current["binding_revision"])
+                    conn.execute("""UPDATE provider_bindings SET current_member_id=NULL, current_location_id=NULL,
+                                    observed_protocol=NULL, observed_at=NULL WHERE source_ref=?""", (source_ref,))
+                    # Retain member history and fence the entire resource change with one selection CAS.
+                    conn.execute("UPDATE provider_members SET advertised=0 WHERE source_ref=?", (source_ref,))
+                configs_json = json.dumps(public)
+                if configs_json != current["available_configs_json"]:
+                    conn.execute("UPDATE provider_bindings SET available_configs_json=? WHERE source_ref=?", (configs_json, source_ref))
+                if changed and advance_selection_revision(conn, expected_revision=expected_selection_revision) is None:
+                    raise ProviderError("VPN_AUTO_SELECTION_STALE_STATE", retryable=True)
+        if changed:
+            from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+            clear_live_probe_cache()
+        return {"configs": public, "selected_resource_id": int(selected) if selected else None}
     finally:
         if _adapter is None:
             adapter.close()

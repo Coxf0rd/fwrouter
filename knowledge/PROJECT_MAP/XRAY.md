@@ -251,6 +251,14 @@ does not mean unified completion. Generic startup/generation and legacy admissio
 must not bypass an unfinished fixed workflow. Newer auto intent supersedes it
 through the same revisioned persistence mechanism.
 
+While a fixed workflow is pending, startup checks for an outstanding Xray
+checkpoint and leaves convergence to the fixed owner. Generic subscription
+publication cannot consume that revision. The scheduler respects the retry
+deadline and dispatches the existing fixed revision even when optional Xray
+has no authoritative inventory. The fixed owner still checks runtime
+applicability and native evidence. An invalid revision blocks dispatch and
+generation without discarding the marker.
+
 Fresh source/artifact/active/native proof may avoid an unnecessary Xray apply.
 Confirmed readable binding drift is reconciled by the existing staged generation
 owner; missing or UNKNOWN proof does not authorize a speculative reload. Original
@@ -262,6 +270,18 @@ retains pending/failed intent and existing recovery/last-good protections.
 
 This section describes the approved implementation contract, not completed
 native qualification, merge or production acceptance.
+
+Before reserving a fixed Mihomo generation, the owner checks the input
+fingerprint against the captured routing context. The operation's checkpoint
+must contain the exact configuration active before replacement. Reservation,
+resume and receipt validation check that binding. A failed check leaves the
+existing workflow and selection revision intact.
+
+Final fixed completion rechecks the checkpoint under the writer guard before
+opening the SQLite write transaction. Inside that transaction the complete
+stored workflow must match the verified snapshot, including the original
+Mihomo reservation and receipt. A same-revision replacement leaves the
+marker pending and does not authorize checkpoint cleanup.
 
 The fixed Xray generation callback proves exact fail-closed REJECT/unselected
 Mihomo membership after its owned restart; it does not claim final fixed

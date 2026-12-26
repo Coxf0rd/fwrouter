@@ -8,33 +8,36 @@
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(`${base}${resource}${query}`, {
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: { Accept: "application/json" },
-        signal: controller.signal,
-      });
-      let body;
+      let response, body;
       try {
-        body = await response.json();
-      } catch {
-        throw new Error("FWRouter data response was not valid JSON.");
+        response = await fetch(`${base}${resource}${query}`, {
+          method: "GET",
+          mode: "same-origin",
+          redirect: "error",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (response.ok) body = await response.json();
+      } catch (error) {
+        // A transport error can include the request URL or response text.
+        if (controller.signal.aborted || error?.name === "AbortError")
+          throw new Error("FWRouter data request timed out.");
+        throw new Error("FWRouter data could not be loaded.");
       }
       if (!response.ok || body?.ok === false) {
-        // Do not echo backend exception text: it may contain source URLs,
-        // credentials, tokens, or other private configuration.
-        throw new Error(`FWRouter data request failed (${response.status}).`);
+        const error = new Error(`FWRouter data request failed (${response.status}).`);
+        // These views discard snapshots on loss of access. Never retain the response.
+        if (resource !== "traffic-monthly" &&
+            !response.ok && Number.isInteger(response.status))
+          error.status = response.status;
+        throw error;
       }
-      return body?.ok === true && body.data && typeof body.data === "object"
-        ? body.data
-        : body;
-    } catch (error) {
-      if (error?.name === "AbortError")
-        throw new Error("FWRouter data request timed out.");
-      throw error instanceof Error
-        ? error
-        : new Error("FWRouter data could not be loaded.");
+      if (body?.ok !== true || !body.data ||
+          typeof body.data !== "object" || Array.isArray(body.data))
+        throw new Error("FWRouter data response was invalid.");
+      return body.data;
     } finally {
       clearTimeout(timeout);
     }
@@ -47,11 +50,14 @@
       read("inventory", `?includeInactive=${encodeURIComponent(String(includeInactive))}`),
     getSubscriptions: () => read("subscriptions"),
     getModules: () => read("modules"),
-    getEvents: () => read("events"),
+    getEvents: (options) => read("events", options?.window === "audit" ? "?window=audit" : ""),
     getHealth: () => read("health"),
     getRules: () => read("rules"),
-    getClientDetails: (id) =>
-      read(`client/${encodeURIComponent(String(id ?? ""))}`),
+    getClientDetails: async (id) => {
+      if (typeof id !== "string" || !id.trim() || id === "." || id === "..")
+        throw new Error("FWRouter client ID was invalid.");
+      return read(`client/${encodeURIComponent(id)}`);
+    },
     getMonthlyTraffic: () => read("traffic-monthly"),
   });
 })();

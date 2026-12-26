@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +21,34 @@ def _ensure_seed_files(paths: dict[str, Path]) -> None:
             rules_service.atomic_write_text(path, "")
 
 
-def get_manual_rules_texts() -> dict[str, Any]:
-    state = get_rules_state()
+class ManualDraftConflict(RuntimeError):
+    code = "RULES_DRAFT_CONFLICT"
+    message = "Manual rules changed or the saved draft is missing. Reload before retrying."
+
+
+def _read_manual_pair(state: dict[str, Any]) -> dict[str, Any]:
+    def read(path: str) -> str | None:
+        try:
+            return Path(path).read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            return None
+
+    draft = read(state["manual_draft_path"])
+    active = read(state["manual_active_path"])
+    # Bind the configured owners and raw editor source, not its normalized rules.
+    source = [str(state["manual_draft_path"]), str(state["manual_active_path"]),
+              draft, active if draft is None else None]
+    return {
+        "draft_version": hashlib.sha256(json.dumps(source, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        "draft_present": draft is not None,
+        "draft_text": (draft or "").replace("\r\n", "\n").replace("\r", "\n"),
+        "active_text": (active or "").replace("\r\n", "\n").replace("\r", "\n"),
+    }
+
+
+def get_manual_rules_texts(*, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    if state is None:
+        state = get_rules_state()
     paths = {key: Path(value) for key, value in state.items() if key.endswith("_path")}
 
     return {
@@ -33,8 +61,7 @@ def get_manual_rules_texts() -> dict[str, Any]:
         "effective_json_path": paths["effective_json_path"],
         "effective_text_path": paths["effective_text_path"],
         "metadata_path": paths["metadata_path"],
-        "draft_text": _read_text_if_exists(paths["manual_draft_path"]) or "",
-        "active_text": _read_text_if_exists(paths["manual_active_path"]) or "",
+        **_read_manual_pair(state),
         "static_direct_text": _read_text_if_exists(paths["static_direct_path"]) or "",
         "big_direct_text": _read_text_if_exists(paths["big_direct_path"]) or "",
         "big_vpn_text": _read_text_if_exists(paths["big_vpn_path"]) or "",
@@ -117,10 +144,35 @@ def write_rules_candidate(
     download_metadata: dict[str, Any] | None = None,
     validations: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
+    # Preserve the original synchronous manual-apply contract.
+    paths = publish_rules_candidate_files(effective_artifact=effective_artifact, candidate_text=candidate_text)
+    write_rules_job_candidate(
+        job_id=job_id, effective_artifact=effective_artifact, candidate_text=candidate_text,
+        downloads=downloads, download_metadata=download_metadata, validations=validations,
+    )
+    return paths
+
+
+def publish_rules_candidate_files(*, effective_artifact: dict[str, Any], candidate_text: str) -> dict[str, str]:
     paths = _default_rules_paths()
     rules_service.atomic_write_json(paths["effective_candidate_json_path"], effective_artifact)
     rules_service.atomic_write_text(paths["effective_candidate_text_path"], candidate_text)
+    return {
+        "effective_candidate_json_path": str(paths["effective_candidate_json_path"]),
+        "effective_candidate_text_path": str(paths["effective_candidate_text_path"]),
+    }
 
+
+def write_rules_job_candidate(
+    *,
+    job_id: str,
+    effective_artifact: dict[str, Any],
+    candidate_text: str,
+    downloads: dict[str, str] | None = None,
+    download_metadata: dict[str, Any] | None = None,
+    validations: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Prepare only the caller's private artifacts, never the shared candidate pair."""
     rules_service.write_job_json_artifact(job_id, "rules/effective-rules.candidate.json", effective_artifact)
     rules_service.write_job_text_artifact(job_id, "rules/effective-rules.candidate.txt", candidate_text)
 
@@ -137,11 +189,6 @@ def write_rules_candidate(
             f"rules/validated/{name}.txt",
             str(validation.get("normalized_text") or ""),
         )
-
-    return {
-        "effective_candidate_json_path": str(paths["effective_candidate_json_path"]),
-        "effective_candidate_text_path": str(paths["effective_candidate_text_path"]),
-    }
 
 
 def write_active_rules_state(

@@ -52,6 +52,7 @@ CORE_EVENT_CODE_CATALOG: dict[str, EventCategory] = {
     "subscription.configuration_changed": "audit",
     "subscription.provider_configuration_changed": "audit",
     "subscription.identity_disabled": "audit",
+    "external_connection.registry_changed": "audit",
     "core.bypass_enabled": "audit",
     "core.bypass_disabled": "audit",
     "rules.manual_draft_changed": "audit",

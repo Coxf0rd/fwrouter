@@ -1,8 +1,8 @@
 import { notify } from "../core/activity.js";
-import { reportRead, showPending } from "../core/interaction.js";
+import { showPending } from "../core/interaction.js";
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, isObj, invalid, errorText } from "../core/backend.js";
+import { api, has, isObj, invalid, errorText, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { na, absent, stamp, text, number } from "../core/format.js";
 import { label, badgeOf, facts, detail, updateDetails } from "./components.js";
 let policy = null,
@@ -50,6 +50,19 @@ const phaseKeys = {
   apply: ["Применение", "Application"],
   verify: ["Проверка результата", "Verification"],
 };
+function savedDefaultDecision(group) {
+  if (policyBusy || policyError || group.configuration !== "saved") return null;
+  return group.decision === "DIRECT" || group.decision === "VPN" ? group.decision : null;
+}
+function groupStatus(key, group, savedDefault) {
+  if (key === "protected") return l("Встроенное правило", "Built-in rule");
+  if (key === "default") return savedDefault
+    ? l("Выбор по умолчанию сохранён", "Default choice saved")
+    : l("Сохранение не подтверждено", "Save unconfirmed");
+  return group.configuration === "saved"
+    ? l("Сохранено по данным группы", "Saved according to group metadata")
+    : na();
+}
 export function renderPolicy() {
   const r = job?.refilter ?? policy?.refilter;
   const phases = job?.phases ?? r?.phases ?? {};
@@ -59,11 +72,16 @@ export function renderPolicy() {
     has("getRules") || has("startRefilterUpdate")
   )
     ? absent()
-    : l(
+    : readOnly
+      ? l("Снимок не подтверждает применение правил.", "The snapshot does not confirm that rules were applied.")
+      : l(
         "Источник, этапы и фактическое применение.",
         "Source, phases and runtime application.",
       );
-  $("refilterFacts").innerHTML = facts([
+  $("refilterFacts").innerHTML = readOnly ? facts([
+    // This facade does not expose a separate verified Re-filter operation.
+    [l("Результат операции Re-filter", "Re-filter operation outcome"), badgeOf(outcomes, "unknown")],
+  ]) : facts([
     [l("Источник правил", "Rule source"), text(r?.source)],
     [l("Последняя попытка", "Last attempt"), esc(stamp(r?.lastAttemptAt))],
     [
@@ -109,6 +127,10 @@ export function renderPolicy() {
     );
   $("refilterProgress").textContent = messages.join("\n");
   const update = $("updateRefilter");
+  update.hidden = readOnly;
+  $("rulesEditorLink").hidden = !readOnly;
+  $("rawRulesEditor").hidden = readOnly;
+  if (readOnly) $("rulesHeading").textContent = l("Правила по снимку", "Rules in snapshot");
   update.disabled =
     refilterBusy ||
     ruleBusy ||
@@ -133,6 +155,18 @@ export function renderPolicy() {
     Object.entries(ruleKeys)
       .map(([k, name]) => {
         const g = policy?.groups?.[k];
+        if (readOnly) {
+          if (!isObj(g)) return "";
+          const savedDefault = k === "default" ? savedDefaultDecision(g) : null;
+          const decision = k === "default" ? text(savedDefault) : text(g.decision === "unknown" ? null : g.decision);
+          const caption = k === "default" ? l("Сохранённый выбор: ", "Saved choice: ") : l("Решение: ", "Decision: ");
+          return detail(k, label(name), caption + decision,
+            `<span class="badge neutral">${esc(groupStatus(k, g, savedDefault))}</span>`,
+            `<dl class="tool-facts">${facts([
+              [l("Источник", "Source"), text(g.source)],
+              [l("Назначения", "Targets"), number(g.count)],
+            ])}</dl>`);
+        }
         const caption = [
           `${l("Источник", "Source")}: ${text(g?.source)}`,
           `${l("Назначения", "Targets")}: ${number(g?.count)}`,
@@ -154,7 +188,7 @@ export function renderPolicy() {
   );
   const raw = $("rulesText");
   if (!rawDirty)
-    raw.value = typeof policy?.rawRules === "string" ? policy.rawRules : "";
+    raw.value = !readOnly && typeof policy?.rawRules === "string" ? policy.rawRules : "";
   raw.placeholder = na();
   raw.readOnly =
     !policy ||
@@ -176,18 +210,23 @@ export function renderPolicy() {
 export async function loadPolicy() {
   if (!has("getRules") || policyBusy) return;
   policyBusy = true;
-  policyError = "";
+  if (!readOnly) policyError = "";
   renderPolicy();
   try {
     const data = await api.getRules();
     if (!isObj(data?.groups)) throw invalid();
     policy = data;
+    policyError = "";
     policyLoaded = true;
-    reportRead("rules", null, loadPolicy);
+    recordRead("rules", null, loadPolicy);
     return true;
   } catch (e) {
-    policyError = errorText(e);
-    reportRead("rules", e, loadPolicy);
+    if (recordRead("rules", e, loadPolicy)) {
+      policyError = l("Сведения недоступны.", "Details unavailable.");
+      policy = null;
+      policyLoaded = false;
+      rawDirty = false;
+    } else policyError = errorText(e);
     return false;
   } finally {
     policyBusy = false;
@@ -344,7 +383,7 @@ async function rawAction(method) {
   }
 }
 export function loadInitialPolicy() {
-  if (!policyLoaded) loadPolicy();
+  if (!policyLoaded && !readDenied("rules")) loadPolicy();
 }
 export function setupRules() {
   $("refreshPolicy").onclick = async () => {

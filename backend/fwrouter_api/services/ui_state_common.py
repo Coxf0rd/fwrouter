@@ -8,7 +8,12 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.jobs import get_active_lock_lease, get_job_without_cleanup
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
-from fwrouter_api.services.subject_taxonomy import external_network_source_display_contract
+from fwrouter_api.services.subject_taxonomy import (
+    SUBJECT_ROLE_BY_TYPE,
+    external_network_source_display_contract,
+    normalize_subject_type,
+    stored_subject_types_for_filter,
+)
 from fwrouter_api.services.subject_groups import XRAY_SUBSCRIPTION_GROUP_PREFIX, xray_subscription_group_from_row
 from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.health_contract import max_health, normalize_health_state
@@ -24,14 +29,7 @@ TRAFFIC_METRIC_KEYS = (
     "vpn_tx_bytes",
 )
 DEFAULT_TRAFFIC_PANEL_KEYS = ["vpn_rx_bytes", "vpn_tx_bytes"]
-INVENTORY_ROLE_BY_KIND = {
-    "lan": "lan_client",
-    "external_network_client": "external_network_source",
-    "explicit_external_client": "vless_client",
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
-}
+INVENTORY_ROLE_BY_KIND = dict(SUBJECT_ROLE_BY_TYPE)
 INVENTORY_ROLE_ALIASES = {
     "lan": "lan_client",
     "lan_client": "lan_client",
@@ -48,12 +46,8 @@ INVENTORY_ROLE_ALIASES = {
     "router_core": "router_core",
 }
 KINDS_BY_INVENTORY_ROLE = {
-    "lan_client": {"lan"},
-    "external_network_source": {"external_network_client", "tailscale", "tailscale_node"},
-    "vless_client": {"explicit_external_client", "xray"},
-    "docker_runtime": {"docker"},
-    "host_runtime": {"host"},
-    "router_core": {"fwrouter"},
+    role: set(stored_subject_types_for_filter(kind))
+    for kind, role in INVENTORY_ROLE_BY_KIND.items()
 }
 
 
@@ -82,12 +76,7 @@ __all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 
 
 
 def _inventory_role_for_kind(kind: Any) -> str:
-    normalized = str(kind or "").strip().lower()
-    if normalized in {"tailscale", "tailscale_node"}:
-        return "external_network_source"
-    if normalized == "xray":
-        return "vless_client"
-    return INVENTORY_ROLE_BY_KIND.get(normalized, "unknown")
+    return INVENTORY_ROLE_BY_KIND.get(normalize_subject_type(kind), "unknown")
 
 
 def _domain_category_for_inventory_role(role: Any) -> str:
@@ -432,7 +421,7 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
                         COALESCE(vpn_tx_bytes, 0) +
                         COALESCE(blocked_rx_bytes, 0) +
                         COALESCE(blocked_tx_bytes, 0)
-                    ELSE 0 END
+                    END
                 ) AS current_month_bytes
             FROM traffic_monthly
             GROUP BY subject_id
@@ -446,7 +435,8 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
     for row in rows:
         subject_id = str(row["subject_id"])
         total_map[subject_id] = int(row["total_bytes"] or 0)
-        month_map[subject_id] = int(row["current_month_bytes"] or 0)
+        if row["current_month_bytes"] is not None:
+            month_map[subject_id] = int(row["current_month_bytes"])
         month_breakdown_map[subject_id] = {
             "direct_rx_bytes": int(row["direct_rx_month_bytes"] or 0),
             "direct_tx_bytes": int(row["direct_tx_month_bytes"] or 0),
@@ -469,14 +459,11 @@ def _populate_traffic(
     item: dict[str, Any], display_settings: dict[str, Any],
     total_map: dict[str, int], month_map: dict[str, int], breakdowns: dict[str, dict[str, Any]],
 ) -> None:
-    """Project one subject or subscription without turning missing external counters into zero."""
+    """Keep missing external and system counters distinct from recorded zeroes."""
     subject_id = item["subject_id"]
     members = item.get("subject_ids") or [subject_id]
     meta = dict(_traffic_source_meta(breakdowns))
     external = meta.get("traffic_external", False)
-    if not external and "traffic_panel_metrics" in item:  # Existing system-only inventory placeholders.
-        item.update(meta)
-        return
     breakdown = (_sum_month_breakdowns(members, breakdowns) if item.get("subject_ids")
                  else dict(breakdowns.get(subject_id, {})))
 
@@ -485,7 +472,19 @@ def _populate_traffic(
             return None
         return sum(values.get(key, 0) for key in members)
 
-    total, month = aggregate(total_map), aggregate(month_map)
+    if not external and item.get("inventory_role") in {"docker_runtime", "host_runtime", "router_core"}:
+        total, month = total_map.get(subject_id), month_map.get(subject_id)
+        meta["traffic_available"] = month is not None or total is not None
+        if month is None:
+            breakdown.update(dict.fromkeys(TRAFFIC_METRIC_KEYS))
+        elif item.get("inventory_role") == "docker_runtime" and month > 0:
+            # Native deltas write only their path. In a positive Docker month
+            # zero directions cannot be distinguished from SQLite defaults.
+            for key in TRAFFIC_METRIC_KEYS:
+                if breakdown.get(key) in (None, 0):
+                    breakdown[key] = None
+    else:
+        total, month = aggregate(total_map), aggregate(month_map)
     if external:
         meta["traffic_available"] = month is not None or total is not None
         meta["traffic_blocked_observed"] = all(

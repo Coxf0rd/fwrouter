@@ -183,6 +183,7 @@ def _capture_fixed_apply_context(routing: dict[str, Any]) -> dict[str, Any] | No
         if (
             not isinstance(pending, dict) or pending.get("pending") is not True
             or not isinstance(workflow, dict) or workflow.get("kind") != "global_fixed_server"
+            or type(workflow.get("selection_revision")) is not int
             or workflow.get("selection_revision") != revision
             or workflow.get("server_id") != routing.get("desired_fixed_server_id")
             or workflow.get("fixed_until") != routing.get("fixed_server_until")
@@ -194,35 +195,42 @@ def _capture_fixed_apply_context(routing: dict[str, Any]) -> dict[str, Any] | No
         phase = str(workflow.get("phase") or "")
         generation_reservation = workflow.get("mihomo_generation_reservation")
         generation_receipt = workflow.get("mihomo_generation_receipt")
-        if phase in {"mihomo_reserved", "mihomo_generation_verified", "mihomo_verified", "core_verified", "xray_verified"}:
-            expected_revision = (
-                generation_reservation.get("selection_revision")
-                if isinstance(generation_reservation, dict) else None
-            )
-            if phase == "mihomo_reserved":
-                if (
-                    not isinstance(generation_reservation, dict)
-                    or type(expected_revision) is not int or expected_revision > revision
-                    or type(generation_reservation.get("before_revision")) is not int
-                    or generation_reservation.get("before_revision") + 1 != expected_revision
-                    or workflow.get("selection_revision") != revision
-                    or not isinstance(generation_reservation.get("operation_id"), str)
-                ):
-                    return None
-            elif isinstance(generation_reservation, dict):
-                if (
-                    type(expected_revision) is not int or expected_revision > revision
-                    or workflow.get("selection_revision") != revision
-                    or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
-                ):
-                    return None
-            elif not (
-                phase in {"mihomo_verified", "core_verified", "xray_verified"}
-                and workflow.get("mihomo_generation_mode") == "unchanged"
-                and workflow.get("selection_revision") == revision
+        generation_mode = workflow.get("mihomo_generation_mode")
+        verified_phases = {"mihomo_verified", "core_verified", "xray_verified"}
+        if phase == "intent":
+            if any(value is not None for value in (
+                generation_reservation, generation_receipt, generation_mode,
+            )):
+                return None
+        elif phase == "mihomo_reserved":
+            if (
+                not isinstance(generation_reservation, dict)
+                or generation_receipt is not None
+                or generation_mode is not None
+                or not _fixed_generation_reservation_valid(generation_reservation)
+                or generation_reservation.get("selection_revision") != revision
             ):
                 return None
-        elif phase != "intent":
+        elif phase == "mihomo_generation_verified":
+            if (
+                not isinstance(generation_reservation, dict)
+                or generation_mode is not None
+                or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
+                or generation_reservation.get("selection_revision") != revision
+            ):
+                return None
+        elif phase in verified_phases:
+            if generation_mode == "unchanged":
+                if generation_reservation is not None or generation_receipt is not None:
+                    return None
+            elif (
+                not isinstance(generation_reservation, dict)
+                or generation_mode is not None
+                or not _fixed_generation_receipt_valid(generation_reservation, generation_receipt)
+                or generation_reservation.get("selection_revision") > revision
+            ):
+                return None
+        else:
             return None
     fingerprint = current_mihomo_input_fingerprint(routing)
     if not isinstance(fingerprint, dict) or not fingerprint.get("hash"):
@@ -417,10 +425,11 @@ def _fixed_materialization_callback(routing: dict[str, Any], token: dict[str, An
     return verify
 
 
-def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
+def _fixed_generation_callbacks(
+    routing: dict[str, Any], token: dict[str, Any], *, expected_job_id: str | None = None,
+):
     """Bind reconcile reservation and verified publication to this fixed owner."""
     from fwrouter_api.services.core_intent import assert_core_intent_snapshot_current
-    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
     from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision, read_selection_revision
     from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save_if_revision
 
@@ -464,23 +473,22 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
         *, mode: str, reservation: dict[str, Any], expected_selection_revision: int,
         **proof: Any,
     ) -> dict[str, Any]:
-        if not xray_writer_guard_is_held():
+        if not xray_writer_guard_is_held() or type(expected_selection_revision) is not int:
             return {"ok": False}
-        operation_id = reservation.get("operation_id")
-        if not isinstance(operation_id, str) or not operation_id:
+        if not _fixed_generation_reservation_valid(reservation):
             return {"ok": False}
-        if not _fixed_generation_checkpoint_matches(operation_id, reservation.get("checkpoint_ref")):
-            return {"ok": False}
+        operation_id = reservation["operation_id"]
         if mode == "validate":
             if (
-                expected_selection_revision != reservation.get("selection_revision")
+                proof.get("operation_id") != operation_id
+                or expected_selection_revision != reservation.get("selection_revision")
                 or reservation.get("before_revision") != source_revision
                 or proof.get("candidate_config_hash") != reservation.get("candidate_config_hash")
                 or proof.get("input_fingerprint_hash") != reservation.get("input_fingerprint_hash")
-                or proof.get("active_config_hash") not in {
+                or proof.get("active_config_hash") not in (
                     reservation.get("before_active_config_hash"),
                     reservation.get("candidate_config_hash"),
-                }
+                )
                 or not proof.get("runtime_incarnation")
             ):
                 return {"ok": False}
@@ -508,9 +516,11 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
             or reservation.get("input_fingerprint_hash") is None
             or reservation.get("before_active_config_hash") != token.get("active_config_hash")
             or reservation.get("before_runtime_incarnation") != token.get("runtime_incarnation")
+            or reservation.get("input_fingerprint_hash") != token.get("input_hash")
         ):
             return {"ok": False}
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             owned = _owned_row(connection, source_revision)
             if owned is None:
                 return {"ok": False}
@@ -553,28 +563,16 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
         if (
             not xray_writer_guard_is_held()
             or not isinstance(reservation, dict)
+            or type(expected_selection_revision) is not int
+            or type(reservation.get("selection_revision")) is not int
             or operation_id != reservation.get("operation_id")
             or expected_selection_revision != reservation.get("selection_revision")
-            or receipt.get("operation_id") != operation_id
-            or receipt.get("before_revision") != reservation.get("before_revision")
-            or receipt.get("selection_revision") != expected_selection_revision
-            or receipt.get("input_fingerprint_hash") != reservation.get("input_fingerprint_hash")
-            or receipt.get("candidate_config_hash") != reservation.get("candidate_config_hash")
-            or receipt.get("active_config_hash") not in {
-                reservation.get("candidate_config_hash"),
-                reservation.get("before_active_config_hash"),
-            }
-            or receipt.get("schema") != "mihomo-fixed-generation-receipt/v1"
-            or not isinstance(receipt.get("runtime_incarnation"), str)
-            or not receipt.get("runtime_incarnation")
-            or receipt.get("native_udp_policy_verified") is not True
-            or receipt.get("native_top_level_rules_match") is not True
-            or receipt.get("native_selector_membership_matches") is not True
-            or receipt.get("guarded_rules_match") is not True
-            or receipt.get("publication_verified") is not True
+            or not _fixed_generation_receipt_valid(reservation, receipt)
+            or receipt.get("job_id") != (expected_job_id if expected_job_id is not None else reservation.get("job_id"))
         ):
             return {"ok": False}
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             owned = _owned_row(connection, expected_selection_revision)
             if owned is None:
                 return {"ok": False}
@@ -599,6 +597,72 @@ def _fixed_generation_callbacks(routing: dict[str, Any], token: dict[str, Any]):
         return {"ok": True}
 
     return reserve_or_validate, publish_verified_receipt
+
+
+def _fixed_generation_jobs(
+    workflow: dict[str, Any], token: dict[str, Any], *, job_id: str | None, already_verified: bool,
+) -> tuple[str, str]:
+    """Return the executing job and the expected producer of its receipt."""
+    generation_job_id = workflow.get("owner_job_id") or job_id or "global-fixed-server"
+    expected_job_id = generation_job_id
+    # A completed generation may predate a jobless intent's recovery job.
+    # An unfinished reservation never supplies the identity for new work.
+    reservation = token.get("mihomo_generation_reservation")
+    saved_receipt = token.get("mihomo_generation_receipt")
+    if (
+        already_verified and not workflow.get("owner_job_id")
+        and isinstance(reservation, dict) and isinstance(saved_receipt, dict)
+        and isinstance(reservation.get("job_id"), str) and reservation["job_id"]
+        and saved_receipt.get("job_id") == reservation["job_id"]
+    ):
+        expected_job_id = reservation["job_id"]
+    return generation_job_id, expected_job_id
+
+
+def _valid_mihomo_reentry_generation_fence(
+    materialized: dict[str, Any],
+    *,
+    expected_before_revision: Any,
+    expected_job_id: str,
+    token: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Validate the common, source-bound receipt from Mihomo generation work."""
+    fence = materialized.get("reentry_generation_fence")
+    if not isinstance(fence, dict) or materialized.get("ok") is not True:
+        return None
+    operation_id = materialized.get("operation_id")
+    runtime_incarnation = fence.get("runtime_incarnation")
+    active_hash = fence.get("active_config_hash")
+    unchanged = fence.get("unchanged_config")
+    before_revision = fence.get("before_revision")
+    selection_revision = fence.get("selection_revision")
+    job_id = fence.get("job_id")
+    if not (
+        isinstance(operation_id, str) and operation_id
+        and fence.get("schema") == "mihomo-reentry-generation-fence/v1"
+        and fence.get("operation_id") == operation_id
+        and isinstance(expected_job_id, str) and expected_job_id
+        and materialized.get("job_id") == expected_job_id and job_id == expected_job_id
+        and type(expected_before_revision) is int
+        and type(before_revision) is int and before_revision == expected_before_revision
+        and type(selection_revision) is int
+        and type(unchanged) is bool
+        and selection_revision == before_revision + (0 if unchanged else 1)
+        and isinstance(runtime_incarnation, str) and runtime_incarnation
+        and isinstance(active_hash, str) and len(active_hash) == 64
+        and all(character in "0123456789abcdef" for character in active_hash)
+        and fence.get("native_proof_verified") is True
+        and fence.get("publication_verified") is True
+        and (
+            not unchanged
+            or (
+                runtime_incarnation == token.get("runtime_incarnation")
+                and active_hash == token.get("active_config_hash")
+            )
+        )
+    ):
+        return None
+    return fence
 
 
 def _materialize_fixed_server_generation(
@@ -687,7 +751,9 @@ def _materialize_fixed_server_generation(
                 "error_message": "Fixed intent changed before managed generation began.",
                 "last_good_retained": True,
             }
-        reserve_generation, publish_generation = _fixed_generation_callbacks(routing, token)
+        reserve_generation, publish_generation = _fixed_generation_callbacks(
+            routing, token, expected_job_id=job_id,
+        )
         reservation = token.get("mihomo_generation_reservation")
         return reconcile_mihomo_runtime(
             routing=routing,
@@ -716,29 +782,21 @@ def _fixed_workflow_current(revision: int) -> dict[str, Any] | None:
 
 
 def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
-    if not isinstance(reservation, dict) or not isinstance(receipt, dict):
+    if not _fixed_generation_reservation_valid(reservation) or not isinstance(receipt, dict):
         return False
-    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
-
-    digest = lambda value: isinstance(value, str) and len(value) == 64 and all(  # noqa: E731
-        character in "0123456789abcdef" for character in value
-    )
-    operation_id = reservation.get("operation_id")
+    operation_id = reservation["operation_id"]
     return bool(
-        reservation.get("schema") == "mihomo-fixed-generation-reservation/v1"
-        and isinstance(operation_id, str)
-        and type(reservation.get("before_revision")) is int
-        and type(reservation.get("selection_revision")) is int
-        and reservation.get("before_revision") + 1 == reservation.get("selection_revision")
-        and _fixed_generation_checkpoint_matches(operation_id, reservation.get("checkpoint_ref"))
+        type(receipt.get("before_revision")) is int
+        and type(receipt.get("selection_revision")) is int
         and receipt.get("schema") == "mihomo-fixed-generation-receipt/v1"
+        and isinstance(receipt.get("job_id"), str) and bool(receipt["job_id"])
         and receipt.get("operation_id") == operation_id
         and receipt.get("before_revision") == reservation.get("before_revision")
         and receipt.get("selection_revision") == reservation.get("selection_revision")
         and receipt.get("input_fingerprint_hash") == reservation.get("input_fingerprint_hash")
         and receipt.get("candidate_config_hash") == reservation.get("candidate_config_hash")
-        and digest(reservation.get("candidate_config_hash"))
-        and digest(receipt.get("active_config_hash"))
+        and receipt.get("unchanged_config") is False
+        and _fixed_generation_sha256(receipt.get("active_config_hash"))
         and receipt.get("active_config_hash") in {
             reservation.get("candidate_config_hash"),
             reservation.get("before_active_config_hash"),
@@ -750,6 +808,59 @@ def _fixed_generation_receipt_valid(reservation: Any, receipt: Any) -> bool:
         and receipt.get("native_selector_membership_matches") is True
         and receipt.get("guarded_rules_match") is True
         and receipt.get("publication_verified") is True
+    )
+
+
+def _fixed_completion_workflow_matches(
+    saved: dict[str, Any], workflow: dict[str, Any], token: dict[str, Any],
+) -> bool:
+    """Compare the durable snapshot and the generation originally acquired by this owner."""
+    import json
+
+    from fwrouter_api.services.xray_vpn_auto_pending import _fixed_workflow_snapshot_matches
+
+    if not _fixed_workflow_snapshot_matches(saved, workflow, token.get("pending_revision")):
+        return False
+    keys = ("mihomo_generation_reservation", "mihomo_generation_receipt")
+    generation = [saved.get(key) for key in keys]
+    if generation == [None, None]:
+        if saved.get("mihomo_generation_mode") != "unchanged":
+            return False
+    elif saved.get("mihomo_generation_mode") is not None or not all(isinstance(v, dict) for v in generation):
+        return False
+    return json.dumps(generation, sort_keys=True) == json.dumps([token.get(key) for key in keys], sort_keys=True)
+
+
+def _fixed_generation_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _fixed_generation_reservation_valid(reservation: Any) -> bool:
+    if not isinstance(reservation, dict):
+        return False
+    from fwrouter_api.services.mihomo_reconcile import _fixed_generation_checkpoint_matches
+
+    operation_id = reservation.get("operation_id")
+    before_revision = reservation.get("before_revision")
+    selection_revision = reservation.get("selection_revision")
+    checkpoint_ref = reservation.get("checkpoint_ref")
+    before_hash = reservation.get("before_active_config_hash")
+    incarnation = reservation.get("before_runtime_incarnation")
+    return bool(
+        reservation.get("schema") == "mihomo-fixed-generation-reservation/v1"
+        and isinstance(operation_id, str) and bool(operation_id)
+        and isinstance(incarnation, str) and bool(incarnation)
+        and type(before_revision) is int
+        and type(selection_revision) is int
+        and selection_revision == before_revision + 1
+        and _fixed_generation_sha256(reservation.get("candidate_config_hash"))
+        and _fixed_generation_sha256(before_hash)
+        and _fixed_generation_sha256(reservation.get("input_fingerprint_hash"))
+        and isinstance(checkpoint_ref, dict)
+        and checkpoint_ref.get("sha256") == before_hash
+        and _fixed_generation_checkpoint_matches(operation_id, checkpoint_ref)
     )
 
 
@@ -814,6 +925,7 @@ def _update_fixed_workflow(revision: int, **changes: Any) -> dict[str, Any] | No
     from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save_if_revision
 
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
         if (
             not isinstance(state, dict) or state.get("pending") is not True
@@ -997,6 +1109,7 @@ def _fixed_xray_generation_callback(
             ):
                 return {"ok": False, "error_code": "FIXED_XRAY_MIHOMO_PROOF_FAILED"}
             with db_session() as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT desired_state, lifecycle_mode, apply_state FROM modules WHERE module_name='core'",
                 ).fetchone()
@@ -1245,6 +1358,7 @@ def _commit_fixed_mihomo_stage(
             server_id=server_id, fixed_until=fixed_until, token=token,
         ):
             return None
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT applied_fixed_server_id, apply_state FROM routing_global_state WHERE id=1",
         ).fetchone()
@@ -1808,50 +1922,25 @@ def apply_global_fixed_server(
         and workflow.get("xray_generation_operation_id")
     )
 
+    generation_job_id, expected_job_id = _fixed_generation_jobs(
+        workflow, token, job_id=job_id, already_verified=fixed_generation_already_verified,
+    )
     materialized = _materialize_fixed_server_generation(
-        desired["routing"], token=token, job_id=job_id or "global-fixed-server",
+        desired["routing"], token=token, job_id=generation_job_id,
     )
-    generation_fence = materialized.get("reentry_generation_fence")
     before_revision = token.get("source_selection_revision", token.get("selection_revision"))
-    after_revision = generation_fence.get("selection_revision") if isinstance(generation_fence, dict) else None
-    unchanged_config = bool(generation_fence.get("unchanged_config")) if isinstance(generation_fence, dict) else False
-    active_hash = generation_fence.get("active_config_hash") if isinstance(generation_fence, dict) else None
-    receipt_valid = bool(
-        isinstance(generation_fence, dict)
-        and materialized.get("ok") is True
-        and isinstance(materialized.get("operation_id"), str)
-        and materialized.get("operation_id")
-        and generation_fence.get("schema") == "mihomo-reentry-generation-fence/v1"
-        and generation_fence.get("operation_id") == materialized.get("operation_id")
-        and generation_fence.get("job_id") == materialized.get("job_id")
-        and type(generation_fence.get("before_revision")) is int
-        and generation_fence.get("before_revision") == before_revision
-        and type(after_revision) is int
-        and after_revision == (before_revision if unchanged_config else before_revision + 1)
-        and isinstance(generation_fence.get("runtime_incarnation"), str)
-        and generation_fence.get("runtime_incarnation")
-        and isinstance(active_hash, str)
-        and len(active_hash) == 64
-        and all(char in "0123456789abcdef" for char in active_hash)
-        and generation_fence.get("native_proof_verified") is True
-        and generation_fence.get("publication_verified") is True
-        and (
-            not unchanged_config
-            or (
-                generation_fence.get("runtime_incarnation") == token.get("runtime_incarnation")
-                and active_hash == token.get("active_config_hash")
-            )
-        )
+    generation_fence = _valid_mihomo_reentry_generation_fence(
+        materialized, expected_before_revision=before_revision,
+        expected_job_id=expected_job_id, token=token,
     )
-    if not receipt_valid:
+    if generation_fence is None:
         materialized = {**materialized, "ok": False, "error_code": "MIHOMO_GENERATION_RECEIPT_INVALID"}
-    else:
-        if str(token.get("fixed_workflow_phase") or "") not in {"mihomo_verified", "core_verified", "xray_verified"}:
-            token.update({
-                "selection_revision": after_revision,
-                "runtime_incarnation": generation_fence["runtime_incarnation"],
-                "active_config_hash": active_hash,
-            })
+    elif not fixed_stage_already_committed:
+        token.update({
+            "selection_revision": generation_fence["selection_revision"],
+            "runtime_incarnation": generation_fence["runtime_incarnation"],
+            "active_config_hash": generation_fence["active_config_hash"],
+        })
     if materialized.get("stage") == "fixed_intent_revalidation":
         return {
             "ok": False, "requested_by": requested_by,
@@ -2360,7 +2449,11 @@ def apply_global_fixed_server(
         final_core_proof = _fixed_core_readback()
         final_xray_proof = _fixed_xray_readback()
         if (
-            not final_native_proof.get("ok")
+            (isinstance(generation_reservation, dict)
+             and not _fixed_generation_receipt_valid(
+                 generation_reservation, workflow.get("mihomo_generation_receipt"),
+             ))
+            or not final_native_proof.get("ok")
             or final_native_proof.get("fixed_runtime_target") != mihomo_target
             or final_core_proof.get("ok") is not True
             or final_core_proof.get("apply_id") != workflow.get("core_apply_id")
@@ -2399,6 +2492,7 @@ def apply_global_fixed_server(
         )
 
         with db_session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             route = connection.execute(
                 """SELECT server_mode, desired_fixed_server_id, applied_fixed_server_id,
                           fixed_server_until, apply_state, error_code, error_message,
@@ -2427,7 +2521,7 @@ def apply_global_fixed_server(
                     != tuple(token.get("core_snapshot") or ())
                 or tuple(token.get("core_snapshot") or ())[:2] != ("enabled", "managed")
                 or not isinstance(pending, dict) or pending.get("pending") is not True
-                or pending.get("revision") != pending_revision
+                or type(pending.get("revision")) is not int or pending.get("revision") != pending_revision
                 or not isinstance(saved_workflow, dict)
                 or saved_workflow.get("kind") != "global_fixed_server"
                 or saved_workflow.get("phase") != "xray_verified"
@@ -2442,6 +2536,7 @@ def apply_global_fixed_server(
                 or saved_workflow.get("xray_config_sha256") != final_xray_proof.get("active_config_sha256")
                 or saved_workflow.get("xray_runtime_incarnation") != final_xray_proof.get("runtime_incarnation")
                 or saved_workflow.get("xray_artifact_sha256") != final_xray_proof.get("artifact_sha256")
+                or not _fixed_completion_workflow_matches(saved_workflow, workflow, token)
                 or not _complete_revision_in_connection(connection, pending_revision)
             ):
                 connection.rollback()
@@ -2804,33 +2899,17 @@ def apply_global_auto_server(
 
     from fwrouter_api.services.mihomo_reconcile import reconcile_mihomo_runtime
 
+    expected_auto_job_id = job_id or "global-auto-server"
     materialized = reconcile_mihomo_runtime(
-        routing=desired["routing"], job_id=job_id or "global-auto-server",
+        routing=desired["routing"], job_id=expected_auto_job_id,
         verification_callback=_global_auto_materialization_callback(token),
     )
-    receipt = materialized.get("reentry_generation_fence")
     before_revision = token.get("selection_revision")
-    unchanged_config = bool(receipt.get("unchanged_config")) if isinstance(receipt, dict) else False
-    after_revision = receipt.get("selection_revision") if isinstance(receipt, dict) else None
-    receipt_valid = bool(
-        materialized.get("ok") is True
-        and isinstance(materialized.get("operation_id"), str)
-        and materialized.get("operation_id")
-        and isinstance(receipt, dict)
-        and receipt.get("schema") == "mihomo-reentry-generation-fence/v1"
-        and receipt.get("operation_id") == materialized.get("operation_id")
-        and receipt.get("job_id") == materialized.get("job_id")
-        and type(receipt.get("before_revision")) is int
-        and receipt.get("before_revision") == before_revision
-        and type(after_revision) is int
-        and after_revision == (before_revision if unchanged_config else before_revision + 1)
-        and isinstance(receipt.get("runtime_incarnation"), str)
-        and receipt.get("runtime_incarnation")
-        and isinstance(receipt.get("active_config_hash"), str)
-        and receipt.get("native_proof_verified") is True
-        and receipt.get("publication_verified") is True
+    receipt = _valid_mihomo_reentry_generation_fence(
+        materialized, expected_before_revision=before_revision,
+        expected_job_id=expected_auto_job_id, token=token,
     )
-    if not receipt_valid:
+    if receipt is None:
         return {
             "ok": False, "requested_by": requested_by,
             "management_attribution": attribution,
@@ -2846,7 +2925,7 @@ def apply_global_auto_server(
             "error_message": "Auto selector membership could not be materialized and verified.",
         }
     token.update({
-        "selection_revision": after_revision,
+        "selection_revision": receipt["selection_revision"],
         "runtime_incarnation": receipt["runtime_incarnation"],
         "active_config_hash": receipt["active_config_hash"],
     })

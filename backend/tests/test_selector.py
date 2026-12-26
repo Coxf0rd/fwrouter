@@ -26,6 +26,7 @@ from fwrouter_api.services.selector import (
     _selector_reason_code,
 )
 from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_CAPABILITY_APPLY_SELECTOR,
     RUNTIME_CAPABILITY_APPLY_SERVER,
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LIST_SERVERS,
@@ -443,7 +444,7 @@ def _install_synthetic_generation_owner(monkeypatch, tmp_path: Path) -> None:
         if reservation is not None:
             with xray_writer_guard(timeout_seconds=30.0):
                 validated = generation_reservation_callback(
-                    mode="validate", reservation=reservation,
+                    mode="validate", operation_id=operation_id, reservation=reservation,
                     expected_selection_revision=revision,
                     candidate_config_hash=config_hash,
                     input_fingerprint_hash=reservation["input_fingerprint_hash"],
@@ -850,6 +851,145 @@ def test_select_vpn_auto_server_persists_active_auto_server_id_after_apply(
     assert details["reason_code"] == "automatic_selection"
     assert details["result"] == "success"
     assert details["source"] == "selector"
+
+
+@pytest.mark.parametrize("case", ["missing", "noncallable", "same-active"])
+def test_selector_switch_requires_callable_only_for_native_apply(
+    monkeypatch, tmp_path: Path, case: str,
+) -> None:
+    from fwrouter_api.routes.selector import SwitchVpnAutoRequest, switch_vpn_auto_selector_endpoint
+    from fwrouter_api.services import runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import commit_active_selection, read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-1")
+    with db_session() as connection:
+        initial = read_selection_fence(connection)
+        assert commit_active_selection(
+            connection,
+            expected_revision=initial["revision"],
+            expected_active_server_id="srv-1",
+            expected_provenance_decision_id=initial["decision_id"],
+            server_id="srv-1",
+            provenance={"decision_id": "original-decision", "selected_server_id": "srv-1"},
+        ) == initial["revision"] + 1
+        before = read_selection_fence(connection)
+
+    health_guards: list[bool] = []
+    inventory_guards: list[bool] = []
+    probe_ids: list[list[str]] = []
+
+    def health():
+        health_guards.append(selector_service.xray_writer_guard_is_held())
+        return SimpleNamespace(
+            runtime_state="running",
+            active_server_id="srv-1",
+            details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+        )
+
+    def list_servers():
+        inventory_guards.append(selector_service.xray_writer_guard_is_held())
+        return [SimpleNamespace(server_id="srv-1"), SimpleNamespace(server_id="srv-2")]
+
+    def preprobe(ids, **kwargs):
+        assert not selector_service.xray_writer_guard_is_held()
+        assert kwargs["update_state"] is False
+        assert kwargs["expected_selection_revision"] == before["revision"]
+        probe_ids.append(list(ids))
+        return [
+            {
+                "status": "success",
+                "last_ping_ms": 10 if server_id == "srv-1" else 30,
+                "latency_label": "ok",
+                "error_code": None,
+                "updated_state": False,
+            }
+            for server_id in ids
+        ]
+
+    def forbid_postprobe(*args, **kwargs):
+        pytest.fail("unexpected post-switch probe")
+
+    runtime = SimpleNamespace(
+        health=health, list_servers=list_servers, runtime_incarnation=lambda: "synthetic-incarnation",
+    )
+    if case == "noncallable":
+        runtime.apply_server = "not-callable"
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE,
+        adapter_id="synthetic-native-switch",
+        capabilities=frozenset({
+            RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS, RUNTIME_CAPABILITY_APPLY_SERVER,
+        }),
+        priority=100,
+        replacement_targets=frozenset({"mihomo"}),
+        resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+        operations_factory=lambda _adapter: runtime,
+    ))
+    monkeypatch.setattr(selector_service, "check_server_delays", preprobe)
+    monkeypatch.setattr(selector_service, "check_server_delay", forbid_postprobe)
+
+    same_active = case == "same-active"
+    response = switch_vpn_auto_selector_endpoint(SwitchVpnAutoRequest(
+        confirm_switch=True,
+        requested_by="external_client",
+        management_context={"client_name": "pytest", "action": "switch_best_vpn_auto_server"},
+        exclude_active=not same_active,
+        update_ping_state=False,
+    ))
+    assert response.error is None
+    assert response.ok is same_active
+    result = response.data["selector"]
+    assert result["runtime_adapter_id"] == "synthetic-native-switch"
+    assert result["management_attribution"]["attribution_complete"] is True
+    assert result["apply"] is True and result["applied"] is False
+    assert result["apply_result"] is None
+    assert result["active_before"] == result["active_after"] == "srv-1"
+    assert result["selected_server_id"] == ("srv-1" if same_active else "srv-2")
+    assert result["operation_id"]
+    assert result["selection_revision"] == before["revision"]
+    assert result["post_check"]["status"] == "not_run"
+    assert result["post_switch_check"] is None
+    assert health_guards == [False, True]
+    assert inventory_guards == [False]
+    assert len(probe_ids) == 1
+    assert sorted(probe_ids[0]) == (["srv-1", "srv-2"] if same_active else ["srv-2"])
+
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+        events = connection.execute(
+            "SELECT event_type, details_json FROM operational_logs"
+            " WHERE event_type IN ('server_selection_noop', 'vpn_auto_server_switched')"
+        ).fetchall()
+
+    transition = result["auto_transition"]
+    assert transition["active_before_id"] == transition["active_after_id"] == "srv-1"
+    if same_active:
+        assert result["ok"] is True and result["noop"] is True
+        assert result["selection_outcome"] == transition["outcome"] == "noop"
+        assert transition["selector_readback"] == "matched_before"
+        assert transition["changed"] is False
+        assert [row["event_type"] for row in events] == ["server_selection_noop"]
+        assert json.loads(events[0]["details_json"])["result"] == "no_op"
+    else:
+        assert result["ok"] is False
+        assert result["error_code"] == "VPN_RUNTIME_SELECTOR_UNSUPPORTED"
+        assert result["selection_outcome"] == transition["outcome"] == "failed"
+        assert transition["selected_server_id"] == "srv-2"
+        assert transition["changed"] is None
+        assert transition["selector_readback"] == "unconfirmed"
+        assert transition["correlation_id"] is None
+        assert result["effective_route"]["changed"] is None
+        assert result["effective_route"]["traffic_impact_confirmed"] is False
+        assert result["fail_open_direct_recommended"] is False
+        assert "selection_provenance" not in result
+        assert "active_after_identity_status" not in result
+        assert "selector_readback_matches" not in result
+        assert events == []
 
 
 def test_selector_probe_barrier_rejects_newer_selection_revision_without_apply(monkeypatch, tmp_path: Path) -> None:
@@ -1351,6 +1491,220 @@ def test_core_runtime_restore_fences_and_confirms_actual_auto_target_change(monk
     assert revision == 1
 
 
+@pytest.mark.parametrize("case", ["missing", "noncallable", "undeclared"])
+def test_selector_restore_requires_declared_callable_apply_selector(
+    monkeypatch, tmp_path: Path, case: str,
+) -> None:
+    from fwrouter_api.services import bootstrap, runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-2")
+    calls: list[str] = []
+
+    def health():
+        calls.append("health")
+        return SimpleNamespace(
+            runtime_state="running",
+            details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+        )
+
+    def list_servers():
+        calls.append("list")
+        return [SimpleNamespace(server_id="srv-1"), SimpleNamespace(server_id="srv-2")]
+
+    def apply_selector(_name, _target):
+        calls.append("apply")
+        pytest.fail("undeclared selector operation was called")
+
+    runtime = SimpleNamespace(health=health, list_servers=list_servers)
+    capabilities = {RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_LIST_SERVERS}
+    if case == "undeclared":
+        runtime.apply_server_to_selector = apply_selector
+    else:
+        capabilities.add(RUNTIME_CAPABILITY_APPLY_SELECTOR)
+        if case == "noncallable":
+            runtime.apply_server_to_selector = "not-callable"
+
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: calls.append("log"))
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="synthetic-selector",
+            capabilities=frozenset(capabilities),
+            priority=100,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+            operations_factory=lambda _adapter: runtime,
+        )
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == "srv-2"
+
+    startup = bootstrap.recover_startup_mihomo_selector()
+    assert startup["runtime_adapter_id"] == "synthetic-selector"
+    assert startup["skipped"] is True
+    assert startup["restored"] is False
+    assert startup["changed"] is False
+    if case == "undeclared":
+        assert startup["ok"] is True
+        assert startup["status"] == "skipped"
+        assert startup["skip_reason"] == "vpn_selector_adapter_unavailable"
+        assert calls == []
+    else:
+        assert startup["ok"] is False
+        assert startup["skip_reason"] == "vpn_runtime_selector_unsupported"
+        assert startup["vpn_auto_restore"] is None
+        assert startup["vpn_global_restore"] is None
+        assert calls == ["health"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+    calls.clear()
+    result = selector_service.restore_core_vpn_auto_runtime_target("srv-2")
+    assert result == {"ok": False, "error_code": "VPN_RUNTIME_SELECTOR_UNSUPPORTED"}
+    assert calls == []
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+
+@pytest.mark.parametrize("case", ["missing", "noncallable", "undeclared", "fixed-missing-context"])
+def test_startup_selector_restore_requires_callable_inventory(monkeypatch, tmp_path: Path, case: str) -> None:
+    from fwrouter_api.services import bootstrap, core_intent, mihomo_runtime, runtime_adapters
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-2")
+    if case == "fixed-missing-context":
+        with db_session() as connection:
+            connection.execute("UPDATE routing_global_state SET server_mode = 'fixed' WHERE id = 1")
+    monkeypatch.setattr(core_intent, "read_core_runtime_context", lambda: None)
+    monkeypatch.setattr(mihomo_runtime, "get_mihomo_runtime_incarnation", lambda **_kwargs: "synthetic-incarnation")
+
+    calls: list[str] = []
+
+    class Runtime:
+        def health(self):
+            calls.append("health")
+            return SimpleNamespace(
+                runtime_state="running",
+                details={"selectors": {"vpn_auto_now": "srv-1", "vpn_auto_targets": ["srv-1", "srv-2"]}},
+            )
+
+        def __getattr__(self, name):
+            if name != "list_servers":
+                raise AttributeError(name)
+            calls.append("inventory-lookup")
+            if case == "noncallable":
+                return "not-callable"
+            if case == "undeclared":
+                return self.unexpected_inventory
+            raise AttributeError(name)
+
+        def unexpected_inventory(self):
+            pytest.fail("startup restore called an undeclared inventory operation")
+
+        def apply_server_to_selector(self, _selector, _target):
+            pytest.fail("startup restore tried to mutate an ineligible runtime")
+
+    capabilities = {RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_APPLY_SELECTOR}
+    if case != "undeclared":
+        capabilities.add(RUNTIME_CAPABILITY_LIST_SERVERS)
+    runtime = Runtime()
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **_kwargs: calls.append("log"))
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(
+        RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE,
+            adapter_id="synthetic-inventory-restore",
+            capabilities=frozenset(capabilities),
+            priority=100,
+            replacement_targets=frozenset({"mihomo"}),
+            resolver=lambda: {"lifecycle_mode": "external", "ready": True, "source": {"kind": "test"}},
+            operations_factory=lambda _adapter: runtime,
+        )
+    )
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == "srv-2"
+
+    result = bootstrap.recover_startup_mihomo_selector()
+
+    assert result["runtime_adapter_id"] == "synthetic-inventory-restore"
+    assert result["restored"] is False and result["changed"] is False
+    if case == "undeclared":
+        assert result["ok"] is True and result["status"] == "skipped" and result["skipped"] is True
+        assert result["skip_reason"] == "vpn_selector_adapter_unavailable"
+        assert calls == []
+    elif case == "fixed-missing-context":
+        assert result["ok"] is False and result["blocked"] is True
+        assert result["skip_reason"] == "fixed_runtime_context_unavailable"
+        assert result["vpn_global_restore"]["error_code"] == "FIXED_RUNTIME_CONTEXT_UNAVAILABLE"
+        assert calls == ["health"]
+    else:
+        assert result["ok"] is False and result["skipped"] is True
+        assert result["skip_reason"] == "vpn_runtime_selector_unsupported"
+        assert result["mihomo_runtime_state"] == "running"
+        assert result["vpn_auto_restore"] is None and result["vpn_global_restore"] is None
+        assert calls == ["health", "inventory-lookup"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+
+def test_core_auto_restore_keeps_exact_runtime_alias_without_inventory(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import mihomo_config_paths
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    server_id, alias = "sub:selector-fixture", "Runtime profile [synthetic]"
+    _seed_server(server_id, server_name="Display name", raw_json={"_fwrouter_runtime_name": alias})
+    _seed_global_auto_state(server_id)
+    monkeypatch.setattr(mihomo_config_paths, "_resolved_base_config_path", lambda: str(tmp_path / "absent-mihomo.yaml"))
+
+    calls: list[str] = []
+
+    class Runtime:
+        def health(self):
+            calls.append("health")
+            return SimpleNamespace(details={"selectors": {"vpn_auto_now": alias, "vpn_auto_targets": [alias, "REJECT"]}})
+
+        def runtime_incarnation(self):
+            calls.append("incarnation")
+            return "synthetic-incarnation"
+
+        @property
+        def list_servers(self):
+            pytest.fail("readback of the already selected alias does not require the leaf inventory")
+
+        def apply_server_to_selector(self, _selector, _target):
+            pytest.fail("readback of the already selected alias must not issue a PUT")
+
+    runtime = Runtime()
+    monkeypatch.setattr(selector_service, "_active_selector_runtime", lambda: (
+        {"adapter_id": "synthetic-alias-restore", "capabilities": [RUNTIME_CAPABILITY_HEALTH, RUNTIME_CAPABILITY_APPLY_SELECTOR]},
+        runtime,
+    ))
+    with db_session() as connection:
+        before = read_selection_fence(connection)
+    assert before["active_server_id"] == server_id
+
+    result = selector_service.restore_core_vpn_auto_runtime_target(server_id)
+
+    assert result == {"ok": True, "changed": False, "server_id": server_id, "runtime_target": alias}
+    assert calls == ["health", "incarnation"]
+    with db_session() as connection:
+        assert read_selection_fence(connection) == before
+
+
 def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restore(
     monkeypatch,
     tmp_path: Path,
@@ -1525,6 +1879,17 @@ def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_sele
     assert result["vpn_global_restore"]["selected_fixed_target"] is False
     assert calls == [("vpn-global", "vpn-auto")]
     assert live["vpn-global"] == "vpn-auto"
+
+
+def test_candidate_priority_defaults_clamps_and_preserves_conversion_errors() -> None:
+    assert selector_service._candidate_priority({}) == 0
+    for value, expected in ((None, 0), ("", 0), (-2, -1), ("6", 5), ("3", 3)):
+        assert selector_service._candidate_priority({"vpn_auto_priority": value}) == expected
+
+    with pytest.raises(ValueError):
+        selector_service._candidate_priority({"vpn_auto_priority": "bad"})
+    with pytest.raises(TypeError):
+        selector_service._candidate_priority({"vpn_auto_priority": [1]})
 
 
 def test_select_vpn_auto_server_prefers_priority_when_ping_within_ratio(
@@ -1854,9 +2219,10 @@ def test_select_vpn_auto_server_equal_effective_score_is_deterministic(
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _seed_server("srv-a", server_name="A", vpn_auto_priority=0)
-    _seed_server("srv-b", server_name="B", vpn_auto_priority=1)
-    _seed_global_auto_state("srv-a")
+    # The higher-priority candidate is listed first and has the earlier name.
+    _seed_server("srv-a", server_name="B", vpn_auto_priority=1)
+    _seed_server("srv-b", server_name="A", vpn_auto_priority=2)
+    _seed_global_auto_state("srv-b")
 
     monkeypatch.setattr(
         "fwrouter_api.services.runtime_adapters.DEFAULT_MIHOMO_ADAPTER",
@@ -1866,28 +2232,46 @@ def test_select_vpn_auto_server_equal_effective_score_is_deterministic(
             apply_server=lambda server_id: SimpleNamespace(ok=True, active_server_id=server_id, to_dict=lambda: {"ok": True}),
         ),
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.selector.check_server_delay",
-        lambda server_id, **kwargs: {
-            "ok": True,
-            "server_id": server_id,
-            "status": "success",
-            "last_ping_ms": 100 if server_id == "srv-a" else 200,
-            "latency_label": "ok",
-            "checked_by": kwargs.get("checked_by"),
-            "test_url": "https://example.test/generate_204",
-            "timeout_ms": kwargs.get("timeout_ms"),
-            "error_code": None,
-            "error_message": None,
-            "updated_state": kwargs.get("update_state", False),
-        },
-    )
+    latencies = {"srv-a": 100, "srv-b": 200}
+    probe_batches = []
+
+    def probe_shortlist(server_ids, **kwargs):
+        probe_batches.append(tuple(server_ids))
+        return [
+            {
+                "ok": True,
+                "server_id": server_id,
+                "status": "success",
+                "last_ping_ms": latencies[server_id],
+                "latency_label": "ok",
+                "checked_by": kwargs["checked_by"],
+                "updated_state": False,
+            }
+            for server_id in server_ids
+        ]
+
+    on_demand_scores = []
+
+    def capture_ranking(candidates):
+        assert all(candidate["on_demand_ping"]["status"] == "success" for candidate in candidates)
+        on_demand_scores.append({
+            candidate["server_id"]: selector_service._candidate_effective_ping(candidate)
+            for candidate in candidates
+        })
+        return _select_candidate_with_priority(candidates)
+
+    monkeypatch.setattr(selector_service, "check_server_delays", probe_shortlist)
+    monkeypatch.setattr(selector_service, "_select_candidate_with_priority", capture_ranking)
 
     first = select_vpn_auto_server(apply=False, reason="pytest-tie", check_on_demand=True)
     second = select_vpn_auto_server(apply=False, reason="pytest-tie", check_on_demand=True)
 
-    assert first["selected_server_id"] == "srv-a"
-    assert second["selected_server_id"] == "srv-a"
+    assert probe_batches == [("srv-b", "srv-a"), ("srv-b", "srv-a")]
+    for result in (first, second):
+        assert result["on_demand"]["success_count"] == 2
+        assert {probe["server_id"]: probe["last_ping_ms"] for probe in result["on_demand"]["results"]} == latencies
+        assert result["selected_server_id"] == "srv-a"
+    assert on_demand_scores == [{"srv-a": 100.0, "srv-b": 100.0}] * 2
 
 
 def test_select_vpn_auto_server_missing_ping_does_not_win_by_priority(monkeypatch, tmp_path: Path) -> None:
@@ -2165,7 +2549,7 @@ def test_global_fixed_server_expires_after_backend_ttl(monkeypatch, tmp_path: Pa
     assert routing["apply_state"] == "pending"
 
 
-def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path: Path) -> None:
+def _prepare_fixed_completion(monkeypatch, tmp_path: Path):
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     with db_session() as connection:
@@ -2238,6 +2622,57 @@ def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path:
         },
     )
 
+    return client, applied_targets
+
+
+@pytest.mark.parametrize("drift", ["receipt", "operation", "core_mode", "typed_revision", "checkpoint"])
+def test_fixed_completion_retains_pending_on_same_revision_drift(monkeypatch, tmp_path, drift):
+    from fwrouter_api.services import mihomo_reconcile, server_global_selection as selection
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _save
+
+    _, applied_targets = _prepare_fixed_completion(monkeypatch, tmp_path)
+    original_readback = selection._fixed_xray_readback
+    snapshots = []
+
+    def final_readback():
+        proof = original_readback()
+        with db_session() as connection:
+            marker = _load_row(connection)
+            workflow = marker["workflow"]
+            if workflow["phase"] != "xray_verified":
+                return proof
+            if drift == "receipt":
+                workflow["mihomo_generation_receipt"]["job_id"] = "other-producer"
+            elif drift == "operation":
+                workflow["xray_generation_operation_id"] = "foreign-operation"
+            elif drift == "core_mode":
+                workflow["core_live_mode"] = "vpn"
+            elif drift == "typed_revision":
+                workflow["selection_revision"] = float(workflow["selection_revision"])
+            else:
+                monkeypatch.setattr(mihomo_reconcile, "_fixed_generation_checkpoint_matches", lambda *_: False)
+            if drift != "checkpoint":
+                _save(connection, marker)
+            snapshots.append(marker)
+        return proof
+
+    monkeypatch.setattr(selection, "_fixed_xray_readback", final_readback)
+    monkeypatch.setattr(mihomo_reconcile, "_cleanup_fixed_generation_checkpoint",
+                        lambda *_: pytest.fail("unsettled checkpoint must be retained"))
+    result = selection.apply_global_fixed_server("sub:fixed", requested_by="pytest", job_id="fixed-test")
+    assert len(snapshots) == 1, result
+    assert applied_targets == [("vpn-global", "Fixed Display [ab12cd34]")]
+    assert result["ok"] is False
+    assert result["error_code"] == (
+        "GLOBAL_FIXED_SERVER_FINAL_PROOF_FAILED" if drift == "checkpoint" else "GLOBAL_FIXED_SERVER_STALE"
+    )
+    with db_session() as connection:
+        assert _load_row(connection) == snapshots[0]
+    assert snapshots[0]["pending"] is True
+
+
+def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path: Path) -> None:
+    client, applied_targets = _prepare_fixed_completion(monkeypatch, tmp_path)
     response = client.post(
         "/api/v2/routing/global/fixed-server",
         json={"server_id": "sub:fixed", "requested_by": "ui", "confirm_switch": True},
@@ -2257,6 +2692,228 @@ def test_admin_fixed_server_apply_returns_job_and_success(monkeypatch, tmp_path:
     assert routing["server_mode"] == "fixed"
     assert routing["applied_fixed_server_id"] == "sub:fixed"
     assert applied_targets == [("vpn-global", "Fixed Display [ab12cd34]")]
+
+
+def test_protected_preferences_reject_coercion_and_incomplete_groups(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("strict", vpn_auto=False)
+    client = _client()
+    auto = {"vpn_auto": False, "vpn_auto_priority": 0, "vpn_auto_priority_origin": "legacy"}
+    for change, expected in [
+        ({"global_list": False}, value)
+        for value in (None, {}, {"global_list": 1}, {"global_list": None},
+                      {"global_list": "true"}, {"global_list": True, "extra": False}, auto)
+    ] + [
+        ({"vpn_auto": True}, {"vpn_auto": False}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority": False}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority": "0"}),
+        ({"vpn_auto": True}, {**auto, "vpn_auto_priority_origin": "unknown"}),
+        ({"vpn_auto": True, "global_list": False}, auto),
+        ({"vpn_auto": "true"}, auto),
+        ({"vpn_auto": None}, auto),
+        ({"global_list": 0}, {"global_list": True}),
+        ({"vpn_auto_priority": True}, auto),
+        ({"vpn_auto_priority": 1.0}, auto),
+    ]:
+        response = client.patch("/api/v2/servers/strict/preferences", json={
+            **change, "expected_preferences": expected, "reconcile_mihomo": False,
+        })
+        assert response.status_code == 422, (change, expected, response.text)
+    with db_session() as connection:
+        row = connection.execute("SELECT vpn_auto, global_list FROM server_preferences WHERE server_id='strict'").fetchone()
+        assert tuple(row) == (0, 1)
+
+
+def test_exact_server_lookup_precedes_limit_and_preserves_override_errors(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import server_inventory
+    from fwrouter_api.services.server_subject_overrides import set_subject_server_override
+    from fwrouter_api.services.apply_orchestrator_commits import _validate_subject_server_override_request
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("zzz", vpn_auto=False, global_list=True)
+    subject_id = "lan:inventory"
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(f"early-{n}", f"early-{n}") for n in range(1000)],
+        )
+        connection.execute(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES ('inactive', 'A', 'missing')"
+        )
+        connection.execute(
+            "INSERT INTO server_preferences (server_id, vpn_auto, global_list) VALUES ('early-0', 0, 0)"
+        )
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                                      stable_key, desired_mode, is_active)
+               VALUES (?, 'lan', 'lan_client', 'lan', ?, 'global', 1)""",
+            (subject_id, subject_id),
+        )
+
+    observed = []
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topologies", lambda ids: observed.append(ids) or {})
+    monkeypatch.setattr(server_inventory, "get_runtime_logical_topology", lambda _id: None)
+    for invalid in ("", "   ", " zzz "):
+        assert server_inventory.get_server(invalid, observe_runtime=True) is None
+    assert observed == []
+
+    server = server_inventory.get_server("zzz", observe_runtime=True)
+    assert observed == [["zzz"]]
+    assert server["server_id"] == "zzz" and server["selectable"] is True
+    assert server["preferences"]["vpn_auto"] is False and server["preferences"]["global_list"] is True
+    assert server_inventory.get_server("inactive")["selectable"] is False
+    assert server_inventory.get_server("absent") is None
+
+    subject = {"subject_type": "lan"}
+    assert _validate_subject_server_override_request(subject, "zzz") is None
+    assert _validate_subject_server_override_request(subject, "inactive")["code"] == "SERVER_NOT_ACTIVE"
+    assert _validate_subject_server_override_request(subject, "absent")["code"] == "SERVER_NOT_FOUND"
+    assert observed == [["zzz"]]
+
+    client = _client()
+    for server_id, state, selectable in (
+        ("zzz", "active", True), ("inactive", "missing", False), ("early-0", "active", False),
+    ):
+        response = client.get(f"/api/v2/servers/{server_id}")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        detail = payload["data"]["server"]
+        assert detail["server_id"] == server_id and detail["inventory_state"] == state
+        assert detail["selectable"] is selectable
+    absent = client.get("/api/v2/servers/absent").json()
+    assert absent["ok"] is False and absent["error"]["code"] == "SERVER_NOT_FOUND"
+
+    def read_override():
+        response = client.get(f"/api/v2/subjects/{subject_id}/server-override")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        return payload["data"]["server_override"]
+
+    # Exercise the persistence owner, not a runtime apply job.
+    assert read_override() is None
+    saved = set_subject_server_override(subject_id, "zzz")
+    assert saved["ok"] is True
+    override = saved["override"]
+    assert override["subject_id"] == subject_id and override["selected_server_id"] == "zzz"
+    assert override["selected_target_kind"] == "server" and override["apply_state"] == "pending"
+    assert read_override() == override
+    for target, code in (
+        ("early-0", "SERVER_NOT_USER_SELECTABLE"),
+        ("inactive", "SERVER_NOT_FOUND_OR_INACTIVE"),
+        ("absent", "SERVER_NOT_FOUND_OR_INACTIVE"),
+    ):
+        rejected = set_subject_server_override(subject_id, target)
+        assert rejected["ok"] is False and rejected["error_code"] == code
+        assert read_override() == override
+
+
+def test_protected_preferences_exact_target_and_independent_groups(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import server_preferences
+    from fwrouter_api.services.server_inventory import list_servers
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("zzz", vpn_auto=False, raw_json={"private": "do-not-export"})
+    assert list_servers(limit=1)[0]["preferences_version_supported"] is True
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state) VALUES (?, ?, 'active')",
+            [(f"other-{n}", f"other-{n}") for n in range(1000)],
+        )
+        connection.execute(
+            """INSERT INTO server_ping_state (server_id, status, last_ping_ms, manual_status, manual_ping_ms)
+               VALUES ('zzz', 'failed', 88, 'success', 31)"""
+        )
+
+    monkeypatch.setattr(server_preferences, "_maybe_reselect_vpn_auto_after_membership_change", lambda **kw: {})
+    client = _client()
+
+    def patch(expected, **changes):
+        response = client.patch("/api/v2/servers/zzz/preferences", json={
+            **changes, "expected_preferences": expected, "reconcile_mihomo": False,
+        }).json()
+        assert response["ok"], response
+        result = response["data"]["server_preferences"]
+        assert result["server"]["server_id"] == "zzz"
+        assert result["server"]["ping"]["last_ping_ms"] == 31
+        assert "do-not-export" not in json.dumps(result)
+        return result["server"]["preferences"]
+
+    auto = {"vpn_auto": False, "vpn_auto_priority": 0, "vpn_auto_priority_origin": "legacy"}
+    patch({"global_list": True}, global_list=False)
+    enabled = patch(auto, vpn_auto=True)
+    assert enabled["global_list"] is False
+    assert (enabled["vpn_auto_priority"], enabled["vpn_auto_priority_origin"]) == (1, "auto")
+    visible = patch({"global_list": False}, global_list=True)
+    assert visible["vpn_auto"] is True and visible["vpn_auto_priority_origin"] == "auto"
+    enabled_auto = {key: enabled[key] for key in auto}
+    with monkeypatch.context() as blocked:
+        blocked.setattr(server_preferences, "_configured_auto_intent_is_editable", lambda *_: False)
+        result = client.patch("/api/v2/servers/zzz/preferences", json={
+            "vpn_auto_priority": 1, "expected_preferences": enabled_auto, "reconcile_mihomo": False,
+        }).json()
+        assert result["ok"] is False and result["error"]["code"] == "VPN_AUTO_EXCLUSIVE_SOURCE"
+    manual = patch(enabled_auto, vpn_auto_priority=1)
+    assert manual["vpn_auto_priority_origin"] == "manual"
+    disabled = patch({key: manual[key] for key in auto}, vpn_auto=False)
+    assert (disabled["vpn_auto_priority"], disabled["vpn_auto_priority_origin"]) == (1, "manual")
+
+
+def test_protected_preferences_race_is_atomic_and_repeated_goal_is_noop(monkeypatch, tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    from fwrouter_api.services import server_preferences
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("race", vpn_auto=True, vpn_auto_priority=1, vpn_auto_priority_origin="auto")
+    with db_session() as connection:
+        revision = read_selection_revision(connection)
+    real_guard = server_preferences.xray_writer_guard
+
+    @contextmanager
+    def changed_at_entry(**kwargs):
+        with real_guard(**kwargs):
+            with db_session() as connection:
+                connection.execute(
+                    "UPDATE server_preferences SET vpn_auto_priority_origin='manual' WHERE server_id='race'"
+                )
+            yield
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Conflict and exact retry must not audit, invalidate or reconcile.")
+
+    monkeypatch.setattr(server_preferences, "xray_writer_guard", changed_at_entry)
+    monkeypatch.setattr(server_preferences, "write_audit_event", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.vpn_auto_selection_state.selection_pool_signature", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.vpn_auto_selection_state.advance_selection_revision", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.xray_vpn_auto_pending.mark_xray_vpn_auto_pending", forbidden)
+    monkeypatch.setattr(server_preferences, "_maybe_reselect_vpn_auto_after_membership_change", forbidden)
+    monkeypatch.setattr("fwrouter_api.services.servers._reconcile_mihomo_after_server_preferences", forbidden)
+    expected = {"vpn_auto": True, "vpn_auto_priority": 1, "vpn_auto_priority_origin": "auto"}
+    client = _client()
+    path = "/api/v2/servers/race/preferences"
+    response = client.patch(path, json={
+        "vpn_auto": False, "global_list": False, "expected_preferences": {**expected, "global_list": True},
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is False and payload["error"]["code"] == "SERVER_PREFERENCES_CONFLICT"
+    assert payload["data"]["server_preferences"]["conflict_group"] == "vpn_auto"
+    assert payload["data"]["server_preferences"]["changed"] is False
+    retry = client.patch(path, json={"vpn_auto_priority": 1, "expected_preferences": expected}).json()
+    assert retry["ok"] and retry["data"]["server_preferences"]["changed"] is False
+    with db_session() as connection:
+        row = connection.execute(
+            "SELECT vpn_auto, vpn_auto_priority, vpn_auto_priority_origin, global_list "
+            "FROM server_preferences WHERE server_id='race'"
+        ).fetchone()
+        assert tuple(row) == (1, 1, "manual", 1)
+        assert read_selection_revision(connection) == revision
 
 
 def test_enabling_vpn_auto_without_explicit_priority_defaults_to_one(monkeypatch, tmp_path: Path) -> None:
@@ -3352,3 +4009,157 @@ def test_remove_non_active_vpn_auto_server_does_not_unnecessarily_reselect(monke
     assert result["ok"] is True
     assert result["auto_select"]["triggered"] is False
     assert called["value"] is False
+
+
+@pytest.mark.parametrize("declared", [{"apply_selector": False}, ["apply_selector", None], "apply_selector", 1])
+def test_selector_rejects_malformed_capabilities(declared) -> None:
+    operations = SimpleNamespace(apply_server_to_selector=lambda: pytest.fail("unexpected selector change"))
+    assert not selector_service._runtime_apply_selector_available({"capabilities": declared}, operations)
+    assert selector_service._runtime_apply_selector_available({"capabilities": ["apply_selector"]}, operations)
+
+
+@pytest.mark.parametrize("consumer", ["selector", "logical_topology", "provider"])
+def test_runtime_consumers_do_not_bind_old_descriptor_to_replacement(monkeypatch, consumer) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import logical_topology, provider_managed, runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+
+    def unexpected_factory(_adapter):
+        pytest.fail("the old selection cannot acquire either implementation")
+
+    def initial_resolver():
+        calls.append("initial")
+        register_runtime_adapter(replace(
+            initial, resolver=lambda: {"ready": True, "source": {"kind": "new"}},
+            operations_factory=unexpected_factory,
+        ))
+        return {"ready": True, "source": {"kind": "old"}}
+
+    initial = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="same-id",
+        capabilities=frozenset({RUNTIME_CAPABILITY_HEALTH}), priority=1,
+        replacement_targets=frozenset(), resolver=initial_resolver,
+        operations_factory=unexpected_factory,
+    )
+    register_runtime_adapter(initial)
+    if consumer == "selector":
+        _, operations = selector_service._active_selector_runtime()
+        assert operations is None
+    elif consumer == "logical_topology":
+        _, operations, _ = logical_topology._runtime_context()
+        assert operations is None
+    else:
+        assert provider_managed._active_provider_runtime_incarnation() is None
+    assert calls == ["initial"]
+
+
+@pytest.mark.parametrize("case", [
+    "foreign_job", "missing_job", "wrong_operation", "string_flag", "missing_flag",
+    "changed_hash", "changed_runtime", "invalid_hash", "wrong_revision", "missing_proof",
+])
+def test_auto_rejects_unbound_generation_before_selector(monkeypatch, tmp_path, case):
+    from fwrouter_api.services import mihomo_reconcile
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _install_synthetic_generation_owner(monkeypatch, tmp_path)
+    _seed_server("srv-auto")
+    _seed_global_auto_state("srv-auto")
+    reconcile = mihomo_reconcile.reconcile_mihomo_runtime
+
+    def invalid_generation(**kwargs):
+        assert kwargs["job_id"] == "auto-request"
+        result = reconcile(**kwargs)
+        assert result["ok"] is True
+        receipt = result["reentry_generation_fence"]
+        assert receipt["unchanged_config"] is True
+        if case == "foreign_job":
+            result["job_id"] = receipt["job_id"] = "other-request"
+        elif case == "missing_job":
+            del result["job_id"], receipt["job_id"]
+        elif case == "wrong_operation":
+            receipt["operation_id"] = "other-operation"
+        elif case == "string_flag":
+            receipt["unchanged_config"] = "false"
+        elif case == "missing_flag":
+            del receipt["unchanged_config"]
+            receipt["selection_revision"] += 1
+        elif case == "changed_hash":
+            receipt["active_config_hash"] = "a" * 64
+        elif case == "changed_runtime":
+            receipt["runtime_incarnation"] = "replacement"
+        elif case == "invalid_hash":
+            receipt.update(unchanged_config=False, active_config_hash="z" * 64)
+            receipt["selection_revision"] += 1
+        elif case == "wrong_revision":
+            receipt["selection_revision"] += 1
+        elif case == "missing_proof":
+            receipt["publication_verified"] = False
+        return result
+
+    monkeypatch.setattr(mihomo_reconcile, "reconcile_mihomo_runtime", invalid_generation)
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.mihomo.DEFAULT_MIHOMO_ADAPTER",
+        SimpleNamespace(
+            get_active_server_id=lambda: "srv-auto",
+            apply_server_to_selector=lambda *_: pytest.fail("invalid confirmation reached selector"),
+        ),
+    )
+    result = apply_global_auto_server(requested_by="pytest", job_id="auto-request")
+    assert result["ok"] is False and result["error_code"] == "MIHOMO_RECONCILE_FAILED"
+    assert result["apply_result"] is None and result["rolled_back"] is False
+    routing = get_routing_global_state()
+    assert routing["server_mode"] == "auto" and routing["apply_state"] == "pending"
+    assert routing["active_auto_server_id"] == "srv-auto"
+
+
+def test_auto_accepts_changed_generation_for_current_job(monkeypatch, tmp_path):
+    import hashlib
+    from fwrouter_api.services import mihomo_reconcile
+    from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision, read_selection_revision
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _install_synthetic_generation_owner(monkeypatch, tmp_path)
+    _seed_server("srv-auto")
+    _seed_global_auto_state("srv-auto")
+    switches = []
+
+    def changed_generation(*, routing, job_id, verification_callback):
+        assert job_id == "auto-change"
+        with db_session() as connection:
+            before = read_selection_revision(connection)
+            after = advance_selection_revision(connection, expected_revision=before)
+        assert after == before + 1
+        config = tmp_path / "managed-mihomo.yaml"
+        config.write_bytes(config.read_bytes() + b"# changed generation\n")
+        operation = "test-auto-change"
+        assert verification_callback(operation_id=operation, expected_selection_revision=after)["ok"]
+        return {
+            "ok": True, "operation_id": operation, "job_id": job_id,
+            "reentry_generation_fence": {
+                "schema": "mihomo-reentry-generation-fence/v1",
+                "operation_id": operation, "job_id": job_id,
+                "before_revision": before, "selection_revision": after,
+                "runtime_incarnation": "synthetic-test-incarnation",
+                "active_config_hash": hashlib.sha256(config.read_bytes()).hexdigest(),
+                "native_proof_verified": True, "publication_verified": True, "unchanged_config": False,
+            },
+        }
+
+    monkeypatch.setattr(mihomo_reconcile, "reconcile_mihomo_runtime", changed_generation)
+    monkeypatch.setattr(
+        "fwrouter_api.adapters.mihomo.DEFAULT_MIHOMO_ADAPTER",
+        SimpleNamespace(
+            get_active_server_id=lambda: "srv-auto",
+            apply_server_to_selector=lambda selector, target: (
+                switches.append((selector, target)) or SimpleNamespace(ok=True, to_dict=lambda: {"ok": True})
+            ),
+        ),
+    )
+    result = apply_global_auto_server(requested_by="pytest", job_id="auto-change")
+    assert result["ok"] is True, result
+    assert switches == [("vpn-global", "vpn-auto")]
+    assert result["routing_after"]["apply_state"] == "clean"

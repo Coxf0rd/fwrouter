@@ -3,17 +3,19 @@ import {
   openClientDetails,
   openedClientId,
   syncClientRow,
+  clearClientDetails,
+  clientGroupLabel,
 } from "./settings/client-details.js";
 import {
   watchForm,
   showPending,
   showFieldError,
   discardIfDirty,
-  reportRead,
 } from "./core/interaction.js";
 import { notify, raiseToasts } from "./core/activity.js";
 import {
   loadModules,
+  clearModuleSelection,
   moduleInventoryState,
   moduleInventoryStatus,
   selectModuleFromInventory,
@@ -31,9 +33,11 @@ import {
   errorText,
   requireComplete,
   readOnly,
+  readDenied,
+  recordRead,
 } from "./core/backend.js";
 import { na, formatBytes } from "./core/format.js";
-import { cats, shortCats, clients, demoWeeklyTraffic } from "./demo/data.js";
+import { cats, clients, demoWeeklyTraffic } from "./demo/data.js";
 
 const demo = clients.map(
   ([name, address, category, route, symbol, inactive]) => ({
@@ -97,7 +101,10 @@ const currentText = () =>
     : !has("getInventory")
       ? l("API инвентаря не подключён", "Inventory API is not connected")
       : busy
-        ? l("Загрузка инвентаря…", "Loading inventory…")
+        ? l("Загрузка инвентаря…", "Loading inventory…") +
+          (readOnly && loaded && feedback
+            ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+            : "")
         : feedback || (!loaded ? na() : "");
 function deviceEditable(row) {
   return (
@@ -114,17 +121,23 @@ let loaded = false;
 const byteCount = (v) =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
 const address = (r) => (r.address === "—" ? null : r.address);
-function combinedInventory() {
-  const base = data(),
-    supplement = moduleInventoryState().items,
-    joined = new Map(supplement.map((m) => [m.id, m]));
+// Keep identities for a failed read, not activity or a link to cached module details.
+const cachedRow = (row) => ({
+  ...row, active: null, status: "unknown", moduleStatus: "unknown", managedModule: false,
+});
+export function combinedInventory(base, supplement) {
+  // Inventory owns identity and category. A module response alone cannot
+  // distinguish a module from an external connection.
+  const joined = new Map(supplement.map((m) => [m.id, m]));
   const seen = new Set();
   const result = base.flatMap((row) => {
-    if (row.category !== modulesKey) return [row];
-    const moduleId = row.moduleId ?? row.id;
+    if (row.category !== modulesKey && !(readOnly && row.category === "connections"))
+      return [row];
+    const moduleId = readOnly ? row.id : (row.moduleId ?? row.id);
     if (moduleId && seen.has(moduleId)) return [];
     const module = joined.get(moduleId);
     if (moduleId) seen.add(moduleId);
+    if (readOnly && !module) return [cachedRow(row)];
     return [
       {
         ...row,
@@ -132,9 +145,10 @@ function combinedInventory() {
         editable: false,
         ...(module
           ? {
-              name: module.name,
+              name: readOnly ? row.name : module.name,
               moduleType: module.typeName,
               moduleStatus: module.status,
+              ...(readOnly ? { active: module.active } : {}),
               managedModule: true,
             }
           : {
@@ -144,6 +158,7 @@ function combinedInventory() {
       },
     ];
   });
+  if (readOnly) return result;
   for (const m of supplement)
     if (!seen.has(m.id))
       result.push({
@@ -161,41 +176,51 @@ function combinedInventory() {
   return result;
 }
 const isModule = (r) => r.category === modulesKey;
+const hasClientCard = (r) => !isModule(r) && r.category !== "connections";
+const hasModuleStatus = (r) => isModule(r) || (readOnly && r.category === "connections");
 const rowModuleStatus = (r) =>
   moduleInventoryStatus({ status: r.moduleStatus });
 const identityPrefix = (r) => (isModule(r) ? "module:" : "");
 const statusText = (r) =>
-  isModule(r) ? rowModuleStatus(r).label : t(statusKey(r));
+  hasModuleStatus(r) ? rowModuleStatus(r).label : t(statusKey(r));
 const statusKey = (r) =>
   r.active === true
     ? "deviceActive"
     : r.active === false
       ? "inactive"
       : "deviceUnknown";
+const snapshotEgress = (r) =>
+  busy || feedback || !hasClientCard(r) ? null : r.egress;
+const snapshotEgressLabel = () => l("Политика выхода", "Egress policy");
 const deviceColumns = (settings) => [
   { key: "device", label: () => t("device"), sort: (r) => r.name },
   { key: "address", label: () => t("address"), sort: address },
-  {
-    key: "ingress",
-    label: () => t("ingress"),
-    sort: (r) => byteCount(r.weeklyTraffic?.ingressBytes),
-    type: "number",
-    numeric: true,
-  },
-  {
-    key: "egress",
-    label: () => t("egress"),
-    sort: (r) => byteCount(r.weeklyTraffic?.egressBytes),
-    type: "number",
-    numeric: true,
-  },
-  ...(settings
+  ...(readOnly ? [] : [
+    {
+      key: "ingress",
+      label: () => t("ingress"),
+      sort: (r) => byteCount(r.weeklyTraffic?.ingressBytes),
+      type: "number",
+      numeric: true,
+    },
+    {
+      key: "egress",
+      label: () => t("egress"),
+      sort: (r) => byteCount(r.weeklyTraffic?.egressBytes),
+      type: "number",
+      numeric: true,
+    },
+  ]),
+  ...(readOnly && settings
+    ? [{ key: "snapshot-egress", label: snapshotEgressLabel, sort: snapshotEgress }]
+    : []),
+  ...(settings || readOnly
     ? [
         {
           key: "status",
           label: () => t("status"),
           sort: (r) =>
-            isModule(r)
+            hasModuleStatus(r)
               ? !r.moduleStatus || r.moduleStatus === "unknown"
                 ? null
                 : statusText(r)
@@ -203,7 +228,10 @@ const deviceColumns = (settings) => [
                 ? null
                 : statusText(r),
         },
-        { key: "edit", label: () => t("editing") },
+        ...(settings ? [{
+          key: "edit",
+          label: () => readOnly ? l("Сведения", "Details") : t("editing"),
+        }] : []),
       ]
     : []),
 ];
@@ -219,23 +247,29 @@ function deviceRow(row, settings) {
     status = statusKey(row),
     changing = editBusy && editing?.id === row.id && !isModule(row);
   const selected =
-    isModule(row) &&
+    hasModuleStatus(row) &&
     row.managedModule &&
     selectedInventoryModuleId() === row.moduleId;
   const edit = row.managedModule
-    ? `<button type="button" class="btn icon-btn" data-inventory-module="${esc(row.moduleId)}" data-focus-key="module:${esc(row.moduleId)}" aria-pressed="${selected}" title="${esc(l("Управление модулем", "Manage module"))}" aria-label="${esc(l("Открыть модуль: ", "Open module: ") + row.name)}">${icon("sliders")}</button>`
+    ? `<button type="button" class="btn icon-btn" data-inventory-module="${esc(row.moduleId)}" data-focus-key="module:${esc(row.moduleId)}" aria-pressed="${selected}" title="${esc(readOnly ? l("Сведения", "Details") : l("Управление модулем", "Manage module"))}" aria-label="${esc(l("Открыть: ", "Open: ") + row.name)}">${icon("sliders")}</button>`
     : deviceEditable(row)
       ? `<button type="button" class="btn icon-btn" data-edit-device="${key}" data-focus-key="edit:${key}" title="${esc(feedback && !deviceReadbacks.has(row.id) ? l("Сначала обновите инвентарь", "Refresh inventory first") : t("editDevice"))}" aria-label="${esc(t("editDevice") + ": " + row.name)}" ${changing || !canEdit(row) ? "disabled" : ""}>${icon(changing ? "refresh" : "sliders")}</button>`
       : "—";
   const client =
-    settings && !isModule(row) && row.category !== "connections"
+    (settings || readOnly) && hasClientCard(row)
       ? clientKey(row)
       : null;
   const deviceName = `${clipped(row.name)}${row.moduleType ? `<small class="inventory-module-type">${clipped(row.moduleType)}</small>` : ""}`;
   const name = client
     ? `<button type="button" class="client-row-name" data-client-open="${esc(client)}" data-focus-key="client:${esc(client)}" aria-label="${esc(l("Карточка клиента: ", "Client details: ") + row.name)}">${deviceName}</button>`
     : `<strong>${deviceName}</strong>`;
-  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.ingressBytes)}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.egressBytes)}</td>${settings ? `<td>${isModule(row) ? rowModuleStatus(row).html : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`}</td><td>${edit}</td>` : ""}</tr>`;
+  const traffic = readOnly ? "" :
+    `<td class="table-number">${trafficValue(row.weeklyTraffic?.ingressBytes)}</td><td class="table-number">${trafficValue(row.weeklyTraffic?.egressBytes)}</td>`;
+  const badge = hasModuleStatus(row)
+    ? rowModuleStatus(row).html
+    : `<span class="badge ${status === "deviceActive" ? "green" : "neutral"}">${t(status)}</span>`;
+  const egress = readOnly && settings ? `<td>${snapshotEgress(row) ?? "—"}</td>` : "";
+  return `<tr ${key === null ? "" : `data-row-id="${identityPrefix(row)}${key}"`} ${selected ? 'class="selected"' : ""} ${client ? `data-client-row="${esc(client)}"` : ""} ${changing ? 'aria-busy="true"' : ""}><td><div class="id-cell"><span class="device-symbol">${icon(row.symbol)}</span>${name}</div></td><td class="mono address">${clipped(address(row))}</td>${traffic}${egress}${settings || readOnly ? `<td>${badge}</td>` : ""}${settings ? `<td>${edit}</td>` : ""}</tr>`;
 }
 const filters = [
   {
@@ -258,10 +292,16 @@ const filters = [
       ]),
     ],
     test: (r, v) =>
-      isModule(r)
+      hasModuleStatus(r)
         ? v === "module:" + (r.moduleStatus ?? "unknown")
         : statusKey(r) === v,
   },
+  ...(readOnly ? [{
+    key: "snapshot-egress",
+    label: snapshotEgressLabel,
+    options: () => [["DIRECT", "DIRECT"], ["VPN", "VPN"]],
+    test: (r, value) => snapshotEgress(r) === value,
+  }] : []),
 ];
 const deviceTables = Object.fromEntries(
   [false, true].map((settings) => [
@@ -284,39 +324,47 @@ const deviceTables = Object.fromEntries(
       onRender: settings
         ? undefined
         : ({ count }) =>
-            ($("deviceCount").textContent = t("shown") + " " + count),
+            ($("deviceCount").textContent = t("shown") + " " + (readDenied("inventory") ? "—" : count)),
     }),
   ]),
 );
 export function renderDevices(settings = false) {
-  const rows = settings
-    ? combinedInventory()
+  const modules = moduleInventoryState();
+  const base = settings
+    ? data()
     : data().filter((row) => !isModule(row) && row.active !== false);
+  const rows = readOnly && (busy || feedback)
+    ? base.map(cachedRow)
+    : settings ? combinedInventory(base, modules.items) : base;
   const current = categoryChoices[settings ? "settings" : "admin"];
   const list = rows.filter(
     (row) => current === "all" || row.category === current,
   );
+  const countsKnown = !readDenied("inventory") && (!readOnly || (loaded && !busy && !feedback));
   const tabs = $(settings ? "settingsClientTabs" : "deviceTabs");
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : l(...shortCats[k])}<span class="seg__count">${rows.filter((r) => k === "all" || r.category === k).length}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${countsKnown ? rows.filter((r) => k === "all" || r.category === k).length : "—"}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
-  const modules = moduleInventoryState();
+  const withModules = settings && ["all", "connections", modulesKey].includes(current);
   if (settings) {
-    $("settingsConnectionsAddHeader").hidden = current !== "connections";
-    $("moduleAdd").hidden = current !== modulesKey;
+    $("settingsConnectionsAddHeader").hidden = readOnly || current !== "connections";
+    $("moduleAdd").hidden = readOnly || current !== modulesKey;
     $("inventoryActions").hidden =
-      current !== "connections" && current !== modulesKey;
-    $("inventoryModulePanel").hidden =
-      current !== modulesKey && !(current === "all" && modules.selectedId);
+      readOnly || (current !== "connections" && current !== modulesKey);
+    const selected = modules.selectedId && list.some((r) =>
+      r.managedModule && r.moduleId === modules.selectedId);
+    $("inventoryModulePanel").hidden = readOnly
+      ? !selected
+      : current !== modulesKey && !(current === "all" && modules.selectedId);
   }
   deviceTables[settings ? "settings" : "admin"].update({
     rows: list,
     phase:
-      settings && current === modulesKey
+      !readOnly && settings && current === modulesKey
         ? modules.loading
           ? "loading"
           : modules.failed
@@ -337,7 +385,9 @@ export function renderDevices(settings = false) {
   });
   if (settings)
     $("inventoryStatus").textContent =
-      current === modulesKey ? "" : currentText();
+      readOnly && withModules && modules.failed
+        ? currentText() || l("Сведения о модулях недоступны.", "Module details unavailable.")
+        : !readOnly && current === modulesKey ? "" : currentText();
   else
     $("adminInventorySource").textContent = api
       ? currentText() || l("Инвентарь FWRouter", "FWRouter inventory")
@@ -349,7 +399,7 @@ export function renderDevices(settings = false) {
   for (const button of ["adminDevicesRefresh", "settingsClientsRefresh"]) {
     $(button).disabled =
       busy ||
-      editBusy ||
+      editBusy || (button === "settingsClientsRefresh" && modules.loading) ||
       (!!api &&
         !has("getInventory") &&
         !(button === "settingsClientsRefresh" && modules.available));
@@ -366,8 +416,10 @@ export function renderDevices(settings = false) {
       busy || (button === "settingsClientsRefresh" && modules.loading),
     );
   }
-  if (settings)
+  if (settings || readOnly)
     table.onclick = (e) => {
+      const opener = e.target.closest("[data-client-open]");
+      if (!settings && !opener) return;
       const moduleButton = e.target.closest("[data-inventory-module]");
       if (moduleButton) {
         selectModuleFromInventory(moduleButton.dataset.inventoryModule);
@@ -379,42 +431,57 @@ export function renderDevices(settings = false) {
         if (row && canEdit(row) && !editBusy) openEditor(row, b);
         return;
       }
-      const opener = e.target.closest("[data-client-open]");
       if (!opener && e.target.closest("button,input,select,a,summary")) return;
       const tr = e.target.closest("[data-client-row]");
       if (!tr) return;
       const row = list.find(
-        (r) => !isModule(r) && clientKey(r) === tr.dataset.clientRow,
+        (r) => hasClientCard(r) && clientKey(r) === tr.dataset.clientRow,
       );
       if (row)
         openClientDetails(
           row,
           opener ?? tr.querySelector("[data-client-open]"),
           !!feedback && !!loaded,
+          !settings,
+          readOnly && busy,
         );
     };
 }
-function renderBoth() {
+function renderBoth(confirmedInventory = false) {
   renderDevices();
   renderDevices(true);
   const opened = openedClientId();
-  if (opened !== undefined)
-    syncClientRow(
-      opened === null ? undefined : data().find((row) => row.id === opened),
-      !!feedback && !!loaded,
-    );
+  if (opened !== undefined) {
+    const row = opened === null ? undefined : data().find((r) =>
+      r.id === opened && (!readOnly || hasClientCard(r)));
+    syncClientRow(row, !!feedback && loaded, {
+      confirmedAbsent: confirmedInventory && !!opened && !row,
+      pending: readOnly && busy,
+    });
+  }
+}
+export async function loadCurrentClientRow(id) {
+  if (!readOnly || readDenied("inventory") || readDenied("client/" + id)) return null;
+  // loadInventory accepts only complete snapshots with unique IDs, never a cached fallback.
+  if (!(await loadInventory())) return null;
+  return rows.find((row) => row.id === id && hasClientCard(row));
+}
+export function loadInitialInventory() {
+  if (!loaded && !feedback && !readDenied("inventory")) return loadInventory();
 }
 export function loadInventory(internal = false) {
   if (!has("getInventory") || (editBusy && !internal))
     return Promise.resolve(false);
   if (readTask) return readTask;
   busy = true;
-  feedback = "";
+  if (!readOnly) feedback = "";
   renderBoth();
   readTask = (async () => {
+    let confirmedInventory = false;
     try {
       const result = requireComplete(
         await api.getInventory({ includeInactive: true }),
+        readOnly,
       );
       if (
         !Array.isArray(result?.items) ||
@@ -424,7 +491,8 @@ export function loadInventory(internal = false) {
       const ids = result.items
         .map((r) => r.id)
         .filter((id) => typeof id === "string" && id.trim());
-      if (new Set(ids).size !== ids.length) throw invalid();
+      if (new Set(ids).size !== ids.length || (readOnly && ids.length !== result.items.length))
+        throw invalid();
       if (
         Number.isSafeInteger(result.revision) &&
         revision !== null &&
@@ -445,14 +513,28 @@ export function loadInventory(internal = false) {
             : "—",
         ingress: direction(row.ingress),
         egress: direction(
-          Object.hasOwn(row, "egress") ? row.egress : row.route,
+          readOnly || Object.hasOwn(row, "egress") ? row.egress : row.route,
         ),
       }));
       loaded = true;
-      reportRead("inventory", null, loadInventory);
+      feedback = "";
+      recordRead("inventory", null, loadInventory);
+      confirmedInventory = readOnly;
       return true;
     } catch (e) {
-      reportRead("inventory", e, loadInventory);
+      if (recordRead("inventory", e, loadInventory)) {
+        rows = null;
+        loaded = false;
+        revision = null;
+        feedback = l("Инвентарь недоступен.", "Inventory unavailable.");
+        if (e?.status === 401 || e?.status === 403) {
+          deviceTables.admin.clearSearch();
+          deviceTables.settings.clearSearch();
+        }
+        clearClientDetails();
+        clearModuleSelection();
+        return false;
+      }
       feedback =
         l("Не удалось считать устройства: ", "Could not load devices: ") +
         errorText(e) +
@@ -462,7 +544,7 @@ export function loadInventory(internal = false) {
       return false;
     } finally {
       busy = false;
-      renderBoth();
+      renderBoth(confirmedInventory);
     }
   })().finally(() => {
     readTask = null;
@@ -599,7 +681,8 @@ export function setupInventory() {
       categoryChoices[settings ? "settings" : "admin"] = k;
       deviceTables[settings ? "settings" : "admin"].firstPage();
       renderDevices(settings);
-      if (settings && (k === modulesKey || k === "all")) loadModules();
+      if (settings && (k === modulesKey || k === "all") && !readDenied("modules"))
+        loadModules();
       $(id).querySelector(`[data-cat="${k}"]`)?.focus();
     };
   for (const id of ["settingsClientsRefresh", "adminDevicesRefresh"])

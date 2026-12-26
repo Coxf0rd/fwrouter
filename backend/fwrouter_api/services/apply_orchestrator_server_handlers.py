@@ -277,6 +277,7 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
             stage="commit",
             apply_result={"apply_id": None, "ok": True},
             details={"subject": get_subject_with_effective_state(subject_id), "server_override": None},
+            runtime_state_unchanged=True,
         )
 
     if is_explicit_external_client_subject_type(str(subject.get("subject_type") or "")):

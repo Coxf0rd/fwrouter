@@ -1485,6 +1485,53 @@ def _read_core_native_receipt() -> dict[str, Any] | None:
     return payload
 
 
+def read_owned_core_apply_history(*, routing: dict[str, Any], core_revision: int) -> dict[str, Any] | None:
+    """Read the pinned prior apply and rollback artifacts, not current enforcement."""
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.dataplane_nft_artifacts import get_dataplane_artifact_paths
+
+    try:
+        with db_session() as connection:
+            if read_core_intent_revision(connection) != core_revision:
+                return None
+            latest = connection.execute(
+                "SELECT apply_id, status, core_intent_revision, summary_json FROM apply_versions "
+                "ORDER BY created_at DESC, apply_id DESC LIMIT 1",
+            ).fetchone()
+        receipt = _read_core_native_receipt()
+        if (
+            latest is None or latest["status"] != "applied"
+            or type(latest["core_intent_revision"]) is not int or latest["core_intent_revision"] != core_revision
+            or receipt is None or receipt["apply_id"] != latest["apply_id"]
+            or receipt["core_intent_revision"] != core_revision
+        ):
+            return None
+        summary = json.loads(latest["summary_json"])
+        if (
+            not isinstance(summary, dict) or summary.get("mode") != "apply"
+            or summary.get("enforcement_level") != "global_selective_enforced"
+        ):
+            return None
+        paths = get_dataplane_artifact_paths(job_id="", apply_id=latest["apply_id"])
+        manifest, manifest_sha = _read_core_applied_manifest(Path(paths["applied_manifest_path"]))
+        nft_sha = receipt["candidate_nft_sha256"]
+        if (
+            not manifest.get("plan_id") or manifest["plan_id"] != latest["apply_id"]
+            or ("apply_id" in manifest and manifest["apply_id"] != manifest["plan_id"])
+            or not _routing_manifest_matches(manifest.get("routing_global_state"), routing)
+            or manifest_sha != receipt["applied_manifest_sha256"]
+            or _hash_core_applied_manifest(Path(paths["last_good_manifest_path"])) != manifest_sha
+            or _hash_regular_file(Path(paths["applied_nft_path"]), maximum_bytes=_MAX_BACKEND_BYTES) != nft_sha
+            or _hash_regular_file(Path(paths["last_good_nft_path"]), maximum_bytes=_MAX_BACKEND_BYTES) != nft_sha
+            or _read_core_native_receipt() != receipt
+        ):
+            return None
+        return manifest
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return None
+
+
 def _public_db_facts(db: dict[str, Any], *, checkpoint: dict[str, Any]) -> dict[str, Any]:
     generation = db.get("generation") if isinstance(db.get("generation"), dict) else {}
     selection = db.get("selection") if isinstance(db.get("selection"), dict) else {}

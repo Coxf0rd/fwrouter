@@ -264,6 +264,13 @@ def verified_presentation_write(request: Request) -> Iterator[None]:
             raise PresentationAdmissionError("PRESENTATION_AUTH_CONFIG_UNAVAILABLE", 503) from exc
         try:
             identity = _verify_request(request)
+            if identity.client_id is not None:
+                try:
+                    client_registry.admit_client_request(identity.client_id)
+                except client_registry.RegistryError as exc:
+                    status = 429 if exc.code == "API_CLIENT_RATE_LIMITED" else 503
+                    code = exc.code if status == 429 else "PRESENTATION_AUTH_CONFIG_UNAVAILABLE"
+                    raise PresentationAdmissionError(code, status) from exc
             grant = _Grant(identity)
             from fwrouter_api.services.api_client_attribution import (
                 build_attribution_snapshot, current_api_request_id,
