@@ -9,6 +9,7 @@ from fwrouter_api.services.jobs import get_active_lock_lease, get_job_without_cl
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
 from fwrouter_api.services.subject_taxonomy import (
+    SUBJECT_ROLE_BY_TYPE,
     external_network_source_display_contract,
     normalize_subject_type,
     stored_subject_types_for_filter,
@@ -28,14 +29,7 @@ TRAFFIC_METRIC_KEYS = (
     "vpn_tx_bytes",
 )
 DEFAULT_TRAFFIC_PANEL_KEYS = ["vpn_rx_bytes", "vpn_tx_bytes"]
-INVENTORY_ROLE_BY_KIND = {
-    "lan": "lan_client",
-    "external_network_client": "external_network_source",
-    "explicit_external_client": "vless_client",
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
-}
+INVENTORY_ROLE_BY_KIND = dict(SUBJECT_ROLE_BY_TYPE)
 INVENTORY_ROLE_ALIASES = {
     "lan": "lan_client",
     "lan_client": "lan_client",

@@ -1622,7 +1622,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/events.py",
-      "sha256": "3b8b7f2097e6fe097d4c7d83fee79ba56aff9110b46b6dee58726af2eea1e9ac"
+      "sha256": "0bf14e5a1e0a00887ed49f35b545a0a3f03a36ef75b1ca0702b1fa889e22ff4b"
     },
     {
       "path": "backend/fwrouter_api/routes/jobs.py",
@@ -1698,7 +1698,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/ui.py",
-      "sha256": "900e4ffac0545314a47acc0dc1a126b4ee1b677e039784ebd16af5a71005584c"
+      "sha256": "b64a748c23dcb35e20e8b79506cc681dea8fb576759370346699fe1bff6a133d"
     },
     {
       "path": "backend/fwrouter_api/routes/ui_next.py",
@@ -1737,15 +1737,15 @@
       "files": [
         {
           "path": "backend/fwrouter_api/services/api_client_registry.py",
-          "sha256": "12c04c2c88321075f48b86b595b97986ef30c8376e320cea005cb56cc7a8a5c6"
+          "sha256": "388baa4c33faa3c7a922dfddbc137c6c18a6e94cf8a6a982e11b62f3d1f114e8"
         },
         {
           "path": "backend/fwrouter_api/services/presentation_client_list_admission.py",
-          "sha256": "6ef2c7b2b7f9f93b2ed76442c14bfec421121ed5d9738312e2c7b14347bbaa2b"
+          "sha256": "3f34e917f3c17b2f465ec28320bdd732613193fdfc4dfbb3d709720bc8fdc39c"
         },
         {
           "path": "backend/fwrouter_api/services/secure_event_read_admission.py",
-          "sha256": "971b529b08e1ca8876fcdd8ed78ab79ecde63622a0357b576ea725f792d0f02b"
+          "sha256": "92274a91659f1c0b71853e90df87842b0192fe7bb990a183712d1dbb36cd3a8e"
         }
       ]
     },
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "f2ec00629ee7f761601409d1c11fed30e6539ac58782864edd6ca088ddb39412",
+  "authority_projection_sha256": "1f7a21ab70c6999d8f9aefa4fc95c36053574fb11988b5389f9251e02844e0ef",
   "routes": [
     {
       "order": 0,
@@ -3637,7 +3637,7 @@
         "PATCH"
       ],
       "handler": "fwrouter_api.routes.ui:patch_client_list_settings_endpoint",
-      "handler_source_sha256": "4f7875130252756b0134175b6699b2155e41e879f8211ab02ae4b5a2d8076bb7",
+      "handler_source_sha256": "1e094234fd9a3318a6dd7ea2d82199c9a92ecea5177295024d7cd56e0365d49e",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3847,7 +3847,7 @@
         "PUT"
       ],
       "handler": "fwrouter_api.routes.ui:save_ui_display_settings_endpoint",
-      "handler_source_sha256": "1cc997f21a782b9981d08b4c557513ff7c83062f3a20f87aae653c69b4e49b63",
+      "handler_source_sha256": "5edd3a502940be5705ba40884c363e629fab714f9a42e444a4e146d6445e1f3d",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

@@ -1686,3 +1686,51 @@ def test_xray_owner_cache_follows_committed_visibility(monkeypatch, tmp_path: Pa
     assert peek(_XRAY_OWNER_KEY) is None
     assert active_explicit_client_runtime_adapter()["source"]["connection_id"] == "external-owner"
     assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
+
+
+def test_runtime_contract_version_and_descriptor_are_fenced(monkeypatch) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters as runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    operations = object()
+    registration = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="instance-a",
+        capabilities=frozenset({"health"}), priority=1, replacement_targets=frozenset(),
+        resolver=lambda: {"source": {"kind": "external", "connection_id": "a"}},
+        operations_factory=lambda adapter: calls.append(adapter["source"]["connection_id"]) or operations,
+    )
+    register_runtime_adapter(registration)
+    installed = registered_runtime_adapters()[0]
+    for version in (0, 2, "1", True, None):
+        with pytest.raises(ValueError, match="contract version"):
+            register_runtime_adapter(replace(registration, contract_version=version))
+        assert registered_runtime_adapters()[0] is installed
+    adapter, selected = runtime.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert adapter["contract_version"] == 1
+    assert runtime_adapter_operations(adapter, registration=selected) is operations
+    for changes in ({"contract_version": 2}, {"contract_version": True},
+                    {"capabilities": ["health", "apply_server"]}, {"capabilities": "health"}):
+        assert runtime_adapter_operations({**adapter, **changes}, registration=selected) is None
+    assert calls == ["a"]
+
+
+def test_empty_runtime_capabilities_do_not_accept_malformed_descriptors(monkeypatch) -> None:
+    from fwrouter_api.services import runtime_adapters as runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    operations = object()
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="empty",
+        capabilities=frozenset(), priority=1, replacement_targets=frozenset(),
+        resolver=lambda: {"source": {"kind": "managed", "module": "empty"}},
+        operations_factory=lambda adapter: calls.append(adapter) or operations,
+    ))
+    adapter, selected = runtime.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    for malformed in (None, "health", {}, [None]):
+        assert runtime_adapter_operations({**adapter, "capabilities": malformed}, registration=selected) is None
+    assert calls == []
+    assert runtime_adapter_operations(adapter, registration=selected) is operations
+    assert calls == [adapter]

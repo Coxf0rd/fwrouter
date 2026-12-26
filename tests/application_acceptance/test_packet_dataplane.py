@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import ipaddress
 import ctypes
 import hashlib
@@ -67,6 +68,26 @@ ROUTER_GUARD_TABLE = "fwrouter_packet_guard"
 MAX_CORE_NFT_JSON = 1024 * 1024
 MAX_PHASE_DIAGNOSTIC_BYTES = 4096
 _DIAGNOSTIC_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>]+")
+
+
+def _mihomo_receipt_versions() -> tuple[int, int]:
+    """Read the selected source's version declarations without importing backend code."""
+    source = (Path(__file__).resolve().parents[2] / "backend" / "fwrouter_api" / "services"
+              / "mihomo_reconcile_fingerprint.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    names = ("FINGERPRINT_VERSION", "UDP_POLICY_RECEIPT_VERSION")
+    values: dict[str, int] = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names):
+            name = node.targets[0].id
+            if (name in values or not isinstance(node.value, ast.Constant)
+                    or type(node.value.value) is not int or node.value.value < 1):
+                raise AssertionError("Invalid Mihomo receipt version declaration")
+            values[name] = node.value.value
+    if set(values) != set(names):
+        raise AssertionError("Missing Mihomo receipt version declaration")
+    return values[names[0]], values[names[1]]
 
 
 def _xray_bindings_startup_projection(payload: Any) -> tuple[dict[str, Any], list[tuple[str, datetime]]]:
@@ -2244,7 +2265,8 @@ def _packet_refresh_native_proof(stack: dict[str, Any]) -> dict[str, Any]:
                         and hashlib.sha256(receipt["runtime_incarnation"].strip().encode("utf-8")).hexdigest()
                         == proof.get("native_incarnation_sha256")
                     ),
-                    "version_supported": receipt.get("udp_policy_version") == 1,
+                    "version_supported": (type(receipt.get("udp_policy_version")) is int
+                                          and receipt["udp_policy_version"] == _mihomo_receipt_versions()[1]),
                 }
     except (OSError, ValueError, TypeError):
         pass
@@ -3763,6 +3785,7 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                 incarnation_sha256 = hashlib.sha256(raw_incarnation.strip().encode("utf-8")).hexdigest()
         except Exception:
             pass
+        expected_fingerprint_version, expected_udp_policy_version = _mihomo_receipt_versions()
         reconcile_state = {
             "receipt_present": False,
             "shape_valid": False,
@@ -3815,8 +3838,8 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                                 runtime_shape and hashlib.sha256(runtime_incarnation.strip().encode("utf-8")).hexdigest()
                                 == incarnation_sha256
                             ),
-                            "version_matches": (version_shape and fingerprint_version == 2
-                                                and udp_policy_version == 1),
+                            "version_matches": (version_shape and fingerprint_version == expected_fingerprint_version
+                                                and udp_policy_version == expected_udp_policy_version),
                             "native_top_level_rules_match": native_flags[0] is True,
                             "native_selector_membership_match": native_flags[1] is True,
                             "subrule_config_guard_match": native_flags[2] is True,

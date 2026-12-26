@@ -1,12 +1,12 @@
-## Current project checkpoint — 2026-12-20
+## Current project checkpoint — 2026-12-26
 
-**Integration baseline.** Main `8b7102f` and the consolidated development candidate in [draft PR #103](https://github.com/Coxf0rd/fwrouter/pull/103) are separate. PR #101 is closed. Branch CI qualifies only the tested revision and scope. The previous installed-state observation below is historical.
+**Release candidate.** [PR #103](https://github.com/Coxf0rd/fwrouter/pull/103) combines Stages 6.5 and 8. The owner performs Squash and Merge after review and exact-head qualification. Require exact Main Release Acceptance, verified recovery for the installed backend and transition checks before Stable publication.
 
-**Stage 6.4 host acceptance remains open.** Development continues with 6.5 while host verification is deferred by the owner. The [branch L6 baseline](https://github.com/Coxf0rd/fwrouter/actions/runs/50541653665) covers isolated updater transitions, rollback, startup proof and Core-only Selective scenarios at `1ac283d`. Host recovery, LAN/TUN continuity, external-client acceptance and release qualification remain separate. No deployment or intermediate release is authorized.
+**Stage 6.5.** The subject taxonomy owns stored aliases and inventory roles. Keep filter spellings, scoped Tailscale startup recovery and user overrides. Retain the active public facades, historical event readers, schema admission and installer recovery inputs. UI-next remains read-only. The synthetic lab tests do not use the historical HTTP bridge.
 
-**Stage 6.5 in development.** Consolidate stored subject aliases and inventory roles while preserving existing filters and scoped Tailscale recovery after normalization. Retain active facades and migration paths. Complete placement and reachability review before retiring any compatibility surface.
+**Stage 8.** Runtime registration v1, capability checks, connection ownership, recovery and the executable acceptance plan are in `knowledge/PROJECT_MAP/ARCHITECTURE.md`. Registry-authorized operations share 120 requests per minute per client by default. Keep activation and network exposure separate from source qualification.
 
-**Remaining sequence.** Stage 6A requires matched performance measurements and a server-wide service ownership and Compose audit. Existing Stage 8 role, plan and recovery changes still need versioned contract and isolation acceptance. Stage 8A requires an independent adapter using the documented registry and SDK, plus security and compatibility tests, before Stage 7 extraction. Broad one-command follow-up and user-facing log-noise work remain deferred.
+**Remaining gates.** Stage 6.4 host recovery, LAN/TUN continuity, external clients and fresh native proof remain open. Stage 6A requires matched performance measurements and the service ownership and Compose audit. Stage 8A requires an independent adapter with SDK, security and compatibility tests before Stage 7 extraction. Broad one-command follow-up and user-facing log-noise work remain deferred.
 
 **Startup policy.** PR #98 supersedes the older 60-second full worker deadline below. Qualified full startup/recovery must complete within 90 seconds; `SLOW_STARTUP` remains strictly above 45 seconds. Minimal workers retain 15 seconds and the advisory engineering target is 40 seconds. This is not a measured improvement.
 

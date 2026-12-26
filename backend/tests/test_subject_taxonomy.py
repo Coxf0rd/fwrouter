@@ -101,6 +101,7 @@ def test_stored_subject_types_for_filter_uses_canonical_legacy_registry() -> Non
 def test_ui_inventory_roles_match_stored_subject_types_without_url_aliases() -> None:
     from fwrouter_api.services import ui_state_common as ui
 
+    assert ui.INVENTORY_ROLE_BY_KIND == taxonomy.SUBJECT_ROLE_BY_TYPE
     for canonical, role in ui.INVENTORY_ROLE_BY_KIND.items():
         kinds = ui.KINDS_BY_INVENTORY_ROLE[role]
         assert kinds == set(taxonomy.stored_subject_types_for_filter(canonical))

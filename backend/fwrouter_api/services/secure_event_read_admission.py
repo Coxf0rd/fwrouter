@@ -85,6 +85,12 @@ def _admit(request: Request) -> SecureEventIdentity:
         if (len(hosts) != 1 or hosts[0] != LOCAL_AUTHORITY.encode("ascii")
                 or not isinstance(peer, (tuple, list)) or not peer or peer[0] != "127.0.0.1"):
             raise SecureEventAdmissionError("EVENTS_ORIGIN_REQUIRED", 403)
+    try:
+        registry.admit_client_request(identity["client_id"])
+    except registry.RegistryError as exc:
+        status = 429 if exc.code == "API_CLIENT_RATE_LIMITED" else 503
+        code = exc.code if status == 429 else "EVENTS_AUTH_CONFIG_UNAVAILABLE"
+        raise SecureEventAdmissionError(code, status) from exc
     return SecureEventIdentity(
         client_id=identity["client_id"], credential_id=identity["credential_id"],
         kind=kind, display_tag=identity["display_tag"], policy_revision=identity["policy_revision"],

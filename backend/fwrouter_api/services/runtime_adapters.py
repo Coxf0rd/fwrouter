@@ -19,6 +19,8 @@ from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_li
 from fwrouter_api.services.modules import get_module_state
 
 
+RUNTIME_ADAPTER_CONTRACT_VERSION = 1
+
 UI_DISPLAY_SETTINGS_KEY = "ui.admin_client_display.v1"
 RUNTIME_ROLE_VPN_DATAPLANE = "vpn_dataplane"
 RUNTIME_ROLE_EXPLICIT_CLIENT = "explicit_client_runtime"
@@ -53,6 +55,7 @@ class RuntimeAdapterRegistration:
     replacement_targets: frozenset[str]
     resolver: Callable[[], dict[str, Any] | None]
     operations_factory: Callable[[dict[str, Any]], Any | None] | None = None
+    contract_version: int = RUNTIME_ADAPTER_CONTRACT_VERSION
 
 
 _RUNTIME_ADAPTER_REGISTRY: list[RuntimeAdapterRegistration] = []
@@ -81,6 +84,8 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
     adapter_id = _normalize_token(registration.adapter_id)
     if not role or not adapter_id:
         raise ValueError("Runtime adapter registration requires role and adapter_id.")
+    if type(registration.contract_version) is not int or registration.contract_version != RUNTIME_ADAPTER_CONTRACT_VERSION:
+        raise ValueError("Unsupported runtime adapter contract version.")
     capabilities = declared_runtime_capabilities(registration.capabilities)
     if capabilities is None:
         raise ValueError("Runtime adapter capabilities must be a collection of strings.")
@@ -94,6 +99,7 @@ def register_runtime_adapter(registration: RuntimeAdapterRegistration) -> None:
         ),
         resolver=registration.resolver,
         operations_factory=registration.operations_factory,
+        contract_version=registration.contract_version,
     )
     updated = [
         item
@@ -447,6 +453,7 @@ def active_runtime_adapter_selection(
         resolved["adapter_id"] = registration.adapter_id
         resolved["capabilities"] = sorted(registration.capabilities)
         resolved["registry_priority"] = registration.priority
+        resolved["contract_version"] = registration.contract_version
         return resolved, registration
     return _runtime_adapter(
         role=normalized_role,
@@ -481,6 +488,15 @@ def runtime_adapter_operations(
             (item for item in registered_runtime_adapters(role) if item.adapter_id == adapter_id), None
         )
     if registration is None or registration.role != role or registration.adapter_id != adapter_id:
+        return None
+    # Legacy callers may supply only role and ID. Explicit descriptors must
+    # agree with the registration rather than grant a different contract.
+    if "contract_version" in adapter and (
+        type(adapter["contract_version"]) is not int
+        or adapter["contract_version"] != registration.contract_version
+    ):
+        return None
+    if "capabilities" in adapter and declared_runtime_capabilities(adapter["capabilities"]) != registration.capabilities:
         return None
     # Re-registration can produce an equal record with a different owner.
     # A factory may itself replace its registration while creating operations.

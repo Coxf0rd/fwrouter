@@ -40,6 +40,27 @@ class LabTests(unittest.TestCase):
         self.assertEqual(s["selection"]["targetServerId"], "vpn-0001")
         self.assertEqual(s["routing"]["mode"], "DIRECT")
 
+    def test_auto_remains_available_without_candidates(self):
+        a = self.api
+        self.finish(a.setServerSelection({"mode": "manual", "serverId": "vpn-0002"}), a.getServerOperation)
+        before = a.getServerInventory()["selection"]
+        self.assertEqual(before["targetServerId"], "vpn-0002")
+        self.assertTrue(before["autoAvailable"])
+        self.assertTrue(before["autoCandidateAvailable"])
+
+        a.sql("UPDATE server_ping_state SET status='stale'")
+        selection = a.getServerInventory()["selection"]
+        self.assertEqual(selection["mode"], "manual")
+        self.assertEqual(selection["targetServerId"], "vpn-0002")
+        self.assertTrue(selection["autoAvailable"])
+        self.assertFalse(selection["autoCandidateAvailable"])
+        self.finish(a.setServerSelection({"mode": "auto"}), a.getServerOperation)
+        selection = a.getServerInventory()["selection"]
+        self.assertEqual(selection["mode"], "auto")
+        self.assertIsNone(selection["targetServerId"])
+        self.assertTrue(selection["autoAvailable"])
+        self.assertFalse(selection["autoCandidateAvailable"])
+
     def test_routing_selection_priority_and_ping(self):
         a = self.api
         j = a.setRoutingSettings({"mode": "VPN"})

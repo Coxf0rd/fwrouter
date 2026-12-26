@@ -119,7 +119,9 @@ class NetworkFixtureContractTests(unittest.TestCase):
         self.assertIn('receipt_path.open("rb")', source)
         self.assertIn('handle.read(262145)', source)
         self.assertIn("len(receipt_bytes) > 262144", source)
-        self.assertIn('"version_matches": (version_shape and fingerprint_version == 2', source)
+        self.assertIn("expected_fingerprint_version, expected_udp_policy_version = _mihomo_receipt_versions()", source)
+        self.assertIn('"version_matches": (version_shape and fingerprint_version == expected_fingerprint_version', source)
+        self.assertIn("and udp_policy_version == expected_udp_policy_version)", source)
         self.assertIn('"reconcile_state_receipt": reconcile_state', source)
         for raw_field in ('"active_config_hash":', '"runtime_incarnation":', '"fingerprint_hash":',
                           '"candidate_config_hash":'):

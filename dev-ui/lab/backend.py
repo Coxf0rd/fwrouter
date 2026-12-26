@@ -220,7 +220,10 @@ class Backend(Reports):
             else r["active_auto_server_id"]
         )
         actual = target if r["applied_mode"] != "DIRECT" else None
-        sel = dict(mode=r["server_mode"], targetServerId=target, autoAvailable=True)
+        sel = dict(
+            mode=r["server_mode"], targetServerId=target, autoAvailable=True,
+            autoCandidateAvailable=self.candidate() is not None,
+        )
         if pending:
             sel["pending"] = load(pending[0])
         return dict(

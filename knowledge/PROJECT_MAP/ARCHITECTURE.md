@@ -1,5 +1,54 @@
 # FWRouter Architecture
 
+## Runtime contract v1 and acceptance boundaries
+
+The following contracts apply to the trusted in-process integrations. Core owns routing
+policy, persistence, transaction admission and proof. This interface grants no right to
+load third-party code, read SQLite directly or expose a new listener.
+
+| Boundary | Owner and compatibility rule | Rejection or recovery |
+| --- | --- | --- |
+| Registration | `services/runtime_adapters.py` keys registrations by role and adapter ID. The default for existing constructors is integer version 1. Selection publishes the registered version and capabilities. | Unsupported versions, including booleans, raise `ValueError` before replacement. A descriptor with conflicting version or capabilities yields no operations. A legacy role/ID lookup is internal only. |
+| Selection and isolation | The registry chooses one registration for a role. A bound operation retains that exact object. External instances use `connection_id`, even when display IDs coincide. The external registry serializes ownership of a replacement target. | Absent owners yield `none`. Disabled external entries cannot reserve a target. A second enabled owner fails with `EXTERNAL_VPN_MODULE_TARGET_CONFLICT`. Discard a delayed observation after registration, selection or operation identity changes. |
+| Configuration and lifecycle | Module settings select managed, external or absent lifecycle. The adapter owns its format and validation. Keep unsupported fields visible as errors during conversion. Only a managed owner can control its service. | An optional capability can be absent. Consumers must check the capability and method before dispatch. No implicit switch to a different implementation on failure. |
+| Health and projections | `health_contract.py` defines user states. Keep freshness, readiness and source identity with observations. UI inventory reuses the subject taxonomy. Display aliases do not become stored types. | Unknown or unavailable observations cannot assert success. UI-next egress labels describe policy. Recorded application, pending state and measured traffic are separate. |
+| Apply and recovery | Apply plans and manifests use `SERVER_LAYOUT_CONTRACT_VERSION`. Core owns CHECK, APPLY, native readback and rollback. Fixed recovery retains the generation, pending owner, revision and checkpoint. | Reject stale evidence. A job result or a healthy process cannot replace native proof. Preserve recovery records on an ambiguous transition. |
+| API and events | The [authority matrix](../audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.md) covers the local API including hidden routes. Jobs expose terminal status and `JOB_CONFLICT` separately. Event schema 2 retains historical read adapters. | [Client scopes](../../docs/API_CLIENT_REGISTRY.md) authorize only their named operations. Attribution and UI visibility grant no authority. Do not retry a mutation blindly after a conflict or lost response. |
+
+The supported client boundary is local. Registered reads and writes share the
+default [per-client quota](../../docs/API_CLIENT_REGISTRY.md#request-limits).
+Job locks separately protect conflicting writes. External exposure requires
+transport, rate policy and credential review before activation. Preserve the existing
+route-specific admissions and the independent offline maintenance lease.
+
+### Executable contract checks
+
+Run from `backend/` in isolated Development with the sibling source directories
+available read-only. The first group covers taxonomy, migration and recovery.
+The second exercises connection, lifecycle and read-model isolation. The remaining
+groups cover proof, jobs, events, client authority and UI compatibility.
+
+```sh
+python -m pytest -q \
+  tests/test_runtime_adapters.py tests/test_subject_taxonomy.py \
+  tests/test_subject_inventory.py tests/test_bootstrap.py \
+  tests/test_control_plane_transfer.py tests/test_external_provider_registry.py \
+  tests/test_external_source_observations.py tests/test_modules_lifecycle.py \
+  tests/test_state_projection_module_runtime.py tests/test_state_projection_xray_runtime_binding.py \
+  tests/test_state_projection_subjects.py tests/test_health_contract.py \
+  tests/test_apply_pipeline.py tests/test_apply_orchestrator.py \
+  tests/test_native_proof.py tests/test_fixed_mode_recovery.py \
+  tests/test_network_contract.py tests/test_job_manager.py \
+  tests/test_event_contract.py tests/test_endpoint_authority_inventory.py \
+  tests/test_api_client_registry.py tests/test_api_client_attribution.py \
+  tests/test_secure_events_api.py tests/test_presentation_client_list_admission.py \
+  tests/test_ui_next_readonly.py
+```
+
+All selected cases must pass. Report skips separately. Branch qualification,
+Main release evidence and live packet verification remain separate gates.
+The independent adapter and SDK belong to Stage 8A.
+
 ## Actual backend source boundary — 2026-11-03
 
 This section describes the current source on `stage6/backend-completion`; it

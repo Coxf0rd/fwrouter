@@ -274,6 +274,10 @@ def get_client_list_settings_endpoint(request: Request) -> Response:
                         "message": "Client-list settings request was not accepted.",
                     }}}}}},
             },
+            "429": {
+                **_CLIENT_LIST_ERROR_RESPONSE,
+                "description": "The registered client has exhausted its shared one-minute request budget.",
+            },
             "503": {
                 **_CLIENT_LIST_ERROR_RESPONSE,
                 "headers": {"Retry-After": {
@@ -589,7 +593,16 @@ def get_ui_display_settings_endpoint() -> ApiResponse:
     })
 
 
-@router.put("/ui/settings/display", response_model=ApiResponse, summary='Save UI Display Settings')
+@router.put(
+    "/ui/settings/display", response_model=ApiResponse, summary="Save UI Display Settings",
+    openapi_extra={"responses": {
+        "429": {
+            **_CLIENT_LIST_ERROR_RESPONSE,
+            "description": "A registry-protected display request exhausted the shared client quota.",
+        },
+        "503": _CLIENT_LIST_ERROR_RESPONSE,
+    }},
+)
 async def save_ui_display_settings_endpoint(request: Request) -> Response:
     raw_payload: dict[str, Any] = {}
     try:
