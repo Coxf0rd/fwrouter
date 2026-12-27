@@ -484,7 +484,7 @@ def active_runtime_adapter_selection(
             # unavailable. Fail closed at the registry boundary and expose
             # only a typed reason, without propagating adapter details.
             reason = "runtime_adapter_resolution_failed"
-            continue
+            break
         current = registered_runtime_adapters(normalized_role)
         # A resolver can replace its own registration or introduce a new owner.
         # Do not publish or fall through using the obsolete selection snapshot.

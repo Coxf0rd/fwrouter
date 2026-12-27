@@ -5,6 +5,7 @@ FastAPI control-plane for FWRouter.
 ## Monorepo Role
 
 - API routes under `fwrouter_api/routes/`
+- [Adapter SDK, catalog and independent example](fwrouter_api/adapters/README.md#adapter-sdk-v1)
 - service orchestration under `fwrouter_api/services/`
 - job manager and handlers under `fwrouter_api/jobs/`
 - SQLite schema/state access under `fwrouter_api/db/`

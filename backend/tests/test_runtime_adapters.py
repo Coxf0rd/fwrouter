@@ -1895,6 +1895,7 @@ def test_invalid_resolver_cannot_claim_another_adapter_or_fall_back(monkeypatch,
     adapter, selected = registry.active_runtime_adapter_selection("probe")
     assert selected is None and adapter["reason"] == "runtime_adapter_descriptor_invalid"
 
+
 def test_runtime_adapter_resolver_failure_fails_closed_at_registry_boundary(monkeypatch):
     from fwrouter_api.services import runtime_adapters
 
@@ -1910,6 +1911,15 @@ def test_runtime_adapter_resolver_failure_fails_closed_at_registry_boundary(monk
         priority=1,
         replacement_targets=frozenset(),
         resolver=broken_resolver,
+    ))
+
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE,
+        adapter_id="fallback",
+        capabilities=frozenset(),
+        priority=0,
+        replacement_targets=frozenset(),
+        resolver=lambda: pytest.fail("A failed resolver cannot transfer ownership"),
     ))
 
     adapter, selected = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)

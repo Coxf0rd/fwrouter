@@ -209,6 +209,42 @@
   ],
   "path_rules": [
     {
+      "glob": "backend/README.md",
+      "domains": [
+        "documentation",
+        "core"
+      ]
+    },
+    {
+      "glob": "backend/scripts/bootstrap-state.sh",
+      "domains": [
+        "installer",
+        "core",
+        "runtime",
+        "mihomo",
+        "xray"
+      ]
+    },
+    {
+      "glob": "inputs/requirements-build.txt",
+      "domains": [
+        "installer",
+        "test-infrastructure",
+        "core"
+      ]
+    },
+    {
+      "glob": "integrations/ui-container/**",
+      "domains": [
+        "installer",
+        "ui",
+        "api-contract"
+      ],
+      "required_native": [
+        "tests/application_acceptance/test_browser_locale.py"
+      ]
+    },
+    {
       "glob": "backend/fwrouter_api/services/module_attribute_aliases.py",
       "domains": [
         "core",
