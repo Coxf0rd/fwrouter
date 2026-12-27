@@ -4524,6 +4524,10 @@ def reconcile_xray_subscription_profile_nodes(
 
     from fwrouter_api.services.xray_vpn_auto_pending import managed_generation_owners_enabled
 
+    # Native pending records opt into the owner fence. Direct compatibility DTOs
+    # used by isolated callers retain their established verification contract.
+    enforce_owner_fence = pending.get("enforce_owner_fence") is True
+
     # Verification runs without the writer lock. The historical generation
     # digest excludes module ownership. Recheck it before publication or
     # rollback without invalidating existing durable checkpoint digests.
@@ -4548,7 +4552,7 @@ def reconcile_xray_subscription_profile_nodes(
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
             from fwrouter_api.services import mihomo_config
             with db_session() as connection:
-                if not managed_generation_owners_enabled(connection):
+                if enforce_owner_fence and not managed_generation_owners_enabled(connection):
                     return ownership_changed()
                 fence = read_selection_fence(connection)
             active_path = Path(mihomo_config._resolved_base_config_path())
@@ -4605,7 +4609,7 @@ def reconcile_xray_subscription_profile_nodes(
         from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         with db_session() as connection:
-            if not managed_generation_owners_enabled(connection):
+            if enforce_owner_fence and not managed_generation_owners_enabled(connection):
                 return ownership_changed()
             fence = read_selection_fence(connection)
         current_incarnation = get_mihomo_runtime_incarnation()
@@ -5287,6 +5291,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
             _atomic_write_private_checkpoint(checkpoint_path, json.dumps(checkpoint_data, sort_keys=True))
             return {"_pending_generation": {
                 "verification_callback": verification_callback,
+                "enforce_owner_fence": True,
                 "inventory_admission": _inventory_admission,
                 "checkpoint_path": str(checkpoint_path),
                 "adapter": adapter,
@@ -5321,6 +5326,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
             active_hash = hashlib.sha256(active_path.read_bytes()).hexdigest() if active_path.is_file() else None
             return {"_pending_generation": {
                 "staged_generation": False,
+                "enforce_owner_fence": True,
                 "inventory_admission": _inventory_admission,
                 "verification_callback": verification_callback,
                 "operation_id": uuid4().hex,

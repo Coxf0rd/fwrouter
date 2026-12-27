@@ -952,6 +952,50 @@ def restore_mihomo_selector_state(
         from fwrouter_api.services.core_intent import read_core_intent_revision, read_core_runtime_context
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
+        persisted = None
+        with db_session() as connection:
+            persisted = connection.execute(
+                """SELECT server_mode, desired_mode, applied_mode,
+                          desired_fixed_server_id, applied_fixed_server_id,
+                          fixed_server_until, apply_state, error_code, error_message,
+                          datetime(fixed_server_until) IS NOT NULL
+                            AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
+                   FROM routing_global_state WHERE id=1"""
+            ).fetchone()
+        fixed_intent_clean = bool(
+            persisted is not None
+            and str(persisted["server_mode"] or "auto") == "fixed"
+            and str(persisted["apply_state"] or "") == "clean"
+            and persisted["error_code"] is None
+            and persisted["error_message"] is None
+        )
+        if fixed_targetless_direct_compat:
+            settled = bool(
+                fixed_intent_clean
+                and not str(persisted["desired_fixed_server_id"] or "").strip()
+                and not str(persisted["applied_fixed_server_id"] or "").strip()
+                and str(persisted["desired_mode"] or "").strip().lower() == "direct"
+                and str(persisted["applied_mode"] or "").strip().lower() == "direct"
+                and str(resolved_routing.get("applied_fixed_server_id") or "").strip() == ""
+            )
+        else:
+            settled = bool(
+                fixed_intent_clean
+                and str(persisted["desired_fixed_server_id"] or "").strip()
+                and str(persisted["desired_fixed_server_id"] or "")
+                == str(persisted["applied_fixed_server_id"] or "")
+                and str(persisted["desired_fixed_server_id"] or "") == fixed_server_id
+                and bool(persisted["ttl_live"])
+            )
+        if not settled:
+            result.update({
+                "ok": False, "blocked": True,
+                "skip_reason": "fixed_routing_intent_unsettled",
+                "vpn_global_restore": {"ok": False, "blocked": True,
+                                        "error_code": "FIXED_ROUTING_INTENT_UNSETTLED"},
+            })
+            result["mihomo_runtime_state"] = runtime_state
+            return result
         fixed_core_context = read_core_runtime_context()
         evidence = _selector_evidence(runtime_adapter)
         if fixed_core_context is not None and (not evidence or not evidence.fixed_incarnation or not evidence.fixed_target):
