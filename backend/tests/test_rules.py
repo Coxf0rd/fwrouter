@@ -677,6 +677,19 @@ def test_rules_full_update_publishes_big_vpn_policy_metadata(
     assert source_policy["valid"] is True
     assert source_policy["policy_classification"] == "explicit_blacklist"
     assert source_policy["used_paths"] == ["community.lst", "community_ips.lst"]
+    with db_session() as connection:
+        events = connection.execute(
+            "SELECT details_json FROM operational_logs ORDER BY created_at DESC"
+        ).fetchall()
+    audit_details = [
+        json.loads(row["details_json"] or "{}")
+        for row in events
+        if json.loads(row["details_json"] or "{}").get("event_code") == "rules.external_sources_applied"
+    ]
+    assert audit_details
+    source_audit = audit_details[0]["sources"]
+    assert source_audit["big_vpn"]["fetch_count"] == 2
+    assert source_audit["big_vpn"]["source_kinds"] == ["git_repo"]
 
 
 def test_rules_full_update_skips_big_vpn_download_when_git_version_is_current(
