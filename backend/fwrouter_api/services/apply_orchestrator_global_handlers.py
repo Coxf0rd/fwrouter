@@ -89,15 +89,18 @@ _CORE_ONLY_REAPPLY_POLICY_FIELDS = ("selective_default", "default_action", "rule
 
 
 def _core_only_selective_reapply_source(
-    *, routing: dict[str, Any], core_revision: int, drift: dict[str, Any],
+    *, routing: dict[str, Any], core_revision: int, drift: dict[str, Any], startup_repair: bool = False,
 ) -> dict[str, Any] | None:
     # Prove the previous owner, not that the drifted runtime is still correct.
     live = drift.get("live_probe")
-    if (
-        drift.get("detected") is not True or not isinstance(live, dict) or live.get("ok") is not True
-        or live.get("mode") not in {"direct", "selective"} or not vpn_runtime_owner_absent()
-    ):
+    if drift.get("detected") is not True or not isinstance(live, dict) or not vpn_runtime_owner_absent():
         return None
+    if (live.get("ok") is not True or live.get("table_exists") is not True
+            or live.get("mode") not in {"direct", "selective"}):
+        from fwrouter_api.services.native_proof import owned_nft_table_absent
+
+        if not startup_repair or not owned_nft_table_absent(live):
+            return None
     try:
         with db_session() as connection:
             rows = connection.execute(
@@ -159,6 +162,10 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             message="Global mode must be one of: direct, selective, vpn.",
         )
 
+    restricted_repair = payload.get("require_core_only_reapply") is True
+    startup = "startup_routing_digest" in payload or requested_by in {
+        "startup-direct-recovery", "startup-intended-recovery",
+    }
     # A persisted fixed workflow owns the selection/Core sequence until its
     # final proof CAS. Only its exact internal same-mode Core apply may cross
     # this boundary; generic API/startup applies must leave it untouched.
@@ -175,7 +182,7 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             desired = connection.execute(
                 "SELECT desired_mode FROM routing_global_state WHERE id=1",
             ).fetchone()
-            owns_fixed_core_stage = bool(desired is not None) and bool(
+            owns_fixed_core_stage = not restricted_repair and bool(desired is not None) and bool(
                 workflow.get("phase") == "mihomo_verified"
                 and mode == str(desired["desired_mode"] or "")
                 and type(payload.get("expected_selection_revision")) is int
@@ -278,12 +285,30 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
                 )
         if expected_selection_revision is not None:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
-            if read_selection_revision(connection) != expected_selection_revision:
+            try:
+                current_selection_revision = read_selection_revision(connection)
+            except ValueError:
+                current_selection_revision = None
+            if current_selection_revision != expected_selection_revision:
                 return _build_failure_result(
                     intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]),
                     requested_by=requested_by, stage="fence", code="SELECTION_INTENT_STALE",
                     message="Selection intent changed before the fixed workflow Core apply began.",
                 )
+
+    if restricted_repair:
+        from fwrouter_api.services.provider_recovery import emergency_override
+
+        if (
+            mode != "selective" or core_module_snapshot != ("enabled", "managed", "clean")
+            or type(expected_core_revision) is not int or type(expected_selection_revision) is not int
+            or bypass_enabled or emergency_override()
+        ):
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]), requested_by=requested_by,
+                stage="fence", code="CORE_ONLY_RECOVERY_UNPROVEN",
+                message="Core ownership is not proven for selective startup recovery.",
+            )
 
     if core_enable_pending:
         from fwrouter_api.services.core_intent import read_core_runtime_context
@@ -295,7 +320,36 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
                 message="Core runtime context cannot be fenced; Core remains pending.",
             )
 
-    routing = get_routing_snapshot()
+    if startup:
+        from fwrouter_api.services.apply_orchestrator_state import startup_routing_digest
+        from fwrouter_api.services.server_state import get_routing_global_state
+
+        routing = get_routing_global_state(expire_ttl=False)
+        if (routing is None or core_revision is None or type(expected_selection_revision) is not int
+                or type(expected_core_revision) is not int or expected_core_snapshot is None
+                or payload.get("startup_routing_digest") != startup_routing_digest(routing)
+                or routing["desired_mode"] != mode or routing["applied_mode"] not in (None, mode)
+                or routing["apply_state"] not in {"clean", "failed"}):
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]), requested_by=requested_by,
+                stage="fence", code="ROUTING_INTENT_STALE",
+                message="Startup recovery cannot replace pending or superseded routing intent.",
+            )
+    else:
+        routing = get_routing_snapshot()
+    if restricted_repair:
+        from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
+
+        if routing.get("desired_mode") != mode or routing.get("applied_mode") != mode:
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]), requested_by=requested_by,
+                stage="fence", code="ROUTING_INTENT_STALE",
+                message="Routing changed before selective startup recovery.",
+            )
+        clear_live_probe_cache_matching(lambda key: key in {
+            "dataplane_live.global_mode", "dataplane_global.applied_manifest",
+            "dataplane_global.effective_rules_artifact",
+        })
     recheck_policy = payload.get("check_policy_readiness") is True
     if recheck_policy:
         from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
@@ -373,7 +427,7 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             and core_module_snapshot == ("enabled", "managed", "clean") and not bypass_enabled
         ):
             reapply_source = _core_only_selective_reapply_source(
-                routing=routing, core_revision=core_revision, drift=drift,
+                routing=routing, core_revision=core_revision, drift=drift, startup_repair=restricted_repair,
             )
         if reapply_source is not None or not _server_mode_requires_mihomo_reconcile(routing):
             core_only_rules = read_effective_rules_artifact(fresh=True)
@@ -386,6 +440,15 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
     ):
         # Repair reuses the owned compiler policy, not an overridden protection snapshot.
         core_only_rule_count = None
+    # A startup hint may only narrow authority. Recheck history, live drift
+    # and the freshly compiled policy here under the writer guard. Never turn
+    # a failed recovery into a mode transition or managed runtime reconcile.
+    if restricted_repair and (reapply_source is None or core_only_rule_count is None):
+        return _build_failure_result(
+            intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]), requested_by=requested_by,
+            stage="preflight", code="CORE_ONLY_RECOVERY_UNPROVEN",
+            message="The previous selective policy could not be verified for startup recovery.",
+        )
     if core_only_rule_count is None:
         mode_validation = validate_global_mode_request(mode, routing=future_routing)
     else:
@@ -403,7 +466,8 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             code=str(mode_validation["code"]),
             message=str(mode_validation["message"]),
         )
-        _persist_global_error(code=result["code"], message=result["message"])
+        if not startup:
+            _persist_global_error(code=result["code"], message=result["message"])
         return result
 
     touch_job_running(str(job["job_id"]))
@@ -412,6 +476,12 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
         mode_validation.get("preflight"), rule_count=core_only_rule_count,
     )
 
+    if restricted_repair and not core_only_selective:
+        return _build_failure_result(
+            intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]), requested_by=requested_by,
+            stage="preflight", code="CORE_ONLY_RECOVERY_UNPROVEN",
+            message="Selective startup recovery requires a verified Core-only preflight.",
+        )
     if mode == "direct" or core_only_selective:
         mihomo_reconcile: dict[str, Any] = {
             "ok": True,
@@ -456,7 +526,8 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
                 message="Failed to reconcile Mihomo runtime before global mode apply.",
                 details={"mihomo_reconcile": mihomo_reconcile},
             )
-            _persist_global_error(code=result["code"], message=result["message"])
+            if not startup:
+                _persist_global_error(code=result["code"], message=result["message"])
             return result
 
     # Precompiled profiles can retain a previous policy decision in global_preflight.
@@ -511,6 +582,8 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             if reapply_source is not None:
                 # Classify-only hot swaps cannot restore the entire owned policy.
                 input_data["repair_owned_table"] = True
+                if restricted_repair and drift["live_probe"].get("table_exists") is False:
+                    input_data["restore_missing_core_table"] = True
             extra["rules_effective"] = core_only_rules
         apply_result = _run_pipeline_for_state(
             job_id=str(job["job_id"]),
@@ -533,7 +606,8 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             apply_id=apply_result["apply_id"],
             details={"apply": apply_result, "affected_subject_ids": affected_subjects},
         )
-        _persist_global_error(code=result["code"], message=result["message"])
+        if not startup:
+            _persist_global_error(code=result["code"], message=result["message"])
         return result
 
     touch_job_running(str(job["job_id"]))
@@ -541,13 +615,14 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
         from fwrouter_api.services.core_intent import assert_core_intent_snapshot_current
         with db_session() as connection:
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
-            if (
-                not assert_core_intent_snapshot_current(connection, core_revision, core_module_snapshot)
-                or (
-                    expected_selection_revision is not None
-                    and read_selection_revision(connection) != expected_selection_revision
+            try:
+                still_owned = assert_core_intent_snapshot_current(connection, core_revision, core_module_snapshot) and (
+                    expected_selection_revision is None
+                    or read_selection_revision(connection) == expected_selection_revision
                 )
-            ):
+            except ValueError:
+                still_owned = False
+            if not still_owned:
                 return _build_failure_result(
                     intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]),
                     requested_by=requested_by, stage="fence", code="CORE_INTENT_STALE",
@@ -563,18 +638,21 @@ def _execute_set_global_mode(job: dict[str, Any], payload: dict[str, Any]) -> di
             expected_core_revision=core_revision,
             expected_apply_id=str(apply_result.get("apply_id") or ""),
             expected_core_snapshot=core_module_snapshot,
+            expected_selection_revision=expected_selection_revision,
+            expected_recovery_routing=routing if restricted_repair or startup else None,
         )
-    except RuntimeError:
+    except (RuntimeError, ValueError) as exc:
+        code = str(exc) if str(exc) in {"SELECTION_INTENT_STALE", "ROUTING_INTENT_STALE"} else "CORE_INTENT_STALE"
         return _build_failure_result(
             intent=INTENT_SET_GLOBAL_MODE, job_id=str(job["job_id"]),
-            requested_by=requested_by, stage="fence", code="CORE_INTENT_STALE",
-            message="Core intent changed before routing commit.",
+            requested_by=requested_by, stage="fence", code=code,
+            message="Routing intent changed before routing commit.",
             apply_id=apply_result.get("apply_id"),
         )
     if core_enable_pending and core_revision is not None:
         from fwrouter_api.services.core_intent import settle_core_enable_after_proof
-        from fwrouter_api.services.xray_subscription_service import _collect_legacy_admission_core_native_proof
-        proof = _collect_legacy_admission_core_native_proof()
+        from fwrouter_api.services.core_native_proof import collect_core_native_proof
+        proof = collect_core_native_proof()
         if not settle_core_enable_after_proof(
             expected_revision=core_revision,
             apply_id=str(apply_result.get("apply_id") or ""), proof=proof,
@@ -928,7 +1006,13 @@ def _execute_repair_global_direct_runtime(job: dict[str, Any], payload: dict[str
             details={"apply": apply_result},
         )
 
-    committed = _commit_repaired_global_runtime()
+    committed = _commit_repaired_global_runtime(expected_routing=routing)
+    if committed is None:
+        return _build_failure_result(
+            intent=INTENT_REPAIR_GLOBAL_DIRECT_RUNTIME, job_id=str(job["job_id"]), requested_by=requested_by,
+            stage="fence", code="ROUTING_INTENT_STALE", message="Routing changed during direct repair.",
+            apply_id=apply_result.get("apply_id"),
+        )
     _sync_subject_server_override_statuses(subjects)
     return _build_success_result(
         intent=INTENT_REPAIR_GLOBAL_DIRECT_RUNTIME,

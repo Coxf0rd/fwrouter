@@ -299,6 +299,8 @@ def apply_global_mode_immediately(
     expected_selection_revision: int | None = None,
     expected_core_revision: int | None = None,
     expected_core_snapshot: list[str] | tuple[str, ...] | None = None,
+    require_core_only_reapply: bool = False,
+    startup_routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply global mode synchronously for startup/bootstrap recovery.
 
@@ -307,10 +309,41 @@ def apply_global_mode_immediately(
     the SQLite jobs row remains queued and keeps the apply lock stale.
     """
 
+    startup_fence = {}
+    if startup_routing is not None:
+        import sqlite3
+        from fwrouter_api.db.connection import db_session
+        from fwrouter_api.services.apply_orchestrator_state import startup_routing_digest
+        from fwrouter_api.services.core_intent import read_core_intent_revision
+        from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+        try:
+            with db_session() as connection:
+                connection.execute("BEGIN")
+                if expected_core_revision is None:
+                    expected_core_revision = read_core_intent_revision(connection)
+                if expected_selection_revision is None:
+                    expected_selection_revision = read_selection_revision(connection)
+                if expected_core_snapshot is None:
+                    module = connection.execute(
+                        "SELECT desired_state, lifecycle_mode, apply_state FROM modules WHERE module_name='core'",
+                    ).fetchone()
+                    if module is None:
+                        raise ValueError("Core owner unavailable")
+                    expected_core_snapshot = list(module)
+        except (ValueError, sqlite3.Error):
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id="", requested_by=requested_by, stage="fence",
+                code="CORE_INTENT_STALE", message="Startup could not establish the persisted routing owner.",
+            )
+        startup_fence["startup_routing_digest"] = startup_routing_digest(startup_routing)
+
     return run_apply_mutation(
         intent=INTENT_SET_GLOBAL_MODE,
         payload={
             "mode": mode,
+            **startup_fence,
+            **({"require_core_only_reapply": True} if require_core_only_reapply else {}),
             "expected_selection_revision": expected_selection_revision,
             "expected_core_revision": expected_core_revision,
             "expected_core_snapshot": list(expected_core_snapshot) if expected_core_snapshot is not None else None,

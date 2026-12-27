@@ -3,24 +3,30 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from fwrouter_api.adapters.external_services.counters import client_counter, legacy_client_provider
+from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_XRAY
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.core_intent import read_core_intent_revision
 from fwrouter_api.services.dataplane_nft_sets import _safe_set_suffix
-from fwrouter_api.services.subject_taxonomy import subject_needs_transparent_policy
+from fwrouter_api.services.subject_taxonomy import (
+    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
+    explicit_external_client_contract_for_subject,
+    subject_needs_transparent_policy,
+)
 from fwrouter_api.services.subjects import list_subjects
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
 from fwrouter_api.services.traffic import MAX_ACCOUNTING_SAMPLES
 
 
-def _active_subjects(*, xray: bool = False) -> list[dict[str, Any]] | None:
+def _active_subjects(*, explicit_clients: bool = False) -> list[dict[str, Any]] | None:
     """Scan 500-row pages; reject an oversized or non-advancing inventory."""
     result = []
     cursor = ""
     while True:
         params = dict(is_active=True, include_deleted=False, limit=500, after_subject_id=cursor)
-        if xray:
-            page = list_subjects(subject_type="explicit_external_client", include_detail=False, **params)
+        if explicit_clients:
+            page = list_subjects(subject_type=EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, include_detail=False, **params)
         else:
             page = list_subjects_with_effective_state(**params)
         result.extend(page)
@@ -34,9 +40,52 @@ def _active_subjects(*, xray: bool = False) -> list[dict[str, Any]] | None:
         cursor = next_cursor
 
 
+def _client_provider(subject: dict[str, Any]) -> str | None:
+    stored_type = str(subject.get("stored_subject_type") or subject.get("subject_type") or "")
+    kind = str(subject.get("implementation_kind") or "").strip().lower()
+    contract = explicit_external_client_contract_for_subject(stored_type, kind)
+    if contract is not None:
+        return contract["provider"]
+    # Old canonical rows were saved before implementation_kind was populated.
+    # An explicit, unrecognized implementation must never inherit an ID prefix.
+    if stored_type == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE and kind in ("", "unknown"):
+        return legacy_client_provider(str(subject.get("subject_id") or ""))
+    return None
+
+
+def active_client_counters() -> dict[str, dict[str, str]] | None:
+    """Return all required client counters, or None for an incomplete inventory."""
+    subjects = _active_subjects(explicit_clients=True)
+    if subjects is None:
+        return None
+    expected: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
+    for subject in subjects:
+        subject_id = str(subject.get("subject_id") or "")
+        counter = client_counter(_client_provider(subject) or "")
+        if not counter or not subject_id or subject_id in seen:
+            return None
+        seen.add(subject_id)
+        expected[counter.key(subject_id)] = {
+            "subject_id": subject_id, "path": counter.path, "source": counter.source,
+        }
+    return expected
+
+
 def active_xray_subject_ids() -> set[str] | None:
-    subjects = _active_subjects(xray=True)
-    return None if subjects is None else {str(item["subject_id"]) for item in subjects}
+    """Limit the native Xray reader to its own registered subjects."""
+    subjects = _active_subjects(explicit_clients=True)
+    if subjects is None:
+        return None
+    known: set[str] = set()
+    for subject in subjects:
+        if _client_provider(subject) != RUNTIME_ID_XRAY:
+            continue
+        subject_id = str(subject.get("subject_id") or "")
+        if not subject_id or subject_id in known:
+            return None
+        known.add(subject_id)
+    return known
 
 
 def native_traffic_bindings() -> dict[str, Any]:
@@ -91,37 +140,34 @@ def native_traffic_bindings() -> dict[str, Any]:
 
 
 def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
-    # This fixed allowlisted reader only asks the already-running Xray API for
-    # counters. It does not initialize, restart, or otherwise manage Xray.
-    result = DEFAULT_SCRIPT_RUNNER.run("xray_traffic_collect", timeout_seconds=15)
-    if not result.ok:
-        return {
-            "schema_version": 1,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "complete": False,
-            "enabled": None,
-            "inventory_revision": inventory_revision,
-            "traffic_samples": [],
-        }
     import json
 
+    known = active_xray_subject_ids()
+    empty = {
+        "schema_version": 1,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "complete": False,
+        "enabled": None,
+        "inventory_revision": inventory_revision,
+        "traffic_samples": [],
+    }
+    if known is None:
+        return empty
+    if not known:
+        return {**empty, "complete": True, "enabled": False}
+    counter = client_counter(RUNTIME_ID_XRAY)
+    if counter is None or counter.script_id is None:
+        return empty
+    result = DEFAULT_SCRIPT_RUNNER.run(counter.script_id, timeout_seconds=15)
+    if not result.ok:
+        return empty
     try:
         payload = json.loads(result.stdout)
     except (TypeError, ValueError):
-        payload = None
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
-        return {
-            "schema_version": 1,
-            "collected_at": datetime.now(timezone.utc).isoformat(),
-            "complete": False,
-            "enabled": None,
-            "inventory_revision": inventory_revision,
-            "traffic_samples": [],
-        }
-    known = active_xray_subject_ids()
-    if known is None:
-        known = set()
-        payload["complete"] = False
+        return empty
+    if (not isinstance(payload, dict) or type(payload.get("schema_version")) is not int
+            or payload["schema_version"] != 1):
+        return empty
     samples = payload.get("traffic_samples")
     if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:
         payload["complete"] = False
@@ -129,32 +175,30 @@ def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
     sanitized = []
     seen_subjects: set[str] = set()
     for sample in samples:
-        if not isinstance(sample, dict) or str(sample.get("subject_id") or "") not in known:
+        if (not isinstance(sample, dict) or not isinstance(sample.get("subject_id"), str)
+                or sample["subject_id"] not in known):
             payload["complete"] = False
             continue
-        try:
-            rx_bytes = int(sample.get("rx_bytes"))
-            tx_bytes = int(sample.get("tx_bytes"))
-        except (TypeError, ValueError):
+        rx_bytes = sample.get("rx_bytes")
+        tx_bytes = sample.get("tx_bytes")
+        if type(rx_bytes) is not int or type(tx_bytes) is not int or rx_bytes < 0 or tx_bytes < 0:
             payload["complete"] = False
             continue
-        if rx_bytes < 0 or tx_bytes < 0:
-            payload["complete"] = False
-            continue
-        subject_id = str(sample["subject_id"])
-        counter_epoch = str(sample.get("counter_epoch") or "")
-        if (str(sample.get("counter_key") or "") != f"xray:subject:{subject_id}"
-                or not counter_epoch or subject_id in seen_subjects):
+        subject_id = sample["subject_id"]
+        counter_epoch = sample.get("counter_epoch")
+        if (sample.get("counter_key") != counter.key(subject_id) or sample.get("path") != counter.path
+                or not isinstance(counter_epoch, str) or not counter_epoch or len(counter_epoch) > 256
+                or subject_id in seen_subjects):
             payload["complete"] = False
             continue
         seen_subjects.add(subject_id)
         sanitized.append({
-            "counter_key": str(sample.get("counter_key") or ""),
-            "subject_id": str(sample["subject_id"]),
-            "path": "vpn",
+            "counter_key": counter.key(subject_id),
+            "subject_id": subject_id,
+            "path": counter.path,
             "rx_bytes": rx_bytes,
             "tx_bytes": tx_bytes,
-            "metadata": {"source": "xray_api", "counter_epoch": counter_epoch},
+            "metadata": {"source": counter.source, "counter_epoch": counter_epoch},
         })
     if known - seen_subjects:
         payload["complete"] = False

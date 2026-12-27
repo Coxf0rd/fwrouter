@@ -1170,7 +1170,7 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
         ("xray", healthcheck, {}, ["capabilities"]),
         *[
             (target, healthcheck, capabilities, ["proxy_or_transparent_endpoint", "tcp_redir_port", "udp_tproxy_port"])
-            for target in ("mihomo", "", "unknown")
+            for target in ("mihomo", "")
         ],
     ):
         incomplete = preview(target, endpoints, declared_capabilities)
@@ -1178,6 +1178,15 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
         assert incomplete["readiness"]["state"] == "incomplete"
         assert incomplete["readiness"]["details"]["active_as_runtime_adapter"] is False
         assert incomplete["readiness"]["missing_fields"] == missing
+
+    unknown = client.post("/api/v2/ui/external-connections/preview", json={
+        "connection_id": draft_id, "label": "Unknown runtime",
+        "connection_type": "external_vpn_module", "replacement_target": "unknown",
+        "endpoints": healthcheck, "capabilities": capabilities,
+    }).json()
+    assert unknown["ok"] is False
+    assert unknown["error"]["fields"]["replacement_target"] == "unsupported"
+    assert get_external_connection(draft_id) is None
 
     incomplete_same_id = preview("xray", {}, {}, connection_id="connection-a")
     assert incomplete_same_id["ok"] is False
@@ -3123,7 +3132,7 @@ def test_list_ui_clients_reuses_cached_traffic_and_effective_state(monkeypatch, 
     traffic_calls: list[int] = []
     effective_calls: list[int] = []
 
-    original_effective = "fwrouter_api.services.ui_state.list_subjects_with_effective_state"
+    original_effective = "fwrouter_api.services.ui_state_common.list_subjects_with_effective_state"
 
     def _traffic_maps():
         traffic_calls.append(1)
@@ -3139,7 +3148,7 @@ def test_list_ui_clients_reuses_cached_traffic_and_effective_state(monkeypatch, 
             {"subject_id": "lan:aa-bb", "effective_state": {"effective_mode": "direct", "mode_source": "global"}},
         ]
 
-    monkeypatch.setattr("fwrouter_api.services.ui_state._load_traffic_maps", _traffic_maps)
+    monkeypatch.setattr("fwrouter_api.services.ui_state_common._load_traffic_maps", _traffic_maps)
     monkeypatch.setattr(original_effective, _effective)
 
     first = list_ui_clients()

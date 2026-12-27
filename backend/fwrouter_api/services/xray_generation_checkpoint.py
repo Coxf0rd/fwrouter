@@ -19,6 +19,21 @@ def _xray_generation_checkpoint_path(adapter: Any) -> Path:
     return Path(configured_path).parent / ".generation" / "generation-checkpoint.json"
 
 
+def generation_checkpoint_state(path: Path) -> str:
+    """Distinguish absence from a marker that cannot safely be read or replaced."""
+    try:
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            return "unsafe"
+        entry = path.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unsafe"
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        return "unsafe"
+    return "present"
+
+
 def _legacy_admission_checkpoint_payload(path: Path) -> dict[str, Any] | None:
     try:
         info = path.lstat()
@@ -155,4 +170,5 @@ __all__ = [
     "_legacy_admission_checkpoint_payload",
     "_xray_generation_checkpoint_path",
     "build_native_validation_proof",
+    "generation_checkpoint_state",
 ]

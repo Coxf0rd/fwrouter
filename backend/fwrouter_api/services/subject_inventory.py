@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptResult, S
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.external_ingress import external_ingress_clients_from_script_result
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.subject_taxonomy import (
@@ -106,18 +108,29 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return {"value": value}
 
 
-def _load_json_lines(stdout: str) -> list[dict[str, Any]]:
+def _docker_snapshot(stdout: str) -> list[dict[str, Any]]:
+    """Only a complete, unambiguous snapshot can retire a saved Docker subject."""
     items: list[dict[str, Any]] = []
+    identities: set[str] = set()
     for line in stdout.splitlines():
-        raw = line.strip()
-        if not raw:
+        if not line.strip():
             continue
-        try:
-            loaded = json.loads(raw)
-            if isinstance(loaded, dict):
-                items.append(loaded)
-        except json.JSONDecodeError:
-            continue
+        item = decode_artifact_json(line)
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Docker record")
+        container_id = item.get("ID") or item.get("Id")
+        if not isinstance(container_id, str) or not container_id.strip():
+            raise ValueError("Missing Docker identity")
+        if "Inspect" in item:
+            inspect = item["Inspect"]
+            full_id = inspect.get("Id") if isinstance(inspect, dict) else None
+            if not isinstance(full_id, str) or not full_id.startswith(container_id):
+                raise ValueError("Incomplete Docker inspect")
+        identity = _docker_subject_id(item)
+        if identity in identities:
+            raise ValueError("Ambiguous Docker identity")
+        identities.add(identity)
+        items.append(item)
     return items
 
 
@@ -143,7 +156,7 @@ def _docker_subject_id(item: dict[str, Any]) -> str:
 
 
 def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    rows = _load_json_lines(result.stdout)
+    rows = _docker_snapshot(result.stdout)
     records: list[SubjectInventoryRecord] = []
 
     for item in rows:
@@ -316,7 +329,7 @@ def _external_ingress_records(
             continue
         subject_id_prefix = str(item.get("subject_id_prefix") or f"{item_connection_id}:")
         node_id = str(item.get("provider_node_id") or item.get("node_id") or item.get("id") or "").strip()
-        provider_ip = str(item.get("ip_address") or item.get("tailscale_ip") or item.get("ip") or "").strip()
+        provider_ip = str(item.get("ip_address") or item.get(str(contract["identity_kind"])) or item.get("ip") or "").strip()
         hostname = str(item.get("hostname") or item.get("display_name") or item.get("name") or "").strip()
         stable = str(item.get("stable_key") or node_id or provider_ip or hostname).strip()
         if not stable:
@@ -393,12 +406,14 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
 
 
 def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else []
-    except json.JSONDecodeError:
-        payload = []
-    items = payload if isinstance(payload, list) else [payload] if isinstance(payload, dict) else []
-    records = _structured_host_records([item for item in items if isinstance(item, dict)])
+    payload = decode_artifact_json(result.stdout)
+    items = [payload] if isinstance(payload, dict) else payload
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError("Invalid host inventory")
+    records = _structured_host_records(items)
+    if (len(records) != len(items) or len({record.subject_id for record in records}) != len(records)
+            or any(type(item.get("is_active", True)) is not bool for item in items)):
+        raise ValueError("Ambiguous host inventory")
     return records, {
         "source": "host_services",
         "services_count": len(records),
@@ -408,10 +423,14 @@ def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRe
 def _xray_records() -> list[SubjectInventoryRecord]:
     records: list[SubjectInventoryRecord] = []
     clients = DEFAULT_XRAY_ADAPTER.list_clients()
-
+    identities: set[str] = set()
     for client in clients:
         stable_identity = client.client_uuid or client.client_id
-        subject_id = f"xray:{_safe_slug(stable_identity)}"
+        slug = _safe_slug(stable_identity) if isinstance(stable_identity, str) else ""
+        if not slug or slug in identities or type(client.enabled) is not bool:
+            raise ValueError("Ambiguous Xray inventory")
+        identities.add(slug)
+        subject_id = f"xray:{slug}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -705,7 +724,7 @@ def _verified_external_inventory_records(
     from fwrouter_api.services.external_ingress import external_ingress_clients_from_payload
     from fwrouter_api.services.external_source_observations import external_peer_collection
 
-    payload = json.loads(result.stdout) if result.stdout.strip() else None
+    payload = decode_artifact_json(result.stdout)
     if not isinstance(payload, dict) or not connection_id or payload.get("ok", True) is not True:
         return [], False
 
@@ -785,12 +804,9 @@ def sync_subject_inventory(
 
     if discover_docker:
         try:
-            try:
-                docker_result = _run_script("docker_inventory")
-            except ScriptRunnerError:
-                docker_result = _run_script("docker_ps")
-            if not docker_result.ok and docker_result.script_id == "docker_inventory":
-                docker_result = _run_script("docker_ps")
+            # A bare docker ps after a failed inspect has no address or
+            # process evidence and cannot replace the last complete snapshot.
+            docker_result = _run_script("docker_inventory")
             if docker_result.ok:
                 docker_records, docker_source = _extract_docker_records(docker_result)
                 records_by_type["docker"].extend(docker_records)
@@ -801,15 +817,15 @@ def sync_subject_inventory(
                     {
                         "source": "docker_ps",
                         "error_code": "DOCKER_PS_FAILED",
-                        "message": docker_result.stderr.strip() or "docker_ps failed.",
+                        "message": "Docker inventory unavailable. Previous observations retained.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, RecursionError, subprocess.SubprocessError):
             warnings.append(
                 {
                     "source": "docker_ps",
                     "error_code": "DOCKER_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Docker inventory could not be verified.",
                 }
             )
 
@@ -826,15 +842,15 @@ def sync_subject_inventory(
                     {
                         "source": "host_services",
                         "error_code": "HOST_DISCOVERY_FAILED",
-                        "message": host_result.stderr.strip() or "host_services failed.",
+                        "message": "Host services unavailable.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, subprocess.SubprocessError):
             warnings.append(
                 {
                     "source": "host_services",
                     "error_code": "HOST_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Host inventory could not be verified.",
                 }
             )
 
@@ -882,11 +898,9 @@ def sync_subject_inventory(
         contract_collector_config = (
             contract.get("collector_config") if isinstance(contract.get("collector_config"), dict) else {}
         )
-        script_id = str(
-            collector_config.get("script_id")
-            or contract_collector_config.get("script_id")
-            or ""
-        ).strip()
+        script_id = str(contract_collector_config.get("script_id") or "").strip()
+        if collector_config.get("script_id") and collector_config["script_id"] != script_id:
+            script_id = ""
         if not script_id:
             warnings.append(
                 {
@@ -925,15 +939,15 @@ def sync_subject_inventory(
                     {
                         "source": script_id,
                         "error_code": f"{provider.upper()}_STATUS_FAILED",
-                        "message": probe_result.stderr.strip() or f"{script_id} failed.",
+                        "message": "External inventory unavailable.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, subprocess.SubprocessError):
             warnings.append(
                 {
                     "source": script_id,
                     "error_code": f"{provider.upper()}_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Inventory could not be verified. Previous observations retained.",
                 }
             )
 
@@ -945,12 +959,12 @@ def sync_subject_inventory(
                 "adapter": "xray",
                 "clients_count": len(records_by_type[EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE]),
             }
-        except Exception as exc:
+        except Exception:
             warnings.append(
                 {
                     "source": "xray_adapter",
                     "error_code": "XRAY_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Inventory could not be verified. Previous observations retained.",
                 }
             )
 
@@ -961,8 +975,8 @@ def sync_subject_inventory(
     settings = get_settings()
 
     refreshed_subject_types.update(refreshed_external_connections_by_type)
-    if host_services:
-        refreshed_subject_types.add("host")
+    # Explicit host rows can supplement a snapshot but cannot establish
+    # absence when discovery was disabled or failed.
 
     for subject_type, records in records_by_type.items():
         seen_subject_ids: set[str] = set()

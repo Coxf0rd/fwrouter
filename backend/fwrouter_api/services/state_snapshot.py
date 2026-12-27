@@ -449,7 +449,7 @@ class StateSnapshot:
             }
 
         adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
-        operations = runtime_adapter_operations(adapter, registration=registration)
+        operations = runtime_adapter_operations(adapter, registration=registration, requires=(RUNTIME_CAPABILITY_HEALTH,))
         capabilities = runtime_capabilities(adapter)
         health_method = getattr(operations, "health", None) if operations is not None else None
         health_capable = RUNTIME_CAPABILITY_HEALTH in capabilities and callable(health_method)

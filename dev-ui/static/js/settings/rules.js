@@ -79,8 +79,8 @@ export function renderPolicy() {
         "Source, phases and runtime application.",
       );
   $("refilterFacts").innerHTML = readOnly ? facts([
-    // This facade does not expose a separate verified Re-filter operation.
-    [l("Результат операции Re-filter", "Re-filter operation outcome"), badgeOf(outcomes, "unknown")],
+    // This facade does not expose a separate verified Rules operation.
+    [l("Результат обновления правил", "Rule update outcome"), badgeOf(outcomes, "unknown")],
   ]) : facts([
     [l("Источник правил", "Rule source"), text(r?.source)],
     [l("Последняя попытка", "Last attempt"), esc(stamp(r?.lastAttemptAt))],
@@ -139,14 +139,14 @@ export function renderPolicy() {
     !has("getRefilterOperation");
   update.title =
     !has("startRefilterUpdate") || !has("getRefilterOperation")
-      ? l("Требуется API Re-filter", "Re-filter API required")
+      ? l("Требуется API обновления правил", "Rule update API required")
       : policyError && !jobId
         ? l("Сначала обновите политику", "Refresh policy first")
         : "";
   update.querySelector("span").textContent =
     jobId && !refilterBusy
       ? l("Проверить операцию", "Check operation")
-      : l("Обновить Re-filter", "Update Re-filter");
+      : l("Обновить правила", "Update rules");
   showPending(update, refilterBusy);
   showPending($("refreshPolicy"), policyBusy);
   $("refreshPolicy").disabled = policyBusy || !has("getRules");
@@ -280,7 +280,7 @@ async function updateRefilter() {
             typeof reply.error === "string"
               ? reply.error
               : (reply.error?.message ??
-                  l("Ошибка обновления Re-filter", "Re-filter update failed")),
+                  l("Ошибка обновления правил", "Rules update failed")),
             { kind: "error" },
           );
         } else if (
@@ -290,12 +290,12 @@ async function updateRefilter() {
           ) &&
           (reply.refilter?.runtime ?? policy.refilter?.runtime) === "applied"
         )
-          notify(l("Re-filter обновлён", "Re-filter updated"));
+          notify(l("Правила обновлены", "Rules updated"));
         else
           notify(
             l(
-              "Применение Re-filter не подтверждено",
-              "Re-filter application not confirmed",
+              "Применение правил не подтверждено",
+              "Rule application not confirmed",
             ),
             { kind: "notice" },
           );

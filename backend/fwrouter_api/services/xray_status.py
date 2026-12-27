@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
-from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
+from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER, XrayHealth, XrayRuntimeState
+from fwrouter_api.services.artifacts import decode_artifact_json, read_regular_artifact
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 from fwrouter_api.services.xray_runtime_state import (
     _load_xray_bindings_state,
@@ -13,6 +13,8 @@ from fwrouter_api.services.xray_runtime_state import (
     _sync_xray_module_runtime_state,
     _xray_bindings_path,
     _xray_config_egress_summary,
+    xray_ownership_released,
+    xray_runtime_not_configured,
 )
 
 
@@ -51,20 +53,43 @@ def _managed_identity_sets(
 
 
 def _get_xray_status_uncached() -> dict[str, Any]:
-    health = DEFAULT_XRAY_ADAPTER.health()
+    persisted = _module_state("xray")
+    return _project_xray_status(persisted, DEFAULT_XRAY_ADAPTER.health(), observe=True)
+
+
+def _project_xray_status(
+    persisted: dict[str, Any] | None, health: XrayHealth, *, observe: bool,
+) -> dict[str, Any]:
+    from fwrouter_api.services.xray_generation_checkpoint import generation_checkpoint_state
+
+    bindings_state = _load_xray_bindings_state() if observe else {}
+    unavailable = not observe or health.details.get("error_code") == "XRAY_ADAPTER_UNAVAILABLE"
+    if observe and unavailable and xray_runtime_not_configured(
+        module=persisted, subjects=[], bindings=bindings_state, adapter=DEFAULT_XRAY_ADAPTER,
+    ):
+        health = XrayHealth(XrayRuntimeState.NOT_CONFIGURED, message="Xray is not configured.",
+                            details={"adapter": "none"})
     details = dict(health.details)
-    bindings_state = _load_xray_bindings_state()
     generation_checkpoint = Path(_xray_bindings_path()).parent / ".generation" / "generation-checkpoint.json"
-    generation_pending = generation_checkpoint.exists()
-    generation_phase = "pending"
-    if generation_pending:
+    marker = generation_checkpoint_state(generation_checkpoint)
+    generation_pending = marker != "absent"
+    generation_phase = "recovery_required" if marker == "unsafe" else "pending"
+    if marker == "present":
         try:
-            checkpoint_data = json.loads(generation_checkpoint.read_text(encoding="utf-8"))
-            generation_phase = str(checkpoint_data.get("phase") or "pending")
-        except Exception:
+            checkpoint_data = decode_artifact_json(read_regular_artifact(generation_checkpoint, maximum_bytes=65536))
+            if not isinstance(checkpoint_data, dict) or not isinstance(checkpoint_data.get("phase"), str):
+                raise ValueError("Invalid generation phase")
+            generation_phase = checkpoint_data["phase"] or "pending"
+        except (OSError, ValueError):
+            marker = "unsafe"
             generation_phase = "recovery_required"
-    egress = _xray_config_egress_summary()
-    module = _module_state("xray") or {
+    if unavailable:
+        # Without the runtime owner, never probe ports, parse active config,
+        # or infer an applied binding from a stale on-disk snapshot.
+        egress = {"state": "unknown", "traffic_available": False, "outbounds_count": 0, "outbounds": []}
+    else:
+        egress = _xray_config_egress_summary()
+    module = persisted or {
         "module_name": "xray",
         "desired_state": "disabled",
         "lifecycle_mode": "none",
@@ -77,6 +102,12 @@ def _get_xray_status_uncached() -> dict[str, Any]:
     }
 
     clients_count = int(details.get("clients_count") or 0)
+    if unavailable:
+        # Preserve only well-formed historical counts, never claim live verification.
+        bindings_state = {
+            key: value for key, value in bindings_state.items()
+            if key in {"bindings_count", "applied_count", "handoff_count"} and type(value) is int and value >= 0
+        }
     bindings_count = int(bindings_state.get("bindings_count") or 0)
     applied_count = int(bindings_state.get("applied_count") or 0)
     applied_bindings = bindings_state.get("bindings") if isinstance(bindings_state.get("bindings"), list) else []
@@ -168,13 +199,32 @@ def _get_xray_status_uncached() -> dict[str, Any]:
     elif generation_parity.get("ok") is False:
         message = "Xray managed client bindings have runtime drift and require reconciliation."
 
-    module = _sync_xray_module_runtime_state(
-        module=module,
-        runtime_running=runtime_running,
-        forced_vpn_ready=forced_vpn_ready,
-        traffic_available=traffic_available,
-        message=message,
-    )
+    # Missing code and unreadable artifacts are not runtime observations.
+    # Preserve the last durable state and its diagnostics for reinstallation.
+    if unavailable or xray_ownership_released(module):
+        message = health.message
+        forced_vpn_ready = traffic_available = False
+        verified_count = 0
+    elif marker == "unsafe" or bindings_state.get("error_code"):
+        message = "Xray generation evidence is unavailable. Recovery is required."
+        forced_vpn_ready = traffic_available = False
+        verified_count = 0
+    else:
+        module = _sync_xray_module_runtime_state(
+            module=module,
+            runtime_running=runtime_running,
+            forced_vpn_ready=forced_vpn_ready,
+            traffic_available=traffic_available,
+            message=message,
+        )
+        if module is None:
+            # A handoff or disable raced the probe. Drop the entire observation.
+            return _project_xray_status(
+                _module_state("xray"),
+                XrayHealth(XrayRuntimeState.NOT_CONFIGURED, message="Xray ownership or intent changed.",
+                           details={"adapter": "none"}),
+                observe=False,
+            )
 
     return {
         "adapter": details.get("adapter", "xray"),

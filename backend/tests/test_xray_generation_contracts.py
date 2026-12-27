@@ -465,7 +465,7 @@ def test_identity_projection_reference_hash_tracks_subject_and_snapshot_rows(
 @pytest.mark.parametrize("changed_name", [
     "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
     "xray_generation_fingerprint.py", "xray_profile_planning.py",
-    "xray_generation_observation.py", "xray_generation_views.py",
+    "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",
     "xray_generation_staging.py", "module_attribute_aliases.py", "artifacts.py",
 ])
 def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
@@ -479,7 +479,7 @@ def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
     names = (
         "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
         "xray_generation_fingerprint.py", "xray_profile_planning.py",
-        "xray_generation_observation.py", "xray_generation_views.py",
+        "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",
         "xray_generation_staging.py", "module_attribute_aliases.py", "artifacts.py",
     )
     for name in names:
@@ -492,3 +492,26 @@ def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
     after = fingerprint._source_fingerprint()
     assert after[changed_name] == hashlib.sha256(b"changed-source-bytes").hexdigest()
     assert {name for name in before if before[name] != after[name]} == {changed_name}
+
+
+@pytest.mark.parametrize("filename", [
+    "managed_components.py", "container_identity.py", "mihomo_common.py", "mihomo_http.py",
+    "xray_common.py", "xray_real.py",
+])
+def test_split_adapter_source_changes_invalidate_mihomo_receipts(monkeypatch, tmp_path, filename):
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprint
+
+    monkeypatch.setattr(fingerprint, "__file__", str(tmp_path / "services/mihomo_reconcile_fingerprint.py"))
+    path = tmp_path / "adapters" / filename
+    path.parent.mkdir()
+    key = f"adapters/{filename}"
+    absent = fingerprint._source_fingerprint()
+    assert absent[key] is None
+    path.write_bytes(b"first")
+    installed = fingerprint._source_fingerprint()
+    assert installed[key] is not None
+    path.write_bytes(b"second")
+    updated = fingerprint._source_fingerprint()
+    assert {name for name in installed if installed[name] != updated[name]} == {key}
+    path.rename(path.with_suffix(".removed"))
+    assert fingerprint._source_fingerprint() == absent

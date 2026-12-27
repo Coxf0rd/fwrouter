@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from _core_native_support import seed_native_binding
 from _test_support import configure_test_state_dir as _configure_env
 from fwrouter_api.db.connection import db_session, initialize_database
 
@@ -52,7 +54,7 @@ def _core_bypass_job_failure_context(job: dict) -> dict[str, str | None]:
     }
 
 
-def _stub_core_native_proof(monkeypatch) -> None:
+def _stub_core_native_proof(monkeypatch, tmp_path) -> None:
     """Keep local bypass tests synthetic; never inspect this host's runtime context."""
     runtime_context = {
         "boot_id": "00000000-0000-0000-0000-000000000001",
@@ -99,6 +101,7 @@ def _stub_core_native_proof(monkeypatch) -> None:
             "ok": True,
             "apply_id": manifest["plan_id"],
             "manifest_hash": manifest_hash(manifest),
+            "native_binding": seed_native_binding(monkeypatch, tmp_path, manifest),
             "traffic_enforcement_guaranteed": True,
             "active_mode_matches_intent": True,
             "enforcement_level": {
@@ -111,7 +114,7 @@ def _stub_core_native_proof(monkeypatch) -> None:
         }
 
     monkeypatch.setattr(
-        "fwrouter_api.services.xray_subscription_service._collect_legacy_admission_core_native_proof",
+        "fwrouter_api.services.core_native_proof.collect_core_native_proof",
         collect_proof,
     )
 
@@ -305,7 +308,7 @@ def test_core_bypass_enable_and_disable_roundtrip(
     monkeypatch.setenv("FWROUTER_WATCHDOG_SCHEDULER_ENABLED", "true")
     get_settings.cache_clear()
     initialize_database()
-    _stub_core_native_proof(monkeypatch)
+    _stub_core_native_proof(monkeypatch, tmp_path)
     adapter = _install_successful_unit_apply(monkeypatch)
     register_extended_handlers(get_default_job_manager())
     set_module_desired_state("watchdog", "enabled", run_now=False)
@@ -350,7 +353,7 @@ def test_bypass_restore_serializes_dependent_intent_and_does_not_resurrect_snaps
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _stub_core_native_proof(monkeypatch)
+    _stub_core_native_proof(monkeypatch, tmp_path)
     adapter = _install_successful_unit_apply(monkeypatch)
     register_extended_handlers(get_default_job_manager())
     set_module_desired_state("watchdog", "enabled", requested_by="pytest", run_now=False)

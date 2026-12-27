@@ -12,12 +12,20 @@ from threading import RLock
 from typing import Any
 from urllib.parse import urlencode
 
+from fwrouter_api.adapters.external_services.counters import (
+    client_counter_scripts, initial_activity_kind, is_client_counter, named_counter_subject,
+)
+from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
+from fwrouter_api.adapters.runtimes.vpn import GLOBAL_COUNTER_DEFAULTS
 from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
+from fwrouter_api.adapters.metrics_contract import decode_metrics_object, require_metrics_version
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
-from fwrouter_api.services.external_connections_registry import get_external_connection
+from fwrouter_api.services.external_connections_registry import (
+    _get_external_connection, collection_identity, get_external_connection,
+)
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 
 TRAFFIC_PATHS = {"direct", "vpn", "blocked"}
@@ -127,9 +135,9 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
         total_bytes += len(raw)
         if total_bytes > 5 * 1024 * 1024:
             raise ValueError("Metrics source response exceeds total size bound.")
-        payload = json.loads(raw.decode("utf-8"))
-        if (not isinstance(payload, dict) or payload.get("schema_version") != 1
-                or payload.get("source") != adapter["source"] or payload.get("period_timezone") != "UTC"
+        payload = decode_metrics_object(raw)
+        require_metrics_version(payload)
+        if (payload.get("source") != adapter["source"] or payload.get("period_timezone") != "UTC"
                 or not isinstance(payload.get("traffic_monthly"), list)
                 or len(payload["traffic_monthly"]) > 500):
             raise ValueError("Unsupported metrics monthly response.")
@@ -249,24 +257,12 @@ def _normalize_sample(payload: dict[str, Any]) -> tuple[TrafficCounterSample | N
                 path = "direct"
 
             if not subject_id:
-                # Map name to subject_id with common prefixes
-                for prefix in ["lan_", "host_", "tailscale_", "docker_", "xray_", "fwrouter_"]:
-                    if name.startswith(prefix):
-                        remainder = name[len(prefix):]
-                        if prefix == "tailscale_":
-                            if remainder.startswith("node_"):
-                                remainder = remainder[len("node_"):]
-                            subject_id = f"tailscale-node:{remainder.replace('_', '-')}"
-                        else:
-                            subject_id = prefix.replace("_", ":") + remainder.replace("_", "-")
-                        break
-                if not subject_id:
-                    subject_id = name.replace("_", ":")
-        elif counter_key == "mihomo:global":
-            if not subject_id:
-                subject_id = "fwrouter:global"
+                subject_id = named_counter_subject(name)
+        elif counter_key in GLOBAL_COUNTER_DEFAULTS:
+            default_subject, default_path = GLOBAL_COUNTER_DEFAULTS[counter_key]
+            subject_id = subject_id or default_subject
             if path not in TRAFFIC_PATHS:
-                path = "vpn"
+                path = default_path
 
     if not counter_key:
         return None, {"code": "COUNTER_KEY_REQUIRED", "message": "counter_key is required."}
@@ -329,42 +325,64 @@ def _bind_external_connection_metadata(
     sample: TrafficCounterSample,
     *,
     collector: str,
+    accounting_snapshot: bool = False,
 ) -> tuple[TrafficCounterSample | None, dict[str, Any] | None]:
     metadata = dict(sample.metadata)
-    external_connection_id = str(metadata.get("connection_id") or "").strip()
-    explicit_reference = bool(external_connection_id)
+    declared_id = str(metadata.get("connection_id") or "").strip().lower()
+    collector_id = _external_connection_id_from_collector(collector)
+    if declared_id and collector_id and declared_id != collector_id:
+        return None, {
+            "code": "EXTERNAL_CONNECTION_ID_MISMATCH",
+            "message": "Collector and sample must reference the same connection.",
+        }
+    external_connection_id = collector_id or declared_id
+    signal = str(metadata.get("watchdog_signal") or "").strip().lower()
+    response_signal = signal in {"adapter_response", "external_vpn_module_response"}
     if not external_connection_id:
-        inferred = _external_connection_id_from_collector(collector)
-        if inferred:
-            external_connection_id = inferred
-            explicit_reference = True
-    if not external_connection_id:
+        if (response_signal or metadata.get("external_system_id") or metadata.get("connection_type")
+                or str(collector).strip().lower() in {"external_connection:", "external_client:"}):
+            return None, {
+                "code": "EXTERNAL_CONNECTION_ID_REQUIRED",
+                "message": "External samples require a registered connection_id.",
+            }
         return sample, None
 
     system = get_external_connection(external_connection_id)
     if system is None:
-        if not explicit_reference:
-            return sample, None
         return None, {
             "code": "EXTERNAL_SYSTEM_NOT_REGISTERED",
-            "message": f"External connection is not registered: {external_connection_id}.",
+            "message": "External connection is not registered.",
         }
 
-    connection_type = str(system.get("connection_type") or "").strip().lower()
-    if connection_type == "external_management":
+    from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
+
+    role = connection_role(system, runtime_role_for_replacement_target)
+    operations = ROLE_OPERATIONS[role]
+    required = "accounting_snapshot" if accounting_snapshot else "traffic_samples"
+    if required not in operations or system.get("enabled") is False:
         return None, {
             "code": "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED",
-            "message": (
-                "external_management connections may call management API, "
-                "but must not submit traffic accounting samples."
-            ),
+            "message": "This external connection cannot supply these traffic samples.",
+        }
+    can_report_response = response_signal and "adapter_response" in operations and sample.path == "vpn"
+    claims_native = not accounting_snapshot and (
+        str(metadata.get("source") or "").strip().lower() == "nftables"
+        or _is_client_stats_sample(sample)
+        or sample.counter_key.startswith(("nft:", "fwrouter:"))
+        or sample.counter_key in GLOBAL_COUNTER_DEFAULTS
+    )
+    if claims_native or (signal and not can_report_response):
+        return None, {
+            "code": "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED",
+            "message": "The connection cannot claim this watchdog signal or native source.",
         }
 
     metadata["connection_id"] = str(system["connection_id"])
     metadata["external_system_id"] = str(system["connection_id"])
     metadata["external_display_system_id"] = str(system.get("system_id") or system["connection_id"])
     metadata["external_system_label"] = str(system.get("label") or system["connection_id"])
-    metadata["connection_type"] = connection_type
+    metadata["connection_type"] = system["connection_type"]
+    metadata["role"] = role
     metadata["external_runtime_type"] = str(system.get("runtime_type") or "")
     metadata["external_connection_location"] = str(system.get("location") or "")
     return (
@@ -707,11 +725,8 @@ def _delta_from_previous(
     return rx_delta, tx_delta, "delta"
 
 
-def _is_xray_stats_sample(sample: TrafficCounterSample) -> bool:
-    return (
-        sample.counter_key.startswith("xray:subject:")
-        or str(sample.metadata.get("source") or "").strip().lower() == "xray_api"
-    )
+def _is_client_stats_sample(sample: TrafficCounterSample) -> bool:
+    return is_client_counter(sample.counter_key, str(sample.metadata.get("source") or ""))
 
 
 def get_traffic_accounting_state() -> dict[str, Any]:
@@ -951,6 +966,7 @@ def record_traffic_samples(
     dry_run: bool = True,
     _accounting_owner_capability: object | None = None,
     _expected_owner_identity: str | None = None,
+    _expected_connection_identity: str | None = None,
 ) -> dict[str, Any]:
     with _TRAFFIC_ACCOUNTING_LOCK:
         owner = get_external_traffic_accounting_owner()
@@ -971,6 +987,7 @@ def record_traffic_samples(
             collector=collector,
             dry_run=dry_run,
             accounting_owner=owner,
+            expected_connection_identity=_expected_connection_identity,
         )
 
 
@@ -980,6 +997,7 @@ def _record_traffic_samples_unlocked(
     collector: str,
     dry_run: bool,
     accounting_owner: dict[str, Any] | None,
+    expected_connection_identity: str | None = None,
 ) -> dict[str, Any]:
     # Each native delta is measured against the same pre-batch snapshot.
     # Reject ambiguous keys before validation can discard either occurrence.
@@ -1007,14 +1025,16 @@ def _record_traffic_samples_unlocked(
         if error is not None:
             invalid_samples.append({"index": index, "sample": payload, "error": error})
             continue
-        sample, error = _bind_external_connection_metadata(sample, collector=collector)
+        sample, error = _bind_external_connection_metadata(
+            sample, collector=collector, accounting_snapshot=accounting_owner is not None,
+        )
         if error is not None:
-            invalid_samples.append({"index": index, "sample": payload, "error": error})
+            invalid_samples.append({"index": index, "error": error})
             continue
         normalized_samples.append(sample)
 
     processed: list[dict[str, Any]] = []
-    if accounting_owner and invalid_samples:
+    if (accounting_owner or expected_connection_identity) and invalid_samples:
         return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_BATCH_INVALID", "processed_count": 0,
                 "invalid_samples": invalid_samples, "collector": collector}
     skipped_samples: list[dict[str, Any]] = []
@@ -1033,6 +1053,11 @@ def _record_traffic_samples_unlocked(
             connection.execute("BEGIN IMMEDIATE")
             if _traffic_owner_identity(get_external_traffic_accounting_owner()) != _traffic_owner_identity(accounting_owner):
                 return {"ok": False, "error_code": "TRAFFIC_ACCOUNTING_SOURCE_CHANGED", "collector": collector}
+        if expected_connection_identity is not None:
+            current_id = _external_connection_id_from_collector(collector)
+            current = _get_external_connection(connection, current_id) if current_id else None
+            if collection_identity(current) != expected_connection_identity:
+                return {"ok": False, "error_code": "EXTERNAL_CONNECTION_CHANGED", "collector": collector}
         previous_by_key: dict[str, dict[str, Any]] = {}
         if counter_keys:
             placeholders = ",".join("?" for _ in counter_keys)
@@ -1057,6 +1082,19 @@ def _record_traffic_samples_unlocked(
                 for row in rows
             }
 
+        if not accounting_owner:
+            # One service cannot advance an unrelated connection's baseline.
+            for sample in normalized_samples:
+                connection_id = sample.metadata.get("connection_id")
+                previous = previous_by_key.get(sample.counter_key)
+                if not connection_id or not previous:
+                    continue
+                metadata = previous["metadata"]
+                if (metadata.get("accounting_owner_identity", "native") == "native"
+                        and (metadata.get("connection_id") != connection_id
+                             or previous["subject_id"] != sample.subject_id or previous["path"] != sample.path)):
+                    return {"ok": False, "error_code": "EXTERNAL_COUNTER_CONFLICT",
+                            "processed_count": 0, "collector": collector}
         if accounting_owner:
             from fwrouter_api.services.core_intent import read_core_intent_revision
             revisions = {sample.metadata.get("inventory_revision") for sample in normalized_samples}
@@ -1070,7 +1108,7 @@ def _record_traffic_samples_unlocked(
                     continue
                 # A lazy Xray pair can be absent before first use, not after
                 # positive traffic within the same container lifetime.
-                if (_is_xray_stats_sample(sample) and sample.rx_bytes == sample.tx_bytes == 0
+                if (_is_client_stats_sample(sample) and sample.rx_bytes == sample.tx_bytes == 0
                         and (previous["rx_bytes"] or previous["tx_bytes"])
                         and sample.metadata.get("counter_epoch")
                         and sample.metadata["counter_epoch"] == previous["metadata"].get("counter_epoch")):
@@ -1100,6 +1138,11 @@ def _record_traffic_samples_unlocked(
 
         if accounting_owner and set(subject_ids) - existing_subject_ids:
             return {"ok": False, "error_code": "TRAFFIC_SUBJECT_INVENTORY_CHANGED", "processed_count": 0, "collector": collector}
+
+        if any(sample.metadata.get("connection_id") and sample.subject_id not in existing_subject_ids
+               for sample in normalized_samples):
+            return {"ok": False, "error_code": "EXTERNAL_SUBJECT_NOT_FOUND",
+                    "processed_count": 0, "collector": collector}
 
         missing_fwrouter_subject_ids = [
             subject_id
@@ -1251,12 +1294,12 @@ def _record_traffic_samples_unlocked(
             if (
                 previous is None
                 and not accounting_owner
-                and _is_xray_stats_sample(sample)
+                and _is_client_stats_sample(sample)
                 and (sample.rx_bytes > 0 or sample.tx_bytes > 0)
             ):
                 rx_delta = sample.rx_bytes
                 tx_delta = sample.tx_bytes
-                delta_kind = "initial_xray_activity"
+                delta_kind = initial_activity_kind(sample.counter_key, str(sample.metadata.get("source") or ""))
             metadata = {
                 **sample.metadata,
                 "collector": collector,
@@ -1422,6 +1465,8 @@ def collect_traffic_from_script(
         return {"ok": False, "error_code": "EXTERNAL_TRAFFIC_ACCOUNTING_OWNER_CONFLICT", "script_id": script_id}
     if owner:
         return {"ok": True, "skipped": True, "reason": "external_accounting_source_owns_traffic", "script_id": script_id}
+    if script_id != "traffic_collect" and script_id not in client_counter_scripts():
+        return {"ok": False, "error_code": "TRAFFIC_COLLECTOR_NOT_REGISTERED"}
     try:
         result = DEFAULT_SCRIPT_RUNNER.run(script_id, extra_args=extra_args)
     except ScriptRunnerError as exc:

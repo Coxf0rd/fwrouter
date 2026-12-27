@@ -275,7 +275,7 @@ def _managed_release(target: Path, releases: Path, owner_uid: int) -> Path | Non
 
 def _backend_compatibility(lifecycle, backend_source: Path, backend_installed: Path) -> str:
     try:
-        expected = lifecycle._manifest_digest(lifecycle._backend_manifest(backend_source))
+        expected = lifecycle._manifest_digest(lifecycle._source_backend_manifest(backend_source, backend_installed))
         installed = lifecycle._manifest_digest(lifecycle._backend_manifest(backend_installed))
     except Exception as exc:
         raise PublicationError(f"cannot verify installed backend compatibility: {exc}") from exc

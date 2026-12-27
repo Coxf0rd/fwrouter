@@ -805,3 +805,49 @@ def test_summary_cli_rejects_extra_arguments_before_transport(monkeypatch, argv)
         main(argv)
     assert stopped.value.code == 2
     assert requests == []
+
+
+@pytest.mark.parametrize("module_name", ["vpn", "xray"])
+def test_split_headless_external_module_api_and_cli_preserve_ownership(monkeypatch, capsys, module_name):
+    from fastapi.testclient import TestClient
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.cli import main
+    from fwrouter_api.main import create_app
+    from fwrouter_api.services import modules, runtime_adapters
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.db.connection import db_session
+
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(modules, "get_default_job_manager", lambda: pytest.fail("unexpected managed job"))
+    client = TestClient(create_app(enable_startup_tasks=False))
+    with db_session() as connection:
+        revision = read_core_intent_revision(connection)
+    endpoint = f"/api/v2/modules/{module_name}"
+    assert client.post(endpoint + "/lifecycle-mode", json={"lifecycle_mode": "external"}).json()["ok"]
+    for desired in ("enabled", "disabled"):
+        response = client.post(endpoint + "/desired-state", json={"desired_state": desired})
+        payload = response.json()
+        assert response.status_code == 200 and payload["ok"] and payload["data"]["job"] is None
+        module = payload["data"]["module"]
+        assert module["apply_state"] == "clean" and module["lifecycle_mode"] == "external"
+        assert module["desired_state"] == desired
+        listing = client.get("/api/v2/modules")
+        assert listing.status_code == 200
+        requests, _ = _fake_read_api(monkeypatch, listing.content)
+        assert main(["modules", "list"]) == 0
+        output = json.loads(capsys.readouterr().out)
+        by_name = {item["module_name"]: item for item in output["modules"]}
+        assert by_name[module_name]["desired_state"] == desired
+        assert by_name[module_name]["lifecycle_mode"] == "external"
+        assert by_name["core"]["desired_state"] == "enabled"
+        _assert_read_request(requests, "modules")
+        role = (runtime_adapters.RUNTIME_ROLE_VPN_DATAPLANE if module_name == "vpn"
+                else runtime_adapters.RUNTIME_ROLE_EXPLICIT_CLIENT)
+        assert runtime_adapters.active_runtime_adapter(role)["adapter_id"] == "none"
+    with db_session() as connection:
+        assert read_core_intent_revision(connection) == revision
+    failed = client.post(endpoint + "/lifecycle-mode", json={"lifecycle_mode": "managed"}).json()
+    assert not failed["ok"] and failed["error"]["code"] == "MODULE_STATE_INVALID"
+    assert client.get(endpoint).json()["data"]["module"]["lifecycle_mode"] == "external"

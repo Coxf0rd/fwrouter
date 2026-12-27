@@ -250,6 +250,21 @@ def run_subscription_refresh_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run full job-backed subscription refresh through runtime verification."""
 
     job_id = str(job["job_id"])
+    input_data = job.get("input") if isinstance(job.get("input"), dict) else {}
+    if input_data.get("reason") == "vpn_module_enable":
+        from fwrouter_api.adapters.managed_components import managed_component_available
+
+        with db_session() as connection:
+            current = connection.execute(
+                "SELECT lifecycle_mode, desired_state FROM modules WHERE module_name='vpn'"
+            ).fetchone()
+        if (not managed_component_available("vpn") or current is None
+                or tuple(current) != ("managed", "enabled")):
+            return _subscription_refresh_failure(
+                job_id=job_id, stage="preflight",
+                result={"error_code": "VPN_MODULE_ENABLE_SUPERSEDED", "last_good_retained": True,
+                        "error_message": "Managed VPN enable no longer owns this refresh."},
+            )
     if _is_scheduled_subscription_refresh(job):
         enabled, reason = _scheduled_refresh_module_state()
         if not enabled:
@@ -266,7 +281,6 @@ def run_subscription_refresh_job(job: dict[str, Any]) -> dict[str, Any]:
             "message": "Downloading subscription sources.",
         },
     )
-    input_data = job.get("input") if isinstance(job.get("input"), dict) else {}
     source_ref = str(input_data.get("source_ref") or "").strip() or None
     if source_ref is not None and re.fullmatch(r"src:[0-9a-f]{64}", source_ref) is None:
         return _subscription_refresh_failure(

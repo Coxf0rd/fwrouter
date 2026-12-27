@@ -87,10 +87,10 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(219, len(plan["selected_files"]))
+            self.assertEqual(222, len(plan["selected_files"]))
             self.assertIn("backend/tests/test_fixed_mode_source_contracts.py", plan["selected_files"])
             self.assertIn("backend/tests/test_fixed_mode_recovery.py", plan["selected_files"])
-            self.assertEqual(220, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(223, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -167,7 +167,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(220, len(self.manifest["test_files"]))
+        self.assertEqual(223, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
@@ -416,7 +416,14 @@ class GateContractTests(unittest.TestCase):
         old_manifest = json.loads(original)
         old_rows = {row["path"]: row for row in old_manifest["test_files"]}
         new_rows = {row["path"]: row for row in self.manifest["test_files"]}
-        self.assertEqual(set(old_rows) | {host_path}, set(new_rows))
+        expected_additions = {
+            host_path,
+            "backend/tests/test_adapter_extension_points.py",
+            "backend/tests/test_external_service_roles.py",
+            "backend/tests/test_xray_docker_unavailable.py",
+        }
+        self.assertEqual(set(old_rows) | expected_additions, set(new_rows))
+        self.assertTrue(expected_additions <= set(ordinary["selected_files"]))
         for path, old in old_rows.items():
             current = new_rows[path]
             for field in ("runner", "execution_group", "execution_profile", "primary_level", "domain",
@@ -1853,8 +1860,142 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual(0, completed.returncode, completed.stderr)
 
 
+    def test_split_runtime_projects_pin_exact_implementations_without_overlay(self):
+        import runpy
+        import tomllib
+
+        module = runpy.run_path(str(gate.ROOT / "installer/backend_packages.py"))
+        stage = module["stage_projects"]
+        with tempfile.TemporaryDirectory() as work:
+            destination = Path(work) / "staging"
+            version = stage(destination)
+            with self.assertRaises(FileExistsError):
+                stage(destination)
+            self.assertEqual({p.name for p in destination.iterdir()}, {"core", "mihomo", "xray"})
+            core = destination / "core"
+            adapters = core / "fwrouter_api/adapters"
+            binding = adapters / "managed_components.py"
+            self.assertEqual(tomllib.loads((core / "pyproject.toml").read_text())["project"]["version"], version)
+            self.assertTrue((core / "fwrouter_api/db/schema.sql").is_file())
+            self.assertFalse((core / "tests").exists())
+            self.assertFalse((core / ".env").exists())
+            expected_files = {
+                path.relative_to(gate.ROOT / "backend")
+                for path in (gate.ROOT / "backend/fwrouter_api").rglob("*.py")
+            }
+            expected_files.add(Path("fwrouter_api_maintenance.py"))
+            self.assertEqual((core / "fwrouter_api_maintenance.py").read_bytes(),
+                             (gate.ROOT / "backend/fwrouter_api_maintenance.py").read_bytes())
+            core_files = {path.relative_to(core) for path in core.rglob("*.py")}
+            runtime_files = set()
+            for name, filename in (("xray", "xray_real.py"), ("mihomo", "mihomo_http.py")):
+                project = destination / name
+                pyproject = tomllib.loads((project / "pyproject.toml").read_text())["project"]
+                self.assertEqual(pyproject["dependencies"], ["fwrouter-api==" + version])
+                self.assertEqual(pyproject["version"], version)
+                relative = Path("fwrouter_api/adapters") / filename
+                self.assertEqual([p.relative_to(project) for p in project.rglob("*.py")], [relative])
+                runtime_files.add(relative)
+                self.assertFalse((core / relative).exists())
+                self.assertEqual((project / relative).read_bytes(), (gate.ROOT / "backend" / relative).read_bytes())
+            self.assertEqual(core_files | runtime_files, expected_files)
+            self.assertFalse(core_files & runtime_files)
+            for xray, mihomo in ((False, False), (True, False), (True, True), (False, True), (False, False)):
+                for name, active, filename in (("xray", xray, "xray_real.py"), ("mihomo", mihomo, "mihomo_http.py")):
+                    installed = adapters / filename
+                    if active:
+                        shutil.copyfile(destination / name / "fwrouter_api/adapters" / filename, installed)
+                    elif installed.exists():
+                        installed.write_bytes(b"raise AssertionError()")
+                availability = runpy.run_path(str(binding))
+                self.assertIs(availability["XRAY_AVAILABLE"], xray)
+                self.assertIs(availability["MIHOMO_AVAILABLE"], mihomo)
+
+    def test_split_runtime_wheel_rejects_mixed_payload_and_unpinned_core(self):
+        import base64
+        import runpy
+        module = runpy.run_path(str(gate.ROOT / "installer/backend_packages.py"))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            version = module["stage_projects"](root / "stage")
+            name = "fwrouter_managed_xray-" + version
+            path = root / (name + "-py3-none-any.whl")
+            project = root / "stage/xray"
+            relative = "fwrouter_api/adapters/xray_real.py"
+            data = (project / relative).read_bytes()
+            for case in ("valid", "normalized", "duplicate", "stale", "overlay", "unpinned",
+                         "relocated", "foreign-record", "bad-hash", "layout"):
+                with self.subTest(case=case):
+                    dependency = "fwrouter-api" if case == "unpinned" else "fwrouter-api==" + version
+                    if case == "normalized":
+                        dependency = "FWRouter_API==" + version
+                    if case == "duplicate":
+                        dependency += "\nRequires-Dist: " + dependency
+                    with zipfile.ZipFile(path, "w") as archive:
+                        archive.writestr(relative, data if case != "stale" else b"stale")
+                        if case == "overlay":
+                            archive.writestr("fwrouter_api/__init__.py", b"")
+                        if case == "relocated":
+                            archive.writestr(name + ".data/purelib/fwrouter_api/other.py", b"")
+                        prefix = name + ".dist-info/"
+                        archive.writestr(prefix + "METADATA", (
+                            "Metadata-Version: 2.4\nName: fwrouter-managed-xray\n"
+                            f"Version: {version}\nRequires-Python: >=3.11\nRequires-Dist: {dependency}\n\n"
+                        ))
+                        pure = "false" if case == "layout" else "true"
+                        archive.writestr(prefix + "WHEEL", (
+                            f"Wheel-Version: 1.0\nRoot-Is-Purelib: {pure}\nTag: py3-none-any\n"
+                        ))
+                        records = []
+                        for member in archive.namelist():
+                            raw = archive.read(member)
+                            checksum = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
+                            records.append(f"{member},sha256={checksum},{len(raw)}")
+                        if case == "foreign-record":
+                            records.append("fwrouter_api/__init__.py,,")
+                        if case == "bad-hash":
+                            records[0] = relative + ",sha256=stale,1"
+                        records.append(prefix + "RECORD,,")
+                        archive.writestr(prefix + "RECORD", "\n".join(records) + "\n")
+                    if case in ("valid", "normalized"):
+                        self.assertEqual(module["_verify_wheel"](path, project, version),
+                                         hashlib.sha256(path.read_bytes()).hexdigest())
+                    else:
+                        with self.assertRaises(ValueError):
+                            module["_verify_wheel"](path, project, version)
+
+    def test_independent_metrics_example_runs_with_only_the_two_sdk_modules(self) -> None:
+        # Backend tests deliberately prohibit subprocesses. This packaging check
+        # runs the example without site-packages, credentials or Core imports.
+        backend = gate.ROOT / "backend"
+        fixture = Path("tests/fixtures/independent_metrics.py")
+        with tempfile.TemporaryDirectory() as temp:
+            sandbox = Path(temp)
+            for relative in (fixture, Path("fwrouter_api/adapters/registry.py"),
+                             Path("fwrouter_api/adapters/metrics_contract.py")):
+                target = sandbox / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(backend / relative, target)
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", str(fixture)], cwd=sandbox, env={},
+                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10,
+            )
+        bundle = json.loads(result.stdout)
+        descriptor = bundle["descriptor"]
+        self.assertEqual(descriptor["runtime_type"], "meter_v1")
+        current = bundle[descriptor["snapshot_path"]]
+        monthly = bundle[descriptor["monthly_path"]]
+        for data in (current, monthly):
+            self.assertEqual(data["source"], descriptor["source"])
+            self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(current["snapshot_id"], monthly["snapshot_id"])
+        self.assertEqual(current["traffic_samples"][0]["rx_bytes"], 17)
+        self.assertEqual(monthly["traffic_monthly"][0]["direct_rx_bytes"], 17)
+
     def test_wheel_verifier_checks_identity_exact_payload_and_single_wheel(self) -> None:
+        descriptor = "fwrouter_api/adapters/metrics/test.json"
         source_payload = {
+            descriptor: b'{"schema_version":1}',
             "fwrouter_api/__init__.py": b"\"\"\"Synthetic package.\"\"\"\n",
             "fwrouter_api/module.py": b"VALUE = 'source'\n",
         }
@@ -1879,6 +2020,7 @@ class GateContractTests(unittest.TestCase):
                 (backend / "pyproject.toml").write_text(
                     '[project]\nname = "fwrouter-api"\nversion = "1.2.3"\n', encoding="utf-8")
                 for relative, content in source_payload.items():
+                    (backend / relative).parent.mkdir(parents=True, exist_ok=True)
                     (backend / relative).write_bytes(content)
                 wheel_dir = root / "wheels"
                 wheel_dir.mkdir()
@@ -1894,6 +2036,14 @@ class GateContractTests(unittest.TestCase):
         self.assertTrue(summary["wheels"][0]["matches_current_source"])
 
         negative_cases = (
+            ("missing adapter", lambda d: write_wheel(
+                d, "missing.whl", payload={k: v for k, v in source_payload.items() if k != descriptor})),
+            ("stale adapter", lambda d: write_wheel(
+                d, "stale.whl", payload={**source_payload, descriptor: b'{"schema_version":2}'})),
+            ("unexpected adapter", lambda d: write_wheel(
+                d, "extra.whl", payload={**source_payload, "fwrouter_api/adapters/metrics/extra.json": b"{}"})),
+            ("example in package", lambda d: write_wheel(
+                d, "example.whl", payload={**source_payload, "tests/fixtures/independent_metrics.py": b""})),
             ("wrong PyPI identity", lambda d: write_wheel(
                 d, "backend-0.2.4.1-py3-none-any.whl", name="backend", version="0.2.4.1")),
             ("stale payload", lambda d: write_wheel(
@@ -2639,6 +2789,22 @@ class GateContractTests(unittest.TestCase):
         code, _, _ = gate.run_process([__import__("sys").executable, "-c", child_code], 0.2, 4096)
         self.assertEqual(124, code)
         self.assertLess(gate.time.monotonic() - start, 3)
+
+    def test_runner_drains_final_chunk_enqueued_just_after_wait_times_out(self) -> None:
+        # The reader publishes the last block and EOF between get() timing out
+        # and the main thread observing that the child and reader have exited.
+        proc = mock.Mock()
+        proc.poll.return_value = proc.wait.return_value = 0
+        chunks = mock.Mock()
+        chunks.get.side_effect = [gate.queue.Empty(), b'{"reason":"invalid_json"}', None]
+        with (
+            mock.patch.object(gate.queue, "Queue", return_value=chunks),
+            mock.patch.object(gate.subprocess, "Popen", return_value=proc),
+            mock.patch.object(gate.threading, "Thread") as thread,
+        ):
+            thread.return_value.is_alive.return_value = False
+            result = gate.run_process(["synthetic-runner"], timeout=5, output_limit=1024)
+        self.assertEqual((0, '{"reason":"invalid_json"}', False), result)
 
     def test_runner_enforces_shutdown_deadlines_without_empty_output_queue(self) -> None:
         for timeout, block_size, stop_code, capped, first_stop in (

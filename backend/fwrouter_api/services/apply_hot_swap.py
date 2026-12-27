@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +10,13 @@ from fwrouter_api.adapters.dataplane import (
     DataplanePlan,
     DataplaneResult,
 )
+from fwrouter_api.services.dataplane_live import (
+    _probe_live_global_mode_uncached,
+    mismatched_rule_markers,
+    nft_comment_actions,
+    scoped_rule_identities,
+)
+from fwrouter_api.services.dataplane_nft_constants import owned_table_ready
 from fwrouter_api.services.apply_manifest import (
     _manifest_requests_core_bypass,
     _runtime_mode_from_manifest,
@@ -20,7 +26,6 @@ from fwrouter_api.services.subject_taxonomy import subject_follows_global_mode
 
 _FAST_SUBJECT_APPLY_MODES = {"direct", "selective", "vpn"}
 _GLOBAL_MODE_HOT_SWAP_INTENTS = {"set_global_mode"}
-_NFT_COMMENT_PATTERN = re.compile(r'comment "([^"]+)"')
 
 
 def _fast_subject_apply_context(
@@ -68,6 +73,7 @@ def _fast_subject_apply_context(
         "target_mode": target_mode,
         "manifest_subject": manifest_subject,
         "global_mode": global_mode,
+        "selective_default": (manifest.get("summary") or {}).get("selective_default") or "direct",
     }
 
 
@@ -79,73 +85,31 @@ def _verify_fast_subject_apply(context: dict[str, Any]) -> dict[str, Any]:
     matcher = scoped_runtime.get("matcher") if isinstance(scoped_runtime, dict) else {}
     family = str(matcher.get("family") or "").strip().lower() if isinstance(matcher, dict) else ""
 
-    try:
-        completed = subprocess.run(
-            ["nft", "list", "chain", "inet", "fwrouter_v2", "fwrouter_classify"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        return {
-            "ok": False,
-            "error_code": "NFT_NOT_AVAILABLE",
-            "error_message": str(exc),
-            "subject_id": subject_id,
-            "target_mode": target_mode,
-            "raw_chain": "",
-        }
-    except subprocess.CalledProcessError as exc:
-        return {
-            "ok": False,
-            "error_code": "NFT_CHAIN_READ_FAILED",
-            "error_message": (exc.stderr or exc.stdout or str(exc)).strip(),
-            "subject_id": subject_id,
-            "target_mode": target_mode,
-            "raw_chain": exc.stdout or "",
-        }
+    probe = _probe_live_global_mode_uncached()
+    if not probe["ok"]:
+        return {**probe, "subject_id": subject_id, "target_mode": target_mode}
 
-    raw_chain = completed.stdout
-    if target_mode == "direct":
-        direct_marker = f"scoped direct override: {subject_id}"
-        stale_subject_markers = (
-            f"scoped vpn override: {subject_id}",
-            f"scoped selective direct IPv4: {subject_id}",
-            f"scoped selective vpn IPv4: {subject_id}",
-            f"scoped selective dns direct IPv4: {subject_id}",
-            f"scoped selective dns vpn IPv4: {subject_id}",
-            f"scoped selective direct IPv6: {subject_id}",
-            f"scoped selective vpn IPv6: {subject_id}",
-            f"scoped selective default direct: {subject_id}",
-            f"scoped selective default vpn: {subject_id}",
-            f"scoped selective degraded default direct: {subject_id}",
+    raw_chain = probe["raw_chain"]
+    actions = nft_comment_actions(raw_chain)
+    ok = (subject_id, target_mode) in scoped_rule_identities(
+        raw_chain, selective_default=context.get("selective_default"),
+        matchers={subject_id: matcher} if manifest_subject else None,
+    )
+    if target_mode == "direct" and not ok:
+        # A global direct fallback is valid only without any override for this exact subject.
+        scoped = any(
+            label.startswith("scoped ") and ident == subject_id
+            for label, _, ident in (comment.partition(": ") for comment in actions)
         )
-        ok = direct_marker in raw_chain or (
-            "global direct v1" in raw_chain
-            and not any(marker in raw_chain for marker in stale_subject_markers)
-        )
-    elif target_mode == "vpn":
-        ok = f'scoped vpn override: {subject_id}' in raw_chain
-    else:
-        if family == "ipv6":
-            direct_branch = f'scoped selective direct IPv6: {subject_id}'
-            vpn_branch = (
-                f'scoped selective vpn IPv6: {subject_id}' in raw_chain
-                or f'scoped selective degraded block VPN IPv6: {subject_id}' in raw_chain
-            )
-        else:
-            direct_branch = f'scoped selective direct IPv4: {subject_id}'
-            vpn_branch = (
-                f'scoped selective vpn IPv4: {subject_id}' in raw_chain
-                or f'scoped selective degraded block VPN IPv4: {subject_id}' in raw_chain
-            )
-        default_branch = (
-            'scoped selective default ' in raw_chain and subject_id in raw_chain
-        ) or f'scoped selective degraded default direct: {subject_id}' in raw_chain
-        ok = direct_branch in raw_chain and vpn_branch and default_branch
+        ok = not scoped and probe["mode"] == "direct"
+    elif target_mode == "selective":
+        version = "IPv6" if family == "ipv6" else "IPv4"
+        ok = ok and f"scoped selective direct {version}: {subject_id}" in actions
 
     return {
         "ok": ok,
+        "mode": probe["mode"],
+        "selective_default": probe["selective_default"],
         "error_code": None if ok else "FAST_SUBJECT_APPLY_VERIFY_FAILED",
         "error_message": None if ok else f"Live classify chain is missing expected subject rule for {subject_id}.",
         "subject_id": subject_id,
@@ -199,17 +163,14 @@ def _global_mode_hot_swap_context(
     if _manifest_requests_core_bypass(manifest):
         return None
 
-    required_chains = check_details.get("required_chains")
-    if not bool(check_details.get("table_exists")):
-        return None
-    if not isinstance(required_chains, dict) or not all(bool(value) for value in required_chains.values()):
+    if not owned_table_ready(check_details):
         return None
 
     if bool((manifest.get("summary") or {}).get("requires_vpn_policy_routing")):
-        if not bool(check_details.get("vpn_external_path_verified")):
+        if check_details.get("vpn_external_path_verified") is not True:
             return None
 
-    if not bool(preflight.get("can_enforce_global_direct")):
+    if preflight.get("can_enforce_global_direct") is not True:
         return None
 
     rules = _extract_classify_rules(candidate_path)
@@ -237,17 +198,14 @@ def _subject_mode_hot_swap_context(
     if _manifest_requests_core_bypass(manifest):
         return None
 
-    required_chains = check_details.get("required_chains")
-    if not bool(check_details.get("table_exists")):
-        return None
-    if not isinstance(required_chains, dict) or not all(bool(value) for value in required_chains.values()):
+    if not owned_table_ready(check_details):
         return None
 
     if bool((manifest.get("summary") or {}).get("requires_vpn_policy_routing")):
-        if not bool(check_details.get("vpn_external_path_verified")):
+        if check_details.get("vpn_external_path_verified") is not True:
             return None
 
-    if not bool(preflight.get("can_enforce_global_direct")):
+    if preflight.get("can_enforce_global_direct") is not True:
         return None
 
     rules = _extract_classify_rules(candidate_path)
@@ -293,33 +251,15 @@ def _apply_global_mode_hot_swap(
             check=False,
             capture_output=True,
             text=True,
+            timeout=10,
         )
 
     def _verify_live_comments() -> dict[str, Any]:
-        expected_comments = _NFT_COMMENT_PATTERN.findall(payload)
-        try:
-            live = subprocess.run(
-                ["nft", "list", "chain", "inet", "fwrouter_v2", "fwrouter_classify"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-        except FileNotFoundError as exc:
-            return {
-                "ok": False,
-                "error_code": "NFT_NOT_AVAILABLE",
-                "error_message": str(exc),
-                "missing_comments": expected_comments,
-            }
-        if live.returncode != 0:
-            return {
-                "ok": False,
-                "error_code": "NFT_CHAIN_READ_FAILED",
-                "error_message": (live.stderr or live.stdout or "Failed to read live classify chain.").strip(),
-                "missing_comments": expected_comments,
-            }
-        raw_chain = live.stdout
-        missing = [comment for comment in expected_comments if comment not in raw_chain]
+        probe = _probe_live_global_mode_uncached()
+        if not probe["ok"]:
+            return {**probe, "missing_comments": list(nft_comment_actions(payload))}
+        raw_chain = probe["raw_chain"]
+        missing = mismatched_rule_markers(payload, raw_chain)
         return {
             "ok": not missing,
             "error_code": None if not missing else "NFT_GLOBAL_MODE_HOT_SWAP_VERIFY_FAILED",
@@ -341,6 +281,14 @@ def _apply_global_mode_hot_swap(
             retried = True
             completed = _run_nft_payload()
             hot_swap_verify = _verify_live_comments() if completed.returncode == 0 else hot_swap_verify
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return DataplaneResult(
+            ok=False, operation=DataplaneOperation.APPLY,
+            message="FWRouter classify chain hot-swap could not be confirmed.",
+            details={**check_details, "stage": "apply", "hot_swap": True},
+            error_code="NFT_GLOBAL_MODE_HOT_SWAP_FAILED",
+            error_message="Could not complete the nftables update.",
+        )
     finally:
         try:
             Path(command_path).unlink()

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+
+import httpx
+import yaml
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -326,6 +329,10 @@ def get_server(server_id: str, *, observe_runtime: bool = False) -> dict[str, An
     return None
 
 
+class MihomoInventoryUnavailable(RuntimeError):
+    """The controller did not supply a usable snapshot. Keep the prior selection."""
+
+
 def sync_servers_from_mihomo() -> dict[str, Any]:
     """Sync current read-only Mihomo inventory into SQLite.
 
@@ -347,7 +354,10 @@ def sync_servers_from_mihomo() -> dict[str, Any]:
     with db_session() as connection:
         snapshot_revision = read_selection_revision(connection)
 
-    mihomo_servers = DEFAULT_MIHOMO_ADAPTER.list_servers()
+    try:
+        mihomo_servers = DEFAULT_MIHOMO_ADAPTER.list_servers()
+    except (OSError, httpx.HTTPError, ValueError, yaml.YAMLError) as exc:
+        raise MihomoInventoryUnavailable("MIHOMO_INVENTORY_UNAVAILABLE") from exc
     seen_ids = {server.server_id for server in mihomo_servers}
 
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:

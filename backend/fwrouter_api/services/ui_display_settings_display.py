@@ -168,21 +168,22 @@ def _external_network_source_display_systems(*, display_settings: dict[str, Any]
         rows = connection.execute(
             """
             SELECT
-                subject_type,
+                subject_type, implementation_kind,
                 COUNT(*) AS total_count,
                 SUM(CASE WHEN runtime_state = 'active' THEN 1 ELSE 0 END) AS active_count,
                 MAX(updated_at) AS last_seen_at
             FROM subjects
             WHERE subject_role = 'external_network_source'
-            GROUP BY subject_type
-            ORDER BY subject_type
+            GROUP BY subject_type, implementation_kind
+            ORDER BY subject_type, implementation_kind
             """
         ).fetchall()
 
     systems: list[dict[str, Any]] = []
     for row in rows:
         subject_type = str(row["subject_type"] or "").strip().lower()
-        contract = external_network_source_display_contract(subject_type)
+        kind = str(row["implementation_kind"] or "").strip().lower()
+        contract = external_network_source_display_contract(subject_type, kind)
         if contract:
             system_id = str(contract["system_id"])
             label = str(contract["label"])
@@ -193,9 +194,9 @@ def _external_network_source_display_systems(*, display_settings: dict[str, Any]
             refresh_mode = str(contract["refresh_mode"])
             collector_config = dict(contract["collector_config"])
         else:
-            system_id = _slugify_system_id(f"external-network-{subject_type}")
+            system_id = _slugify_system_id(f"external-network-{kind or subject_type}")
             label = subject_type.replace("_", " ").replace("-", " ").strip().title() or "External network"
-            runtime_type = subject_type
+            runtime_type = kind or subject_type
             description = _ui_text_title("display.system.description", "external_network_discovered") or ""
             location = "manual"
             integration_mode = "api_push"
@@ -300,7 +301,8 @@ def _external_management_display_systems(*, display_settings: dict[str, Any]) ->
                 "last_action": attribution.get("action"),
                 "channel": attribution.get("channel"),
                 "api_guide": _external_connection_guide(
-                    {"label": _external_management_label(client_name), "system_id": system_id}
+                    {"label": _external_management_label(client_name), "system_id": system_id,
+                     "connection_type": "external_management"}
                 ),
                 "readiness": {"state": "seen", "missing_fields": []},
             },

@@ -788,3 +788,87 @@ def test_generic_success_cas_rejects_retyped_marker_after_read(monkeypatch, fiel
         current = pending._load_row(connection)
     assert current == marker
     assert type(current[field]) is type(value)
+
+
+def _staged_profile_receipt():
+    return {
+        "ok": True, "status": "success",
+        "staged_publication_receipt": {"schema": 1, "staged_native_publication_complete": True},
+        "generation_apply": {"public_snapshots_changed": False, "final_mihomo": {"ok": True}},
+        "public_profile_promote": {"profiles_count": 1, "nodes_count": 2},
+    }
+
+
+@pytest.mark.parametrize("missing", ["vpn", "xray"])
+def test_split_absent_wheel_defers_pending_without_touching_runtime(monkeypatch, missing):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark(now=datetime.now(timezone.utc) - timedelta(seconds=200))
+    monkeypatch.setattr(pending, "managed_component_available", lambda name: name != missing)
+    monkeypatch.setattr(pending, "_confirmed_applied_config_drift_under_guard", lambda: pytest.fail("native probe"))
+    monkeypatch.setattr(pending, "submit_xray_vpn_auto_reconcile", lambda **kw: pytest.fail("job submitted"))
+    assert dispatch_due_xray_vpn_auto_reconcile()["status"] == "deferred"
+    before = get_xray_vpn_auto_pending_state()
+    assert before["revision"] == marker["revision"] and before["pending"] and before["attempt_count"] == 0
+    assert run_xray_vpn_auto_reconcile(requested_by="pytest")["status"] == "deferred"
+    assert get_xray_vpn_auto_pending_state() == before
+
+
+@pytest.mark.parametrize("failure", ["xray", "mihomo", "promotion", "exception", "staged"])
+def test_split_pending_worker_requires_verified_publication(monkeypatch, failure):
+    from fwrouter_api.services import mihomo_config, subscription_profiles, xray_subscription_service
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark()
+    monkeypatch.setattr(pending, "_inventory_and_runtime_authoritative", lambda: True)
+
+    def reconcile(**kwargs):
+        if failure == "exception":
+            raise ValueError("private diagnostic")
+        if failure == "staged":
+            return _staged_profile_receipt()
+        return {"ok": True, "status": "pending" if failure == "xray" else "success"}
+
+    calls = []
+    monkeypatch.setattr(xray_subscription_service, "reconcile_xray_vpn_auto_subscription", reconcile)
+    monkeypatch.setattr(mihomo_config, "reconcile_mihomo_runtime",
+                        lambda: calls.append("mihomo") or {"ok": 1 if failure == "mihomo" else True})
+    monkeypatch.setattr(subscription_profiles, "list_desired_subscription_xray_clients", lambda: [])
+    monkeypatch.setattr(subscription_profiles, "promote_runtime_verified_subscription_nodes",
+                        lambda _: calls.append("promotion") or {"profiles_count": False, "nodes_count": 0})
+    result = run_xray_vpn_auto_reconcile(requested_by="pytest", bypass=True)
+    state = get_xray_vpn_auto_pending_state()
+    assert "private diagnostic" not in repr(result)
+    assert result["ok"] is (failure == "staged")
+    assert state["revision"] == marker["revision"] and state["pending"] is (failure != "staged")
+    assert calls == {"mihomo": ["mihomo"], "promotion": ["mihomo", "promotion"]}.get(failure, [])
+
+
+@pytest.mark.parametrize("case", ["staged", "wrong-count", "skipped", "failed-final", "unverified", "non-bool"])
+def test_split_refresh_clears_only_matching_completed_generation(monkeypatch, case):
+    from fwrouter_api.services import subscription_pipeline
+
+    marker = _mark()
+    profile = _staged_profile_receipt()
+    result = {
+        "ok": True, "runtime_verified": True,
+        "xray_vpn_auto_reconcile": {"ok": True, "status": "success"},
+        "xray_profile_reconcile": profile, "final_mihomo_reconcile": None,
+        "public_profile_promote": dict(profile["public_profile_promote"]),
+    }
+    if case == "wrong-count":
+        result["public_profile_promote"]["nodes_count"] = 3
+    if case == "skipped":
+        profile["status"] = "skipped"
+    if case == "failed-final":
+        result["final_mihomo_reconcile"] = {"ok": False}
+    if case == "unverified":
+        profile.pop("staged_publication_receipt")
+    if case == "non-bool":
+        result["xray_vpn_auto_reconcile"]["ok"] = "true"
+    monkeypatch.setattr(subscription_pipeline, "_apply_prepared_subscription_refresh_under_xray_guard",
+                        lambda *_args, **_kwargs: dict(result))
+    refreshed = subscription_pipeline.apply_prepared_subscription_refresh({"ok": True})
+    assert bool(refreshed.get("pending_revision_cleared")) is (case == "staged")
+    state = get_xray_vpn_auto_pending_state()
+    assert state["revision"] == marker["revision"] and state["pending"] is (case != "staged")

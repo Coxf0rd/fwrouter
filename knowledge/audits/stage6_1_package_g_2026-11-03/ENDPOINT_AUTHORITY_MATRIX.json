@@ -1610,7 +1610,7 @@
   "reviewed_source_files": [
     {
       "path": "backend/fwrouter_api/main.py",
-      "sha256": "2417ac52cb4e6e3b34bdc3e5a46ecd5fcd4275d75ed913c8adac68e6426c641e"
+      "sha256": "6f8c51b526a8bd69ebaa16e2275807d4ff684c725fa45cc7c3cccb3badf3305a"
     },
     {
       "path": "backend/fwrouter_api/routes/core.py",
@@ -1626,7 +1626,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/jobs.py",
-      "sha256": "aa612889acc77616959c8b224401ebd1bdc99e00732845a30ac53e0178034bfb"
+      "sha256": "55d8ebc17d56ae857911d4eccde5f4bb16485314fd811af8ff34693965a8a676"
     },
     {
       "path": "backend/fwrouter_api/routes/logs.py",
@@ -1666,7 +1666,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/servers.py",
-      "sha256": "02ed2d135a3a6b1d65a7644d97b0748a7d8da1674c9ccedc263c4b05fad9f86d"
+      "sha256": "38d2da7134d504cc68067758fb6df773c9aab857fedc62c4be8ee4e50948d80c"
     },
     {
       "path": "backend/fwrouter_api/routes/state.py",
@@ -1719,7 +1719,7 @@
       "files": [
         {
           "path": "backend/fwrouter_api/main.py",
-          "sha256": "2417ac52cb4e6e3b34bdc3e5a46ecd5fcd4275d75ed913c8adac68e6426c641e"
+          "sha256": "6f8c51b526a8bd69ebaa16e2275807d4ff684c725fa45cc7c3cccb3badf3305a"
         }
       ]
     },
@@ -1728,7 +1728,7 @@
       "files": [
         {
           "path": "backend/fwrouter_api/main.py",
-          "sha256": "2417ac52cb4e6e3b34bdc3e5a46ecd5fcd4275d75ed913c8adac68e6426c641e"
+          "sha256": "6f8c51b526a8bd69ebaa16e2275807d4ff684c725fa45cc7c3cccb3badf3305a"
         }
       ]
     },
@@ -1737,7 +1737,7 @@
       "files": [
         {
           "path": "backend/fwrouter_api/services/api_client_registry.py",
-          "sha256": "388baa4c33faa3c7a922dfddbc137c6c18a6e94cf8a6a982e11b62f3d1f114e8"
+          "sha256": "0d036150730102cc870736e956d3443946d64d359f93a810bffd2bfa9a29b6d4"
         },
         {
           "path": "backend/fwrouter_api/services/presentation_client_list_admission.py",
@@ -1767,7 +1767,7 @@
         },
         {
           "path": "backend/fwrouter_api/services/xray_subscription_service.py",
-          "sha256": "4b2162a18a7ec9f5279d61422891a9577ac2f5c72ed1b83be51dcd407c0b1ef7"
+          "sha256": "660be2495a19277fd5f4532dd847759bd77cdf89cc73e9bdc3e096fe42a0f7c8"
         }
       ]
     },
@@ -1798,7 +1798,7 @@
       ]
     }
   ],
-  "authority_projection_sha256": "1f7a21ab70c6999d8f9aefa4fc95c36053574fb11988b5389f9251e02844e0ef",
+  "authority_projection_sha256": "b6a24654ebae872dbd5ed3e622bb2d1d49d642b8bd35601a1d78a1a993636f58",
   "routes": [
     {
       "order": 0,
@@ -2141,7 +2141,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.jobs:list_recent_jobs",
-      "handler_source_sha256": "b15de397a21e960d9e71bc9653e49ba6fb8c197658371d87e39a36d49dfc8cab",
+      "handler_source_sha256": "fafa0edd771eb2a4267ed885a81c19211c595985f6beafb96d9282d5dd950efb",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

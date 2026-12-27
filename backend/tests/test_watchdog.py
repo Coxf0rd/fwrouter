@@ -1609,6 +1609,8 @@ def test_external_selector_keeps_selected_registration(monkeypatch, external_sel
             registry.register_runtime_adapter(owner)
 
     controller, remaining = external_selector_exchange(steps[:count], apply=apply, on_read=on_read)
+    monkeypatch.setattr(registry, "active_runtime_adapter_selection",
+                        lambda _role: (controller.vpn_adapter, registry.registered_runtime_adapters(_role)[0]))
     controller.registration = None if replace_at == "missing" else owner
     if replace_at == "before":
         registry.register_runtime_adapter(owner)
@@ -1752,7 +1754,8 @@ def _select_external_watchdog_adapter(monkeypatch, adapter):
 
     owner = next(item for item in registry.registered_runtime_adapters(registry.RUNTIME_ROLE_VPN_DATAPLANE)
                  if item.adapter_id == adapter["adapter_id"])
-    monkeypatch.setattr(watchdog_service, "active_runtime_adapter_selection", lambda _role: (adapter, owner))
+    monkeypatch.setattr(registry, "active_runtime_adapter_selection", lambda _role: (adapter, owner))
+    monkeypatch.setattr(watchdog_service, "active_runtime_adapter_selection", registry.active_runtime_adapter_selection)
 
 
 def test_watchdog_external_vpn_adapter_skips_mihomo_selector(monkeypatch, tmp_path: Path) -> None:
@@ -3717,9 +3720,10 @@ def test_watchdog_does_not_initial_select_mapped_target_without_auto_health(
             )
         ),
     )
+    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.active_runtime_adapter_selection", _selected_managed_mihomo)
     monkeypatch.setattr(
         "fwrouter_api.services.watchdog.active_runtime_adapter_selection",
-        lambda _role: ({"adapter_id": "mihomo", "ready": True}, None),
+        _selected_managed_mihomo,
     )
     monkeypatch.setattr(
         "fwrouter_api.services.watchdog.detect_recent_vpn_traffic_attempts",
@@ -3771,9 +3775,10 @@ def test_watchdog_initial_selects_when_structural_target_is_invalid(
             "mihomo_runtime_state": "running",
         },
     )
+    monkeypatch.setattr("fwrouter_api.services.runtime_adapters.active_runtime_adapter_selection", _selected_managed_mihomo)
     monkeypatch.setattr(
         "fwrouter_api.services.watchdog.active_runtime_adapter_selection",
-        lambda _role: ({"adapter_id": "mihomo", "ready": True}, None),
+        _selected_managed_mihomo,
     )
     monkeypatch.setattr("fwrouter_api.services.watchdog._has_scoped_vpn_subjects", lambda: False)
     calls: list[dict[str, object]] = []
@@ -4672,7 +4677,7 @@ def test_watchdog_defers_failover_when_probe_health_is_unknown(monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("operation", ["member", "refresh"])
-@pytest.mark.parametrize("timing", ["before", "during", "stable"])
+@pytest.mark.parametrize("timing", ["before", "during", "higher_before", "higher_during", "operations_during", "stable"])
 def test_watchdog_recovery_keeps_selected_registration(monkeypatch, operation, timing) -> None:
     from fwrouter_api.services import runtime_adapters as registry, vpn_runtime_control as control
 
@@ -4680,8 +4685,13 @@ def test_watchdog_recovery_keeps_selected_registration(monkeypatch, operation, t
     calls = []
 
     def switch():
+        nonlocal operations
+        if timing == "operations_during":
+            operations = SimpleNamespace()
         if timing == "during":
             registry.register_runtime_adapter(owner)
+        elif timing == "higher_during":
+            registry.register_runtime_adapter(higher)
 
     def reselect(target, **_kwargs):
         calls.append(("member", target))
@@ -4712,14 +4722,18 @@ def test_watchdog_recovery_keeps_selected_registration(monkeypatch, operation, t
     monkeypatch.setattr(control, "list_recovery_vpn_auto_targets", lambda: [("a", "first"), ("b", "second")])
     monkeypatch.setattr(control, "capture_provider_observation_scopes", lambda _servers: {})
     monkeypatch.setattr(control, "import_runtime_health_snapshot", publish)
+    from dataclasses import replace
+    higher = replace(owner, adapter_id="new-owner", priority=2)
     if timing == "before":
         registry.register_runtime_adapter(owner)
+    elif timing == "higher_before":
+        registry.register_runtime_adapter(higher)
     if operation == "member":
         result = controller.request_member_reselection(logical_server_id="a")
     else:
         result = controller.full_health_refresh(timeout_ms=1000)
     assert result["ok"] is (timing == "stable")
-    expected = [] if timing == "before" else [(operation, "first")]
+    expected = [] if timing in {"before", "higher_before"} else [(operation, "first")]
     if operation == "refresh" and timing == "stable":
         expected.extend([("publish", "a"), ("refresh", "second"), ("publish", "b")])
     assert calls == expected
@@ -4743,3 +4757,26 @@ def test_watchdog_without_selected_owner_cannot_rebind_by_id(monkeypatch, select
     assert controller.vpn_adapter["ready"] is False
     assert controller.request_member_reselection(logical_server_id="a")["supported"] is False
     assert controller.full_health_refresh(timeout_ms=1000)["supported"] is False
+
+
+def _selected_managed_mihomo(role):
+    from fwrouter_api.services import runtime_adapters as registry
+
+    owner = next(item for item in registry.registered_runtime_adapters(role)
+                 if registry.is_managed_mihomo_health_registration(item))
+    return {"adapter_id": "mihomo", "ready": True}, owner
+
+
+@pytest.mark.parametrize("adapter_id", ["mihomo", "external_vpn_module"])
+def test_custom_registration_cannot_claim_builtin_controller_by_name(monkeypatch, adapter_id):
+    from fwrouter_api.services import runtime_adapters as registry, vpn_runtime_control as control
+
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [])
+    registry.register_runtime_adapter(registry.RuntimeAdapterRegistration(
+        role=registry.RUNTIME_ROLE_VPN_DATAPLANE, adapter_id=adapter_id, priority=1,
+        capabilities=frozenset(), replacement_targets=frozenset(), resolver=lambda: {"ready": True},
+    ))
+    controller = watchdog_service._watchdog_runtime_controller(routing={})
+    assert type(controller) is control.VpnRuntimeController
+    assert controller.get_state()["failover_supported"] is False
+    assert type(control.get_vpn_runtime_controller(controller.vpn_adapter, registration=None)) is control.VpnRuntimeController

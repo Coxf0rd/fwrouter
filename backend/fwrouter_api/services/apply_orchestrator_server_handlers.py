@@ -67,6 +67,18 @@ def _with_assignment_audit_context(
     return result
 
 
+def _missing_client_adapter(subject: dict[str, Any]) -> bool:
+    from fwrouter_api.adapters.external_services.catalog import client_adapter_for
+    from fwrouter_api.services.subject_taxonomy import explicit_external_client_contract_for_subject
+
+    kind = str(subject.get("subject_type") or "")
+    if not is_explicit_external_client_subject_type(kind):
+        return False
+    return client_adapter_for(explicit_external_client_contract_for_subject(
+        kind, subject.get("implementation_kind"),
+    )) is None
+
+
 def _execute_set_subject_server_override(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     requested_by = str(job.get("requested_by") or "api")
     subject_id = str(payload.get("subject_id") or "").strip()
@@ -113,6 +125,14 @@ def _execute_set_subject_server_override(job: dict[str, Any], payload: dict[str,
             details={"server": validation.get("server")},
         )
 
+    if _missing_client_adapter(subject):
+        return _build_failure_result(
+            intent=INTENT_SET_SUBJECT_SERVER_OVERRIDE,
+            job_id=str(job["job_id"]), requested_by=requested_by, stage="validate",
+            code="EXPLICIT_CLIENT_RUNTIME_BINDING_UNSUPPORTED",
+            message="No runtime binding adapter is registered for this explicit client.",
+        )
+
     persisted = set_subject_server_override(
         subject_id,
         server_id,
@@ -135,17 +155,18 @@ def _execute_set_subject_server_override(job: dict[str, Any], payload: dict[str,
             str(subject.get("subject_type") or ""),
             requested_by=requested_by,
             prepare_mihomo_handoff=False,
+            implementation_kind=str(subject.get("implementation_kind") or ""),
         )
         if not materialized["ok"]:
             materialize_code = str(
                 materialized.get("error", {}).get("code")
                 or materialized.get("error_code")
-                or "XRAY_RUNTIME_MATERIALIZE_FAILED"
+                or "EXPLICIT_CLIENT_RUNTIME_MATERIALIZE_FAILED"
             )
             materialize_message = str(
                 materialized.get("error", {}).get("message")
                 or materialized.get("error_message")
-                or "Failed to materialize Xray runtime bindings."
+                or "Failed to materialize explicit client runtime bindings."
             )
             update_subject_server_override_apply_status(
                 subject_id,
@@ -280,6 +301,14 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
             runtime_state_unchanged=True,
         )
 
+    if _missing_client_adapter(subject):
+        return _build_failure_result(
+            intent=INTENT_CLEAR_SUBJECT_SERVER_OVERRIDE,
+            job_id=str(job["job_id"]), requested_by=requested_by, stage="validate",
+            code="EXPLICIT_CLIENT_RUNTIME_BINDING_UNSUPPORTED",
+            message="No runtime binding adapter is registered for this explicit client.",
+        )
+
     if is_explicit_external_client_subject_type(str(subject.get("subject_type") or "")):
         previous_server_id = str(existing_override.get("selected_server_id") or "") or None
         cleared = clear_subject_server_override(
@@ -291,17 +320,18 @@ def _execute_clear_subject_server_override(job: dict[str, Any], payload: dict[st
             str(subject.get("subject_type") or ""),
             requested_by=requested_by,
             prepare_mihomo_handoff=False,
+            implementation_kind=str(subject.get("implementation_kind") or ""),
         )
         if not materialized["ok"]:
             materialize_code = str(
                 materialized.get("error", {}).get("code")
                 or materialized.get("error_code")
-                or "XRAY_RUNTIME_MATERIALIZE_FAILED"
+                or "EXPLICIT_CLIENT_RUNTIME_MATERIALIZE_FAILED"
             )
             materialize_message = str(
                 materialized.get("error", {}).get("message")
                 or materialized.get("error_message")
-                or "Failed to materialize Xray runtime bindings."
+                or "Failed to materialize explicit client runtime bindings."
             )
             return _with_assignment_audit_context(_build_failure_result(
                 intent=INTENT_CLEAR_SUBJECT_SERVER_OVERRIDE,

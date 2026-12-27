@@ -864,3 +864,59 @@ def test_config_discovery_cannot_echo_write_only_key_in_label(db):
     result=service.discover_provider_configs('a',_adapter=Configs([{'id':11,'name':'prefix private-test-key suffix'}]))
     assert 'private-test-key' not in json.dumps(result)
     assert result['configs'][0]['label']=='11'
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", 0, 2])
+def test_provider_version_is_checked_before_credential_lookup(version):
+    with pytest.raises(LookupError):
+        provider_adapter("stealthsurf", contract_version=version,
+                         settings_getter=lambda: pytest.fail("unexpected credential lookup"))
+
+
+@pytest.mark.parametrize("change", ["disabled", "foreign"])
+def test_provider_factory_cannot_receive_another_bindings_key(db, change):
+    from fwrouter_api.adapters.provider_base import ProviderError
+    service.save_provider_configuration("a", enabled=True, api_key="fixture-value", resource_id=11)
+    if change == "disabled":
+        db.execute("UPDATE provider_bindings SET enabled=0 WHERE source_ref='a'")
+    else:
+        db.execute("UPDATE provider_bindings SET provider_id='other' WHERE source_ref='a'")
+    with pytest.raises(ProviderError, match="PROVIDER_NOT_CONFIGURED"):
+        provider_adapter("stealthsurf", source_ref="a",
+                         client_factory=lambda *a, **k: pytest.fail("unexpected client creation"))
+
+
+def test_provider_factory_rejects_stale_binding_before_creation(db):
+    from fwrouter_api.adapters.provider_base import ProviderError
+
+    ref = "source:one"
+    service.save_provider_configuration(ref, enabled=True, api_key="fixture-value", resource_id=11)
+    revision = store.get_binding(db, ref)["binding_revision"]
+    service.save_provider_configuration(ref, api_key="fixture-replacement")
+    with pytest.raises(ProviderError, match="PROVIDER_BINDING_REVISION_CONFLICT"):
+        provider_adapter("stealthsurf", f"{ref}:{revision}", source_ref=ref,
+                         client_factory=lambda *a, **k: pytest.fail("unexpected client creation"))
+    calls = []
+    provider_adapter("stealthsurf", source_ref=ref, client_factory=lambda *a, **k: calls.append(k))
+    assert calls == [{"binding_revision": f"{ref}:{store.get_binding(db, ref)['binding_revision']}"}]
+
+
+def test_provider_instance_is_scoped_to_offered_operations_and_version():
+    from fwrouter_api.services.provider_adapters import ProviderRegistry
+    from fwrouter_api.adapters.registry import AdapterContractError
+
+    registry = ProviderRegistry()
+    reader = SimpleNamespace(provider_id="sample", get_configs=lambda: [])
+    registry.register(reader)
+    assert registry.get("sample", requires=("get_configs",)) is reader
+    for options in ({"version": 1.0}, {"requires": ("switch_member",)}):
+        with pytest.raises(LookupError):
+            registry.get("sample", **options)
+    with pytest.raises(AdapterContractError):
+        registry.register(SimpleNamespace(provider_id="sample", contract_version=2))
+    with pytest.raises(AdapterContractError):
+        registry.register(SimpleNamespace(provider_id="SAMPLE"))
+    assert registry.ids() == ("sample",)
+    reader.get_configs = None
+    with pytest.raises(LookupError):
+        registry.get("sample", requires=("get_configs",))

@@ -181,6 +181,10 @@ def _validate_custom_https_proxy_input(
     proxy_type: str,
     host: str,
     port: int,
+    tls: bool | None,
+    sni: str | None,
+    skip_cert_verify: bool,
+    path: str | None,
 ) -> dict[str, Any]:
     normalized_name = server_name.strip()
     normalized_proxy_type = str(proxy_type or "http").strip().lower()
@@ -209,8 +213,15 @@ def _validate_custom_https_proxy_input(
             "error_code": "CUSTOM_SERVER_PROXY_TYPE_INVALID",
             "error_message": "Custom proxy type must be 'http' or 'socks5'.",
         }
+    if normalized_proxy_type == "socks5" and (tls or skip_cert_verify or (sni or "").strip() or (path or "").strip()):
+        return {
+            "ok": False,
+            "error_code": "CUSTOM_SERVER_OPTION_UNSUPPORTED",
+            "error_message": "SOCKS5 does not support TLS, SNI, certificate options or a path in this adapter.",
+        }
     return {
         "ok": True,
+        "tls": normalized_proxy_type == "http" if tls is None else tls,
         "server_name": normalized_name,
         "proxy_type": normalized_proxy_type,
         "host": normalized_host,
@@ -488,7 +499,7 @@ def create_custom_https_proxy_server(
     port: int,
     username: str | None = None,
     password: str | None = None,
-    tls: bool = True,
+    tls: bool | None = None,
     sni: str | None = None,
     skip_cert_verify: bool = False,
     path: str | None = None,
@@ -501,6 +512,7 @@ def create_custom_https_proxy_server(
         proxy_type=proxy_type,
         host=host,
         port=port,
+        tls=tls, sni=sni, skip_cert_verify=skip_cert_verify, path=path,
     )
     if not validation["ok"]:
         return {
@@ -522,7 +534,7 @@ def create_custom_https_proxy_server(
         },
     }
     if validation["proxy_type"] == "http":
-        sanitized_raw["tls"] = bool(tls)
+        sanitized_raw["tls"] = validation["tls"]
         if sni:
             sanitized_raw["sni"] = sni.strip()
         if path:
@@ -608,7 +620,7 @@ def create_custom_https_proxy_server(
                 validation["port"],
                 (username or "").strip() or None,
                 (password or "").strip() or None,
-                1 if tls else 0,
+                1 if validation["tls"] else 0,
                 (sni or "").strip() or None,
                 1 if skip_cert_verify else 0,
                 (path or "").strip() or None,
@@ -635,7 +647,7 @@ def update_custom_https_proxy_server(
     port: int,
     username: str | None = None,
     password: str | None = None,
-    tls: bool = True,
+    tls: bool | None = None,
     sni: str | None = None,
     skip_cert_verify: bool = False,
     path: str | None = None,
@@ -667,6 +679,7 @@ def update_custom_https_proxy_server(
         proxy_type=proxy_type,
         host=host,
         port=port,
+        tls=tls, sni=sni, skip_cert_verify=skip_cert_verify, path=path,
     )
     if not validation["ok"]:
         return {
@@ -688,7 +701,7 @@ def update_custom_https_proxy_server(
         },
     }
     if validation["proxy_type"] == "http":
-        sanitized_raw["tls"] = bool(tls)
+        sanitized_raw["tls"] = validation["tls"]
         if sni:
             sanitized_raw["sni"] = sni.strip()
         if path:
@@ -774,7 +787,7 @@ def update_custom_https_proxy_server(
                     validation["port"],
                     (username or "").strip() or None,
                     (password or "").strip() or None,
-                    1 if tls else 0,
+                    1 if validation["tls"] else 0,
                     (sni or "").strip() or None,
                     1 if skip_cert_verify else 0,
                     (path or "").strip() or None,

@@ -71,15 +71,19 @@ def _read_live_dataplane_payload() -> dict[str, Any] | None:
 
     try:
         script_result = DEFAULT_SCRIPT_RUNNER.run("dataplane_check", extra_args=extra_args)
-    except ScriptRunnerError:
+    except (ScriptRunnerError, OSError, UnicodeError):
         return None
+    if script_result.ok is not True:
+        return None
+
+    from fwrouter_api.services.artifacts import decode_artifact_json
 
     try:
-        payload = json.loads(script_result.stdout or "{}")
-    except json.JSONDecodeError:
+        payload = decode_artifact_json(script_result.stdout or "{}")
+    except ValueError:
         return None
 
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
         return None
     payload["transparent_path"] = inspect_transparent_path_counters()
     applied_nft_path = get_settings().paths.generated_dir / "dataplane" / "applied.nft"
@@ -115,7 +119,7 @@ def inspect_transparent_path_counters() -> dict[str, Any]:
             ["nft", "-t", "-a", "-nn", "-j", "list", "table", "inet", "fwrouter_v2"],
             check=True,
             capture_output=True,
-            text=True,
+            text=True, timeout=3,
         )
         payload = json.loads(completed.stdout or "{}")
         entries = payload.get("nftables") if isinstance(payload, dict) else None
@@ -151,7 +155,7 @@ def inspect_transparent_path_counters() -> dict[str, Any]:
                     malformed_chains.add(chain)
                     continue
                 table_rules.setdefault(chain, []).append(rule)
-    except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         table_valid = False
 
     counter_prefixes_by_chain: dict[str, tuple[str, ...]] = {}
@@ -207,9 +211,9 @@ def inspect_transparent_path_counters() -> dict[str, Any]:
                 ["nft", "-a", "-nn", "list", "chain", "inet", "fwrouter_v2", chain],
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True, timeout=1,
             )
-        except (FileNotFoundError, subprocess.CalledProcessError):
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             fallback_outputs[chain] = None
         else:
             fallback_outputs[chain] = chain_result.stdout
@@ -322,19 +326,9 @@ def read_live_dataplane_payload() -> dict[str, Any] | None:
 
 
 def _live_owned_table_ready(payload: dict[str, Any] | None) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if not bool(payload.get("table_exists")):
-        return False
-    required_chains = payload.get("required_chains")
-    if not isinstance(required_chains, dict):
-        return False
-    if not all(bool(required_chains.get(chain)) for chain in required_chains):
-        return False
-    artifact_consistency = payload.get("artifact_consistency")
-    if isinstance(artifact_consistency, dict) and not bool(artifact_consistency.get("ok", True)):
-        return False
-    return True
+    from fwrouter_api.services.dataplane_nft_constants import owned_table_ready
+
+    return owned_table_ready(payload)
 
 
 def _runtime_routing_state(applied_manifest: dict[str, Any] | None) -> dict[str, Any] | None:

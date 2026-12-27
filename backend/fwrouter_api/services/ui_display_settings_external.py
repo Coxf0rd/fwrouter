@@ -3,6 +3,10 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from fwrouter_api.adapters.external_services.payloads import select_payload_adapter
+from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
+from fwrouter_api.adapters.http_transport import validate_http_url
+from fwrouter_api.adapters.registry import AdapterContractError
 from fwrouter_api.services.ui_display_settings_common import (
     EXTERNAL_CAPABILITY_KEYS,
     EXTERNAL_COLLECTOR_BASE_KEYS,
@@ -37,7 +41,7 @@ def preview_custom_external_connection(payload: dict[str, Any], *, connection_id
 def _generate_external_connection_id(payload: dict[str, Any]) -> str:
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    connection_type = str(payload.get("connection_type") or "external_management").strip().lower()
+    connection_type = str(payload.get("connection_type") or "external_vpn_module").strip().lower()
     prefix = _external_connection_prefix(connection_type)
     for _ in range(10):
         candidate = _slugify_system_id(f"{prefix}-{uuid4().hex[:12]}")
@@ -187,10 +191,23 @@ def _normalize_external_connection_input(
     if existing:
         if "connection_type" in payload and connection_type != str(existing.get("connection_type") or ""):
             field_errors["connection_type"] = "immutable"
-        if "replacement_target" in payload:
-            next_replacement = _normalize_replacement_target(payload.get("replacement_target"))
-            if next_replacement != str(existing.get("replacement_target") or ""):
-                field_errors["replacement_target"] = "immutable"
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE, runtime_role_for_replacement_target,
+    )
+
+    replacement_target = _normalize_replacement_target(
+        payload.get("replacement_target", payload.get("replaces", source.get("replacement_target")))
+    )
+    if "replacement_target" in payload and "replaces" in payload and (
+        _normalize_replacement_target(payload["replaces"]) != replacement_target
+    ):
+        field_errors["replacement_target"] = "conflicting_values"
+    elif existing and replacement_target != str(existing.get("replacement_target") or ""):
+        field_errors["replacement_target"] = "immutable"
+    elif replacement_target and not existing and runtime_role_for_replacement_target(replacement_target) not in {
+        RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE,
+    }:
+        field_errors["replacement_target"] = "unsupported"
 
     location = str(source.get("location") or "manual").strip().lower()
     if location not in EXTERNAL_LOCATIONS:
@@ -214,6 +231,26 @@ def _normalize_external_connection_input(
         field_errors=field_errors,
     )
 
+    role = connection_role({
+        "connection_type": connection_type, "replacement_target": replacement_target,
+        "collector_config": collector_config,
+    }, runtime_role_for_replacement_target)
+    if "payload_adapter" in collector_config:
+        try:
+            select_payload_adapter(collector_config, role)
+        except AdapterContractError:
+            field_errors["collector_config.payload_adapter"] = "incompatible_adapter"
+        if integration_mode == "api_push":
+            field_errors["collector_config.payload_adapter"] = "requires_pull"
+    if collector_config.get("apply_traffic") and role != "traffic_accounting" and (
+        "traffic_samples" not in ROLE_OPERATIONS[role]
+    ):
+        field_errors["collector_config.apply_traffic"] = "unsupported_role"
+    if collector_config.get("accounting_source") and (
+        connection_type != "external_network_source" or not collector_config.get("apply_traffic")
+    ):
+        field_errors.setdefault("collector_config.accounting_source", "requires_network_source_with_traffic")
+
     if field_errors:
         raise ExternalConnectionValidationError(
             "INVALID_EXTERNAL_CONNECTION",
@@ -221,7 +258,6 @@ def _normalize_external_connection_input(
             field_errors,
         )
 
-    replacement_target = _normalize_replacement_target(source.get("replacement_target") or source.get("replaces"))
     return {
         "connection_id": normalized_connection_id,
         "system_id": normalized_system_id,
@@ -290,6 +326,10 @@ def _strict_external_collector_config(
         integration_mode=integration_mode,
         refresh_mode=refresh_mode,
     )
+    if "apply_traffic" in source and type(source["apply_traffic"]) is not bool:
+        field_errors["collector_config.apply_traffic"] = "boolean_required"
+    if "payload_adapter" in source and not isinstance(source["payload_adapter"], str):
+        field_errors["collector_config.payload_adapter"] = "string_required"
     if "accounting_source" in source and type(source.get("accounting_source")) is not bool:
         field_errors["collector_config.accounting_source"] = "boolean_required"
     if result.get("accounting_source") and (
@@ -300,8 +340,17 @@ def _strict_external_collector_config(
         timeout = source["timeout_seconds"]
         if type(timeout) is not int or not 1 <= timeout <= 5:
             field_errors["collector_config.timeout_seconds"] = "integer_1_to_5"
-    if integration_mode == "http_poll" and not result.get("url"):
-        field_errors["collector_config.url"] = "required"
+    if integration_mode == "http_poll":
+        if not result.get("url"):
+            field_errors["collector_config.url"] = "required"
+        else:
+            raw_url = str(source.get("url") or source.get("status_url") or source.get("data_url") or "").strip()
+            try:
+                validate_http_url(raw_url)
+            except ValueError:
+                field_errors["collector_config.url"] = "invalid_http_endpoint"
+            if raw_url != result["url"]:
+                field_errors["collector_config.url"] = "too_long"
     if integration_mode == "command_probe" and not result.get("script_id"):
         field_errors["collector_config.script_id"] = "required"
     if integration_mode == "file_read" and not result.get("path"):

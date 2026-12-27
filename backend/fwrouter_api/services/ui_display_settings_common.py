@@ -20,7 +20,7 @@ EXTERNAL_REFRESH_MODES = {"on_change", "manual", "interval"}
 DEFAULT_EXTERNAL_COLLECTOR_INTERVAL_SECONDS = 300
 EXTERNAL_CONNECTION_TYPES = {"external_management", "external_vpn_module", "external_network_source", "display_only"}
 EXTERNAL_LOCATIONS = {"docker", "host", "ip", "manual"}
-EXTERNAL_COLLECTOR_BASE_KEYS = {"interval_seconds", "timeout_seconds", "apply_traffic", "trigger", "accounting_source"}
+EXTERNAL_COLLECTOR_BASE_KEYS = {"payload_adapter", "interval_seconds", "timeout_seconds", "apply_traffic", "trigger", "accounting_source"}
 EXTERNAL_COLLECTOR_MODE_KEYS = {
     "api_push": set(),
     "http_poll": {"url", "status_url", "data_url"},
@@ -183,9 +183,9 @@ def external_connection_identity(system: dict[str, Any]) -> dict[str, str]:
 
 def _normalize_replacement_target(value: Any) -> str:
     normalized = str(value or "").strip().lower()
-    if normalized in {"mihomo", "xray"}:
-        return normalized
-    return ""
+    # Preserve a stored target when its plugin is absent. Only a genuinely
+    # empty target may use the legacy transparent runtime default.
+    return normalized
 
 
 def _external_connection_description(connection_type: str) -> str:
@@ -264,7 +264,9 @@ def _normalize_external_collector_config(
     except (TypeError, ValueError):
         timeout = result["timeout_seconds"]
     result["timeout_seconds"] = max(1, min(timeout, 60))
-    result["apply_traffic"] = bool(source.get("apply_traffic", False))
+    result["apply_traffic"] = source.get("apply_traffic") is True
+    if "payload_adapter" in source:
+        result["payload_adapter"] = str(source["payload_adapter"] or "").strip().lower()
     result["accounting_source"] = source.get("accounting_source") is True
 
     if integration_mode == "http_poll":
@@ -300,8 +302,8 @@ def _normalize_custom_external_systems(value: Any) -> list[dict[str, Any]]:
         if not connection_id or not system_id or system_id in builtin_ids or connection_id in seen:
             continue
         connection_type = str(item.get("connection_type") or "external_management").strip().lower()
-        if connection_type not in {"external_management", "external_vpn_module", "external_network_source", "display_only"}:
-            connection_type = "external_management"
+        if connection_type not in EXTERNAL_CONNECTION_TYPES:
+            continue
         location = str(item.get("location") or "manual").strip().lower()
         if location not in {"docker", "host", "ip", "manual"}:
             location = "manual"

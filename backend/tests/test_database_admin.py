@@ -410,3 +410,134 @@ def test_cleanup_runtime_state_fences_eligible_test_server_removal(monkeypatch, 
             "SELECT value_json FROM settings WHERE key='routing.auto_selection_revision'"
         ).fetchone()
     assert revision is not None and json.loads(revision["value_json"]) == 1
+
+
+@pytest.mark.no_database_autoinit
+def test_split_core_fresh_seed_and_explicit_reinstallation_preserve_intent(monkeypatch, tmp_path):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import modules, runtime_adapters
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
+    assert initialize_database()["ok"]
+    assert modules.get_module_state("vpn") is None
+    assert modules.get_module_state("xray") is None
+    assert modules.get_module_state("core")["desired_state"] == "enabled"
+    assert runtime_adapters.vpn_runtime_not_configured()
+    for name in ("vpn", "xray"):
+        with pytest.raises(modules.ModuleStateError):
+            modules.set_module_lifecycle_mode(name, "managed")
+        with pytest.raises(modules.ModuleStateError):
+            modules.set_module_desired_state(name, "enabled")
+        result = modules.managed_runtime_operation_blocked(name, error_code="BLOCKED", operation="test")
+        assert result["ok"] is False
+        with pytest.raises(modules.ModuleNotFoundError):
+            modules.set_module_desired_state(name, "disabled", run_now=False)
+        with pytest.raises(modules.ModuleNotFoundError):
+            modules.set_module_lifecycle_mode(name, "none")
+        assert modules.get_module_state(name) is None
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", True)
+    assert initialize_database()["ok"]
+    assert modules.get_module_state("vpn") is None
+    vpn = modules.set_module_lifecycle_mode("vpn", "managed")
+    assert vpn["desired_state"] == "disabled"
+    with db_session() as connection:
+        connection.execute("UPDATE modules SET desired_state='enabled', apply_state='pending' WHERE module_name='vpn'")
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    assert initialize_database()["ok"]
+    retained = modules.get_module_state("vpn")
+    assert retained["desired_state"] == "enabled" and retained["apply_state"] == "pending"
+    assert retained["installed"] is False
+    assert not runtime_adapters.vpn_runtime_not_configured()
+    assert modules.managed_runtime_operation_blocked("vpn", error_code="BLOCKED", operation="test")["ok"] is False
+    assert modules.set_module_lifecycle_mode("vpn", "external")["installed"] is True
+
+
+@pytest.mark.no_database_autoinit
+def test_split_core_external_xray_registration_never_seeds_managed_owner(monkeypatch, tmp_path):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import modules
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
+    assert initialize_database()["ok"]
+
+    def interrupted(**kwargs):
+        raise RuntimeError("interrupted registration")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(modules, "write_audit_event", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted registration"):
+            modules.set_module_lifecycle_mode("xray", "external")
+    saved = modules.get_module_state("xray")
+    assert saved is None or (saved["desired_state"], saved["lifecycle_mode"]) == ("disabled", "none")
+    external = modules.set_module_lifecycle_mode("xray", "external")
+    assert external["desired_state"] == "disabled"
+    assert external["lifecycle_mode"] == "external" and external["installed"] is True
+
+
+@pytest.mark.no_database_autoinit
+@pytest.mark.parametrize("residue", ["checkpoint", "dangling_bindings", "invalid_utf8", "directory"])
+def test_split_core_health_distinguishes_clean_install_from_residual_xray(monkeypatch, tmp_path, residue):
+    from fwrouter_api.adapters import managed_components, mihomo, xray
+    from fwrouter_api.services import runtime, runtime_adapters, xray_runtime_state
+    from fwrouter_api.services.xray_generation_checkpoint import _xray_generation_checkpoint_path
+
+    _configure_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
+    monkeypatch.setattr(runtime, "DEFAULT_MIHOMO_ADAPTER", mihomo.UnavailableMihomoAdapter())
+    monkeypatch.setattr(runtime, "DEFAULT_XRAY_ADAPTER", xray.UnavailableXrayAdapter())
+    monkeypatch.setattr(xray, "DEFAULT_XRAY_ADAPTER", runtime.DEFAULT_XRAY_ADAPTER)
+    assert initialize_database()["ok"]
+    assert runtime._cached_mihomo_health().runtime_state.value == "not_configured"
+    assert runtime._cached_xray_health().runtime_state.value == "not_configured"
+    from fwrouter_api.services import xray_status
+    monkeypatch.setattr(xray_status, "DEFAULT_XRAY_ADAPTER", runtime.DEFAULT_XRAY_ADAPTER)
+    assert xray_status._get_xray_status_uncached()["runtime_state"] == "not_configured"
+
+    path = (_xray_generation_checkpoint_path(runtime.DEFAULT_XRAY_ADAPTER)
+            if residue == "checkpoint" else xray_runtime_state._xray_bindings_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if residue == "dangling_bindings":
+        path.symlink_to(path.with_name("absent"))
+    elif residue == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes(b"{}" if residue == "checkpoint" else bytes([255]))
+    assert initialize_database()["ok"]
+    assert path.is_symlink() or path.exists()
+    assert not runtime_adapters.vpn_runtime_not_configured()
+    assert runtime._cached_mihomo_health().runtime_state.value == "unknown"
+    health = runtime._cached_xray_health()
+    assert health.runtime_state.value == "failed"
+    assert health.details["error_code"] == "XRAY_ADAPTER_UNAVAILABLE"
+    assert health.details["traffic_available"] is False
+
+
+def test_split_xray_status_preserves_pending_owner_and_diagnostics(monkeypatch):
+    from fwrouter_api.adapters import managed_components, xray
+    from fwrouter_api.services import modules, xray_status
+
+    # Simulate opening a database from a previous installation with Xray.
+    # A Core-only build must not be asked to activate a missing component.
+    with db_session() as connection:
+        connection.execute("""
+            INSERT INTO modules (module_name, lifecycle_mode, desired_state, runtime_state,
+                                 apply_state, error_code, error_message, status_text)
+            VALUES ('xray', 'managed', 'enabled', 'failed', 'pending', 'RECOVERY_PENDING', 'retain', 'retry')
+        """)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
+    monkeypatch.setattr(xray_status, "DEFAULT_XRAY_ADAPTER", xray.UnavailableXrayAdapter())
+    monkeypatch.setattr(xray_status, "_xray_config_egress_summary", lambda: pytest.fail("read active config"))
+    monkeypatch.setattr(xray_status, "_load_xray_bindings_state", lambda: {
+        "bindings_count": 1, "applied_count": 1, "bindings": [{"client_id": "stale"}],
+        "handoff_listeners": [{"port": 53421}], "handoff_count": 1,
+    })
+    before = modules.get_module_state("xray")
+    result = xray_status._get_xray_status_uncached()
+    assert result["details"]["bindings"]["verified_count"] == 0
+    assert result["forced_vpn_ready"] is False and result["traffic_available"] is False
+    assert result["details"]["error_code"] == "XRAY_ADAPTER_UNAVAILABLE"
+    assert modules.get_module_state("xray") == before

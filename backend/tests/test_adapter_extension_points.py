@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import pytest
+
+from fwrouter_api.adapters.metrics.sinks import send_to_metrics_sink
+from fwrouter_api.adapters.registry import AdapterContractError
+from fwrouter_api.adapters.metrics.transport import (
+    MetricsSinkError,
+    _endpoint,
+)
+from fwrouter_api.services.adapter_catalog import discover_adapter_registry
+
+
+def test_external_and_metrics_extension_points_are_registered() -> None:
+    registry = discover_adapter_registry()
+    assert registry.select("external.ingress", "tailscale", requires=("observe",)).adapter_id == "tailscale"
+    assert registry.select("external.management", "api_v2", requires=("jobs",)).adapter_id == "api_v2"
+    assert registry.select(
+        "metrics.sink", "standard_http_push_v1", requires=("push",)
+    ).adapter_id == "standard_http_push_v1"
+
+
+def test_metrics_sink_is_loopback_and_path_bounded() -> None:
+    endpoint, timeout = _endpoint(
+        {"url": "http://127.0.0.1:8080", "push_path": "/metrics/push"}
+    )
+    assert endpoint == "http://127.0.0.1:8080/metrics/push"
+    assert timeout == 5
+
+    with pytest.raises(MetricsSinkError):
+        _endpoint({"url": "https://127.0.0.1:8080"})
+    with pytest.raises(MetricsSinkError):
+        _endpoint({"url": "http://127.0.0.1:8080", "push_path": "/../escape"})
+
+@pytest.mark.parametrize(("adapter", "version", "error"), [
+    ("standard_http_push_v1", 2, "ADAPTER_VERSION_UNSUPPORTED"),
+    ("unknown", 1, "ADAPTER_NOT_REGISTERED"),
+])
+def test_sink_rejects_incompatible_registration_before_transport(adapter, version, error):
+    with pytest.raises(AdapterContractError, match=error):
+        send_to_metrics_sink(adapter, {}, {}, version=version)

@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from fwrouter_api.adapters.xray_common import (
+    XRAY_API_TAG,
     XRAY_EXPLICIT_DIRECT_OUTBOUND_TAG,
     XRAY_FALLBACK_OUTBOUND_TAG,
     XRAY_INBOUND_TAG,
@@ -78,7 +79,7 @@ def _client_present_in_vless_inbound(
     wanted_id = str(client_id or "").strip()
     wanted_email = str(email or "").strip()
     for inbound in inbounds:
-        if str(inbound.get("tag") or "") != "vless-ws":
+        if str(inbound.get("tag") or "") != XRAY_INBOUND_TAG:
             continue
         settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else {}
         clients = settings.get("clients") if isinstance(settings.get("clients"), list) else []
@@ -177,7 +178,7 @@ def _verify_active_config_bindings(
             if isinstance(inbound_tags, str):
                 inbound_tags = [inbound_tags]
             inbound_set = {str(item) for item in inbound_tags}
-            if inbound_set and "vless-ws" not in inbound_set:
+            if inbound_set and XRAY_INBOUND_TAG not in inbound_set:
                 continue
             outbound = str(rule.get("outboundTag") or "")
             if users and email not in {str(item) for item in users}:
@@ -185,7 +186,7 @@ def _verify_active_config_bindings(
             if set(rule) - {"type", "inboundTag", "user", "outboundTag"}:
                 continue
             matching_rules.append(rule)
-            if outbound == "fwrouter-api":
+            if outbound == XRAY_API_TAG:
                 wrong_api_rules.append({"email": email, "rule": rule})
         first_outbound = str(matching_rules[0].get("outboundTag") or "") if matching_rules else ""
         if first_outbound != expected_outbound:
@@ -198,7 +199,7 @@ def _verify_active_config_bindings(
         actual_identities = sorted(
             (str(client.get("id") or "").strip(), str(client.get("email") or "").strip())
             for inbound in inbounds
-            if str(inbound.get("tag") or "") == "vless-ws"
+            if str(inbound.get("tag") or "") == XRAY_INBOUND_TAG
             for client in ((inbound.get("settings") or {}).get("clients") or [])
             if isinstance(client, dict) and str(client.get("id") or "").strip() and str(client.get("email") or "").strip()
         )
@@ -338,7 +339,7 @@ def verify_xray_client_runtime_convergence(
                         users = [users]
                     if wanted_email not in {str(item) for item in users}:
                         continue
-                    if str(rule.get("outboundTag") or "") == "fwrouter-api":
+                    if str(rule.get("outboundTag") or "") == XRAY_API_TAG:
                         stale_api_rules.append(rule)
 
             ok = present is expect_present and not stale_api_rules

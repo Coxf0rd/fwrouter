@@ -322,7 +322,14 @@ def _create_fresh_database(db_path: Path) -> dict[str, Any]:
             connection.execute("PRAGMA busy_timeout = 30000;")
             schema_sql = get_schema_path().read_text(encoding="utf-8")
             try:
-                connection.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
+                from fwrouter_api.adapters.managed_components import MIHOMO_AVAILABLE
+
+                connection.executescript("BEGIN IMMEDIATE;\n" + schema_sql)
+                if not MIHOMO_AVAILABLE:
+                    # Only this private, never-published candidate contains pure
+                    # schema defaults. Never clear intent in an existing database.
+                    connection.execute("DELETE FROM modules WHERE module_name = 'vpn'")
+                connection.commit()
             except Exception:
                 connection.rollback()
                 raise

@@ -491,3 +491,152 @@ def test_vpn_enable_still_queues_refresh_when_subscription_automation_disabled(
     assert result["job"]["job_type"] == "subscription_refresh"
     assert result["job"]["input_data"]["reason"] == "vpn_module_enable"
     assert len(manager.created) == 1
+
+
+@pytest.mark.parametrize("case", ["external", "none", "disabled", "removed"])
+def test_split_queued_vpn_enable_rechecks_lifecycle_before_refresh(monkeypatch, case):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import subscription_refresh_job as refresh
+
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", True)
+    set_module_lifecycle_mode("vpn", "managed")
+    with db_session() as connection:
+        connection.execute("UPDATE modules SET desired_state='enabled' WHERE module_name='vpn'")
+    if case in {"external", "none"}:
+        set_module_lifecycle_mode("vpn", case)
+    elif case == "disabled":
+        with db_session() as connection:
+            connection.execute("UPDATE modules SET desired_state='disabled' WHERE module_name='vpn'")
+    else:
+        monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    monkeypatch.setattr(refresh, "apply_subscription_refresh", lambda: pytest.fail("managed refresh"))
+    monkeypatch.setattr(refresh, "update_job_running_result", lambda *a, **k: pytest.fail("download"))
+    result = refresh.run_subscription_refresh_job({
+        "job_id": "queued-vpn-enable", "input": {"reason": "vpn_module_enable", "module_name": "vpn"},
+    })
+    assert result["job_status"] == "failed" and result["stage"] == "preflight"
+    assert result["error_code"] == "VPN_MODULE_ENABLE_SUPERSEDED" and result["last_good_retained"]
+
+
+def test_split_late_enable_result_cannot_overwrite_external_handoff(monkeypatch):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import modules
+
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", True)
+    set_module_lifecycle_mode("vpn", "managed")
+
+    class Manager:
+        def register_handler(self, *_args, **_kwargs):
+            pass
+
+        def create(self, *_args, **_kwargs):
+            return {"job_id": "handoff", "status": "queued"}
+
+        def start_job_and_wait(self, _job_id):
+            set_module_lifecycle_mode("vpn", "external")
+            return {"status": "success"}
+
+    monkeypatch.setattr(modules, "get_default_job_manager", Manager)
+    with pytest.raises(modules.ModuleStateError, match="ownership"):
+        modules.set_module_desired_state("vpn", "enabled")
+    saved = get_module_state("vpn")
+    assert saved["lifecycle_mode"] == "external" and saved["runtime_state"] != "running"
+
+
+def test_split_external_lifecycle_without_contour_ignores_stale_managed_health(monkeypatch):
+    from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
+    from fwrouter_api.services import dataplane_global, dnsmasq
+
+    set_module_lifecycle_mode("vpn", "external")
+    monkeypatch.setattr(dataplane_global, "_mihomo_health", lambda: pytest.fail("managed probe"))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": True})
+    stale = MihomoHealth(MihomoRuntimeState.RUNNING, active_server_id="old", details={
+        "config": {"tproxy_port": 5203, "redir_port": 5202}, "vpn_udp_policy": {"policy_installed": True},
+        "selectors": {"vpn_global_exists": True, "vpn_global_now": "old"},
+    })
+    for health in (None, stale):
+        before = dataplane_global.build_global_preflight(
+            routing={"desired_mode": "vpn"}, mihomo_health=health,
+            effective_rules_artifact={"rules": []}, check_details={"vpn_external_path_verified": True},
+        )
+        assert before["vpn_adapter"]["adapter"] == "none"
+        assert not before["can_enforce_global_vpn"] and not before["vpn_egress_ready"]
+        assert before["can_enforce_global_direct"]
+
+
+@pytest.mark.parametrize("mode", ["external", "none"])
+def test_split_handoff_retires_managed_observations_and_cache(monkeypatch, mode):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import live_probe_cache, runtime, xray_status
+
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", True)
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", True)
+    for name in ("vpn", "xray"):
+        set_module_lifecycle_mode(name, "managed")
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE modules SET desired_state='enabled', runtime_state='running', apply_state='pending' "
+                "WHERE module_name=?", (name,),
+            )
+    live_probe_cache.get_live_probe_cache("xray.status", ttl_seconds=60, loader=lambda: {"forced_vpn_ready": True})
+    for name in ("vpn", "xray"):
+        result = set_module_lifecycle_mode(name, mode)
+        assert result["runtime_state"] == "not_configured" and result["apply_state"] == "clean"
+
+    from fwrouter_api.adapters.xray import XrayHealth, XrayRuntimeState
+
+    def observed():
+        return XrayHealth(XrayRuntimeState.RUNNING, message="observed",
+                          details={"forced_vpn_ready": True, "traffic_available": True})
+
+    monkeypatch.setattr(xray_status.DEFAULT_XRAY_ADAPTER, "health", observed)
+    monkeypatch.setattr(runtime.DEFAULT_XRAY_ADAPTER, "health", observed)
+    monkeypatch.setattr(runtime.DEFAULT_MIHOMO_ADAPTER, "health", lambda: pytest.fail("old VPN adapter"))
+    monkeypatch.setattr(xray_status, "_xray_config_egress_summary", lambda: {"traffic_available": True})
+    before = get_module_state("xray")
+    result = xray_status.get_xray_status()
+    assert not result["forced_vpn_ready"] and not result["traffic_available"]
+    assert result["module"]["lifecycle_mode"] == mode and get_module_state("xray") == before
+    assert result["runtime_state"] == "running" and result["message"] == "observed"
+    health = runtime._cached_xray_health()
+    assert health.runtime_state.value == "running" and not health.details["forced_vpn_ready"]
+    assert runtime._cached_mihomo_health().runtime_state.value == "unknown"
+    for name in ("vpn", "xray"):
+        restored = set_module_lifecycle_mode(name, "managed")
+        assert restored["runtime_state"] == "not_configured" and restored["apply_state"] == "pending"
+
+
+@pytest.mark.parametrize("action", ["external", "none", "disable"])
+@pytest.mark.parametrize("needs_write", [True, False])
+def test_split_xray_status_discards_late_health(monkeypatch, action, needs_write):
+    from fwrouter_api.adapters import managed_components, xray
+    from fwrouter_api.services import modules, xray_status
+
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", True)
+    set_module_lifecycle_mode("xray", "managed")
+    if not needs_write:
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE modules SET runtime_state='running', apply_state='pending', "
+                "status_text='Xray runtime and egress are ready, but no clients are configured.' "
+                "WHERE module_name='xray'"
+            )
+
+    def handoff():
+        if action == "disable":
+            modules.set_module_desired_state("xray", "disabled")
+        else:
+            set_module_lifecycle_mode("xray", action)
+        with db_session() as connection:
+            connection.execute(
+                "UPDATE modules SET error_code='NEW_OWNER', status_text='preserve' WHERE module_name='xray'"
+            )
+        return xray.XrayHealth(xray.XrayRuntimeState.RUNNING, message="old owner", details={})
+
+    monkeypatch.setattr(xray_status.DEFAULT_XRAY_ADAPTER, "health", handoff)
+    monkeypatch.setattr(xray_status, "_xray_config_egress_summary", lambda: {"traffic_available": True})
+    result = xray_status.get_xray_status()
+    assert result["module"]["error_code"] == "NEW_OWNER"
+    assert not result["traffic_available"] and not result["egress"]["traffic_available"]
+    assert result["runtime_state"] != "running"
+    assert get_module_state("xray")["status_text"] == "preserve"

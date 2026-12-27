@@ -22,7 +22,27 @@ from fwrouter_api.adapters.xray_common import (
     XrayRuntimeState,
 )
 from fwrouter_api.adapters.xray_noop import NoopXrayAdapter
-from fwrouter_api.adapters.xray_real import DEFAULT_XRAY_ADAPTER, RealXrayAdapter
+from fwrouter_api.adapters.managed_components import XRAY_AVAILABLE
+
+
+class UnavailableXrayAdapter(NoopXrayAdapter):
+    """Missing code cannot prove health or disappearance of persisted clients."""
+
+    def health(self) -> XrayHealth:
+        return XrayHealth(XrayRuntimeState.FAILED, "Xray adapter is absent.", details={
+            "adapter": "none", "error_code": "XRAY_ADAPTER_UNAVAILABLE",
+            "forced_vpn_ready": False, "traffic_available": False,
+        })
+
+    def list_clients(self) -> list[XrayClient]:
+        raise XrayAdapterError("XRAY_ADAPTER_UNAVAILABLE", "Xray adapter is absent.")
+
+
+if XRAY_AVAILABLE:
+    from fwrouter_api.adapters.xray_real import DEFAULT_XRAY_ADAPTER, RealXrayAdapter
+else:
+    RealXrayAdapter = None
+    DEFAULT_XRAY_ADAPTER = UnavailableXrayAdapter()
 
 
 __all__ = [

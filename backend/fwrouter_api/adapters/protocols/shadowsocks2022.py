@@ -7,6 +7,7 @@ import binascii
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from . import xray
 from .base import ProtocolHookResult, ProtocolIntegration, ProtocolValidationIssue, capabilities
 
 
@@ -136,7 +137,20 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     })
 
 
+def _project_xray(proxy: dict[str, Any]) -> ProtocolHookResult:
+    xray.check_fields(proxy, {"server", "port", "cipher", "method", "password"})
+    if "method" in proxy and "cipher" in proxy and proxy["method"] != proxy["cipher"]:
+        raise ValueError
+    method = (proxy.get("cipher") or proxy["method"]).lower()
+    parts = proxy["password"].split(":")
+    password = ":".join(base64.b64encode(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).decode("ascii")
+                        for part in parts)
+    server = {**xray.endpoint(proxy), "method": method, "password": password}
+    return xray.output("shadowsocks", {"servers": [server]})
+
+
 INTEGRATION = ProtocolIntegration(
+    project_xray=_project_xray,
     capabilities=capabilities("ss", "2022", ("plain_uri_lines", "base64_subscription", "json_profile", "clash_yaml")),
     matcher=_matches, normalizer=_normalize, validator=_validate, parse_uri=_parse_uri,
     parse_xray_outbound=_parse_xray,

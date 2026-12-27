@@ -433,7 +433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # importing lifecycle, diagnostic, or domain mutation services.
         from fwrouter_api.services.config_cli import main as config_main
         return config_main(arguments[1:])
-    if arguments and arguments[0] in {"status", "modules", "routing", "events", "rules", "clients"}:
+    if arguments and arguments[0] in {"status", "modules", "routing", "events", "rules", "clients", "jobs"}:
         from fwrouter_api.services.local_api_cli import main as read_main
 
         return read_main(arguments[0], arguments[1:])
@@ -450,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     subparsers.add_parser("status", help="Read API and SQLite health through the local API.")
     subparsers.add_parser("modules", help="List module states through the local API.")
     subparsers.add_parser("routing", help="Read global routing state through the local API.")
+    subparsers.add_parser("jobs", help="List persisted job statuses through the local API.")
     subparsers.add_parser("events", help="Count a bounded sample of operational events through the local API.")
     subparsers.add_parser("rules", help="Read rules state through the local API.")
     subparsers.add_parser(
@@ -464,8 +465,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     native_proof_parser = subparsers.add_parser("native-proof")
     native_proof_parser.add_argument("--scope", choices=("ui",), required=True)
     native_proof_parser.add_argument("--expected-backend-manifest-sha256", required=True)
-    native_proof_parser.add_argument("--expected-xray-image-digest", required=True)
-    native_proof_parser.add_argument("--expected-mihomo-image-digest", required=True)
+    native_proof_parser.add_argument("--expected-xray-image-digest")
+    native_proof_parser.add_argument("--expected-mihomo-image-digest")
     core_parser = subparsers.add_parser("core", help="Bounded Core-owned evidence operations.")
     core_subparsers = core_parser.add_subparsers(dest="core_command")
     core_reattest_parser = core_subparsers.add_parser(

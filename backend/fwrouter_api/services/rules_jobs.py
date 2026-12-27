@@ -206,12 +206,16 @@ def _try_full_update_version_noop(job_id: str, texts: dict[str, Any]) -> dict[st
     if not callable(fetch_big_vpn_source_versions):
         return None
 
+    try:
+        vpn_versions_payload = fetch_big_vpn_source_versions()
+    except RulesSourceFetchError:
+        # Revision probes are optional. A full fetch still enforces source policy.
+        return None
+    if vpn_versions_payload is None:
+        return None
     big_direct_text, direct_info = _payload_to_text(
         rules_service.DEFAULT_RULES_SOURCE_ADAPTER.fetch_big_direct_sources()
     )
-    vpn_versions_payload = fetch_big_vpn_source_versions()
-    if vpn_versions_payload is None:
-        return None
     _empty_vpn_text, vpn_info = _payload_to_text(vpn_versions_payload)
 
     direct_validation = rules_service.validate_value_list(
@@ -316,7 +320,10 @@ def _owned_full_update_effect(
 def _record_full_update_success(
     connection: Any, job_id: str, effective_artifact: dict[str, Any], metadata: dict[str, Any],
 ) -> dict[str, Any]:
-    state = mark_rules_job_success(job_id=job_id, update_type="full_update", connection=connection)
+    state = mark_rules_job_success(
+        job_id=job_id, update_type="full_update",
+        source_audit=metadata.get("fetch_summary"), connection=connection,
+    )
     update_rules_metadata_records(
         job_id=job_id,
         effective_artifact=effective_artifact,
@@ -368,11 +375,11 @@ def _run_started_full_update(job_id: str, requested_by: str) -> dict[str, Any]:
         return failure
 
     can_skip = _has_completed_update_stamp(texts.get("metadata"))
-    version_noop = _try_full_update_version_noop(job_id, texts) if can_skip else None
-    if version_noop is not None:
-        return version_noop
-
     try:
+        version_noop = _try_full_update_version_noop(job_id, texts) if can_skip else None
+        if version_noop is not None:
+            return version_noop
+
         big_direct_text, direct_info = _payload_to_text(
             rules_service.DEFAULT_RULES_SOURCE_ADAPTER.fetch_big_direct_sources()
         )

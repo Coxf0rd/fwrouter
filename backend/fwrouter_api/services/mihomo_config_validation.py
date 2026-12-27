@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
 from typing import Any
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.services.mihomo_config_inbounds import (
     _load_contours,
     _transparent_bind_address_valid,
@@ -65,35 +64,15 @@ def _candidate_group_names(candidate_config: dict[str, Any]) -> set[str]:
 
 
 def _validate_candidate_with_binary(candidate_path: str) -> dict[str, Any]:
-    for binary_name in ("mihomo", "clash-meta", "clash"):
-        binary_path = shutil.which(binary_name)
-        if not binary_path:
-            continue
-        completed = subprocess.run(
-            [binary_path, "-t", "-f", candidate_path],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        stdout_tail = (completed.stdout or "")[-4000:]
-        stderr_tail = (completed.stderr or "")[-4000:]
+    if not managed_component_available("vpn"):
         return {
-            "available": True,
-            "binary": binary_path,
-            "ok": completed.returncode == 0,
-            "returncode": completed.returncode,
-            "stdout_tail": stdout_tail,
-            "stderr_tail": stderr_tail,
+            "available": False, "binary": None, "ok": False, "returncode": 1,
+            "stdout_tail": "", "stderr_tail": "Mihomo adapter is absent.",
+            "error_code": "MIHOMO_ADAPTER_UNAVAILABLE",
         }
+    from fwrouter_api.adapters.mihomo_http import validate_candidate_with_binary
 
-    return {
-        "available": False,
-        "binary": None,
-        "ok": True,
-        "returncode": 0,
-        "stdout_tail": "",
-        "stderr_tail": "",
-    }
+    return validate_candidate_with_binary(candidate_path)
 
 
 def _validate_candidate_structure(

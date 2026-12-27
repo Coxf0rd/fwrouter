@@ -628,6 +628,17 @@ or explicitly reported, never silently dropped. Each format gets independent
 fixtures, validation and contract tests. A new format should normally add an
 adapter and tests rather than change Core business logic.
 
+The implemented developer extension points are explicit source catalogs under
+backend/fwrouter_api/adapters/. They cover protocol conversion and Xray/Mihomo
+projection, VPN runtime engines, explicit-client runtimes, provider APIs,
+external ingress and management clients, metrics reads and bounded pushes,
+subscription encodings, and rule-source download/version/parse operations.
+Tailscale is registered as an external-ingress adapter. Core keeps routing
+intent, subject persistence, authorization, CAS, privileged apply and runtime
+ownership outside those adapters. A new trusted adapter is added in its family
+folder and registered in the family catalog with a versioned manifest and
+contract tests.
+
 Audit current `backend/fwrouter_api/adapters`, `services`, `subscription`, runtime
 packages, imports and installer before choosing directory names. A possible
 `adapters/{runtimes/{xray,mihomo,custom},subscriptions,protocols,collectors,external}`

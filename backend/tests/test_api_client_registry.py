@@ -820,3 +820,30 @@ def test_policy_directory_permissions_are_checked_without_environment_overrides(
     path.parent.chmod(0o770)
     with pytest.raises(registry.RegistryError):
         registry.load_policy()
+
+
+def test_selector_version_is_exact_at_admission_admin_publication_and_recovery(monkeypatch, tmp_path, capsys):
+    from fwrouter_api.services import api_client_registry_admin as admin
+
+    _cut_over(monkeypatch, tmp_path, capsys)
+    assert registry.selector_mode()[0] == "registry"
+    malformed = b'{"schema_version":2.0,"provider":"client_registry_v1"}'
+    valid = registry.SELECTOR_PATH.read_bytes()
+    registry.SELECTOR_PATH.write_bytes(malformed)
+    for reader in (registry.selector_mode, admin._read_selector):
+        with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
+            reader()
+    registry.SELECTOR_PATH.write_bytes(valid)
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
+        registry.publish_target("selector", malformed, 3)
+    assert not registry.PENDING_PATH.exists()
+    assert registry.SELECTOR_PATH.read_bytes() == valid
+    pending = {"schema_version": 1, "target": "selector", "policy_revision": 3,
+               "previous_sha256": hashlib.sha256(valid).hexdigest(),
+               "prepared_sha256": hashlib.sha256(malformed).hexdigest(),
+               "prepared_b64": base64.b64encode(malformed).decode("ascii")}
+    registry.PENDING_PATH.write_text(json.dumps(pending))
+    registry.PENDING_PATH.chmod(0o600)
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_POLICY_RECOVERY_REQUIRED"):
+        registry._pending_state()
+    assert registry.SELECTOR_PATH.read_bytes() == valid

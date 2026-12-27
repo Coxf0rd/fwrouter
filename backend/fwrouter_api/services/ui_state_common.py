@@ -91,7 +91,7 @@ def _implementation_label_for_kind(kind: Any) -> str:
 
 def _display_system_id_for_external_network_source(value: Any) -> str:
     normalized = str(value or "").strip().lower()
-    contract = external_network_source_display_contract(normalized)
+    contract = external_network_source_display_contract("external_network_client", normalized)
     if contract:
         return str(contract["system_id"])
     slug = "".join(character if character.isalnum() else "-" for character in normalized).strip("-")

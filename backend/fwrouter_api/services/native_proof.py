@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -15,10 +16,17 @@ import time
 from typing import Any
 from functools import wraps
 
+from fwrouter_api.services.artifacts import (
+    MAX_CORE_MANIFEST_BYTES as _MAX_CORE_APPLIED_MANIFEST_BYTES,
+    decode_artifact_json,
+    open_regular_artifact,
+    read_regular_artifact as _read_regular_file,
+)
+
 
 _MAX_BACKEND_FILES = 10_000
 _MAX_BACKEND_BYTES = 512 * 1024 * 1024
-_MAX_CORE_APPLIED_MANIFEST_BYTES = 64 * 1024 * 1024
+_MAX_NFT_READBACK_BYTES = 64 * 1024 * 1024
 _EXPECTED_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ACTIVE_JOB_STATES = ("queued", "running")
 _CORE_NATIVE_PROOF_NAME = "applied-native-proof.json"
@@ -177,15 +185,18 @@ def canonical_nft_table_sha256(payload: Any) -> str:
 
 
 def read_live_nft_semantic_sha256() -> str:
-    completed = subprocess.run(
-        ["nft", "-j", "-s", "list", "table", "inet", "fwrouter_v2"],
-        check=False, capture_output=True, text=True, timeout=4,
-    )
-    if completed.returncode != 0:
-        raise ValueError("CORE_NFT_READBACK_UNAVAILABLE")
     try:
-        payload = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError as exc:
+        raw = _bounded_host_readback(
+            ["nft", "-j", "-s", "list", "table", "inet", "fwrouter_v2"],
+            reject_stderr=True, maximum_bytes=_MAX_NFT_READBACK_BYTES, timeout_seconds=4.0,
+        )
+    except ValueError as exc:
+        if str(exc) == "CORE_IP_READBACK_INVALID":
+            raise ValueError("CORE_NFT_READBACK_INVALID") from exc
+        raise ValueError("CORE_NFT_READBACK_UNAVAILABLE") from exc
+    try:
+        payload = decode_artifact_json(raw)
+    except ValueError as exc:
         raise ValueError("CORE_NFT_READBACK_INVALID") from exc
     return canonical_nft_table_sha256(payload)
 
@@ -326,11 +337,7 @@ def _open_readonly_database(path: Path) -> sqlite3.Connection:
 
 
 def _hash_regular_file(path: Path, *, maximum_bytes: int = 16 * 1024 * 1024) -> str:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > maximum_bytes:
-            raise ValueError("NATIVE_ARTIFACT_INVALID")
+    with open_regular_artifact(path, maximum_bytes=maximum_bytes) as stream:
         digest = hashlib.sha256()
         size = 0
         while chunk := stream.read(64 * 1024):
@@ -338,10 +345,6 @@ def _hash_regular_file(path: Path, *, maximum_bytes: int = 16 * 1024 * 1024) -> 
             if size > maximum_bytes:
                 raise ValueError("NATIVE_ARTIFACT_TOO_LARGE")
             digest.update(chunk)
-        after = os.fstat(stream.fileno())
-        if (size != before.st_size or before.st_dev != after.st_dev or before.st_ino != after.st_ino
-                or before.st_mtime_ns != after.st_mtime_ns):
-            raise ValueError("NATIVE_ARTIFACT_CHANGED")
     return digest.hexdigest()
 
 
@@ -354,26 +357,12 @@ def _read_core_applied_manifest(path: Path) -> tuple[dict[str, Any], str]:
     """Read and hash the exact bounded manifest bytes consumed by this proof."""
     raw = _read_regular_file(path, maximum_bytes=_MAX_CORE_APPLIED_MANIFEST_BYTES)
     try:
-        manifest = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        manifest = decode_artifact_json(raw)
+    except ValueError as exc:
         raise ValueError("CORE_NATIVE_READBACK_INVALID") from exc
     if not isinstance(manifest, dict):
         raise ValueError("CORE_NATIVE_READBACK_INVALID")
     return manifest, hashlib.sha256(raw).hexdigest()
-
-
-def _read_regular_file(path: Path, *, maximum_bytes: int = 16 * 1024 * 1024) -> bytes:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > maximum_bytes:
-            raise ValueError("NATIVE_ARTIFACT_INVALID")
-        raw = stream.read(maximum_bytes + 1)
-        after = os.fstat(stream.fileno())
-        if (len(raw) != before.st_size or len(raw) > maximum_bytes or before.st_dev != after.st_dev
-                or before.st_ino != after.st_ino or before.st_mtime_ns != after.st_mtime_ns):
-            raise ValueError("NATIVE_ARTIFACT_CHANGED")
-    return raw
 
 
 def _checkpoint_snapshot() -> dict[str, Any]:
@@ -537,7 +526,7 @@ def _xray_readback(
     db: dict[str, Any], *, adapter: Any | None = None,
     runtime_identity_reader: Any | None = None,
 ) -> dict[str, Any]:
-    from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
+    from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER, UnavailableXrayAdapter
     from fwrouter_api.services.xray_bindings import (
         _safe_binding_for_state, collect_xray_client_mode_directives, collect_xray_runtime_bindings,
     )
@@ -545,6 +534,8 @@ def _xray_readback(
     from fwrouter_api.services.xray_runtime_state import _xray_bindings_path
 
     adapter = adapter or DEFAULT_XRAY_ADAPTER
+    if isinstance(adapter, UnavailableXrayAdapter):
+        raise ValueError("XRAY_ADAPTER_UNAVAILABLE")
     config_sha = _hash_regular_file(Path(adapter.config_path))
     identity_reader = runtime_identity_reader or (lambda: _xray_runtime_identity(adapter))
     runtime_identity_before = identity_reader()
@@ -619,6 +610,8 @@ def _mihomo_readback(
 ) -> dict[str, Any]:
     from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHttpAdapter
 
+    if MihomoHttpAdapter is None:
+        raise ValueError("MIHOMO_ADAPTER_UNAVAILABLE")
     adapter = adapter or DEFAULT_MIHOMO_ADAPTER
     config_path = Path(adapter.config_path)
     from fwrouter_api.services.mihomo_config_yaml import hash_mihomo_yaml_file, read_mihomo_yaml_text
@@ -914,19 +907,22 @@ def _routing_manifest_matches(manifest_routing: Any, routing: Any) -> bool:
     return all(str(manifest_routing.get(key) or "") == str(routing.get(key) or "") for key in keys)
 
 
-def _run_bounded_ip_json(command: list[str]) -> list[Any]:
-    """Run one read-only iproute2 query with bounded stdout/stderr and lifetime."""
+def _bounded_host_readback(
+    command: list[str], *, reject_stderr: bool = False, maximum_bytes: int = _MAX_IP_READBACK_BYTES,
+    timeout_seconds: float | None = None,
+) -> bytes:
+    """Bound both output streams and lifetime of a fixed read-only host query."""
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     except OSError as exc:
         raise ValueError("CORE_IP_READBACK_UNAVAILABLE") from exc
     assert process.stdout is not None and process.stderr is not None
-    streams = {process.stdout: (_MAX_IP_READBACK_BYTES, bytearray()),
+    streams = {process.stdout: (maximum_bytes, bytearray()),
                process.stderr: (_MAX_IP_STDERR_BYTES, bytearray())}
     selector = selectors.DefaultSelector()
     reason: str | None = None
     return_code: int | None = None
-    deadline = time.monotonic() + _IP_COMMAND_TIMEOUT_SECONDS
+    deadline = time.monotonic() + (_IP_COMMAND_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds)
     try:
         for stream in streams:
             selector.register(stream, selectors.EVENT_READ)
@@ -986,15 +982,51 @@ def _run_bounded_ip_json(command: list[str]) -> list[Any]:
         if "cause" in locals():
             raise ValueError(reason) from cause
         raise ValueError(reason)
-    if return_code != 0:
+    if return_code != 0 or (reject_stderr and streams[process.stderr][1]):
         raise ValueError("CORE_IP_READBACK_UNAVAILABLE")
+    return bytes(streams[process.stdout][1])
+
+
+def _run_bounded_ip_json(command: list[str]) -> list[Any]:
+    raw = _bounded_host_readback(command)
     try:
-        payload = json.loads(streams[process.stdout][1].decode("utf-8", "strict"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        payload = decode_artifact_json(raw)
+    except ValueError as exc:
         raise ValueError("CORE_IP_READBACK_INVALID") from exc
     if not isinstance(payload, list):
         raise ValueError("CORE_IP_READBACK_INVALID")
     return payload
+
+
+def owned_nft_table_absent(probe: dict[str, Any]) -> bool:
+    """A failed chain read alone cannot establish that the owned table is absent."""
+    if (probe.get("ok") is not False or probe.get("table_exists") is not False
+            or probe.get("error_code") != "NFT_CHAIN_READ_FAILED" or probe.get("mode") != "unknown"):
+        return False
+
+    try:
+        raw = _bounded_host_readback(["nft", "-j", "list", "tables"], reject_stderr=True)
+        payload = decode_artifact_json(raw)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return False
+    if not isinstance(payload, dict) or set(payload) != {"nftables"}:
+        return False
+    rows = payload["nftables"]
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or set(rows[0]) != {"metainfo"}:
+        return False
+    meta = rows[0]["metainfo"]
+    if not isinstance(meta, dict) or type(meta.get("json_schema_version")) is not int or meta["json_schema_version"] != 1:
+        return False
+    for row in rows[1:]:
+        if not isinstance(row, dict) or set(row) != {"table"} or not isinstance(row["table"], dict):
+            return False
+        table = row["table"]
+        family, name = table.get("family"), table.get("name")
+        if (not isinstance(family, str) or family not in {"ip", "ip6", "inet", "netdev", "arp", "bridge"}
+                or not isinstance(name, str) or not name.strip()
+                or (family == "inet" and name == "fwrouter_v2")):
+            return False
+    return True
 
 
 def _ipv6_host_facts() -> dict[str, Any]:
@@ -1190,6 +1222,7 @@ def _core_ip_facts() -> dict[str, Any]:
 
 def _core_readback(
     db: dict[str, Any], *, _expected_stale_receipt_sha256: str | None = None,
+    _verify_failed_routing: bool = False, _expected_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from fwrouter_api.services import dataplane_global, dataplane_live, dataplane_status
     from fwrouter_api.services.core_intent import read_core_runtime_context
@@ -1200,20 +1233,29 @@ def _core_readback(
         manifest, manifest_sha = _read_core_applied_manifest(manifest_path)
     except FileNotFoundError as exc:
         raise ValueError("CORE_NATIVE_READBACK_UNAVAILABLE") from exc
+    if _expected_manifest is not None and _canonical_json(manifest) != _canonical_json(_expected_manifest):
+        raise ValueError("CORE_APPLIED_MANIFEST_MISMATCH")
     live_payload = dataplane_status._read_live_dataplane_payload()
     live_mode = dataplane_live._probe_live_global_mode_uncached()
     if context_before is None or not isinstance(manifest, dict) or not isinstance(live_payload, dict):
         raise ValueError("CORE_NATIVE_READBACK_UNAVAILABLE")
     latest = db.get("latest_apply")
     routing = db.get("routing")
+    if _verify_failed_routing and _expected_stale_receipt_sha256 is not None:
+        raise ValueError("CORE_NATIVE_STATE_MISMATCH")
+    required_state = "failed" if _verify_failed_routing else "clean"
     if (not isinstance(latest, dict) or latest.get("status") != "applied"
             or latest.get("core_intent_revision") != db.get("core_revision")
-            or not isinstance(routing, dict) or routing.get("apply_state") != "clean"
+            or not isinstance(routing, dict) or routing.get("apply_state") != required_state
             or routing.get("desired_mode") != routing.get("applied_mode")
+            or routing.get("desired_mode") not in {"direct", "selective", "vpn"}
             or manifest.get("plan_id") != latest.get("apply_id")
+            or manifest.get("apply_id", manifest.get("plan_id")) != latest.get("apply_id")
             or not dataplane_status._live_owned_table_ready(live_payload)
-            or live_mode.get("ok") is not True
-            or live_mode.get("mode") != routing.get("applied_mode")):
+            or not dataplane_live.live_mode_matches_intent(
+                expected_mode=routing["applied_mode"], expected_selective_default=routing.get("selective_default"),
+                probe=live_mode,
+            )):
         raise ValueError("CORE_NATIVE_STATE_MISMATCH")
     manifest_routing = manifest.get("routing_global_state")
     manifest_mode_status = "MATCH"
@@ -1271,8 +1313,12 @@ def _core_readback(
             or _hash_regular_file(nft_path) != nft_sha
             or semantic_sha_after != semantic_sha_before
             or not isinstance(live_payload_after, dict)
+            or not dataplane_status._live_owned_table_ready(live_payload_after)
             or live_payload_after.get("required_chains") != live_payload.get("required_chains")
-            or live_mode_after.get("mode") != live_mode.get("mode")
+            or not dataplane_live.live_mode_matches_intent(
+                expected_mode=routing["applied_mode"], expected_selective_default=routing.get("selective_default"),
+                probe=live_mode_after,
+            )
             or ip_facts_after != ip_facts_before
             or _hash_regular_file(core_native_proof_path(), maximum_bytes=64 * 1024) != receipt_sha256):
         raise RuntimeError("CORE_RUNTIME_CONTEXT_CHANGED")
@@ -1471,11 +1517,11 @@ def reattest_core_ip_receipt(
 def _read_core_native_receipt() -> dict[str, Any] | None:
     try:
         raw = _read_regular_file(core_native_proof_path(), maximum_bytes=64 * 1024)
-        payload = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        payload = decode_artifact_json(raw)
+    except (OSError, ValueError):
         return None
-    if (not isinstance(payload, dict) or payload.get("schema") != 1
-            or not isinstance(payload.get("apply_id"), str)
+    if (not isinstance(payload, dict) or type(payload.get("schema")) is not int or payload["schema"] != 1
+            or not isinstance(payload.get("apply_id"), str) or not payload["apply_id"].strip()
             or type(payload.get("core_intent_revision")) is not int
             or payload.get("normalization") != "nft-table-v1-counter-values-and-dns-timeout-elements-only"
             or any(not isinstance(payload.get(key), str) or not _EXPECTED_SHA256.fullmatch(payload[key])
@@ -1507,7 +1553,7 @@ def read_owned_core_apply_history(*, routing: dict[str, Any], core_revision: int
             or receipt["core_intent_revision"] != core_revision
         ):
             return None
-        summary = json.loads(latest["summary_json"])
+        summary = decode_artifact_json(latest["summary_json"])
         if (
             not isinstance(summary, dict) or summary.get("mode") != "apply"
             or summary.get("enforcement_level") != "global_selective_enforced"
@@ -1563,13 +1609,57 @@ def _public_db_facts(db: dict[str, Any], *, checkpoint: dict[str, Any]) -> dict[
     }
 
 
-def _durable_incomplete_reason(db: dict[str, Any], checkpoint: dict[str, Any]) -> str | None:
+def _proof_runtimes() -> tuple[str, ...]:
+    from fwrouter_api.adapters.managed_components import installed_runtimes
+
+    selected = installed_runtimes()
+    return ("mihomo", "xray") if selected is None else selected
+
+
+def _check_component_ownership(db: dict[str, Any], runtimes: tuple[str, ...]) -> str | None:
+    """Prove absence separately from availability. Never treat a failed probe as absence."""
+    from fwrouter_api.services.runtime_adapters import _no_optional_vpn_owner_or_residue, vpn_policy_requires_runtime
+    from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
+
+    modules = {row["module_name"]: row for row in db["modules"]}
+    required = {"core", *("vpn" if name == "mihomo" else name for name in runtimes)}
+    if set(modules) != required or any(
+        row["desired_state"] != "enabled" or row["lifecycle_mode"] != "managed"
+        or row["apply_state"] != "clean" for row in modules.values()
+    ):
+        return "managed_runtime_scope_unavailable"
+    if "xray" not in runtimes:
+        generation = db["generation"]
+        if (db["inventory_count"] != 0 or generation.get("status") != "empty"
+                or db["xray_identities"] or not xray_runtime_not_configured(
+                    module=modules.get("xray"), subjects=[], bindings=_load_xray_bindings_state())):
+            return "xray_still_required"
+    if "mihomo" not in runtimes:
+        if (vpn_policy_requires_runtime(db["routing"])
+                or not _no_optional_vpn_owner_or_residue(independent_xray="xray" in runtimes)):
+            return "mihomo_still_required"
+        if "xray" in runtimes:
+            bindings = _load_xray_bindings_state()
+            if (bindings.get("error_code") or bindings.get("handoff_count") != 0
+                    or bindings.get("handoff_listeners") != []):
+                return "mihomo_handoff_unverified"
+    return None
+
+
+def _durable_incomplete_reason(db: dict[str, Any], checkpoint: dict[str, Any],
+                               runtimes: tuple[str, ...] = ("mihomo", "xray")) -> str | None:
     schema = db.get("schema") if isinstance(db.get("schema"), dict) else {}
     if (schema.get("ok") is not True or db.get("integrity") != ["ok"]
             or db.get("foreign_key_violations") != 0):
         return "database_integrity_unverified"
     if db.get("active_jobs") != 0:
         return "active_job_present"
+    if len(runtimes) < 2:
+        if checkpoint.get("present") is not False:
+            return "generation_checkpoint_present_or_invalid"
+        reason = _check_component_ownership(db, runtimes)
+        if reason or "xray" not in runtimes:
+            return reason
     generation = db.get("generation", {})
     if (generation.get("status") != "verified"
             or generation.get("candidate_digest") != generation.get("verified_digest")
@@ -1578,13 +1668,14 @@ def _durable_incomplete_reason(db: dict[str, Any], checkpoint: dict[str, Any]) -
             or type(generation.get("candidate_revision")) is not int):
         return "subscription_generation_unverified"
     native_proof = generation.get("native_proof")
-    if not _valid_native_generation_proof(native_proof, generation=generation, inventory_digest=db.get("inventory_digest")):
+    if not _valid_native_generation_proof(native_proof, generation=generation, inventory_digest=db.get("inventory_digest"),
+                                          xray_only=runtimes == ("xray",)):
         return "native_generation_receipt_missing_or_invalid"
     modules = {item.get("module_name"): item for item in db.get("modules", []) if isinstance(item, dict)}
     if not all(
         (modules.get(name) or {}).get("desired_state") == "enabled"
         and (modules.get(name) or {}).get("lifecycle_mode") == "managed"
-        for name in ("core", "vpn", "xray")
+        for name in (("core", "vpn", "xray") if "mihomo" in runtimes else ("core", "xray"))
     ):
         return "managed_runtime_scope_unavailable"
     if checkpoint.get("present") is not False:
@@ -1592,8 +1683,11 @@ def _durable_incomplete_reason(db: dict[str, Any], checkpoint: dict[str, Any]) -
     return None
 
 
-def _valid_native_generation_proof(value: Any, *, generation: dict[str, Any], inventory_digest: Any) -> bool:
-    if not isinstance(value, dict) or value.get("schema") != 1:
+def _valid_native_generation_proof(value: Any, *, generation: dict[str, Any], inventory_digest: Any,
+                                   xray_only: bool = False) -> bool:
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int
+            or value.get("schema") != (2 if xray_only else 1)
+            or (xray_only and ("mihomo" in value or value.get("runtimes") != ["xray"]))):
         return False
     if value.get("inventory_digest") != inventory_digest or value.get("inventory_digest") != generation.get("verified_digest"):
         return False
@@ -1603,7 +1697,7 @@ def _valid_native_generation_proof(value: Any, *, generation: dict[str, Any], in
     if (not isinstance(value.get("backend_manifest_sha256"), str)
             or not _EXPECTED_SHA256.fullmatch(value["backend_manifest_sha256"])):
         return False
-    groups = ("xray", "mihomo", "core")
+    groups = ("xray", "core") if xray_only else ("xray", "mihomo", "core")
     required = {
         "xray": ("config_sha256", "runtime_config_sha256", "runtime_incarnation_sha256", "durable_bindings_sha256", "durable_modes_sha256", "runtime_image_reference_sha256", "runtime_version_sha256"),
         "mihomo": ("config_sha256", "semantic_config_sha256", "durable_semantic_config_sha256", "input_fingerprint_sha256", "runtime_incarnation_sha256", "runtime_receipt_config_sha256", "runtime_receipt_fingerprint_sha256", "runtime_image_reference_sha256", "runtime_version_sha256"),
@@ -1631,9 +1725,9 @@ def _valid_native_generation_proof(value: Any, *, generation: dict[str, Any], in
 
 def _make_native_generation_proof(
     backend_sha256: str, *, xray: dict[str, Any], mihomo: dict[str, Any], core: dict[str, Any],
-    inventory_digest: str, generation_revision: int,
+    inventory_digest: str, generation_revision: int, xray_only: bool = False,
 ) -> dict[str, Any]:
-    return {
+    receipt: dict[str, Any] = {
         "schema": 1,
         "inventory_digest": inventory_digest,
         "generation_revision": generation_revision,
@@ -1654,6 +1748,10 @@ def _make_native_generation_proof(
             "latest_apply_id_sha256", "core_intent_revision", "selection_revision",
         )},
     }
+    if xray_only:
+        del receipt["mihomo"]
+        receipt.update(schema=2, runtimes=["xray"])
+    return receipt
 
 
 def _runtime_readbacks_match(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -1696,13 +1794,16 @@ def capture_native_generation_proof(*, expected_digest: str, expected_revision: 
         checkpoint = _checkpoint_snapshot()
         if checkpoint.get("present") and checkpoint.get("valid") is not True:
             return {"status": "INCOMPLETE", "reason": "generation_checkpoint_unverifiable"}
+        runtimes = _proof_runtimes()
+        if "xray" not in runtimes or (len(runtimes) == 1 and _check_component_ownership(before, runtimes)):
+            return {"status": "INCOMPLETE", "reason": "managed_runtime_scope_unavailable"}
         xray = _xray_readback(before)
-        mihomo = _mihomo_readback(before)
+        mihomo = _mihomo_readback(before) if "mihomo" in runtimes else {}
         core = _core_readback(before)
         # Each reader has local fences; this outer pass catches a component
         # changing after its first read while later components were inspected.
         final_core = _core_readback(before)
-        final_mihomo = _mihomo_readback(before)
+        final_mihomo = _mihomo_readback(before) if "mihomo" in runtimes else {}
         final_xray = _xray_readback(before)
         if (not _runtime_readbacks_match(core, final_core)
                 or not _runtime_readbacks_match(mihomo, final_mihomo)
@@ -1710,15 +1811,16 @@ def capture_native_generation_proof(*, expected_digest: str, expected_revision: 
             return {"status": "STALE", "reason": "native_runtime_fence_changed"}
         after = _db_snapshot(get_db_path())
         if (manifest_sha != backend_manifest_sha256(_backend_root())
-                or before != after or _checkpoint_snapshot() != checkpoint):
+                or before != after or _checkpoint_snapshot() != checkpoint or runtimes != _proof_runtimes()
+                or (len(runtimes) == 1 and _check_component_ownership(after, runtimes))):
             return {"status": "STALE", "reason": "durable_fence_changed"}
         proof = _make_native_generation_proof(
             manifest_sha, xray=xray, mihomo=mihomo, core=core,
-            inventory_digest=expected_digest, generation_revision=expected_revision,
+            inventory_digest=expected_digest, generation_revision=expected_revision, xray_only=len(runtimes) == 1,
         )
         if not _valid_native_generation_proof(
             proof, generation={"verified_digest": expected_digest, "verified_revision": expected_revision},
-            inventory_digest=expected_digest,
+            inventory_digest=expected_digest, xray_only=len(runtimes) == 1,
         ):
             return {"status": "INCOMPLETE", "reason": "native_generation_receipt_incomplete"}
         return {"status": "PASS", "proof": proof}
@@ -1740,10 +1842,13 @@ def collect_native_proof(
     expected = str(expected_backend_manifest_sha256 or "")
     if not _EXPECTED_SHA256.fullmatch(expected):
         return {"status": "INCOMPLETE", "scope": scope, "reason": "expected_backend_manifest_required"}
-    if (not isinstance(expected_xray_image_digest, str)
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_xray_image_digest)
-            or not isinstance(expected_mihomo_image_digest, str)
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_mihomo_image_digest)):
+    try:
+        runtimes = _proof_runtimes()
+    except (OSError, ValueError):
+        return {"status": "INCOMPLETE", "scope": scope, "reason": "component_inventory_unverified"}
+    pins = {"xray": expected_xray_image_digest, "mihomo": expected_mihomo_image_digest}
+    if any((not isinstance(pin, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", pin))
+           if name in runtimes else pin is not None for name, pin in pins.items()):
         return {"status": "INCOMPLETE", "scope": scope, "reason": "expected_runtime_image_pins_required"}
     try:
         actual = backend_manifest_sha256(_backend_root())
@@ -1762,22 +1867,30 @@ def collect_native_proof(
         from fwrouter_api.adapters.xray_common import xray_writer_read_guard
         from fwrouter_api.db.connection import get_db_path
 
-        with xray_writer_read_guard() as acquired:
+        if len(runtimes) < 2:
+            result.update(proof_schema_version=2, runtimes=list(runtimes))
+            result["checks_executed"].append("installed_component_ownership")
+        with (xray_writer_read_guard() if "xray" in runtimes else nullcontext(True)) as acquired:
             if not acquired:
                 result.update(status="INCOMPLETE", reason="xray_writer_barrier_unavailable")
                 return result
             before = _db_snapshot(get_db_path())
             before_checkpoint = _checkpoint_snapshot()
-            result["checks_executed"].extend(("sqlite_schema_integrity_foreign_keys", "generation_owner_state", "checkpoint_state"))
-            precondition_error = _durable_incomplete_reason(before, before_checkpoint)
+            result["checks_executed"].append("sqlite_schema_integrity_foreign_keys")
+            if "xray" in runtimes:
+                result["checks_executed"].append("generation_owner_state")
+            result["checks_executed"].append("checkpoint_state")
+            precondition_error = _durable_incomplete_reason(before, before_checkpoint, runtimes)
             if precondition_error is not None:
                 result["database"] = _public_db_facts(before, checkpoint=before_checkpoint)
                 result.update(status="INCOMPLETE", reason=precondition_error)
                 return result
-            xray = _xray_readback(before)
-            result["checks_executed"].append("xray_identity_bindings_config_runtime")
-            mihomo = _mihomo_readback(before)
-            result["checks_executed"].append("mihomo_config_rules_selectors_runtime")
+            xray = _xray_readback(before) if "xray" in runtimes else {}
+            if "xray" in runtimes:
+                result["checks_executed"].append("xray_identity_bindings_config_runtime")
+            mihomo = _mihomo_readback(before) if "mihomo" in runtimes else {}
+            if "mihomo" in runtimes:
+                result["checks_executed"].append("mihomo_config_rules_selectors_runtime")
             if (xray.get("runtime_image_digest") != expected_xray_image_digest
                     or mihomo.get("runtime_image_digest") != expected_mihomo_image_digest):
                 result["database"] = _public_db_facts(before, checkpoint=before_checkpoint)
@@ -1786,8 +1899,8 @@ def collect_native_proof(
             core = _core_readback(before)
             result["checks_executed"].append("core_manifest_nft_ip_routing_runtime")
             final_core = _core_readback(before)
-            final_mihomo = _mihomo_readback(before)
-            final_xray = _xray_readback(before)
+            final_mihomo = _mihomo_readback(before) if "mihomo" in runtimes else {}
+            final_xray = _xray_readback(before) if "xray" in runtimes else {}
             result["checks_executed"].append("final_native_runtime_fence_recheck")
             if (not _runtime_readbacks_match(core, final_core)
                     or not _runtime_readbacks_match(mihomo, final_mihomo)
@@ -1798,23 +1911,13 @@ def collect_native_proof(
             after_checkpoint = _checkpoint_snapshot()
         public_facts = _public_db_facts(after, checkpoint=after_checkpoint)
         result["database"] = public_facts
-        result["xray"] = xray
-        result["mihomo"] = mihomo
+        if "xray" in runtimes:
+            result["xray"] = xray
+        if "mihomo" in runtimes:
+            result["mihomo"] = mihomo
         result["core"] = core
         stable = (
-            before.get("source_fingerprint") == after.get("source_fingerprint")
-            and before.get("schema") == after.get("schema")
-            and before.get("integrity") == after.get("integrity")
-            and before.get("foreign_key_violations") == after.get("foreign_key_violations")
-            and before.get("inventory_digest") == after.get("inventory_digest")
-            and before.get("inventory_count") == after.get("inventory_count")
-            and before.get("core_revision") == after.get("core_revision")
-            and before.get("selection") == after.get("selection")
-            and before.get("latest_apply") == after.get("latest_apply")
-            and before.get("generation") == after.get("generation")
-            and before.get("routing") == after.get("routing")
-            and before.get("modules") == after.get("modules")
-            and before.get("active_jobs") == after.get("active_jobs")
+            before == after and runtimes == _proof_runtimes()
             and before_checkpoint == after_checkpoint
             and backend_manifest_sha256(_backend_root()) == actual
         )
@@ -1824,15 +1927,23 @@ def collect_native_proof(
             and after.get("foreign_key_violations") == 0
         )
         no_active_jobs = after.get("active_jobs") == 0
-        generation_verified = after.get("generation", {}).get("status") == "verified"
+        generation_verified = "xray" not in runtimes or after.get("generation", {}).get("status") == "verified"
         if not stable:
             result.update(status="STALE", reason="durable_fence_changed")
         elif (not db_healthy or not no_active_jobs or not generation_verified
-              or _durable_incomplete_reason(after, after_checkpoint) is not None):
+              or _durable_incomplete_reason(after, after_checkpoint, runtimes) is not None):
             result.update(status="INCOMPLETE", reason="durable_state_not_proof_ready")
+        elif "xray" not in runtimes:
+            # _core_readback and _mihomo_readback verify the owners' persisted
+            # receipts. No Xray generation may be invented for this profile.
+            evidence = {"manifest": actual, "runtimes": list(runtimes), "core": core,
+                        "mihomo": mihomo, "source": after["source_fingerprint"]}
+            result["checks_executed"].append("component_owner_receipts_verified")
+            result["native_proof_sha256"] = hashlib.sha256(_canonical_json(evidence)).hexdigest()
+            result.update(status="PASS", reason=None)
         else:
             current_native_proof = _make_native_generation_proof(
-                actual, xray=xray, mihomo=mihomo, core=core,
+                actual, xray=xray, mihomo=mihomo, core=core, xray_only=len(runtimes) == 1,
                 inventory_digest=str(after.get("inventory_digest") or ""),
                 generation_revision=int((after.get("generation") or {}).get("verified_revision") or 0),
             )

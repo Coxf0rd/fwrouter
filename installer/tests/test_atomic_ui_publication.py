@@ -1400,5 +1400,84 @@ def _exchange(left: Path, right: Path) -> None:
             self.publish()
 
 
+class SeparateUIContainerTests(unittest.TestCase):
+    def test_container_bundle_pins_static_clients_and_preserves_previous_release(self):
+        import ui_container
+        import yaml
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "source/ui"
+            for client in (source, source.parent / "dev-ui"):
+                (client / "static").mkdir(parents=True)
+                (client / "index.html").write_text(client.name)
+                (client / "static/app.js").write_text("v1")
+                (client / "tests").mkdir()
+                (client / "tests/private.js").write_text("excluded")
+            expected, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            first = root / "first"
+            audit = ui_container.stage_bundle(source, first, expected_release=expected)
+            self.assertEqual(audit["bundle_sha256"], ui_publication._walk_tree(first, owner_uid=os.geteuid())[0])
+            self.assertEqual(set(p.name for p in first.iterdir()), {"compose.yaml", "nginx.conf", "html"})
+            compose = yaml.safe_load((first / "compose.yaml").read_text())
+            service = compose["services"]["fwrouter-ui"]
+            self.assertEqual([v["source"] for v in service["volumes"]], ["./html", "./nginx.conf"])
+            self.assertTrue(all(v["read_only"] for v in service["volumes"]))
+            self.assertEqual((first / "html/index.html").read_text(), "ui")
+            self.assertEqual((first / "html/ui-next/index.html").read_text(), "dev-ui")
+            self.assertFalse(list(first.rglob("private.js")))
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, first, expected_release=expected)
+            (source / "static/app.js").write_text("v2")
+            second = root / "second"
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, second, expected_release=expected)
+            self.assertFalse(second.exists())
+            new, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            ui_container.stage_bundle(source, second, expected_release=new)
+            self.assertEqual((first / "html/static/app.js").read_text(), "v1")
+            self.assertEqual((second / "html/static/app.js").read_text(), "v2")
+            (source / "static/.hidden.js").write_text("excluded")
+            unsafe, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, root / "unsafe", expected_release=unsafe)
+            self.assertFalse((root / "unsafe").exists())
+
+    def test_static_only_container_preserves_both_publication_entries(self):
+        import yaml
+
+        component = ROOT / "integrations/ui-container"
+        compose = yaml.safe_load((component / "compose.yaml").read_text())
+        self.assertEqual(set(compose), {"name", "services"})
+        self.assertEqual(set(compose["services"]), {"fwrouter-ui"})
+        service = compose["services"]["fwrouter-ui"]
+        self.assertEqual(service["ports"], [{
+            "host_ip": "127.0.0.1", "target": 8080, "published": "${FWROUTER_UI_PORT:-8081}", "protocol": "tcp",
+        }])
+        self.assertNotIn("network_mode", service)
+        self.assertNotIn("privileged", service)
+        self.assertNotIn("cap_add", service)
+        self.assertEqual(service["cap_drop"], ["ALL"])
+        self.assertEqual(service["pull_policy"], "never")
+        self.assertIn("@sha256:", service["image"])
+        self.assertEqual(service["user"], "101:101")
+        self.assertIs(service["read_only"], True)
+        self.assertEqual(service["security_opt"], ["no-new-privileges:true"])
+        self.assertEqual(service["entrypoint"], ["nginx"])
+        self.assertEqual(service["volumes"], [
+            {"type": "bind", "source": source, "target": target,
+             "read_only": True, "bind": {"create_host_path": False}}
+            for source, target in (("/opt/fwrouter-ui", "/usr/share/nginx/html"),
+                                   ("./nginx.conf", "/etc/nginx/fwrouter.conf"))
+        ])
+        config = (component / "nginx.conf").read_text()
+        self.assertIn("listen 8080;", config)
+        self.assertIn("try_files /index.html =404;", config)
+        self.assertIn("try_files /ui-next/index.html =404;", config)
+        self.assertIn("location / { return 404; }", config)
+        self.assertIn("disable_symlinks on;", config)
+        self.assertNotRegex(config, r"(?:proxy|fastcgi|uwsgi|scgi)_pass|[.]sock|/var/lib/fwrouter")
+
+
 if __name__ == "__main__":
     unittest.main()

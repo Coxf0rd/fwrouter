@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
 from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import ScriptResult
 from fwrouter_api.core.config import get_settings
@@ -149,7 +150,7 @@ def test_generic_core_status_skips_mihomo_only_when_absence_is_confirmed(
     initialize_database()
     routing = {"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}
     rules = {"selective_default": "direct", "rules": []}
-    live_payload = {"table_exists": True, "required_chains": {"fwrouter_classify": True}}
+    live_payload = {"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)}
     provided = MihomoHealth(MihomoRuntimeState.RUNNING, details={"checked_at": "existing-observation"})
     probed = MihomoHealth(MihomoRuntimeState.FAILED, details={"checked_at": "managed-adapter-observation"})
     unconfirmed = {
@@ -1180,3 +1181,54 @@ def test_transparent_counters_malformed_matching_counter_falls_back_for_its_chai
         assert result["vpn_mark_tcp_selective"]["packets"] == 1
         assert result["vpn_mark_udp_selective"]["packets"] == 0
         assert result["vpn_mark_tcp_full"]["packets"] > 0
+
+@pytest.mark.parametrize("invalid", ['{"rules":[],"rules":[]}', '[]', '{"rules":[NaN]}', '{'])
+def test_split_invalid_current_policy_does_not_authorize_last_good(monkeypatch, tmp_path, invalid):
+    _configure_env(monkeypatch, tmp_path)
+    paths = get_settings().paths
+    current = paths.generated_dir / "rules" / "effective-rules.json"
+    backup = paths.state_dir / "last-good" / "rules" / "effective-rules.json"
+    for path in (current, backup):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text('{"rules":[]}')
+    current.write_text(invalid)
+    assert read_effective_rules_artifact(fresh=True) is None
+
+
+def test_split_required_chains_are_shared_by_status_startup_and_hot_swap(monkeypatch):
+    from fwrouter_api.services import apply_hot_swap, bootstrap
+
+    monkeypatch.setattr(apply_hot_swap, "_extract_classify_rules", lambda _: ["return"])
+    good = {"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)}
+    for payload in [
+        good, {**good, "table_exists": 1}, {**good, "required_chains": {}}, {**good, "ok": False},
+        {**good, "required_chains": {"fwrouter_classify": True}},
+        {**good, "required_chains": {**good["required_chains"], "input": "false"}},
+        {**good, "artifact_consistency": {}}, {**good, "owned_table": "foreign"},
+    ]:
+        valid = payload is good
+        assert dataplane_status._live_owned_table_ready(payload) is valid
+        assert bootstrap._live_dataplane_missing(payload) is not valid
+        arguments = dict(manifest={"routing_global_state": {"desired_mode": "direct"}},
+                         check_details=payload, preflight={"can_enforce_global_direct": True}, candidate_path="unused")
+        assert (apply_hot_swap._global_mode_hot_swap_context(
+            input_data={"intent": "set_global_mode"}, **arguments,
+        ) is not None) is valid
+        assert (apply_hot_swap._subject_mode_hot_swap_context(
+            fast_subject_apply={"target_mode": "direct"}, **arguments,
+        ) is not None) is valid
+
+
+def test_split_enforcement_cannot_infer_selective_from_missing_default_or_failed_read():
+    from fwrouter_api.services.dataplane_global import build_applied_runtime_enforcement
+
+    for probe in (None, {}, {"ok": True, "mode": "selective"},
+                  {"ok": "true", "mode": "selective", "selective_default": "direct"},
+                  {"ok": True, "mode": "selective", "selective_default": "direct", "table_exists": False}):
+        state = build_applied_runtime_enforcement(
+            routing={"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"},
+            preflight={"can_enforce_global_direct": True, "can_enforce_global_selective": True,
+                       "can_enforce_global_vpn": False, "profile": "fixture"}, live_mode_probe=probe,
+        )
+        assert state["traffic_enforcement_guaranteed"] is False
+        assert state["active_mode_matches_intent"] is False

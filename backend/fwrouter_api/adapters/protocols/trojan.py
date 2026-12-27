@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from . import xray
 from .base import ProtocolHookResult, ProtocolIntegration, ProtocolValidationIssue, capabilities
 
 
@@ -88,6 +89,12 @@ def _parse_uri(uri: str) -> ProtocolHookResult:
     network = query.get("type", "tcp").lower() or "tcp"
     if network not in {"tcp", "ws", "grpc"}:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_transport", "network"),))
+    if ((network != "ws" and ("path" in query or "host" in query))
+            or (network != "grpc" and "serviceName" in query)
+            or (security != "reality" and ("pbk" in query or "sid" in query))):
+        return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_parameter", "uri.query"),))
+    if security == "reality" and not query.get("pbk"):
+        return ProtocolHookResult(True, issues=(ProtocolValidationIssue("missing_security_options", "reality-opts.public-key"),))
     proxy: dict[str, Any] = {
         "name": unquote(parsed.fragment or "").strip() or parsed.hostname,
         "type": "trojan", "server": parsed.hostname, "port": port,
@@ -113,8 +120,8 @@ def _parse_uri(uri: str) -> ProtocolHookResult:
         proxy["reality-opts"] = {key: value for key, value in {
             "public-key": query.get("pbk"), "short-id": query.get("sid")
         }.items() if value is not None}
-        if query.get("fp"):
-            proxy["client-fingerprint"] = query["fp"]
+    if query.get("fp"):
+        proxy["client-fingerprint"] = query["fp"]
     return ProtocolHookResult(True, proxy=proxy)
 
 
@@ -174,7 +181,14 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     return ProtocolHookResult(True, proxy=proxy)
 
 
+def _project_xray(proxy: dict[str, Any]) -> ProtocolHookResult:
+    xray.check_fields(proxy, xray.STREAM_FIELDS | {"server", "port", "password"})
+    server = {**xray.endpoint(proxy), "password": xray.string(proxy["password"])}
+    return xray.output("trojan", {"servers": [server]}, xray.stream_settings(proxy, require_tls=True))
+
+
 INTEGRATION = ProtocolIntegration(
+    project_xray=_project_xray,
     capabilities=capabilities("trojan", "tls_or_reality", ("plain_uri_lines", "base64_subscription", "json_profile", "clash_yaml")),
     matcher=_matches, normalizer=_normalize, validator=_validate,
     parse_uri=_parse_uri, parse_xray_outbound=_parse_xray,

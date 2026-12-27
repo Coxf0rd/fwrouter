@@ -90,6 +90,7 @@ HOST_PACKAGES="
 
 RUNTIME_PACKAGES="
   kmod
+  python3
 "
 
 DOCKER_PACKAGES=""

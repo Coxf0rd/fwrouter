@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from datetime import datetime
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.request import (
@@ -14,6 +15,7 @@ from urllib.request import (
     build_opener,
 )
 
+from fwrouter_api.jobs.base import PUBLIC_JOB_TYPES, JobStatus
 from fwrouter_api.services.health_contract import USER_HEALTH_STATES
 from fwrouter_api.services.subject_taxonomy import (
     CLIENT_PLANE_SUBJECT_TYPES,
@@ -27,6 +29,10 @@ _DIAGNOSTICS_URL = "http://127.0.0.1:5000/api/v2/diagnose?view=summary"
 _DIAGNOSTIC_SECTIONS = frozenset({"database", "subjects", "routing", "vpn", "connections", "watchdog"})
 _MODULES_URL = "http://127.0.0.1:5000/api/v2/modules"
 _ROUTING_URL = "http://127.0.0.1:5000/api/v2/state/routing"
+_JOBS_LIMIT = 20
+_JOBS_URL = f"http://127.0.0.1:5000/api/v2/jobs?view=summary&limit={_JOBS_LIMIT}"
+_JOB_STATES = {state.value for state in JobStatus}
+_JOB_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _EVENTS_SAMPLE_LIMIT = 10
 _EVENTS_URL = f"http://127.0.0.1:5000/api/v2/events/recent?type=operational&limit={_EVENTS_SAMPLE_LIMIT}&view=summary"
 _RULES_URL = "http://127.0.0.1:5000/api/v2/state/rules"
@@ -207,6 +213,36 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
     }}
 
 
+def _project_jobs(document: dict[str, object], *, status: str | None = None) -> dict[str, object] | None:
+    data = document.get("data")
+    if (document.get("ok") is not True or "error" not in document or document["error"] is not None
+            or not isinstance(data, dict) or data.get("view") != "summary"):
+        return None
+    rows = data.get("jobs")
+    if not isinstance(rows, list) or len(rows) > _JOBS_LIMIT:
+        return None
+    jobs = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        identifier, operation = row.get("job_id"), row.get("job_type")
+        state, created = row.get("status"), row.get("created_at")
+        if (not isinstance(identifier, str) or not _JOB_ID.fullmatch(identifier) or identifier in seen
+                or not isinstance(operation, str) or (operation != "other" and operation not in PUBLIC_JOB_TYPES)
+                or not _state_token(state, _JOB_STATES) or (status is not None and state != status)
+                or not isinstance(created, str) or len(created) != 19):
+            return None
+        try:
+            if datetime.strptime(created, "%Y-%m-%d %H:%M:%S").isoformat(" ") != created:
+                return None
+        except ValueError:
+            return None
+        seen.add(identifier)
+        jobs.append({"job_id": identifier, "job_type": operation, "status": state, "created_at": created})
+    return {"ok": True, "jobs": jobs}
+
+
 def _project_events(document: dict[str, object]) -> dict[str, object] | None:
     if document.keys() != {"audit", "operational", "diagnostic"} or document["audit"] != [] or document["diagnostic"] != []:
         return None
@@ -304,6 +340,14 @@ def main(command: str, argv: list[str]) -> int:
     elif command == "routing":
         parser.add_argument("action", choices=("show",))
         url, project = _ROUTING_URL, _project_routing
+    elif command == "jobs":
+        parser.description = (
+            "Read up to 20 recent persisted job statuses on the local API. "
+            "The API must support view=summary. A successful read does not imply job success."
+        )
+        parser.add_argument("action", choices=("list",))
+        parser.add_argument("--status", choices=sorted(_JOB_STATES))
+        url, project = _JOBS_URL, _project_jobs
     elif command == "events":
         parser.add_argument("action", choices=("summary",))
         url, project = _EVENTS_URL, _project_events
@@ -325,6 +369,8 @@ def main(command: str, argv: list[str]) -> int:
     else:
         raise ValueError("Unsupported local API command.")
     args = parser.parse_args(argv)
+    if command == "jobs" and args.status:
+        url += f"&status={args.status}"
     if command == "status" and args.diagnostics:
         url, project = _DIAGNOSTICS_URL, _project_diagnostics
     request = Request(url, headers={"Accept": "application/json"}, method="GET")
@@ -345,7 +391,9 @@ def main(command: str, argv: list[str]) -> int:
         return _failure("LOCAL_API_UNAVAILABLE")
     except (ValueError, RecursionError):
         return _failure("LOCAL_API_RESPONSE_INVALID")
-    output = project(document) if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        return _failure("LOCAL_API_RESPONSE_INVALID")
+    output = _project_jobs(document, status=args.status) if command == "jobs" else project(document)
     if output is None:
         return _failure("LOCAL_API_RESPONSE_INVALID")
     print(json.dumps(output, sort_keys=True))

@@ -43,6 +43,18 @@ from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
 
 
 @pytest.fixture(autouse=True)
+def _isolate_dns_fragments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never use installed DNS fragments as test inputs or destinations."""
+    from fwrouter_api.services import dnsmasq
+
+    for name in (
+        "DNSMASQ_RULES_CONF_PATH", "DNSMASQ_DHCP_DNS_CONF_PATH", "DNSMASQ_IPV6_LAN_CONF_PATH",
+        "DNSMASQ_LOCAL_HOSTS_CONF_PATH", "DNSMASQ_EXTERNAL_DNS_CONF_PATH",
+    ):
+        monkeypatch.setattr(dnsmasq, name, tmp_path / "dnsmasq.d" / getattr(dnsmasq, name).name)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_fixed_maintenance_host_lease(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Retarget host admission before any TestClient/CLI starts.
 

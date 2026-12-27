@@ -20,18 +20,12 @@ _resolve_config_inventory_rows = resolve_mihomo_runtime_proxy_rows
 
 
 def _project_native_proxy(proxy: dict[str, Any]) -> dict[str, Any]:
-    """Project FWRouter capability metadata into native Mihomo fields."""
-    native = dict(proxy)
-    if str(native.get("type") or "").strip().lower() == "vless":
-        from fwrouter_api.adapters.protocols.vless import normalize_vless_udp_capability
+    from fwrouter_api.adapters.protocol_integration import project_mihomo_protocol_proxy
 
-        capability, attempt_udp = normalize_vless_udp_capability(native)
-        if capability == "invalid":
-            raise ValueError("invalid canonical VLESS UDP capability")
-        native["_fwrouter_udp_capability"] = capability
-        native["udp"] = attempt_udp
-    # Internal provenance must never become unknown Mihomo schema fields.
-    return {key: value for key, value in native.items() if not key.startswith("_fwrouter")}
+    result = project_mihomo_protocol_proxy(proxy)
+    if result.issues or result.proxy is None:
+        raise ValueError("Invalid protocol configuration for Mihomo.")
+    return result.proxy
 
 
 def _logical_profile_members(raw: dict[str, Any], *, logical_runtime_name: str) -> list[dict[str, Any]]:

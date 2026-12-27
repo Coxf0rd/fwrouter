@@ -3,6 +3,7 @@ from __future__ import annotations
 INTENT_SET_GLOBAL_MODE = "set_global_mode"
 INTENT_SET_GLOBAL_SERVER_MODE = "set_global_server_mode"
 INTENT_SET_SELECTIVE_DEFAULT = "set_selective_default"
+INTENT_RESTORE_SCOPED_RULES = "restore_scoped_rules"
 INTENT_SET_SUBJECT_ADMIN_MODE = "set_subject_admin_mode"
 INTENT_SET_SUBJECT_USER_MODE = "set_subject_user_mode"
 INTENT_CLEAR_SUBJECT_USER_MODE = "clear_subject_user_mode"

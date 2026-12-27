@@ -20,7 +20,7 @@
   const panel = document.createElement("section");
   panel.className = "fixture-banner";
   panel.ariaLabel = "Тестовое окружение";
-  panel.innerHTML = `<div><strong>ТЕСТОВЫЙ СТЕНД · SQLite</strong><p>Все данные, Ping, DNS и операции синтетические. Реальная сеть не затрагивается.</p></div><label><span>Следующий тестовый отказ</span><select id="fixtureFailure" class="input"><option value="none">Не имитировать</option><option value="routing">Маршрут или выбор сервера</option><option value="priority">Участие или приоритет VPN-auto</option><option value="ping">Команда Ping</option><option value="rules">Re-filter</option><option value="module">Операция модуля</option><option value="report">Отчёт трафика</option></select></label><p class="fixture-note" role="status"></p>`;
+  panel.innerHTML = `<div><strong>ТЕСТОВЫЙ СТЕНД · SQLite</strong><p>Все данные, Ping, DNS и операции синтетические. Реальная сеть не затрагивается.</p></div><label><span>Следующий тестовый отказ</span><select id="fixtureFailure" class="input"><option value="none">Не имитировать</option><option value="routing">Маршрут или выбор сервера</option><option value="priority">Участие или приоритет VPN-auto</option><option value="ping">Команда Ping</option><option value="rules">Источники правил</option><option value="module">Операция модуля</option><option value="report">Отчёт трафика</option></select></label><p class="fixture-note" role="status"></p>`;
   document.querySelector("main").prepend(panel);
   const select = panel.querySelector("select"),
     note = panel.querySelector(".fixture-note");

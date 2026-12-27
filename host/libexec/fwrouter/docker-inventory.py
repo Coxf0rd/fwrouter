@@ -24,9 +24,12 @@ def _docker_ps() -> list[dict[str, Any]]:
         raise RuntimeError(result.stderr.strip() or "docker ps failed")
     rows: list[dict[str, Any]] = []
     for line in result.stdout.splitlines():
-        item = _load_json(line.strip())
-        if isinstance(item, dict):
-            rows.append(item)
+        if not line.strip():
+            continue
+        item = _load_json(line)
+        if not isinstance(item, dict):
+            raise RuntimeError("Docker returned an incomplete listing")
+        rows.append(item)
     return rows
 
 
@@ -228,9 +231,13 @@ def get_inventory() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in _docker_ps():
         container_id = str(item.get("ID") or item.get("Id") or "").strip()
-        if not container_id:
-            continue
+        if not re.fullmatch(r"[a-f0-9]{12,64}", container_id):
+            raise RuntimeError("Invalid Docker container identity")
         inspect_data = _docker_inspect(container_id)
+        inspected_id = inspect_data.get("Id")
+        if (not isinstance(inspected_id, str) or not re.fullmatch(r"[a-f0-9]{64}", inspected_id)
+                or not inspected_id.startswith(container_id)):
+            raise RuntimeError("Docker inventory changed during inspection")
         labels = inspect_data.get("Config", {}).get("Labels")
         if isinstance(labels, dict):
             item["Labels"] = labels

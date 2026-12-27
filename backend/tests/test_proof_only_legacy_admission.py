@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from _core_native_support import seed_native_binding
+
 import json
 import os
 import stat
@@ -235,6 +237,7 @@ def _write_applied_manifest_via_existing_owner(monkeypatch, tmp_path, *, plan_id
         renderer=lambda _manifest: "table inet fwrouter_v2 {\n}\n",
     )
     dataplane_nft_artifacts.promote_last_good(manifest=manifest, artifact_paths=artifact_paths)
+    seed_native_binding(monkeypatch, tmp_path, manifest)
     loaded = dataplane_global._read_applied_manifest_uncached()
     assert loaded == manifest
     assert loaded.get("plan_id") == plan_id
@@ -1977,6 +1980,17 @@ def test_core_native_proof_requires_owned_manifest_and_fresh_enforcement_for_eac
     assert ("dataplane_global.applied_manifest", True) in force_refresh_calls
     assert ("dataplane_live.global_mode", True) in force_refresh_calls
 
+    from fwrouter_api.services import native_proof
+    for drift in ("nft", "ip", "receipt"):
+        with monkeypatch.context() as patch:
+            if drift == "nft":
+                patch.setattr(native_proof, "read_live_nft_semantic_sha256", lambda: "d" * 64)
+            elif drift == "ip":
+                patch.setattr(native_proof, "_core_ip_facts", lambda: {"semantic_sha256": "c" * 64, "checks": {}})
+            else:
+                patch.setattr(native_proof, "_read_core_native_receipt", lambda: None)
+            assert xray_subscription_service._collect_legacy_admission_core_native_proof()["ok"] is False
+
 
 def test_core_native_proof_blocks_missing_applied_generation_and_live_mode_mismatch(monkeypatch):
     _seed_legacy_inventory()
@@ -2168,6 +2182,7 @@ def test_inventory_native_collector_completes_with_real_db_and_synthetic_native_
         )
     }}
 
+    seed_native_binding(monkeypatch, tmp_path, manifest)
     # Native/service boundaries are bounded test doubles; SQLite ownership,
     # inventory reads, selection fencing and the proof collector stay real.
     selection_snapshot = xray_subscription_service._capture_generation_auto_selection()

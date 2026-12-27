@@ -181,6 +181,120 @@ def _backend_manifest(root: Path) -> list[dict[str, Any]]:
     return entries
 
 
+# This code also runs in the pinned lifecycle capsule, without the installer
+# package. Keep the export rules local and never execute installed Python.
+COMPONENT_FILE = "fwrouter-components.json"
+ADAPTER_FILES = {"mihomo": "mihomo_http.py", "xray": "xray_real.py"}
+ADAPTER_DIR = Path("fwrouter_api/adapters")
+BINDING = ADAPTER_DIR / "managed_components.py"
+UNBOUND = b"_EXPECTED: dict[str, str] | None = None"
+
+
+def _component_record(runtimes: tuple[str, ...]) -> bytes:
+    if len(set(runtimes)) != len(runtimes) or set(runtimes) - ADAPTER_FILES.keys():
+        raise LifecycleError("invalid backend component selection")
+    return _canonical_json({"schema": 1, "runtimes": sorted(runtimes)}) + b"\n"
+
+
+def _installed_components(root: Path) -> tuple[str, ...] | None:
+    marker = root / COMPONENT_FILE
+    if root.is_symlink():
+        raise LifecycleError("unsafe backend root")
+    binding = root / BINDING
+    for parent in (root / "fwrouter_api", binding.parent):
+        if parent.is_symlink():
+            raise LifecycleError("unsafe backend adapter directory")
+    pinned = False
+    if binding.is_symlink():
+        raise LifecycleError("unsafe backend adapter binding")
+    if binding.is_file():
+        if binding.stat().st_size > 1024 * 1024:
+            raise LifecycleError("unexpected backend adapter binding size")
+        pinned = b"_EXPECTED: dict[str, str] | None = {" in binding.read_bytes()
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        if pinned:
+            raise LifecycleError("split backend is missing its component record")
+        return None
+    if not pinned:
+        raise LifecycleError("component record without a split adapter binding")
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 256
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise LifecycleError("unsafe backend component record")
+    record = marker.read_bytes()
+    for selected in ((), ("mihomo",), ("xray",), ("mihomo", "xray")):
+        if record == _component_record(selected):
+            for name, filename in ADAPTER_FILES.items():
+                path = root / ADAPTER_DIR / filename
+                if path.is_symlink() or path.exists() != (name in selected) or (
+                        name in selected and not path.is_file()):
+                    raise LifecycleError("backend adapter inventory differs from the component record")
+            return selected
+    raise LifecycleError("invalid backend component record")
+
+
+def _split_payload(root: Path, runtimes: tuple[str, ...]) -> dict[Path, bytes]:
+    """Project reviewed source into exactly the files attested on a split host."""
+    record = _component_record(runtimes)
+    files = {}
+    for entry in _backend_manifest(root):
+        path = Path(entry["path"])
+        if path == Path(COMPONENT_FILE):
+            raise LifecycleError("source tree already contains an installed selection")
+        if not (path in {Path("pyproject.toml"), Path("fwrouter_api_maintenance.py"),
+                         Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
+                         ADAPTER_DIR / "README.md"}
+                or (path.parts[0] == "fwrouter_api" and path.suffix == ".py")
+                or (path.parent == ADAPTER_DIR / "metrics" and path.suffix == ".json")):
+            continue
+        data = (root / path).read_bytes()
+        if _sha256(data) != entry["sha256"]:
+            raise LifecycleError("backend source changed during projection")
+        files[path] = data
+    required = {Path("pyproject.toml"), Path("fwrouter_api_maintenance.py"),
+                Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
+                Path("fwrouter_api/__init__.py"), BINDING, ADAPTER_DIR / "metrics/standard_http_v1.json",
+                ADAPTER_DIR / "metrics/minis_metrics.json", *(ADAPTER_DIR / f for f in ADAPTER_FILES.values())}
+    if not required <= files.keys() or files[BINDING].count(UNBOUND) != 1:
+        raise LifecycleError("incomplete or incompatible split source")
+    pins = {filename: _sha256(files[ADAPTER_DIR / filename]) for filename in ADAPTER_FILES.values()}
+    files[BINDING] = files[BINDING].replace(
+        UNBOUND, b"_EXPECTED: dict[str, str] | None = " + json.dumps(pins, sort_keys=True).encode())
+    for name, filename in ADAPTER_FILES.items():
+        if name not in runtimes:
+            del files[ADAPTER_DIR / filename]
+    files[Path(COMPONENT_FILE)] = record
+    return files
+
+
+def _source_backend_manifest(root: Path, installed: Path) -> list[dict[str, Any]]:
+    selected = _installed_components(installed)
+    if (root / COMPONENT_FILE).exists():
+        # A reconstructed recovery source already contains exact installed bytes.
+        if selected is None or _installed_components(root) != selected:
+            raise LifecycleError("recovery source has a different adapter selection")
+        return _backend_manifest(root)
+    if selected is None:
+        return _backend_manifest(root)
+    return _layout_manifest(root, selected)
+
+
+def _layout_manifest(root: Path, selected: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    if selected is None:
+        return _backend_manifest(root)
+    return [{"path": path.as_posix(), "size": len(data), "sha256": _sha256(data)}
+            for path, data in sorted(_split_payload(root, selected).items(), key=lambda item: item[0].as_posix())]
+
+
+def _layout_for_digest(root: Path, digest: str) -> tuple[str, ...] | None:
+    """Resolve an accepted/transfer pin only against exact, reproducible exports."""
+    for selected in (None, (), ("xray",), ("mihomo",), ("mihomo", "xray")):
+        if _manifest_digest(_layout_manifest(root, selected)) == digest:
+            return selected
+    raise LifecycleError("trusted source export does not match expected new manifest")
+
+
 def _backend_paths(root: Path) -> set[str]:
     if root.is_symlink() or not root.is_dir():
         raise LifecycleError("installed backend export must be a regular directory")
@@ -1033,7 +1147,11 @@ def _transfer(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
     if checkpoint["operation_id"] != expected_operation_id:
         raise LifecycleError("rollout operation id changed")
 
-    current_source = _backend_manifest(SOURCE_BACKEND)
+    current_source = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
+    if (_manifest_digest(current_source) != expected_new_digest
+            and (SOURCE_BACKEND / BINDING).is_file() and not (SOURCE_BACKEND / COMPONENT_FILE).exists()):
+        selected = _layout_for_digest(SOURCE_BACKEND, expected_new_digest)
+        current_source = _layout_manifest(SOURCE_BACKEND, selected)
     current_source_digest = _manifest_digest(current_source)
     if current_source_digest != expected_new_digest:
         raise LifecycleError("trusted source export does not match expected new manifest")
@@ -1469,7 +1587,7 @@ def _stop(
     maintenance_operation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     checkpoint_path = state_dir / "pending.json"
-    backend_manifest = _backend_manifest(SOURCE_BACKEND)
+    backend_manifest = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     _preflight_export(backend_manifest)
     checkpoint: dict[str, Any] | None = None
     if checkpoint_path.exists():
@@ -1521,7 +1639,7 @@ def _run_database_rebuild(
     """Run snapshot rebuild only while the lifecycle owner holds exclusive admission."""
     checkpoint_path = state_dir / "pending.json"
     maintenance_kind = "database_rebuild"
-    source_manifest = _backend_manifest(SOURCE_BACKEND)
+    source_manifest = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     # Rebuild requires the exact trusted source to already be installed; it is
     # not an installer/bootstrap shortcut and must not run against stale code.
     _verify_export(source_manifest)
@@ -1667,7 +1785,7 @@ def _resume(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
     if not _api_health():
         raise LifecycleError("API health gate failed; dependent units were not restored")
     expected = checkpoint["backend_manifest"]
-    current = _backend_manifest(SOURCE_BACKEND)
+    current = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     if _manifest_digest(current) != checkpoint["backend_manifest_sha256"]:
         raise LifecycleError("source identity changed since rollout stop")
     _verify_export(expected)

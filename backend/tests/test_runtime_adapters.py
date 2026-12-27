@@ -1734,3 +1734,163 @@ def test_empty_runtime_capabilities_do_not_accept_malformed_descriptors(monkeypa
     assert calls == []
     assert runtime_adapter_operations(adapter, registration=selected) is operations
     assert calls == [adapter]
+
+
+@pytest.mark.parametrize("version", [2, "1", True, None])
+def test_incompatible_resolver_version_blocks_fallback_and_operations(monkeypatch, version) -> None:
+    from fwrouter_api.services import runtime_adapters as runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    for adapter_id, priority, resolver in (
+        ("primary", 2, lambda: calls.append("primary") or {"contract_version": version}),
+        ("fallback", 1, lambda: calls.append("fallback") or {}),
+    ):
+        register_runtime_adapter(RuntimeAdapterRegistration(
+            role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id=adapter_id, priority=priority,
+            capabilities=frozenset({"health"}), replacement_targets=frozenset(),
+            resolver=resolver, operations_factory=lambda _: calls.append("factory"),
+        ))
+    adapter, operations = runtime.active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert adapter["adapter_id"] == "none"
+    assert adapter["reason"] == "runtime_adapter_contract_incompatible"
+    assert operations is None
+    assert calls == ["primary"]
+
+
+@pytest.mark.parametrize("result", [None, {"contract_version": 1}])
+def test_registration_changed_during_resolution_blocks_stale_owner_and_fallback(monkeypatch, result) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters as runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+
+    def resolve():
+        calls.append("primary")
+        register_runtime_adapter(replace(primary, resolver=lambda: calls.append("replacement") or {}))
+        return result
+
+    primary = RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="primary", priority=2,
+        capabilities=frozenset({"health"}), replacement_targets=frozenset(),
+        resolver=resolve, operations_factory=lambda _: calls.append("factory"),
+    )
+    register_runtime_adapter(primary)
+    register_runtime_adapter(replace(primary, adapter_id="fallback", priority=1,
+                                     resolver=lambda: calls.append("fallback") or {}))
+    adapter, operations = runtime.active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert adapter["adapter_id"] == "none"
+    assert adapter["reason"] == "runtime_adapter_registration_changed"
+    assert operations is None
+    assert calls == ["primary"]
+
+
+@pytest.mark.parametrize("descriptor", [{}, {"contract_version": 1, "capabilities": ["untrusted"]}])
+def test_compatible_resolver_uses_registration_capabilities(monkeypatch, descriptor) -> None:
+    from fwrouter_api.services import runtime_adapters as runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME_ADAPTER_REGISTRY", [])
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="primary", priority=1,
+        capabilities=frozenset({"health"}), replacement_targets=frozenset(),
+        resolver=lambda: descriptor,
+    ))
+    adapter, registration = runtime.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    assert registration is not None
+    assert adapter["contract_version"] == 1
+    assert adapter["capabilities"] == ["health"]
+
+
+def test_discovery_is_pure_and_scoped_by_family(monkeypatch):
+    from fwrouter_api.services import runtime_adapters, adapter_catalog
+    from fwrouter_api.adapters.registry import AdapterContractError, AdapterManifest, AdapterRegistry
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("discovery cannot open an instance")
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", registered_runtime_adapters())
+    monkeypatch.setattr(runtime_adapters, "db_session", unexpected)
+    monkeypatch.setattr("fwrouter_api.db.connection.db_session", unexpected)
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role="probe", adapter_id="vless", capabilities=frozenset({"health"}), priority=5,
+        replacement_targets=frozenset(), resolver=unexpected, operations_factory=unexpected,
+    ))
+    registry = adapter_catalog.discover_adapter_registry()
+    entries = registry.discover()
+    keys = [(item.family, item.adapter_id) for item in entries]
+    assert keys == sorted(set(keys))
+    for key in (("runtime.probe", "vless"), ("protocol", "vless"), ("metrics", "standard_http_v1"),
+                ("subscription", "clash_yaml"), ("provider", "stealthsurf"),
+                ("external.client", "xray"), ("external.ingress", "tailscale")):
+        assert key in keys
+    assert registry.select("protocol", "vless", requires=("parse_uri",)).contract_version == 1
+    assert registry.select("runtime.probe", "vless", requires=("health",)).required == frozenset()
+    with pytest.raises(AdapterContractError, match="CAPABILITY_UNAVAILABLE"):
+        registry.select("runtime.probe", "vless", requires=("parse_uri",))
+    with pytest.raises(AdapterContractError, match="NOT_REGISTERED"):
+        registry.select("provider", "vless")
+    with pytest.raises(AdapterContractError, match="ID_DUPLICATE"):
+        AdapterRegistry((*entries, entries[0]))
+    for item in entries:
+        wire = json.loads(json.dumps(item.to_dict()))
+        assert set(wire) == {"family", "adapter_id", "contract_version", "required", "optional"}
+        assert AdapterManifest.from_dict(wire) == item
+        wire["required"].append("write")
+        assert "write" not in item.required
+
+
+@pytest.mark.parametrize("change", [
+    {"contract_version": True}, {"contract_version": 1.0}, {"contract_version": 2},
+    {"contract_version": "1"}, {"entrypoint": "private-value"}, {"database": "private-value"},
+    {"adapter_id": "../private-value"}, {"required": "parse"}, {"optional": {"write": True}},
+    {"optional": ["parse"]}, {"required": ["parse", "parse"]}, {"required": ["parse", None]},
+])
+def test_untrusted_manifests_fail_without_echoing_input(change):
+    from fwrouter_api.adapters.registry import AdapterContractError, AdapterManifest
+    wire = {"family": "subscription", "adapter_id": "simple", "contract_version": 1,
+            "required": ["parse"], "optional": []}
+    with pytest.raises(AdapterContractError) as error:
+        AdapterManifest.from_dict({**wire, **change})
+    assert "private-value" not in str(error.value)
+
+
+def test_requirements_and_ownership_changes_block_the_factory_result(monkeypatch):
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters as registry
+
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+
+    def factory(adapter):
+        calls.append(adapter["adapter_id"])
+        register_runtime_adapter(replace(owner, adapter_id="preferred", priority=3))
+        return object()
+
+    owner = RuntimeAdapterRegistration(
+        role="probe", adapter_id="selected", capabilities=frozenset({"health"}), priority=1,
+        replacement_targets=frozenset({"probe"}), resolver=lambda: {"ready": True}, operations_factory=factory,
+    )
+    register_runtime_adapter(owner)
+    adapter, selected = registry.active_runtime_adapter_selection("probe")
+    assert runtime_adapter_operations(adapter, registration=selected, requires=("write",)) is None
+    assert not calls
+    assert runtime_adapter_operations(adapter, registration=selected, requires=("health",)) is None
+    assert calls == ["selected"]
+    with pytest.raises(ValueError, match="TARGET_CONFLICT"):
+        register_runtime_adapter(replace(owner, role="different"))
+    assert runtime_role_for_replacement_target("probe") == "probe"
+
+
+@pytest.mark.parametrize("descriptor", [[], "bad", {"ready": 1}, {"role": "other"}, {"adapter_id": "other"}])
+def test_invalid_resolver_cannot_claim_another_adapter_or_fall_back(monkeypatch, descriptor):
+    from fwrouter_api.services import runtime_adapters as registry
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [])
+    for name, priority, resolve in [("primary", 2, lambda: descriptor),
+                                    ("fallback", 1, lambda: pytest.fail("unsafe fallback"))]:
+        register_runtime_adapter(RuntimeAdapterRegistration(
+            role="probe", adapter_id=name, capabilities=frozenset(), priority=priority,
+            replacement_targets=frozenset(), resolver=resolve,
+        ))
+    adapter, selected = registry.active_runtime_adapter_selection("probe")
+    assert selected is None and adapter["reason"] == "runtime_adapter_descriptor_invalid"

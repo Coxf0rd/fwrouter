@@ -747,9 +747,18 @@ def _create_tls_decoy_material() -> tuple[Path, Path]:
 class _Observations:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._negative = {"received": 0, "sent": 0}
         self._counts = {"http": 0, "udp": 0, "dns": 0}
         self._peers: dict[str, list[str]] = {"http": [], "udp": [], "dns": []}
         self._last_peers: dict[str, str | None] = {"http": None, "udp": None, "dns": None}
+
+    def record_negative(self, event: str) -> None:
+        with self._lock:
+            self._negative[event] += 1
+
+    def negative_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._negative)
 
     def record(self, kind: str, peer: str) -> None:
         with self._lock:
@@ -935,6 +944,8 @@ class _EndpointHandler(_QuietHandler):
             self._send_json(200, _endpoint_status(self.server, runtime))
         elif is_control and self.path == "/observations":
             self._send_json(200, _OBS.snapshot())
+        elif is_control and self.path == "/dns-negative-observations":
+            self._send_json(200, _OBS.negative_snapshot())
         elif is_control and self.path == "/protected-observations":
             self._send_json(200, _PROTECTED_OBS.snapshot())
         elif is_control and self.path == "/dns53-observations":
@@ -1307,8 +1318,16 @@ class _DNSHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         query, sock = self.request
         response = _dns_response(query, self.client_address[0])
-        if response:
-            sock.sendto(response, self.client_address)
+        if not response:
+            return
+        negative = response[2:4] == b"\x81\x03" and query[12:] == (
+            _dns_name_wire(DNS_NEGATIVE_NAME) + b"\x00\x01\x00\x01"
+        )
+        if negative:
+            _OBS.record_negative("received")
+        written = sock.sendto(response, self.client_address)
+        if negative and written == len(response):
+            _OBS.record_negative("sent")
 
 
 class _DnsUpstreamUDPHandler(socketserver.BaseRequestHandler):

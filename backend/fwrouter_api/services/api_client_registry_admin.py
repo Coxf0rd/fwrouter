@@ -118,7 +118,7 @@ def _read_selector() -> dict[str, Any]:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=registry._strict_object)
     except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise registry.RegistryError("API_CLIENT_CUTOVER_STATE_INVALID") from exc
-    if value == {"schema_version": 2, "provider": "client_registry_v1"}:
+    if registry.is_registry_selector(value):
         return value
     return registry.validate_legacy_selector(value)
 
@@ -214,7 +214,7 @@ def _cutover(policy: dict[str, Any], expected: int) -> None:
     registry._ensure_no_pending()
     raw_selector = registry._read_fixed(registry.SELECTOR_PATH, 4096, required=False)
     selector = None if raw_selector is None else _read_selector()
-    registry_mode = selector == {"schema_version": 2, "provider": "client_registry_v1"}
+    registry_mode = registry.is_registry_selector(selector)
     if selector is not None and not registry_mode and selector["canonical_origin"] != policy["canonical_origin"]:
         raise registry.RegistryError("API_CLIENT_ORIGIN_MISMATCH")
     fence = registry._fence_state()
@@ -262,7 +262,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
                     selector = json.loads(raw_selector.decode("utf-8"), object_pairs_hook=registry._strict_object)
                 except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
                     raise registry.RegistryError("API_CLIENT_CUTOVER_STATE_INVALID") from exc
-                if selector == {"schema_version": 2, "provider": "client_registry_v1"}:
+                if registry.is_registry_selector(selector):
                     raise registry.RegistryError("API_CLIENT_CUTOVER_REQUIRED")
                 legacy = registry.validate_legacy_selector(selector)
                 if legacy["canonical_origin"] != args.canonical_origin:

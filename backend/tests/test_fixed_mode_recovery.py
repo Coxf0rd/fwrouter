@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from _core_native_support import seed_native_binding
+
 import json
 import hashlib
 from pathlib import Path
@@ -9,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoApplyResult
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services import mihomo_config as mihomo_config_service
@@ -98,7 +101,7 @@ def test_fixed_xray_staged_apply_promotes_restarts_restores_and_publishes_outer_
 
     monkeypatch.setattr(dataplane_status, "_read_live_dataplane_payload", lambda: {
         "table_exists": True,
-        "required_chains": {"fwrouter_classify": True},
+        "required_chains": dict.fromkeys(REQUIRED_CHAINS, True),
         "artifact_consistency": {"ok": True},
     })
     monkeypatch.setattr(dataplane_live, "_probe_live_global_mode_uncached", lambda: {
@@ -193,6 +196,7 @@ def test_fixed_xray_staged_apply_promotes_restarts_restores_and_publishes_outer_
         monkeypatch.setattr(runtime_module, "wait_for_mihomo_controller", lambda **_kwargs: {"ok": True})
         monkeypatch.setattr(runtime_module, "get_mihomo_runtime_incarnation", lambda **_kwargs: "fixed-runtime-proof")
 
+    seed_native_binding(monkeypatch, tmp_path, manifest)
     core_proof = xray_subscription_service._collect_legacy_admission_core_native_proof()
     assert core_proof["ok"] is True, core_proof
     workflow = _update_fixed_workflow(

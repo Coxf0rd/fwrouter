@@ -76,10 +76,12 @@ def normalize_config(row: dict[str, Any]) -> dict[str, Any]:
 def supported_protocols() -> tuple[str, ...]:
     # Family registration is the adapter side of the documented, pinned
     # runtime intersection. Native generated tests are the release gate.
-    from fwrouter_api.adapters.protocol_integration import PROTOCOL_INTEGRATIONS
+    from fwrouter_api.adapters.protocol_integration import PROTOCOL_INTEGRATIONS, protocol_registry
     from fwrouter_api.adapters.protocol_runtime import MIHOMO_PROTOCOL_FAMILIES
+    registry = protocol_registry()
     families = {i.capabilities.protocol for i in PROTOCOL_INTEGRATIONS
-                if i.capabilities.mihomo_projection == "supported"}
+                if i.capabilities.mihomo_projection == "supported"
+                and "project_mihomo" in registry.select("protocol", i.capabilities.protocol).optional}
     return tuple(p.key for p in PROFILES if p.family in families and p.family in MIHOMO_PROTOCOL_FAMILIES)
 
 

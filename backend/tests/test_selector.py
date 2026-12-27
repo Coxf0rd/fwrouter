@@ -1859,9 +1859,10 @@ def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_sele
             live[selector_name] = server_id
             return SimpleNamespace(ok=True, to_dict=lambda: {"ok": True, "active_server_id": server_id})
 
+    operations = Operations()
     monkeypatch.setattr(selector_service, "_active_selector_runtime", lambda: (
         {"adapter_id": "mihomo", "capabilities": ["health", "list_servers", "apply_selector"]},
-        Operations(),
+        operations,
     ))
 
     supplied = get_routing_global_state(expire_ttl=False)
@@ -3670,6 +3671,7 @@ def test_restore_selector_state_tolerates_missing_active_auto_target(monkeypatch
                 },
             )
 
+    operations = _RuntimeOps()
     monkeypatch.setattr(
         "fwrouter_api.services.selector._active_selector_runtime",
         lambda: (
@@ -3677,7 +3679,7 @@ def test_restore_selector_state_tolerates_missing_active_auto_target(monkeypatch
                 "adapter_id": "mihomo",
                 "capabilities": ["health", "list_servers", "apply_selector"],
             },
-            _RuntimeOps(),
+            operations,
         ),
     )
     monkeypatch.setattr(
@@ -4163,3 +4165,59 @@ def test_auto_accepts_changed_generation_for_current_job(monkeypatch, tmp_path):
     assert result["ok"] is True, result
     assert switches == [("vpn-global", "vpn-auto")]
     assert result["routing_after"]["apply_state"] == "clean"
+
+
+@pytest.mark.parametrize("replacement", ["higher_priority", "same_name"])
+@pytest.mark.parametrize("when", ["before_apply", "during_apply"])
+def test_core_restore_rejects_changed_runtime_owner(monkeypatch, tmp_path: Path, replacement, when) -> None:
+    from dataclasses import replace
+    from fwrouter_api.services import runtime_adapters as registry, selector as selector_service
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("srv-1")
+    _seed_server("srv-2")
+    _seed_global_auto_state("srv-2")
+    monkeypatch.setattr(registry, "_RUNTIME_ADAPTER_REGISTRY", [])
+    calls = []
+    state = {"target": "srv-1", "replaced": False}
+
+    def change_owner():
+        if state["replaced"]:
+            return
+        state["replaced"] = True
+        registry.register_runtime_adapter(replace(
+            registration, adapter_id="new" if replacement == "higher_priority" else "primary",
+            priority=2 if replacement == "higher_priority" else 1,
+        ))
+
+    def health():
+        if when == "before_apply":
+            change_owner()
+        return SimpleNamespace(details={"selectors": {
+            "vpn_auto_now": state["target"], "vpn_auto_targets": ["srv-1", "srv-2"],
+        }})
+
+    def apply(_name, target):
+        calls.append(target)
+        state["target"] = target
+        if when == "during_apply":
+            change_owner()
+        return SimpleNamespace(ok=True, to_dict=lambda: {"ok": True})
+
+    operations = SimpleNamespace(health=health, apply_server_to_selector=apply)
+    registration = registry.RuntimeAdapterRegistration(
+        role=registry.RUNTIME_ROLE_VPN_DATAPLANE, adapter_id="primary", priority=1,
+        capabilities=frozenset({"health", "apply_selector"}), replacement_targets=frozenset(),
+        resolver=lambda: {"source": {"kind": "test"}},
+        operations_factory=lambda _: operations,
+    )
+    registry.register_runtime_adapter(registration)
+    result = selector_service.restore_core_vpn_auto_runtime_target("srv-2")
+    assert result["ok"] is False
+    if when == "before_apply":
+        assert result["error_code"] == "VPN_RUNTIME_SELECTION_CHANGED"
+        assert calls == []
+    else:
+        assert result["error_code"] == "VPN_AUTO_SELECTION_READBACK_UNCONFIRMED"
+        assert calls == ["srv-2"]

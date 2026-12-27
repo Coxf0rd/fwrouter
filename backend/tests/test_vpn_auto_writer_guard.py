@@ -223,3 +223,87 @@ def test_writer_guard_uses_one_timeout_budget_for_thread_and_process_waits(
         if holder.poll() is None:
             holder.terminate()
             holder.communicate(timeout=2)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "public", "linked-directory"])
+def test_split_instances_reject_foreign_writer_barriers(monkeypatch, tmp_path, kind):
+    from types import SimpleNamespace
+    from fwrouter_api.adapters import xray_common
+
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    foreign = other / "xray-writer.lock"
+    foreign.touch(mode=0o600)
+    run = tmp_path / "instance"
+    path = run / foreign.name
+    if kind == "linked-directory":
+        run.symlink_to(other, target_is_directory=True)
+    else:
+        run.mkdir(mode=0o700)
+        if kind == "symlink":
+            path.symlink_to(foreign)
+        elif kind == "hardlink":
+            path.hardlink_to(foreign)
+        elif kind == "fifo":
+            os.mkfifo(path, 0o600)
+        else:
+            path.touch()
+            path.chmod(0o644)
+    monkeypatch.setattr(xray_common, "get_settings", lambda: SimpleNamespace(paths=SimpleNamespace(run_dir=run)))
+    with pytest.raises(OSError):
+        with xray_writer_guard(timeout_seconds=0.1):
+            pytest.fail("foreign lock admitted")
+    assert not xray_writer_guard_is_held()
+    with xray_common.xray_writer_read_guard() as acquired:
+        assert not acquired
+
+
+def test_split_writer_reentry_is_bound_to_instance_and_inode(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fwrouter_api.adapters import xray_common
+
+    paths = SimpleNamespace(run_dir=tmp_path / "one")
+    monkeypatch.setattr(xray_common, "get_settings", lambda: SimpleNamespace(paths=paths))
+    with xray_writer_guard():
+        paths.run_dir = tmp_path / "two"
+        assert not xray_writer_guard_is_held()
+        with pytest.raises(PermissionError):
+            with xray_writer_guard():
+                pytest.fail("cross-instance reentry")
+        assert not paths.run_dir.exists()
+        paths.run_dir = tmp_path / "one"
+        assert xray_writer_guard_is_held()
+        lock = paths.run_dir / "xray-writer.lock"
+        lock.rename(paths.run_dir / "previous")
+        lock.touch(mode=0o600)
+        assert not xray_writer_guard_is_held()
+        with pytest.raises(PermissionError):
+            with xray_writer_guard():
+                pytest.fail("replaced lock admitted")
+        with xray_common.xray_writer_read_guard() as acquired:
+            assert not acquired
+    with xray_writer_guard():
+        assert xray_writer_guard_is_held()
+
+
+def test_split_writer_rejects_read_upgrade_and_inherited_ownership(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fwrouter_api.adapters import xray_common
+
+    paths = SimpleNamespace(run_dir=tmp_path / "instance")
+    monkeypatch.setattr(xray_common, "get_settings", lambda: SimpleNamespace(paths=paths))
+    with xray_writer_guard():
+        with monkeypatch.context() as child:
+            child.setattr(xray_common.os, "getpid", lambda: -1)
+            assert not xray_writer_guard_is_held()
+            with pytest.raises(PermissionError):
+                with xray_writer_guard(timeout_seconds=0):
+                    pytest.fail("inherited writer admitted")
+        assert xray_writer_guard_is_held()
+    with xray_common.xray_writer_read_guard() as acquired:
+        assert acquired
+        with pytest.raises(TimeoutError, match="upgrade"):
+            with xray_writer_guard(timeout_seconds=0):
+                pytest.fail("read lease upgraded")
+    with xray_writer_guard(timeout_seconds=0):
+        assert xray_writer_guard_is_held()

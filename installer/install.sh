@@ -15,6 +15,15 @@ MAINTENANCE_LOCK_MODE=""
 DEPENDENCIES_PREPARED=0
 HOST_PLAN=""
 SELECTIVE_HOST=0
+SPLIT_BACKEND=0
+BUNDLED_BACKEND=0
+ROLLBACK_BACKEND=""
+BACKEND_WHEELS=""
+ADAPTERS=""
+EXPECTED_BACKEND=""
+UI_RELEASE=""
+EXPECTED_BUNDLE=""
+EXPECTED_COMPOSE=""
 
 usage() {
   cat >&2 <<'EOF'
@@ -24,8 +33,17 @@ Usage:
   installer/install.sh --deploy --component backend [--component ui ...]
   installer/install.sh --deploy --component host --host-plan PLAN.json [--target /]
 
-Components: backend, ui, mihomo, xray, host, docs, homeassistant, deploy, all
+Components: backend, ui, ui-container, mihomo, xray, host, docs, homeassistant, deploy, all
 Options:
+  --split-backend                  select Core with explicit adapters, pin existing layout before migration
+  --with-runtime mihomo|xray       include a managed backend adapter (repeatable, requires --split-backend)
+  --backend-wheels DIRECTORY       verify matching wheels for split backend publication
+  --bundled-backend                return to the reviewed complete source export
+  --rollback-backend SHA256        restore a retained offline layout by exact manifest
+  --expected-backend SHA256        compare installed manifest before update (required to change adapters)
+  --ui-release SHA256              install the independent ui-container from the reviewed UI release
+  --expected-compose SHA256        pin the old Compose file for a single mihomo or xray update
+  --expected-bundle SHA256         required installed bundle digest for a ui-container update
   --deploy                         copy selected components to an already prepared host without apt/venv/unit/sysctl setup
   --host-plan PLAN.json            publish only the allowlisted API unit and boot helper via CAS
 Environment:
@@ -47,7 +65,37 @@ while [ "$#" -gt 0 ]; do
       ;;
     --component)
       [ "$#" -ge 2 ] || usage
+      case "$2" in backend|ui|ui-container|mihomo|xray|host|docs|homeassistant|deploy|all) ;; *) usage ;; esac
       COMPONENTS="$COMPONENTS $2"
+      shift 2
+      ;;
+    --bundled-backend)
+      [ "$BUNDLED_BACKEND" = 0 ] || usage
+      BUNDLED_BACKEND=1
+      shift
+      ;;
+    --split-backend)
+      [ "$SPLIT_BACKEND" = 0 ] || usage
+      SPLIT_BACKEND=1
+      shift
+      ;;
+    --with-runtime)
+      [ "$#" -ge 2 ] || usage
+      case "$2" in mihomo|xray) ;; *) usage ;; esac
+      case " $ADAPTERS " in *" $2 "*) usage ;; esac
+      ADAPTERS="$ADAPTERS $2"
+      shift 2
+      ;;
+    --rollback-backend|--backend-wheels|--expected-backend|--ui-release|--expected-bundle|--expected-compose)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+      case "$1" in
+        --backend-wheels) [ -z "$BACKEND_WHEELS" ] || usage; BACKEND_WHEELS="$2" ;;
+        --rollback-backend) [ -z "$ROLLBACK_BACKEND" ] || usage; ROLLBACK_BACKEND="$2" ;;
+        --expected-backend) [ -z "$EXPECTED_BACKEND" ] || usage; EXPECTED_BACKEND="$2" ;;
+        --ui-release) [ -z "$UI_RELEASE" ] || usage; UI_RELEASE="$2" ;;
+        --expected-compose) [ -z "$EXPECTED_COMPOSE" ] || usage; EXPECTED_COMPOSE="$2" ;;
+        --expected-bundle) [ -z "$EXPECTED_BUNDLE" ] || usage; EXPECTED_BUNDLE="$2" ;;
+      esac
       shift 2
       ;;
     --deploy)
@@ -265,11 +313,6 @@ want_component() {
   return 1
 }
 
-if [ "$DEPENDENCIES_PREPARED" = "1" ] && { [ -z "$COMPONENT_LOCK_FD" ] || { ! want_component backend && ! want_component ui && ! want_component deploy && [ "$SELECTIVE_HOST" != "1" ]; }; }; then
-  echo "install.sh: internal lock-runner options require a backend/UI/deploy/selective-host component lock" >&2
-  exit 1
-fi
-
 want_explicit_component() {
   wanted="$1"
   for component in $COMPONENTS; do
@@ -277,6 +320,16 @@ want_explicit_component() {
   done
   return 1
 }
+
+needs_component_lock() {
+  want_component backend || want_component ui || want_component mihomo || want_component xray \
+    || want_explicit_component ui-container || want_explicit_component deploy || [ "$SELECTIVE_HOST" = 1 ]
+}
+
+if [ "$DEPENDENCIES_PREPARED" = 1 ] && { [ -z "$COMPONENT_LOCK_FD" ] || ! needs_component_lock; }; then
+  echo "install.sh: internal lock-runner options require a component lock" >&2
+  exit 1
+fi
 
 selected_components() {
   if want_component all; then
@@ -328,12 +381,10 @@ install_ui() {
     --component-lock-fd "$COMPONENT_LOCK_FD"
 }
 
-install_mihomo() {
-  copy_tree "$REPO_ROOT/runtimes/mihomo" "$(target_path opt/fwrouter-mihomo)"
-}
-
-install_xray() {
-  copy_tree "$REPO_ROOT/runtimes/xray" "$(target_path opt/fwrouter-xray)"
+install_runtime() {
+  set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --runtime "$1"
+  [ -z "$EXPECTED_COMPOSE" ] || set -- "$@" --expected "$EXPECTED_COMPOSE"
+  python3 -B "$REPO_ROOT/installer/runtime_publication.py" "$@"
 }
 
 install_docs() {
@@ -399,11 +450,27 @@ install_host() {
   ensure_executable "$(target_path usr/local/sbin/fwrouter-subscription-refresh-job)"
 }
 
+if [ "$BUNDLED_BACKEND" = 1 ] || [ -n "$ROLLBACK_BACKEND" ]; then
+  [ "$SPLIT_BACKEND" = 0 ] && [ -n "$EXPECTED_BACKEND" ] && [ -z "$BACKEND_WHEELS" ] || usage
+  [ "$BUNDLED_BACKEND" = 0 ] || [ -z "$ROLLBACK_BACKEND" ] || usage
+  [ -z "$ROLLBACK_BACKEND" ] || { [ "$TARGET_ROOT" != / ] && [ "$COMPONENTS" = " backend" ]; } || usage
+fi
+if [ "$SPLIT_BACKEND" = 1 ] || [ -n "$ADAPTERS$EXPECTED_BACKEND$BACKEND_WHEELS" ]; then
+  want_explicit_component backend && ! want_component all || usage
+  [ -z "$ADAPTERS" ] || [ "$SPLIT_BACKEND" = 1 ] || usage
+fi
+if [ -n "$EXPECTED_COMPOSE" ]; then
+  case "$COMPONENTS" in " mihomo"|" xray") ;; *) usage ;; esac
+fi
+if want_explicit_component ui-container || [ -n "$UI_RELEASE$EXPECTED_BUNDLE" ]; then
+  [ "$COMPONENTS" = " ui-container" ] && [ -n "$UI_RELEASE" ] || usage
+fi
+
 if [ "$DEPENDENCIES_PREPARED" = "0" ] && [ "$TARGET_ROOT" = "/" ] && [ "$INSTALL_HOST_DEPS" != "0" ]; then
   dep_args="--yes"
   for component in $(selected_components); do
     case "$component" in
-      backend|ui|host|mihomo|xray)
+      backend|host|mihomo|xray)
         dep_args="$dep_args --component $component"
         ;;
     esac
@@ -417,8 +484,7 @@ fi
 # Backend/UI source operations and selective host publication use the common
 # component lock. Selective host deploy also holds the exclusive maintenance
 # lease and exits before any generic installer post-actions.
-if want_component backend || want_component ui || [ "$SELECTIVE_HOST" = "1" ] \
-  || want_explicit_component deploy; then
+if needs_component_lock; then
   if want_component backend; then
     REQUIRED_MAINTENANCE_LOCK_MODE="exclusive"
   elif [ "$SELECTIVE_HOST" = "1" ]; then
@@ -434,6 +500,15 @@ if want_component backend || want_component ui || [ "$SELECTIVE_HOST" = "1" ] \
     [ "$DEPLOY_MODE" = "0" ] || set -- "$@" --deploy
     [ "$TARGET_ROOT" = "/" ] || set -- "$@" --target "$TARGET_ROOT"
     [ "$SELECTIVE_HOST" = "0" ] || set -- "$@" --host-plan "$HOST_PLAN"
+    [ "$BUNDLED_BACKEND" = 0 ] || set -- "$@" --bundled-backend
+    [ -z "$ROLLBACK_BACKEND" ] || set -- "$@" --rollback-backend "$ROLLBACK_BACKEND"
+    [ "$SPLIT_BACKEND" = 0 ] || set -- "$@" --split-backend
+    for adapter in $ADAPTERS; do set -- "$@" --with-runtime "$adapter"; done
+    [ -z "$BACKEND_WHEELS" ] || set -- "$@" --backend-wheels "$BACKEND_WHEELS"
+    [ -z "$EXPECTED_BACKEND" ] || set -- "$@" --expected-backend "$EXPECTED_BACKEND"
+    [ -z "$UI_RELEASE" ] || set -- "$@" --ui-release "$UI_RELEASE"
+    [ -z "$EXPECTED_COMPOSE" ] || set -- "$@" --expected-compose "$EXPECTED_COMPOSE"
+    [ -z "$EXPECTED_BUNDLE" ] || set -- "$@" --expected-bundle "$EXPECTED_BUNDLE"
     set -- "$@" --_dependencies-prepared
     exec python3 "$REPO_ROOT/installer/component_install_lock.py" \
       --run-parent "$(target_path opt)" -- "$REPO_ROOT/installer/install.sh" "$@"
@@ -461,10 +536,38 @@ if [ "$SELECTIVE_HOST" = "1" ]; then
   exit 0
 fi
 
-want_component backend && install_backend
+if want_explicit_component ui-container; then
+  set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --release "$UI_RELEASE"
+  [ -z "$EXPECTED_BUNDLE" ] || set -- "$@" --expected "$EXPECTED_BUNDLE"
+  exec python3 -B "$REPO_ROOT/installer/ui_container.py" --install "$@"
+fi
+
+if want_component backend; then
+  backend_root="$(target_path opt/fwrouter-api)"
+  if [ "$SPLIT_BACKEND" = 1 ] || [ -n "$EXPECTED_BACKEND$BACKEND_WHEELS" ] \
+    || [ -e "$backend_root/fwrouter-components.json" ] || [ -L "$backend_root/fwrouter-components.json" ]; then
+    set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD"
+    [ "$BUNDLED_BACKEND" = 0 ] || set -- "$@" --bundled
+    [ -z "$ROLLBACK_BACKEND" ] || set -- "$@" --rollback "$ROLLBACK_BACKEND"
+    [ "$SPLIT_BACKEND" = 0 ] || set -- "$@" --split
+    for adapter in $ADAPTERS; do set -- "$@" --runtime "$adapter"; done
+    [ -z "$BACKEND_WHEELS" ] || set -- "$@" --wheels "$BACKEND_WHEELS"
+    [ -z "$EXPECTED_BACKEND" ] || set -- "$@" --expected "$EXPECTED_BACKEND"
+    if [ "$TARGET_ROOT" = "/" ] && [ "$SETUP_PYTHON_ENV" != 0 ]; then
+      set -- "$@" --provision
+    fi
+    python3 -B "$REPO_ROOT/installer/split_install.py" "$@"
+    SETUP_PYTHON_ENV=0
+  else
+    if [ -e "$backend_root/fwrouter_api/adapters/managed_components.py" ] || [ -L "$backend_root" ]; then
+      python3 -B "$REPO_ROOT/installer/split_install.py" --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --check-bundled
+    fi
+    install_backend
+  fi
+fi
 want_component ui && install_ui
-want_component mihomo && install_mihomo
-want_component xray && install_xray
+want_component mihomo && install_runtime mihomo
+want_component xray && install_runtime xray
 want_component host && install_host
 want_component docs && install_docs
 want_explicit_component homeassistant && install_homeassistant
@@ -474,23 +577,25 @@ if [ "$COMPONENTS" = " deploy" ]; then
   echo "Installed FWRouter deployment command into $TARGET_ROOT"
   exit 0
 fi
-if [ "$DEPLOY_MODE" = "1" ] && [ "$COMPONENTS" = " ui" ]; then
+if [ "$COMPONENTS" = " ui" ]; then
   echo "Published FWRouter UI into $TARGET_ROOT"
   exit 0
 fi
 
-if [ -x "$(target_path opt/fwrouter-api/scripts/bootstrap-state.sh)" ]; then
+# Only a backend install owns these writes. A pre-existing backend does
+# not grant a UI, runtime or host install authority over its state or venv.
+if want_component backend && [ -x "$(target_path opt/fwrouter-api/scripts/bootstrap-state.sh)" ]; then
   sh "$(target_path opt/fwrouter-api/scripts/bootstrap-state.sh)" \
     "$(target_path var/lib/fwrouter-v2)" \
     "$(target_path var/log/fwrouter)" \
     "$(target_path run/fwrouter-v2)"
 fi
 
-if [ -f "$(target_path opt/fwrouter-api/.env)" ]; then
+if want_component backend && [ -f "$(target_path opt/fwrouter-api/.env)" ]; then
   chmod 0600 "$(target_path opt/fwrouter-api/.env)"
 fi
 
-if [ "$TARGET_ROOT" = "/" ] && [ "$SETUP_PYTHON_ENV" != "0" ] && [ -f /opt/fwrouter-api/pyproject.toml ]; then
+if want_component backend && [ "$TARGET_ROOT" = "/" ] && [ "$SETUP_PYTHON_ENV" != "0" ] && [ -f /opt/fwrouter-api/pyproject.toml ]; then
   /opt/fwrouter-api/scripts/setup-python-env.sh /opt/fwrouter-api
 fi
 
@@ -500,7 +605,9 @@ if [ "$TARGET_ROOT" = "/" ] && [ "$CREATE_DOCKER_NETWORK" != "0" ] && (want_comp
 fi
 
 if [ "$TARGET_ROOT" = "/" ] && [ "$ENABLE_UNITS" != "0" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload
+  if want_component host; then
+    systemctl daemon-reload
+  fi
   want_component backend && enable_unit_if_installed fwrouter-api.service
   if want_component host; then
     enable_unit_if_installed fwrouter-maintenance.timer
@@ -520,7 +627,7 @@ if [ "$TARGET_ROOT" = "/" ] && [ "$ENABLE_UNITS" != "0" ] && command -v systemct
   fi
 fi
 
-if [ "$TARGET_ROOT" = "/" ] && [ "$APPLY_SYSCTL" != "0" ] && [ -x /usr/sbin/sysctl ] && [ -f /etc/sysctl.d/99-fwrouter-routing.conf ]; then
+if want_component host && [ "$TARGET_ROOT" = "/" ] && [ "$APPLY_SYSCTL" != "0" ] && [ -x /usr/sbin/sysctl ] && [ -f /etc/sysctl.d/99-fwrouter-routing.conf ]; then
   /usr/sbin/sysctl --system >/dev/null
 fi
 

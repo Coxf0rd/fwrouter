@@ -477,50 +477,18 @@ def _project_module(module: dict[str, Any], runtime_context: dict[str, Any] | No
 
 
 def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, dict[str, Any]]:
-    vpn_snapshot = snapshot or StateSnapshot()
-    vpn_not_configured = (
-        vpn_snapshot.vpn_not_configured()
-    )
+    runtime_snapshot = snapshot or StateSnapshot()
+    vpn_not_configured = runtime_snapshot.vpn_not_configured()
     runtime_enforcement = (
         snapshot.runtime_enforcement()
         if snapshot
         else build_runtime_enforcement_state(
-            mihomo_health=vpn_snapshot.mihomo_health_model(),
+            mihomo_health=runtime_snapshot.mihomo_health_model(),
         )
     )
     bypass = snapshot.bypass_state() if snapshot else get_core_bypass_state()
-    mihomo_health = (
-        vpn_snapshot.mihomo_health()
-    )
-    if snapshot:
-        xray_health = snapshot.xray_health()
-    else:
-        from fwrouter_api.services.xray_runtime_state import (
-            _load_xray_bindings_state,
-            _module_state,
-            xray_runtime_not_configured,
-        )
-
-        xray_module = _module_state("xray")
-        xray_unconfigured = bool(
-            xray_module is None
-            and xray_runtime_not_configured(
-                module=None,
-                subjects=list_subjects(include_deleted=False, limit=1000),
-                bindings=_load_xray_bindings_state(),
-                adapter=xray_adapter_module.DEFAULT_XRAY_ADAPTER,
-            )
-        )
-        xray_health = (
-            {
-                "runtime_state": "not_configured",
-                "message": "Xray runtime is not configured.",
-                "checked_at": None,
-                "details": {},
-            }
-            if xray_unconfigured
-            else _safe_health(xray_adapter_module.DEFAULT_XRAY_ADAPTER)
-        )
+    mihomo_health = runtime_snapshot.mihomo_health()
+    xray_health = runtime_snapshot.xray_health()
     watchdog_runtime = snapshot.watchdog_runtime() if snapshot else _read_watchdog_runtime_state()
     core_state = (
         "paused"
@@ -546,7 +514,7 @@ def _module_runtime_context(snapshot: StateSnapshot | None = None) -> dict[str, 
         },
         "xray": {
             "observed_state": str(xray_health.get("runtime_state") or "unknown"),
-            "source": "xray_adapter",
+            "source": xray_health.get("source") or "xray_adapter",
             "observed_at": xray_health.get("checked_at"),
             "evidence": {"health": xray_health},
         },
@@ -1305,7 +1273,7 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
     module = snapshot.module("xray") if snapshot else next((item for item in fetch_modules() if item.get("module_name") == "xray"), {})
     bindings = snapshot.xray_bindings() if snapshot else _load_xray_bindings_state()
     all_subjects = snapshot.active_subjects() if snapshot else list_subjects(include_deleted=False, limit=1000)
-    from fwrouter_api.services.xray_runtime_state import xray_runtime_not_configured
+    from fwrouter_api.services.xray_runtime_state import xray_ownership_released, xray_runtime_not_configured
 
     if xray_runtime_not_configured(
         module=module or None,
@@ -1434,10 +1402,12 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
     )
     if execution.error_code:
         reconcile = StateReconcileDTO(state="runtime_drift", reason_code=execution.error_code)
-    elif runtime_state == "running" and not missing_binding_ids and not failed_binding_ids:
-        reconcile = StateReconcileDTO(state="in_sync")
     elif runtime_state == "failed":
         reconcile = StateReconcileDTO(state="runtime_drift", reason_code="XRAY_RUNTIME_FAILED")
+    elif xray_ownership_released(module):
+        reconcile = StateReconcileDTO(state="unknown", reason_code="XRAY_NOT_MANAGED")
+    elif runtime_state == "running" and not missing_binding_ids and not failed_binding_ids:
+        reconcile = StateReconcileDTO(state="in_sync")
     elif missing_binding_ids:
         reconcile = StateReconcileDTO(
             state="intent_newer_than_runtime",

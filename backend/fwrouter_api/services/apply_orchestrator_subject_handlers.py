@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fwrouter_api.services.subject_taxonomy import subject_follows_global_mode
@@ -14,6 +15,7 @@ from fwrouter_api.services.apply_orchestrator_commits import (
 )
 from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_CLEAR_SUBJECT_USER_MODE as INTENT_CLEAR_SUBJECT_USER_MODE,
+    INTENT_RESTORE_SCOPED_RULES,
     INTENT_SET_SUBJECT_ADMIN_MODE as INTENT_SET_SUBJECT_ADMIN_MODE,
     INTENT_SET_SUBJECT_USER_MODE as INTENT_SET_SUBJECT_USER_MODE,
 )
@@ -69,7 +71,82 @@ def _project_mode_change(
     )
 
 
+def _restore_scoped_rules(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild the existing policy without staging or committing a subject edit."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.apply_orchestrator_commits import _recovery_snapshot
+    from fwrouter_api.services.apply_orchestrator_state import read_scoped_recovery_subjects
+    from fwrouter_api.services.dataplane_live import _probe_live_global_mode_uncached, scoped_rule_identities
+    from fwrouter_api.services.provider_recovery import emergency_override
+
+    owner = dict(intent=INTENT_RESTORE_SCOPED_RULES, job_id=str(job["job_id"]),
+                 requested_by=str(job.get("requested_by") or "startup-scoped-subject-recovery"))
+    target = payload.get("subject_id")
+    mode = payload.get("mode")
+
+    def refused() -> dict[str, Any]:
+        return _build_failure_result(
+            **owner, stage="fence", code="SCOPED_RECOVERY_UNPROVEN",
+            message="Startup could not establish the current scoped policy owner.",
+        )
+
+    def snapshot() -> dict[str, Any]:
+        with db_session() as connection:
+            connection.execute("BEGIN")
+            state = _recovery_snapshot(connection)
+            # Do not publish a truncated projection or consume another job's intent.
+            counts = connection.execute(
+                "SELECT COUNT(*), SUM(apply_state IN ('pending', 'applying')) FROM subjects WHERE is_deleted=0"
+            ).fetchone()
+            if counts[0] > 1000 or counts[1]:
+                raise ValueError("SCOPED_RECOVERY_UNPROVEN")
+            return state
+
+    with xray_writer_guard(timeout_seconds=5):
+        if not isinstance(target, str) or not isinstance(mode, str) or emergency_override():
+            return refused()
+        try:
+            before = snapshot()
+            persisted = read_scoped_recovery_subjects()
+            required = {row["subject_id"]: row["desired_mode"] for row in persisted}
+            if required.get(target) != mode or any(not row.get("matcher") for row in persisted):
+                return refused()
+            live = _probe_live_global_mode_uncached()
+            if live.get("ok") is not True or not isinstance(live.get("raw_chain"), str):
+                return refused()
+            routing = before["routing"]
+            if set(required.items()) <= scoped_rule_identities(
+                live["raw_chain"], selective_default=routing["selective_default"],
+                matchers={row["subject_id"]: row["matcher"] for row in persisted},
+            ):
+                return _build_success_result(**owner, stage="verify", apply_result={}, runtime_state_unchanged=True)
+            subjects = _project_mode_change(
+                routing=routing, user_overrides=_load_user_override_map(), server_overrides=_load_server_override_map(),
+            )
+            if (not required.keys() <= {row["subject_id"] for row in subjects}
+                    or before != snapshot() or emergency_override()
+                    or persisted != read_scoped_recovery_subjects()):
+                return refused()
+        except (OSError, sqlite3.Error, ValueError):
+            return refused()
+        applied = _run_pipeline_for_state(
+            job_id=owner["job_id"], reason=INTENT_RESTORE_SCOPED_RULES,
+            input_data={"intent": INTENT_RESTORE_SCOPED_RULES, "restore_scoped_rules": required},
+            routing=routing, subjects=subjects, core_intent_revision=before["core_revision"],
+        )
+        if applied.get("ok") is not True:
+            return _build_failure_result(
+                **owner, stage=str(applied.get("stage") or "apply"), code="SCOPED_RECOVERY_FAILED",
+                message="Could not restore the existing scoped policy.", apply_id=applied.get("apply_id"),
+            )
+        return _build_success_result(**owner, stage="verify", apply_result=applied)
+
+
 def _execute_set_subject_admin_mode(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    # Older queued startup jobs used the administrative intent.
+    if job.get("requested_by") == "startup-scoped-subject-recovery":
+        return _restore_scoped_rules(job, payload)
     subject_id = str(payload.get("subject_id") or "").strip()
     payload_subject_ids = payload.get("subject_ids")
     subject_ids = [

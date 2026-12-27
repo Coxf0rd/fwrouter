@@ -658,7 +658,7 @@ raise SystemExit(64)
     helper.write_bytes(HELPER_PATH.read_bytes())
     helper.chmod(0o755)
     scripts: list[Path] = []
-    for name in ("dataplane-apply.sh", "dataplane-rollback.sh"):
+    for name in ("dataplane-apply.sh", "dataplane-rollback.sh", "dataplane-check.sh"):
         source = (HOST_SCRIPTS / name).read_text(encoding="utf-8")
         source = source.replace("/usr/local/libexec/fwrouter/dataplane-common.sh", str(common))
         source = source.replace("/usr/local/libexec/fwrouter/dataplane-snapshot-state.py", str(helper))
@@ -670,7 +670,13 @@ raise SystemExit(64)
     monkeypatch.setenv("FWTEST_LOG", str(log))
     monkeypatch.setenv("PATH", f"{nft.parent}:/usr/bin:/bin")
     snapshot, state, candidate, manifest = (tmp_path / "snapshot.nft", tmp_path / "snapshot-state.json", tmp_path / "candidate.nft", tmp_path / "manifest.json")
-    candidate.write_bytes(_table("direct"))
+    complete = b"".join(
+        f"    chain {name} {{ }}\n".encode() for name in (
+            "prerouting", "input", "output", "forward", "postrouting",
+            "fwrouter_direct", "fwrouter_vpn", "fwrouter_vpn_full",
+        )
+    )
+    candidate.write_bytes(_table("direct").replace(b"    chain fwrouter_classify", complete + b"    chain fwrouter_classify"))
     manifest.write_text(json.dumps({"summary": {"global_mode": "direct", "requires_vpn_policy_routing": False}}), encoding="utf-8")
     return scripts[0], scripts[1], snapshot, state, candidate, manifest
 
@@ -822,3 +828,53 @@ def test_real_shell_interruption_after_durable_capture_preserves_and_restores_ol
             except ProcessLookupError:
                 pass
             process.communicate(timeout=5)
+
+@pytest.mark.parametrize("case", ["appeared", "prefix", "missing"])
+def test_split_shell_cold_recovery_guards_presence_and_exact_chains(tmp_path, monkeypatch, case):
+    old = _table("direct") if case == "appeared" else None
+    apply, rollback, snapshot, state, candidate, manifest = _shell_fixture(tmp_path, monkeypatch, old)
+    manifest.write_text(json.dumps({
+        "summary": {"global_mode": "selective", "requires_vpn_policy_routing": False},
+        "input": {"restore_missing_core_table": True},
+    }))
+    if case == "prefix":
+        candidate.write_bytes(candidate.read_bytes().replace(b"chain output {", b"chain output_nat {"))
+    result = _invoke_shell(apply, list(map(str, (candidate, manifest, snapshot, state))), tmp_path)
+    payload = json.loads(result.stdout)
+    if case == "appeared":
+        assert result.returncode != 0 and payload["error_code"] == "NFT_RESTORE_PRECONDITION_CHANGED"
+        assert not (tmp_path / "mutations.jsonl").exists()
+        return
+    if case == "prefix":
+        assert result.returncode != 0 and payload["error_code"] == "NFT_REQUIRED_CHAIN_MISSING"
+    else:
+        assert result.returncode == 0 and payload["previous_table_state"] == "missing"
+        assert len(payload["required_chains"]) == 9 and all(payload["required_chains"].values())
+    restored = _invoke_shell(rollback, [str(snapshot), str(state), str(manifest)], tmp_path)
+    assert restored.returncode == 0
+    assert json.loads((tmp_path / "runtime.json").read_text())["table"] is None
+
+
+@pytest.mark.parametrize("case", ["missing", "complete", "prefix", "string-flag"])
+def test_split_shell_check_reports_exact_cold_recovery_facts(tmp_path, monkeypatch, case):
+    _, _, _, _, candidate, manifest = _shell_fixture(tmp_path, monkeypatch, None)
+    if case in {"complete", "prefix"}:
+        runtime = tmp_path / "runtime.json"
+        state = json.loads(runtime.read_text())
+        table = candidate.read_text()
+        state["table"] = table.replace("chain output {", "chain output_nat {") if case == "prefix" else table
+        runtime.write_text(json.dumps(state))
+    manifest.write_text(json.dumps({
+        "summary": {"global_mode": "selective", "requires_vpn_policy_routing": False},
+        "input": {"restore_missing_core_table": "true" if case == "string-flag" else True},
+    }))
+    result = _invoke_shell(tmp_path / "dataplane-check.sh", ["", str(manifest)], tmp_path)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["restore_missing_core_table"] is (case != "string-flag")
+    assert payload["table_exists"] is (case in {"complete", "prefix"})
+    chains = payload["required_chains"]
+    assert len(chains) == 9
+    assert chains["output"] is (case == "complete")
+    assert sum(chains.values()) == {"complete": 9, "prefix": 8}.get(case, 0)
+    assert not (tmp_path / "mutations.jsonl").exists()

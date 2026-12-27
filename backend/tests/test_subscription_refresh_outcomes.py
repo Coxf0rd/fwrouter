@@ -1260,3 +1260,49 @@ def test_refresh_preflight_keeps_current_runtime_when_only_health_is_missing(mon
     assert result["reconcile_pending"] is True
     assert result["container_restarted"] is False
     assert result["error"]["code"] == "VPN_AUTO_HEALTH_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("case,code", [
+    ("missing_xray", "XRAY_ADAPTER_UNAVAILABLE"),
+    ("missing_xray_no_marker", "XRAY_ADAPTER_UNAVAILABLE"),
+    ("missing_mihomo", "MIHOMO_ADAPTER_UNAVAILABLE"),
+    ("dangling", "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"),
+    ("linked_parent", "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"),
+])
+def test_split_recovery_blocks_before_rollback_or_inventory_mutation(monkeypatch, tmp_path, case, code):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import xray_subscription_service as service
+
+    checkpoint = tmp_path / ".generation" / "generation-checkpoint.json"
+    if case == "linked_parent":
+        target = tmp_path / "other-instance"
+        target.mkdir()
+        checkpoint.parent.symlink_to(target, target_is_directory=True)
+    else:
+        checkpoint.parent.mkdir()
+    original = b'{"phase":"restore_started"}'
+    if case == "dangling":
+        checkpoint.symlink_to(tmp_path / "missing")
+    elif case != "missing_xray_no_marker":
+        checkpoint.write_bytes(original)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unavailable recovery must not touch the runtime or publish inventory")
+
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", not case.startswith("missing_xray"))
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", case != "missing_mihomo")
+    monkeypatch.setattr(service, "_xray_generation_checkpoint_path", lambda adapter: checkpoint)
+    monkeypatch.setattr(service, "_module_state", lambda name: {"lifecycle_mode": "managed", "desired_state": "enabled"})
+    monkeypatch.setattr(service, "_restore_xray_generation_checkpoint", unexpected)
+    monkeypatch.setattr(service, "_recover_checkpoint_from_current_projection", unexpected)
+    monkeypatch.setattr(subscription_pipeline, "refresh_all_subscription_inventory", unexpected)
+    result = service.recover_xray_generation_checkpoint_before_inventory_refresh()
+    assert result["ok"] is False and result["last_good_retained"] is True
+    assert result["error_code"] == code
+    assert subscription_pipeline.prepare_subscription_refresh()["ok"] is False
+    if case == "dangling":
+        assert checkpoint.is_symlink()
+    elif case == "missing_xray_no_marker":
+        assert not checkpoint.exists()
+    else:
+        assert checkpoint.read_bytes() == original

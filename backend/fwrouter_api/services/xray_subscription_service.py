@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+from fwrouter_api.adapters.managed_components import managed_component_available
+
 # Canonical implementations; historical coordinator names remain compatibility seams.
 from fwrouter_api.services import xray_profile_planning as _d2_xray_profile_planning
 from fwrouter_api.services.xray_profile_planning import (
@@ -73,6 +75,7 @@ from fwrouter_api.services.xray_admission_config_proof import (
 )
 from fwrouter_api.services.xray_generation_checkpoint import (
     _AdmissionFenceView,
+    generation_checkpoint_state,
     _checkpoint_operation_mode,
     _checkpoint_selection_for_recovery,
     _legacy_admission_checkpoint_payload,
@@ -2013,6 +2016,33 @@ def _checkpoint_inventory_generation_matches(checkpoint_path: Path) -> bool:
 
 
 
+def _generation_vpn_owner_block() -> dict[str, Any] | None:
+    """A staged Xray generation also writes Mihomo candidates and rollback state."""
+    if not managed_component_available("vpn"):
+        return {"ok": False, "status": "blocked", "stage": "generation_recovery",
+                "error_code": "MIHOMO_ADAPTER_UNAVAILABLE", "last_good_retained": True}
+    vpn = _module_state("vpn") or {}
+    if vpn.get("lifecycle_mode") != "managed" or vpn.get("desired_state") != "enabled":
+        return {"ok": False, "status": "blocked", "stage": "lifecycle",
+                "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
+                "last_good_retained": True}
+    return None
+
+
+def _generation_recovery_block(marker: str, *, managed_enabled: bool) -> dict[str, Any] | None:
+    """Never start rollback or supersession without its installed runtime owners."""
+    if marker == "unsafe":
+        code = "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"
+    elif (managed_enabled or marker == "present") and not managed_component_available("xray"):
+        code = "XRAY_ADAPTER_UNAVAILABLE"
+    elif marker == "present":
+        return _generation_vpn_owner_block()
+    else:
+        return None
+    return {"ok": False, "status": "blocked", "stage": "generation_recovery",
+            "error_code": code, "last_good_retained": True}
+
+
 def _resolve_existing_xray_generation_checkpoint(adapter: Any, checkpoint_path: Path) -> dict[str, Any]:
     """Resolve an existing generation marker using the normal proof contracts.
 
@@ -2020,8 +2050,12 @@ def _resolve_existing_xray_generation_checkpoint(adapter: Any, checkpoint_path: 
     the refresh preflight so provider inventory cannot supersede an unresolved
     checkpoint before its bound generation is recovered.
     """
-    if not checkpoint_path.exists():
+    marker = generation_checkpoint_state(checkpoint_path)
+    if marker == "absent":
         return {"ok": True, "status": "skipped", "reason": "no_checkpoint"}
+    blocked = _generation_recovery_block(marker, managed_enabled=True)
+    if blocked:
+        return blocked
     try:
         from fwrouter_api.services.server_state import get_routing_global_state
 
@@ -2166,8 +2200,12 @@ def recover_xray_generation_checkpoint_before_inventory_refresh() -> dict[str, A
                 str(module.get("desired_state") or "disabled") == "enabled"
                 and str(module.get("lifecycle_mode") or "none") == "managed"
             )
+            marker = generation_checkpoint_state(checkpoint_path)
+            blocked = _generation_recovery_block(marker, managed_enabled=managed_enabled)
+            if blocked:
+                return blocked
             if not managed_enabled:
-                if checkpoint_path.exists():
+                if marker != "absent":
                     return {
                         "ok": False, "status": "blocked", "stage": "lifecycle",
                         "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
@@ -2188,7 +2226,7 @@ def subscription_inventory_checkpoint_write_gate() -> dict[str, Any]:
     try:
         adapter = _xray_adapter()
         checkpoint_path = _xray_generation_checkpoint_path(adapter)
-        if not checkpoint_path.exists() and not checkpoint_path.is_symlink():
+        if generation_checkpoint_state(checkpoint_path) == "absent":
             return {"ok": True, "status": "clear"}
         return {"ok": False, "status": "pending", "stage": "generation_recovery",
                 "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED",
@@ -4484,6 +4522,15 @@ def reconcile_xray_subscription_profile_nodes(
     if not isinstance(pending, dict):
         return result
 
+    from fwrouter_api.services.xray_vpn_auto_pending import managed_generation_owners_enabled
+
+    # Verification runs without the writer lock. The historical generation
+    # digest excludes module ownership. Recheck it before publication or
+    # rollback without invalidating existing durable checkpoint digests.
+    def ownership_changed() -> dict[str, Any]:
+        return {"ok": False, "status": "pending", "stage": "generation_publication_revalidation",
+                "error_code": "XRAY_GENERATION_OWNERSHIP_CHANGED", "runtime_verified": False}
+
     if pending.get("staged_generation") is False:
         callback = pending["verification_callback"]
         operation_id = str(pending["operation_id"])
@@ -4501,6 +4548,8 @@ def reconcile_xray_subscription_profile_nodes(
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
             from fwrouter_api.services import mihomo_config
             with db_session() as connection:
+                if not managed_generation_owners_enabled(connection):
+                    return ownership_changed()
                 fence = read_selection_fence(connection)
             active_path = Path(mihomo_config._resolved_base_config_path())
             try:
@@ -4556,6 +4605,8 @@ def reconcile_xray_subscription_profile_nodes(
         from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         with db_session() as connection:
+            if not managed_generation_owners_enabled(connection):
+                return ownership_changed()
             fence = read_selection_fence(connection)
         current_incarnation = get_mihomo_runtime_incarnation()
         try:
@@ -4631,15 +4682,38 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
 ) -> dict[str, Any]:
     adapter = _xray_adapter()
     checkpoint_path = _xray_generation_checkpoint_path(adapter)
+    marker = generation_checkpoint_state(checkpoint_path)
+    # Check the marker before the lifecycle gate can register a managed module.
+    recovery_block = _generation_recovery_block(marker, managed_enabled=False)
+    if recovery_block:
+        return recovery_block
+    existing = _module_state("xray")
+    if marker == "present" and existing is None:
+        # A previous generation cannot grant itself a new owner by triggering
+        # the registration normally allowed on an explicit first operation.
+        return {"ok": False, "status": "blocked", "stage": "lifecycle",
+                "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
+                "last_good_retained": True}
+    can_stage = existing is None or (
+        existing.get("desired_state") == "enabled" and existing.get("lifecycle_mode") == "managed"
+    )
+    if (marker == "absent" and can_stage and managed_component_available("xray")
+            and callable(getattr(adapter, "stage_subscription_generation", None))):
+        # Admission precedes first-use registration as well as native staging.
+        vpn_block = _generation_vpn_owner_block()
+        if vpn_block:
+            return vpn_block
     blocked = _xray_managed_runtime_blocked("xray_subscription_profile_reconcile")
     module = _module_state("xray") or {}
     managed_enabled = (
-        blocked is None
-        and str(module.get("desired_state") or "") == "enabled"
+        str(module.get("desired_state") or "") == "enabled"
         and str(module.get("lifecycle_mode") or "none") == "managed"
     )
-    if not managed_enabled:
-        if checkpoint_path.exists():
+    recovery_block = _generation_recovery_block(marker, managed_enabled=managed_enabled)
+    if recovery_block:
+        return recovery_block
+    if blocked is not None or not managed_enabled:
+        if marker != "absent":
             return {
                 "ok": False,
                 "status": "blocked",
@@ -4682,7 +4756,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
                 code = "XRAY_SUPERSESSION_ADMISSION_FAILED"
             return {"ok": False, "status": "failed", "stage": "generation_supersession_admission",
                     "error_code": code}
-    if checkpoint_path.exists() and supersession is None:
+    if marker == "present" and supersession is None:
         checkpoint_result = _resolve_existing_xray_generation_checkpoint(adapter, checkpoint_path)
         if not checkpoint_result.get("ok"):
             return checkpoint_result

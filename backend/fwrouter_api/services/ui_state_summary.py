@@ -207,6 +207,7 @@ def _build_ui_settings_workspace(*, display_settings: dict[str, Any] | None = No
     subscription["metadata"] = compact_subscription_metadata(subscription.get("metadata"), redact_urls=True)
     subscription = redact_subscription_public_value(subscription)
     from fwrouter_api.services.provider_managed import provider_projection
+    from fwrouter_api.services.runtime_adapters import runtime_replacement_choices
     subscription["provider_managed"] = provider_projection()
     xray = get_xray_status()
     counts.update(_system_subject_counts())
@@ -217,6 +218,7 @@ def _build_ui_settings_workspace(*, display_settings: dict[str, Any] | None = No
     ]
     return {
         "display_settings": display_settings,
+        "runtime_replacement_targets": runtime_replacement_choices(),
         "display_systems": _display_systems(display_settings=display_settings, counts=counts, modules=modules),
         "modules": modules,
         "router": get_ui_router_summary(),

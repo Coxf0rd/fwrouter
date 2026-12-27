@@ -8,11 +8,12 @@ import selectors
 import subprocess
 import tarfile
 import time
-from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+from fwrouter_api.adapters.container_identity import listed_container_id, matches_container_id, running_container
 from fwrouter_api.adapters.xray_common import (
     XRAY_API_PORT,
     XRAY_API_TAG,
@@ -39,7 +40,7 @@ from fwrouter_api.adapters.xray_common import (
     _json_dump,
     xray_writer_guarded,
 )
-from fwrouter_api.services.artifacts import atomic_write_text
+from fwrouter_api.services.artifacts import atomic_write_text, decode_artifact_json, read_regular_artifact
 from fwrouter_api.services.xray_handoff import (
     XRAY_MANAGED_EGRESS_PREFIX,
     XRAY_MIHOMO_HANDOFF_HOST,
@@ -50,6 +51,28 @@ from fwrouter_api.services.xray_subscription import configured_xray_public_endpo
 
 
 DOCKER_CLI_STATE_DIR = Path("/run/fwrouter-v2/docker-cli")
+
+
+def _close_archive_stdout(process: subprocess.Popen[bytes]) -> None:
+    stream = process.stdout
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _cleanup_archive_process(process: subprocess.Popen[bytes]) -> None:
+    try:
+        if process.poll() is None:
+            process.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.wait(timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _xray_json_equivalent(active: str, candidate: str) -> bool:
@@ -84,6 +107,23 @@ def _atomic_write_text(path: Path, text: str) -> None:
     writer(path, text)
 
 
+def _compose_service_running(stdout: object) -> bool:
+    """Accept only a single unambiguous observation of this Compose service."""
+    if not isinstance(stdout, str) or not stdout.strip() or len(stdout) > 1024 * 1024:
+        return False
+    try:
+        # Docker Compose emits either an array or one JSON object per line.
+        rows = (decode_artifact_json(stdout) if stdout.lstrip().startswith("[") else
+                [decode_artifact_json(line) for line in stdout.splitlines() if line.strip()])
+    except ValueError:
+        return False
+    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        return False
+    matches = [item for item in rows if item.get("Service") == XRAY_CONTAINER_NAME]
+    return (len(matches) == 1 and matches[0].get("State") == "running"
+            and matches[0].get("Health", "") in ("", "healthy"))
+
+
 class RealXrayAdapter(XrayAdapter):
     def __init__(
         self,
@@ -93,17 +133,33 @@ class RealXrayAdapter(XrayAdapter):
         log_root: Path | None = None,
         runner: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
-        self.config_path = config_path or _default_xray_config_path()
+        if config_path is not None:
+            self.config_path = config_path
         self.compose_path = compose_path or XRAY_COMPOSE_PATH
         self.log_root = log_root or XRAY_LOG_ROOT
         self._runner = runner or self._default_runner
         self._last_good_config_text: str | None = None
+
+    @cached_property
+    def config_path(self) -> Path:
+        # Importing an optional engine must not load host settings. Pin the
+        # default path to this adapter on first use, just like an explicit path.
+        return _default_xray_config_path()
 
     def _run(self, action: str, **payload: Any) -> XrayApplyResult:
         result = self._runner(action, payload)
         return _coerce_runner_result(result)
 
     def _default_runner(self, action: str, payload: dict[str, Any]) -> XrayApplyResult:
+        try:
+            return self._docker_action(action, payload)
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return XrayApplyResult(
+                ok=False, message="Xray container control is unavailable.",
+                error_code="XRAY_CONTAINER_UNAVAILABLE", details={"action": action},
+            )
+
+    def _docker_action(self, action: str, payload: dict[str, Any]) -> XrayApplyResult:
         if action == "test_config":
             host_path = Path(str(payload["path"])).resolve()
             container_path = "/tmp/fwrouter-xray-candidate.json"
@@ -140,6 +196,7 @@ class RealXrayAdapter(XrayAdapter):
                 "ps",
                 "--format",
                 "json",
+                XRAY_CONTAINER_NAME,
             ]
         elif action == "api_inbound_users":
             command = [
@@ -203,8 +260,7 @@ class RealXrayAdapter(XrayAdapter):
                     while selector.get_map():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            process.kill()
-                            process.wait(timeout=1)
+                            _cleanup_archive_process(process)
                             return XrayApplyResult(ok=False, message="Mounted Xray config read timed out.",
                                                    error_code="XRAY_RUNTIME_READBACK_TIMEOUT", details={"action": action})
                         if not selector.select(remaining):
@@ -215,16 +271,16 @@ class RealXrayAdapter(XrayAdapter):
                             break
                         output.extend(chunk)
                         if len(output) > 4 * 1024 * 1024:
-                            process.kill()
-                            process.wait(timeout=1)
+                            _cleanup_archive_process(process)
                             return XrayApplyResult(ok=False, message="Mounted Xray config archive exceeded the size limit.",
                                                    error_code="XRAY_RUNTIME_CONFIG_TOO_LARGE", details={"action": action})
                     return_code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except (OSError, subprocess.TimeoutExpired):
-                process.kill()
-                process.wait(timeout=1)
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                _cleanup_archive_process(process)
                 return XrayApplyResult(ok=False, message="Mounted Xray config read failed.",
                                        error_code="XRAY_RUNTIME_CONFIG_READ_FAILED", details={"action": action})
+            finally:
+                _close_archive_stdout(process)
             return XrayApplyResult(ok=return_code == 0, message="Mounted Xray config archive read.",
                                    error_code=None if return_code == 0 else "XRAY_RUNTIME_CONFIG_READ_FAILED",
                                    details={"archive_bytes": bytes(output)})
@@ -236,11 +292,14 @@ class RealXrayAdapter(XrayAdapter):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=8 if action == "api_inbound_users" else 3 if action in {
-                    "runtime_container_id", "runtime_inspect",
-                } else None,
+                timeout=8 if action == "api_inbound_users" else 3 if action in readonly_actions else 60,
             )
         except subprocess.TimeoutExpired:
+            if action not in readonly_actions:
+                return XrayApplyResult(
+                    ok=False, message="Xray operation timed out. Verify runtime state before retrying.",
+                    error_code="XRAY_CONTAINER_OPERATION_TIMEOUT", details={"action": action},
+                )
             return XrayApplyResult(
                 ok=False,
                 message=("Timed out reading loaded Xray inbound users." if action == "api_inbound_users"
@@ -256,6 +315,14 @@ class RealXrayAdapter(XrayAdapter):
                 error_code="XRAY_API_READBACK_TOO_LARGE",
                 details={"action": action},
             )
+        if action == "test_config":
+            # A native parser may echo private outbound fields in validation errors.
+            return XrayApplyResult(
+                ok=completed.returncode == 0,
+                message="Xray configuration validated." if completed.returncode == 0 else "Xray rejected the configuration.",
+                error_code=None if completed.returncode == 0 else "XRAY_COMMAND_FAILED",
+                details={"action": action, "returncode": completed.returncode},
+            )
         return _coerce_runner_result(completed)
 
     def _load_config(self) -> dict[str, Any]:
@@ -267,13 +334,16 @@ class RealXrayAdapter(XrayAdapter):
             )
 
         try:
-            payload = json.loads(self.config_path.read_text(encoding="utf-8"))
+            payload = decode_artifact_json(read_regular_artifact(self.config_path, maximum_bytes=64 * 1024 * 1024))
         except json.JSONDecodeError as exc:
             raise XrayAdapterError(
                 "XRAY_CONFIG_INVALID_JSON",
                 "Xray config.json is not valid JSON.",
                 details={"config_path": str(self.config_path), "line": exc.lineno, "column": exc.colno},
             ) from exc
+
+        except (ValueError, OSError) as exc:
+            raise XrayAdapterError("XRAY_CONFIG_INVALID", "Xray config could not be verified.") from exc
 
         if not isinstance(payload, dict):
             raise XrayAdapterError(
@@ -284,18 +354,29 @@ class RealXrayAdapter(XrayAdapter):
         return payload
 
     def _find_vless_ws_inbound(self, payload: dict[str, Any]) -> dict[str, Any]:
-        inbounds = payload.get("inbounds") or []
-        if not isinstance(inbounds, list):
-            inbounds = []
-
-        for inbound in inbounds:
-            if not isinstance(inbound, dict):
-                continue
+        inbounds = payload.get("inbounds", [])
+        if not isinstance(inbounds, list) or not all(isinstance(item, dict) for item in inbounds):
+            raise XrayAdapterError("XRAY_CONFIG_INVALID", "Invalid Xray inbounds.")
+        # Runtime readback targets this tag. A legacy untagged configuration
+        # can only be adopted when there is one possible VLESS WS inbound.
+        tagged = [item for item in inbounds if item.get("tag") == XRAY_INBOUND_TAG]
+        if len(tagged) > 1:
+            raise XrayAdapterError("XRAY_CONFIG_INVALID", "Duplicate managed Xray inbound tag.")
+        matches = []
+        for inbound in tagged or inbounds:
             protocol = str(inbound.get("protocol") or "").lower()
             stream_settings = inbound.get("streamSettings") or {}
+            if not isinstance(stream_settings, dict):
+                raise XrayAdapterError("XRAY_CONFIG_INVALID", "Invalid Xray stream settings.")
             network = str(stream_settings.get("network") or "").lower()
             if protocol == "vless" and network == "ws":
-                return inbound
+                if not isinstance(stream_settings.get("wsSettings", {}), dict):
+                    raise XrayAdapterError("XRAY_CONFIG_INVALID", "Invalid Xray WebSocket settings.")
+                matches.append(inbound)
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise XrayAdapterError("XRAY_CONFIG_INVALID", "Ambiguous Xray VLESS WS inbounds.")
 
         raise XrayAdapterError(
             "XRAY_VLESS_INBOUND_MISSING",
@@ -314,18 +395,21 @@ class RealXrayAdapter(XrayAdapter):
         return local_part or None
 
     def _clients_from_inbound(self, inbound: dict[str, Any]) -> list[XrayClient]:
-        settings = inbound.get("settings") or {}
-        raw_clients = settings.get("clients") or []
+        settings = inbound.get("settings")
+        raw_clients = settings.get("clients") if isinstance(settings, dict) else None
         if not isinstance(raw_clients, list):
-            raw_clients = []
+            raise XrayAdapterError("XRAY_CLIENTS_INVALID", "Xray client inventory is unavailable.")
 
         clients: list[XrayClient] = []
+        seen: set[str] = set()
         for raw_client in raw_clients:
-            if not isinstance(raw_client, dict):
-                continue
-            client_uuid = str(raw_client.get("id") or "").strip()
-            if not client_uuid:
-                continue
+            if (not isinstance(raw_client, dict) or not isinstance(raw_client.get("id"), str)
+                    or type(raw_client.get("enable", True)) is not bool):
+                raise XrayAdapterError("XRAY_CLIENTS_INVALID", "Invalid Xray client entry.")
+            client_uuid = raw_client["id"].strip()
+            if not client_uuid or client_uuid in seen:
+                raise XrayAdapterError("XRAY_CLIENTS_INVALID", "Ambiguous Xray client identity.")
+            seen.add(client_uuid)
             email = raw_client.get("email")
             clients.append(
                 XrayClient(
@@ -770,7 +854,9 @@ class RealXrayAdapter(XrayAdapter):
             )
 
         compose_ps = self._run("compose_ps")
-        details["compose"] = compose_ps.details
+        details["compose"] = {"ok": compose_ps.ok, "service": XRAY_CONTAINER_NAME}
+        if compose_ps.error_code:
+            details["error_code"] = compose_ps.error_code
         if not compose_ps.ok:
             return XrayHealth(
                 runtime_state=XrayRuntimeState.DEGRADED,
@@ -778,8 +864,7 @@ class RealXrayAdapter(XrayAdapter):
                 details=details,
             )
 
-        status_text = str(compose_ps.details.get("stdout") or compose_ps.message or "").lower()
-        if "running" in status_text:
+        if _compose_service_running(compose_ps.details.get("stdout")):
             return XrayHealth(
                 runtime_state=XrayRuntimeState.RUNNING,
                 message="Xray runtime is up, but forced VPN dataplane is not enabled yet.",
@@ -813,7 +898,7 @@ class RealXrayAdapter(XrayAdapter):
                 details={"stage": "loaded_user_readback"},
             )
         try:
-            payload = json.loads(output)
+            payload = decode_artifact_json(output)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             raise XrayAdapterError(
                 "XRAY_API_READBACK_INVALID_JSON",
@@ -840,8 +925,8 @@ class RealXrayAdapter(XrayAdapter):
                     "Loaded Xray inbound user response contained an unsupported account type.",
                     details={"stage": "loaded_user_readback"},
                 )
-            email = str(user.get("email") or "").strip()
-            client_uuid = str(account.get("id") or "").strip()
+            email = user["email"].strip() if isinstance(user.get("email"), str) else ""
+            client_uuid = account["id"].strip() if isinstance(account.get("id"), str) else ""
             if not email or not client_uuid:
                 raise XrayAdapterError(
                     "XRAY_API_READBACK_INVALID_IDENTITY",
@@ -854,14 +939,14 @@ class RealXrayAdapter(XrayAdapter):
     def get_runtime_incarnation(self) -> str:
         """Return a stable opaque token for the currently running Xray process."""
         listed = self._run("runtime_container_id")
-        container_id = str(listed.details.get("stdout") or "").strip().splitlines()
+        container_id = listed_container_id(listed.details.get("stdout"))
         if not listed.ok or not container_id:
             raise XrayAdapterError(
                 listed.error_code or "XRAY_RUNTIME_ID_UNAVAILABLE",
                 "Could not identify the running Xray container.",
                 details={"stage": "runtime_incarnation"},
             )
-        inspect = self._run("runtime_inspect", container_id=container_id[-1])
+        inspect = self._run("runtime_inspect", container_id=container_id)
         value = str(inspect.details.get("stdout") or "").strip()
         parts = value.split("|", 2)
         if not inspect.ok or len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
@@ -870,17 +955,13 @@ class RealXrayAdapter(XrayAdapter):
                 "Could not read the running Xray process incarnation.",
                 details={"stage": "runtime_incarnation"},
             )
-        try:
-            started_at = datetime.fromisoformat(parts[2].replace("Z", "+00:00"))
-        except ValueError:
-            started_at = None
-        if parts[1] != "true" or started_at is None or started_at.year <= 1:
+        if not running_container(parts[1], parts[2]):
             raise XrayAdapterError(
                 "XRAY_RUNTIME_NOT_RUNNING",
                 "Xray container is not running with a valid process start time.",
                 details={"stage": "runtime_incarnation"},
             )
-        if not parts[0].startswith(container_id[-1]):
+        if not matches_container_id(parts[0], container_id):
             raise XrayAdapterError(
                 "XRAY_RUNTIME_ID_CHANGED_DURING_READ",
                 "Xray container identity changed while reading its incarnation.",
@@ -891,14 +972,14 @@ class RealXrayAdapter(XrayAdapter):
     def get_runtime_config_sha256(self) -> str:
         """Hash mounted config bytes without relying on tools in the Xray image."""
         listed = self._run("runtime_container_id")
-        ids = str(listed.details.get("stdout") or "").strip().splitlines()
-        if not listed.ok or not ids:
+        container_id = listed_container_id(listed.details.get("stdout"))
+        if not listed.ok or not container_id:
             raise XrayAdapterError(
                 listed.error_code or "XRAY_RUNTIME_ID_UNAVAILABLE",
                 "Could not identify Xray runtime for mounted config readback.",
                 details={"stage": "runtime_config_digest"},
             )
-        result = self._run("runtime_config_archive", container_id=ids[-1])
+        result = self._run("runtime_config_archive", container_id=container_id)
         archive = result.details.get("archive_bytes")
         config_bytes: bytes | None = None
         if result.ok and isinstance(archive, bytes):

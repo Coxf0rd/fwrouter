@@ -962,7 +962,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         assert.doesNotMatch(defaultRow(), /DIRECT|VPN|Выбор по умолчанию сохранён|Применено/);
       };
       const unknownOperation = () => {
-        assert.match(operation.innerHTML, /Результат операции Re-filter.*Нет данных/);
+        assert.match(operation.innerHTML, /Результат обновления правил.*Нет данных/);
         assert.doesNotMatch(operation.innerHTML, /Выполнялась|Завершилась|Сохранена|Применено|badge green/);
       };
       replies.push(policyWith("not_configured", "saved", "DIRECT"), json(null, 503),

@@ -17,10 +17,12 @@ from fwrouter_api.services.dataplane_status import get_dataplane_capability as g
 from fwrouter_api.services.dataplane_status import build_bypass_runtime_enforcement
 from fwrouter_api.services.dataplane_global import (
     ENFORCEMENT_LEVEL_GLOBAL_SELECTIVE_ENFORCED,
+    MISSING_OWNED_TABLE,
     build_applied_runtime_enforcement,
     build_global_preflight,
 )
 from fwrouter_api.services.dataplane_nft import promote_last_good
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS, owned_table_ready
 from fwrouter_api.services.dataplane_live import (
     live_mode_matches_intent,
     probe_live_global_mode,
@@ -140,17 +142,51 @@ def _core_only_selective_rule_count(artifact: object) -> int | None:
 
 
 def _core_only_selective_preflight_ready(preflight: object, *, rule_count: int | None) -> bool:
-    if rule_count is None or not isinstance(preflight, dict):
+    return (
+        isinstance(preflight, dict) and preflight.get("can_enforce_global_selective") is True
+        and _core_only_selective_policy_matches(preflight, rule_count=rule_count)
+    )
+
+
+def _core_only_selective_policy_matches(preflight: dict[str, Any], *, rule_count: int | None) -> bool:
+    if rule_count is None:
         return False
     rules = preflight.get("selective_rules")
     return (
         preflight.get("effective_rules_present") is True
-        and preflight.get("can_enforce_global_selective") is True
         and isinstance(rules, dict)
         and rules.get("selective_default") == "direct"
         and type(rules.get("rules_count")) is int
         and rules["rules_count"] == rule_count
         and rules.get("requires_vpn_runtime") is False
+    )
+
+
+def _core_only_candidate_ready(
+    *, manifest: dict[str, Any], details: dict[str, Any], preflight: dict[str, Any], rule_count: int | None,
+) -> bool:
+    inputs = manifest.get("input") or {}
+    if inputs.get("restore_missing_core_table") is not True:
+        return owned_table_ready(details) and _core_only_selective_preflight_ready(preflight, rule_count=rule_count)
+
+    # Only the guarded startup owner can set this flag after matching the
+    # last applied policy. The candidate must still pass every other check.
+    chains = details.get("required_chains")
+    if (inputs.get("repair_owned_table") is not True
+            or manifest["routing_global_state"].get("applied_mode") != "selective"
+            or details.get("restore_missing_core_table") is not True
+            or details.get("table_exists") is not False
+            or not isinstance(chains, dict) or set(chains) != set(REQUIRED_CHAINS)
+            or not all(value is False for value in chains.values())
+            or preflight.get("can_enforce_global_selective") is not False
+            or (preflight.get("missing_by_mode") or {}).get("selective") != [MISSING_OWNED_TABLE]):
+        return False
+    from fwrouter_api.services.dataplane_live import _probe_live_global_mode_uncached
+    from fwrouter_api.services.native_proof import owned_nft_table_absent
+
+    return (
+        _core_only_selective_policy_matches(preflight, rule_count=rule_count)
+        and owned_nft_table_absent(_probe_live_global_mode_uncached())
     )
 
 
@@ -332,7 +368,9 @@ def run_apply_pipeline(
         or _runtime_mode_from_manifest(manifest) != "selective"
         or (manifest.get("routing_global_state") or {}).get("selective_default") != "direct"
         or (manifest.get("summary") or {}).get("requires_vpn_policy_routing") is not False
-        or not _core_only_selective_preflight_ready(preflight, rule_count=core_only_rule_count)
+        or not _core_only_candidate_ready(
+            manifest=manifest, details=check_result.details, preflight=preflight, rule_count=core_only_rule_count,
+        )
     ):
         stage = "preflight"
         message = "Core-only Selective requires a verified DIRECT-only rules snapshot without VPN demand."
@@ -369,7 +407,16 @@ def run_apply_pipeline(
         operation_result = apply_result
         stage = str(apply_result.details.get("stage") or apply_result.details.get("error_stage") or "apply")
 
-        if not apply_result.ok:
+        # The full-table helper checks these fences before its first mutation.
+        # Replaying a stale snapshot here would overwrite a concurrent change.
+        refused_before_write = classify_hot_swap is None and (
+            (apply_result.details.get("stage") == "snapshot"
+             and apply_result.error_code == "NFT_RESTORE_PRECONDITION_CHANGED"
+             and plan["input"].get("restore_missing_core_table") is True)
+            or (apply_result.details.get("stage") == "apply"
+                and apply_result.error_code in {"NFT_SNAPSHOT_STALE", "IP_ROUTING_SNAPSHOT_STALE"})
+        )
+        if not apply_result.ok and not refused_before_write:
             phase_tracker.begin("rollback")
             rollback = DEFAULT_DATAPLANE_ADAPTER.rollback(apply_plan)
             rollback_result = {
@@ -385,7 +432,7 @@ def run_apply_pipeline(
                 error_code=rollback.error_code,
                 stage=rollback.details.get("stage") or rollback.details.get("error_stage"),
             )
-        else:
+        elif apply_result.ok:
             stage = "verify"
             dnsmasq_reconcile = None
             selective_rules = (
@@ -475,16 +522,12 @@ def run_apply_pipeline(
                 fast_subject_verify = None
                 if fast_subject_apply is not None:
                     fast_subject_verify = _verify_fast_subject_apply(fast_subject_apply)
-                    live_mode_probe = {
-                        "ok": True,
-                        "mode": apply_mode,
-                        "selective_default": expected_selective_default if apply_mode == "selective" else None,
-                        "error_code": None,
-                        "error_message": None,
-                        "raw_chain": None,
-                        "fast_subject_apply": True,
-                    }
-                    live_mode_ok = bool(fast_subject_verify.get("ok"))
+                    live_mode_probe = {**fast_subject_verify, "fast_subject_apply": True}
+                    live_mode_ok = live_mode_matches_intent(
+                        expected_mode=apply_mode,
+                        expected_selective_default=expected_selective_default,
+                        probe=live_mode_probe,
+                    )
                     apply_result.details["fast_subject_verify"] = fast_subject_verify
                 else:
                     clear_live_probe_cache()
@@ -521,6 +564,21 @@ def run_apply_pipeline(
                                 break
                     if live_mode_probe_retries:
                         apply_result.details["live_mode_probe_retries"] = live_mode_probe_retries
+                if live_mode_ok and "restore_scoped_rules" in plan["input"]:
+                    from fwrouter_api.services.dataplane_live import scoped_manifest_matches
+
+                    required = plan["input"]["restore_scoped_rules"]
+                    chain = live_mode_probe.get("raw_chain")
+                    if (bypass_requested or not owned_table_ready(apply_result.details)
+                            or not isinstance(chain, str) or not isinstance(required, dict) or not required
+                            or not scoped_manifest_matches(
+                                chain, manifest["subjects"], required, expected_selective_default,
+                            )):
+                        live_mode_ok = False
+                        fast_subject_verify = {
+                            "ok": False, "error_code": "SCOPED_RECOVERY_VERIFY_FAILED",
+                            "error_message": "Not all persisted scoped rules were restored.",
+                        }
                 apply_result.details["live_mode_probe"] = live_mode_probe
                 if dnsmasq_reconcile is not None:
                     apply_result.details["dnsmasq_reconcile"] = dnsmasq_reconcile
@@ -618,7 +676,10 @@ def run_apply_pipeline(
                 ) or (
                     core_only_selective
                     and (
-                        not _core_only_selective_preflight_ready(applied_preflight, rule_count=core_only_rule_count)
+                        not owned_table_ready(apply_result.details)
+                        or (plan["input"].get("restore_missing_core_table") is True
+                            and apply_result.details.get("previous_table_state") != "missing")
+                        or not _core_only_selective_preflight_ready(applied_preflight, rule_count=core_only_rule_count)
                         or result_runtime_enforcement.get("enforcement_level") != ENFORCEMENT_LEVEL_GLOBAL_SELECTIVE_ENFORCED
                         or result_runtime_enforcement.get("traffic_enforcement_guaranteed") is not True
                     )

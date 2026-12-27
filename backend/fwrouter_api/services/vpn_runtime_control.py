@@ -8,6 +8,7 @@ from http.client import HTTPException
 from typing import Any
 from urllib.request import Request, urlopen
 
+from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_EXTERNAL_VPN, RUNTIME_ID_MIHOMO
 from fwrouter_api.services.selector import (
     _active_selector_runtime,
     _runtime_health_or_error,
@@ -28,6 +29,8 @@ from fwrouter_api.services.runtime_adapters import (
     RuntimeAdapterRegistration,
     declared_runtime_capabilities,
     runtime_adapter_operations,
+    RUNTIME_ROLE_VPN_DATAPLANE,
+    runtime_adapter_selection_is_current,
     runtime_registration_is_current,
 )
 from fwrouter_api.db.connection import db_session
@@ -58,10 +61,13 @@ class VpnRuntimeController:
         default=_LegacyBinding.UNBOUND, kw_only=True, repr=False, compare=False,
     )
 
-    def _recovery_owner_current(self) -> bool:
+    def _recovery_owner_current(self, operations: Any | None = None) -> bool:
         return self.registration is _LegacyBinding.UNBOUND or (
             isinstance(self.registration, RuntimeAdapterRegistration)
             and runtime_registration_is_current(self.registration)
+            and runtime_adapter_selection_is_current(
+                RUNTIME_ROLE_VPN_DATAPLANE, self.vpn_adapter, self.registration, operations,
+            )
         )
 
     def capture_selection_fence(self) -> None:
@@ -145,14 +151,16 @@ class VpnRuntimeController:
             "probe": None,
         }
 
-    def _recovery_operation(self, capability: str, method: str) -> Any:
+    def _recovery_operation(self, capability: str, method: str) -> tuple[Any, Any] | None:
+        if not self._recovery_owner_current():
+            return None
         if "capabilities" in self.vpn_adapter:
             declared = declared_runtime_capabilities(self.vpn_adapter["capabilities"])
             if declared is None or capability not in declared:
                 return None
         elif (
             str(self.vpn_adapter.get("lifecycle_mode") or "").strip().lower() == "managed"
-            or str(self.vpn_adapter.get("adapter_id") or "").strip().lower() == "mihomo"
+            or str(self.vpn_adapter.get("adapter_id") or "").strip().lower() == RUNTIME_ID_MIHOMO
         ):
             return None
         if self.registration is _LegacyBinding.UNBOUND:
@@ -162,7 +170,7 @@ class VpnRuntimeController:
         else:
             return None
         operation = getattr(operations, method, None)
-        return operation if callable(operation) else None
+        return (operations, operation) if callable(operation) else None
 
     def request_member_reselection(
         self,
@@ -172,22 +180,23 @@ class VpnRuntimeController:
         reason: str = "watchdog_recovery",
     ) -> dict[str, Any]:
         unsupported = {"ok": False, "supported": False, "error_code": "RUNTIME_MEMBER_RESELECT_UNSUPPORTED", "reason": reason}
-        operation = self._recovery_operation(RUNTIME_CAPABILITY_MEMBER_RESELECT, "request_member_reselection")
-        if operation is None:
+        binding = self._recovery_operation(RUNTIME_CAPABILITY_MEMBER_RESELECT, "request_member_reselection")
+        if binding is None:
             return unsupported
+        operations, operation = binding
         target = str(logical_server_id or self.get_state().get("active_target_id") or "").strip()
         if not target:
             return unsupported
         runtime_target = get_logical_runtime_name(target)
         owned = {"supported": True, "logical_server_id": target, "logical_runtime_target": runtime_target}
         failed = {"ok": False, "error_code": "RUNTIME_MEMBER_RESELECT_FAILED", **owned}
-        if not self._recovery_owner_current():
+        if not self._recovery_owner_current(operations):
             return unsupported
         try:
             result = operation(runtime_target, exclude_member_runtime_identity=exclude_member_runtime_identity)
         except Exception as exc:
             return {**failed, "error_message": str(exc)}
-        if not self._recovery_owner_current() or not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        if not self._recovery_owner_current(operations) or not isinstance(result, dict) or type(result.get("ok")) is not bool:
             return failed
         if result["ok"]:
             active = result.get("active_member_runtime_identity")
@@ -201,9 +210,10 @@ class VpnRuntimeController:
         return {**result, **owned}
 
     def full_health_refresh(self, *, timeout_ms: int, reason: str = "watchdog_recovery") -> dict[str, Any]:
-        operation = self._recovery_operation(RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH, "request_group_health_refresh")
-        if operation is None:
+        binding = self._recovery_operation(RUNTIME_CAPABILITY_GROUP_HEALTH_REFRESH, "request_group_health_refresh")
+        if binding is None:
             return {"ok": False, "supported": False, "error_code": "RUNTIME_GROUP_HEALTH_REFRESH_UNSUPPORTED", "reason": reason}
+        operations, operation = binding
         results: list[dict[str, Any]] = []
         targets = list_recovery_vpn_auto_targets()
         try:
@@ -215,13 +225,13 @@ class VpnRuntimeController:
             if runtime_target is None:
                 results.append({**invalid, "logical_server_id": logical_server_id})
                 continue
-            if not self._recovery_owner_current():
+            if not self._recovery_owner_current(operations):
                 results.append({**invalid, "logical_server_id": logical_server_id})
                 break
             try:
                 provider_started_at = _utc_timestamp()
                 snapshot = operation(runtime_target, timeout_ms=timeout_ms)
-                if not self._recovery_owner_current():
+                if not self._recovery_owner_current(operations):
                     results.append({**invalid, "logical_server_id": logical_server_id})
                     break
                 imported = import_runtime_health_snapshot(
@@ -297,7 +307,7 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
         server_mode = str(routing.get("server_mode") or selector_state.get("server_mode") or "auto").strip().lower()
         selection_mode = "auto" if server_mode == "auto" else "manual"
         active_target_id = str(selector_state.get("active_auto_server_id") or routing.get("active_auto_server_id") or "").strip() or None
-        ready = bool(self.vpn_adapter.get("ready")) and str(selector_state.get("mihomo_runtime_state") or "running") == "running"
+        ready = bool(self.vpn_adapter.get("ready")) and str(selector_state.get("runtime_state") or selector_state.get("mihomo_runtime_state") or "running") == "running"
         return {
             "path_key": self._path_key(active_target_id=active_target_id),
             "ready": ready,
@@ -375,6 +385,8 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
         timeout_ms: int,
     ) -> dict[str, Any]:
         state_before = self.get_state()
+        if not self._recovery_owner_current():
+            return self._stale_selection()
         selector = select_vpn_auto_server(
             apply=apply,
             reason=f"watchdog_failover:{reason}",
@@ -391,6 +403,11 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
             selector=selector, state_before=state_before, apply=apply, reason=reason,
         )
 
+    @staticmethod
+    def _stale_selection() -> dict[str, Any]:
+        return {"ok": False, "deferred": True, "applied": False, "action": "deferred",
+                "selection_outcome": "deferred", "error_code": "VPN_RUNTIME_SELECTION_CHANGED"}
+
     def _selection_result(
         self,
         *,
@@ -399,6 +416,8 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
         apply: bool,
         reason: str,
     ) -> dict[str, Any]:
+        if not self._recovery_owner_current():
+            return self._stale_selection()
         selection_outcome = str(selector.get("selection_outcome") or "").strip().lower()
         if selection_outcome == "deferred":
             return {"ok": False, "deferred": True, "applied": False, "action": "deferred",
@@ -450,6 +469,8 @@ class MihomoVpnRuntimeController(VpnRuntimeController):
         timeout_ms: int,
     ) -> dict[str, Any]:
         state = self.get_state()
+        if not self._recovery_owner_current():
+            return self._stale_selection()
         selector = select_vpn_auto_server(
             apply=apply,
             reason=f"watchdog_initial_select:{reason}",
@@ -683,8 +704,22 @@ def get_vpn_runtime_controller(
     registration: _Registration = _LegacyBinding.UNBOUND,
 ) -> VpnRuntimeController:
     adapter_id = str(vpn_adapter.get("adapter_id") or "").strip()
-    if adapter_id == "mihomo":
-        return MihomoVpnRuntimeController(vpn_adapter=vpn_adapter, routing=routing, registration=registration)
-    if adapter_id == "external_vpn_module":
-        return ExternalVpnRuntimeController(vpn_adapter=vpn_adapter, routing=routing, registration=registration)
+    if registration is _LegacyBinding.UNBOUND:
+        # Only descriptor-only callers use the historical controller mapping.
+        if adapter_id == RUNTIME_ID_MIHOMO:
+            return MihomoVpnRuntimeController(vpn_adapter=vpn_adapter, routing=routing, registration=registration)
+        if adapter_id == RUNTIME_ID_EXTERNAL_VPN:
+            return ExternalVpnRuntimeController(vpn_adapter=vpn_adapter, routing=routing, registration=registration)
+    elif (
+        isinstance(registration, RuntimeAdapterRegistration)
+        and registration.role == RUNTIME_ROLE_VPN_DATAPLANE
+        and registration.adapter_id == adapter_id
+        and registration.controller_factory is not None
+        and runtime_registration_is_current(registration)
+    ):
+        controller = registration.controller_factory(
+            vpn_adapter=vpn_adapter, routing=routing, registration=registration,
+        )
+        if runtime_registration_is_current(registration) and isinstance(controller, VpnRuntimeController):
+            return controller
     return VpnRuntimeController(vpn_adapter=vpn_adapter, routing=routing, registration=registration)

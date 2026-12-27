@@ -2065,6 +2065,16 @@ def _role_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None 
             _record_dns53_flow_failure(failure_record_property, value.get("dns53_flow_failure"))
         else:
             _record_dns53_probe_failure(failure_record_property, value.get("dns53_failure"))
+    if code == 502 and url.endswith("/probe/dns-negative") and isinstance(value, dict):
+        # Expose only fixed categories. Never print a role response, address or query.
+        error = value.get("error")
+        category = {
+            "TimeoutError": "timeout",
+            "FixtureError": "invalid_nxdomain",
+            "ConnectionRefusedError": "refused",
+            "OSError": "socket_error",
+        }.get(error, "unknown") if isinstance(error, str) else "unknown"
+        raise AssertionError({"status": code, "probe": "dns-negative", "reason": category})
     assert code == 200 and isinstance(value, dict), {"status": code, "shape": type(value).__name__}
     return value
 
@@ -4155,6 +4165,27 @@ def _bounded_reconcile_summary(response: Any) -> dict[str, Any]:
     }
 
 
+def _negative_dns_counts() -> dict[str, int] | None:
+    try:
+        counts = _role_json(f"{ENDPOINT_CONTROL}/dns-negative-observations")
+    except AssertionError:
+        return None
+    if all(type(counts.get(k)) is int and 0 <= counts[k] <= 2**31 for k in ("received", "sent")):
+        return {k: counts[k] for k in ("received", "sent")}
+    return None
+
+
+def _probe_negative_dns(label: str) -> dict[str, Any]:
+    before = _negative_dns_counts()
+    try:
+        return _role_json(f"{CLIENT_CONTROL}/probe/dns-negative", method="POST")
+    except AssertionError as exc:
+        after = _negative_dns_counts()
+        delta = {k: after[k] - before[k] for k in before} if before and after else None
+        # Keep the original bounded reason even when endpoint telemetry is unavailable.
+        raise AssertionError({"phase": label, "negative_dns_delta": delta, "failure": exc.args[0]}) from exc
+
+
 def _probe_phase(stack: dict[str, Any], expected_peer: str, label: str,
                  core_before: dict[str, int], record_property: Any, source_ref: str) -> dict[str, Any]:
     selection_before = _provider_selection_snapshot(source_ref)
@@ -4162,7 +4193,7 @@ def _probe_phase(stack: dict[str, Any], expected_peer: str, label: str,
     tcp = _role_json(f"{CLIENT_CONTROL}/probe/tcp", method="POST")
     udp = _role_json(f"{CLIENT_CONTROL}/probe/udp", method="POST")
     dns = _role_json(f"{CLIENT_CONTROL}/probe/dns", method="POST")
-    negative = _role_json(f"{CLIENT_CONTROL}/probe/dns-negative", method="POST")
+    negative = _probe_negative_dns(label)
     leak = _role_json(f"{CLIENT_CONTROL}/probe/leak", method="POST")
     after = _endpoint_observations()
     selection_after = _provider_selection_snapshot(source_ref)

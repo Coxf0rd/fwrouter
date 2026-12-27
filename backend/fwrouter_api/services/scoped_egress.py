@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import json
 from ipaddress import ip_address
-from pathlib import Path
 from typing import Any
 
-from fwrouter_api.core.config import get_settings
+from fwrouter_api.adapters.external_services.catalog import client_adapter_for
 from fwrouter_api.services.custom_servers import VIRTUAL_XRAY_VPN_AUTO_SERVER_ID
 from fwrouter_api.services.subject_taxonomy import (
     CLIENT_PLANE_SUBJECT_TYPES,
@@ -73,34 +71,6 @@ def _docker_ipv6_inventory_state(subject: dict[str, Any]) -> tuple[str, list[str
     return ("global_ipv6_present", sorted(addresses)) if addresses else ("complete_no_global_ipv6", [])
 
 
-def _xray_bindings_path() -> Path:
-    return get_settings().paths.state_dir / "xray" / "fwrouter-bindings.json"
-
-
-def _load_xray_bindings() -> dict[str, dict[str, Any]]:
-    path = _xray_bindings_path()
-    if not path.exists():
-        return {}
-
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-
-    bindings = payload.get("bindings") if isinstance(payload, dict) else []
-    if not isinstance(bindings, list):
-        return {}
-
-    result: dict[str, dict[str, Any]] = {}
-    for binding in bindings:
-        if not isinstance(binding, dict):
-            continue
-        subject_id = str(binding.get("subject_id") or "").strip()
-        if subject_id:
-            result[subject_id] = binding
-    return result
-
-
 def _explicit_client_runtime_binding(subject_type: str, implementation_kind: str) -> str | None:
     contract = explicit_external_client_contract_for_subject(subject_type, implementation_kind)
     if contract is None:
@@ -112,10 +82,8 @@ def _load_explicit_client_runtime_bindings(
     subject_type: str,
     implementation_kind: str,
 ) -> dict[str, dict[str, Any]]:
-    runtime_binding = _explicit_client_runtime_binding(subject_type, implementation_kind)
-    if runtime_binding == "xray_runtime_bindings":
-        return _load_xray_bindings()
-    return {}
+    adapter = client_adapter_for(explicit_external_client_contract_for_subject(subject_type, implementation_kind))
+    return adapter.read_bindings() if adapter else {}
 
 
 def _matcher_from_subject(subject: dict[str, Any]) -> dict[str, Any]:
@@ -126,7 +94,7 @@ def _matcher_from_subject(subject: dict[str, Any]) -> dict[str, Any]:
     transparent_contract = transparent_ingress_contract_for_subject(subject_type, implementation_kind)
     if transparent_contract is not None:
         identity_kind = str(transparent_contract.get("identity_kind") or "").strip()
-        if identity_kind == "ip_address":
+        if transparent_contract.get("provider") == "native_lan":
             candidate_ip = str(detail.get("ip_address") or "").strip()
             if candidate_ip:
                 return _ip_matcher(candidate_ip, resolution_reason="subject_lan_ip")
@@ -142,12 +110,11 @@ def _matcher_from_subject(subject: dict[str, Any]) -> dict[str, Any]:
                 "match_key": None,
                 "resolution_reason": "subject_lan_ip_missing",
             }
-        if identity_kind and identity_kind != "ip_address":
+        if identity_kind:
             candidate_ip = str(
                 detail.get(identity_kind)
                 or detail.get("provider_ip")
                 or detail.get("ip_address")
-                or detail.get("tailscale_ip")
                 or ""
             ).strip()
             if candidate_ip:
@@ -569,7 +536,7 @@ def build_scoped_subject_runtime(
             str(resolved_vpn_target_id) == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID
             and bool(explicit_contract and explicit_contract.get("virtual_vpn_auto_override"))
         ):
-            expected_server_id = "vpn-global"
+            expected_server_id = (explicit_contract or {}).get("auto_handoff_target") or expected_server_id
         materialized_server_id = (
             str(explicit_client_binding.get("selected_server_id"))
             if isinstance(explicit_client_binding, dict) and explicit_client_binding.get("selected_server_id") is not None

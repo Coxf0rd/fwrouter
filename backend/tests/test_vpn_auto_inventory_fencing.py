@@ -167,3 +167,24 @@ def test_mihomo_snapshot_is_rejected_if_selector_revision_changes_during_fetch(m
             "SELECT inventory_state FROM servers WHERE server_id='inventory-target'"
         ).fetchone()["inventory_state"]
     assert state == "active"
+
+
+def test_both_sync_routes_reject_missing_adapter_without_retiring_inventory(monkeypatch):
+    from fastapi.testclient import TestClient
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.main import create_app
+
+    _seed_auto_server()
+    before = _revision()
+    adapter = mihomo.UnavailableMihomoAdapter()
+    monkeypatch.setattr(mihomo, "DEFAULT_MIHOMO_ADAPTER", adapter)
+    client = TestClient(create_app(enable_startup_tasks=False))
+    for path in ("/api/v2/mihomo/sync", "/api/v2/servers/sync/mihomo"):
+        response = client.post(path)
+        assert response.status_code == 503
+        assert response.json()["ok"] is False
+        assert response.json()["error"]["code"] == "MIHOMO_INVENTORY_UNAVAILABLE"
+        assert response.headers["X-Request-ID"]
+    assert _revision() == before
+    with db_session() as connection:
+        assert connection.execute("SELECT inventory_state FROM servers WHERE server_id = 'inventory-target'").fetchone()[0] == "active"

@@ -490,11 +490,47 @@ def mark_owned_rules_version_noop_success(*, job_id: str) -> dict[str, Any] | No
         return get_rules_state(connection) if cursor.rowcount == 1 else None
 
 
+def _safe_rules_source_audit(fetch_summary: dict[str, Any] | None) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if not isinstance(fetch_summary, dict):
+        return result
+    for ruleset, summary in fetch_summary.items():
+        if not isinstance(summary, dict):
+            continue
+        fetches = summary.get("fetches")
+        if not isinstance(fetches, list):
+            fetches = []
+        adapter_ids = sorted({
+            str(item.get("adapter_id")).strip()
+            for item in fetches
+            if isinstance(item, dict) and str(item.get("adapter_id") or "").strip()
+        })
+        source_kinds = sorted({
+            str(item.get("source_kind")).strip()
+            for item in fetches
+            if isinstance(item, dict) and str(item.get("source_kind") or "").strip()
+        })
+        schemes = sorted({
+            str(item.get("source_scheme")).strip()
+            for item in fetches
+            if isinstance(item, dict) and str(item.get("source_scheme") or "").strip()
+        })
+        result[str(ruleset)] = {
+            "fetch_count": len(fetches),
+            "adapter_ids": adapter_ids,
+            "source_kinds": source_kinds,
+            "source_schemes": schemes,
+            "version_name": str(summary.get("version_name") or "")[:256] or None,
+        }
+    return result
+
+
 def mark_rules_job_success(
     *,
     job_id: str,
     update_type: str,
     audit_change: dict[str, Any] | None = None,
+    source_audit: dict[str, Any] | None = None,
     connection: Any | None = None,
 ) -> dict[str, Any]:
     now = rules_service._utc_now_iso()
@@ -536,6 +572,33 @@ def mark_rules_job_success(
                     entity_id=entity_id,
                 ),
                 details={"entity_type": "rules", "outcome": "intent_committed"},
+                connection=connection,
+            )
+        if update_type == "full_update" and source_audit:
+            from fwrouter_api.services.event_contract import current_event_context
+            from fwrouter_api.services.events import create_event_context, write_audit_event
+
+            entity_id = "external-rules"
+            request_id = current_event_context().get("request_id")
+            write_audit_event(
+                actor="rules_job",
+                actor_attribution="system",
+                source="rules_job",
+                action="external_rules_sources_applied",
+                event_code="rules.external_sources_applied",
+                legacy_event_type="rules.external_sources_applied",
+                entity_type="rules",
+                entity_id=entity_id,
+                context=create_event_context(
+                    request_id=request_id,
+                    job_id=job_id,
+                    entity_id=entity_id,
+                ),
+                details={
+                    "entity_type": "rules",
+                    "outcome": "applied",
+                    "sources": _safe_rules_source_audit(source_audit),
+                },
                 connection=connection,
             )
     return updated

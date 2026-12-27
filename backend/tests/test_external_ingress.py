@@ -284,3 +284,55 @@ def test_external_ingress_probe_cache_is_scoped_by_connection_id(monkeypatch) ->
     assert first["details"]["hostname"] == "home"
     assert second["details"]["hostname"] == "lab"
     assert calls == [["provider-a_status", "home"], ["provider-a_status", "lab"]]
+
+
+def test_split_observations_cannot_invoke_writer_scripts(monkeypatch):
+    import pytest
+    from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
+    from fwrouter_api.services import external_collectors, external_source_observations, traffic
+
+    clear_live_probe_cache()
+    monkeypatch.setattr(DEFAULT_SCRIPT_RUNNER, "run", lambda *a, **k: pytest.fail("unexpected host operation"))
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: None)
+    for name in ("dataplane_apply", "dataplane_rollback", "nft_apply", "systemctl_status"):
+        config = {"script_id": name}
+        assert not probe_external_ingress_runtime(
+            "tailscale", connection_id="connection", collector_config=config,
+        )["ok"]
+        assert not external_source_observations.read_external_source_observations(
+            "tailscale", connection_id="connection", collector_config=config,
+        )["ok"]
+        with pytest.raises(ScriptRunnerError):
+            external_collectors._run_command_json(name, extra_args=[], timeout_seconds=1)
+        assert not traffic.collect_traffic_from_script(script_id=name)["ok"]
+
+
+def test_split_ingress_status_requires_verified_online_instance_and_redacts_script(monkeypatch):
+    clear_live_probe_cache()
+    calls = []
+
+    def probe(script_id, extra_args):
+        calls.append(extra_args)
+        payload = {"Self": {"Online": True}, "Peer": {}, "unrelated": "private diagnostic"}
+        if extra_args == ["offline"]:
+            payload["Self"]["Online"] = False
+        if extra_args == ["partial"]:
+            payload["partial"] = True
+        if extra_args == ["stopped"]:
+            payload["BackendState"] = "Stopped"
+            payload["Self"]["BackendState"] = "Running"
+        if extra_args == ["ambiguous"]:
+            payload["Peers"] = [{"ID": "other", "Online": True}]
+        if extra_args == ["failed"]:
+            return _FakeScriptResult(script_id, "", returncode=1, stderr="private diagnostic")
+        raw = json.dumps(payload) if extra_args != ["duplicate"] else '{"ok":false,"ok":true,' + json.dumps(payload)[1:]
+        return _FakeScriptResult(script_id, raw)
+
+    monkeypatch.setattr("fwrouter_api.services.external_ingress.DEFAULT_SCRIPT_RUNNER.run", probe)
+    for arg in ("ok", "offline", "partial", "duplicate", "failed", "stopped", "ambiguous", "ok"):
+        status = probe_external_ingress_runtime(
+            "tailscale", connection_id="same", collector_config={"extra_args": [arg]},
+        )
+        assert status["ok"] is (arg == "ok")
+        assert "private diagnostic" not in repr(status)
+    assert len(calls) == 7

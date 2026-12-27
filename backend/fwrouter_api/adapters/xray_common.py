@@ -22,9 +22,29 @@ _XRAY_WRITER_LOCAL = threading.local()
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+def _lock_matches_instance(path: Path, descriptor: int) -> bool:
+    """Only the current instance's private, single-link inode may serialize its writers."""
+    try:
+        directory = path.parent.lstat()
+        current = path.lstat()
+        opened = os.fstat(descriptor)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.geteuid()
+        and not directory.st_mode & 0o022
+        and stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
+        and opened.st_uid == os.geteuid() and not opened.st_mode & 0o077
+        and (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+    )
+
+
 @contextmanager
 def xray_writer_guard(*, timeout_seconds: float | None = None) -> Iterator[None]:
     """Serialize Xray config read-modify-write operations across threads/processes."""
+    if getattr(_XRAY_WRITER_LOCAL, "reading", False):
+        raise TimeoutError("Cannot upgrade an Xray read lease to a writer.")
+    owner = os.getpid()
     deadline = None if timeout_seconds is None else time.monotonic() + max(0.0, float(timeout_seconds))
     acquired_thread = (
         _XRAY_WRITER_THREAD_LOCK.acquire()
@@ -37,10 +57,24 @@ def xray_writer_guard(*, timeout_seconds: float | None = None) -> Iterator[None]
     fd: int | None = None
     lock_acquired = False
     try:
+        run_dir = get_settings().paths.run_dir
+        path = run_dir / "xray-writer.lock"
         if depth == 0:
-            run_dir = get_settings().paths.run_dir
             run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(run_dir / "xray-writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            directory_fd = os.open(run_dir, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                directory = os.fstat(directory_fd)
+                if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+                    raise PermissionError("XRAY_WRITER_DIRECTORY_UNSAFE")
+                fd = os.open(
+                    path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600,
+                )
+                if not os.path.samestat(directory, run_dir.lstat()):
+                    raise PermissionError("XRAY_WRITER_DIRECTORY_CHANGED")
+            finally:
+                os.close(directory_fd)
+            if not _lock_matches_instance(path, fd):
+                raise PermissionError("XRAY_WRITER_LOCK_UNSAFE")
             if timeout_seconds is None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             else:
@@ -53,8 +87,13 @@ def xray_writer_guard(*, timeout_seconds: float | None = None) -> Iterator[None]
                         if remaining <= 0:
                             raise TimeoutError("Timed out waiting for the Xray writer process guard.")
                         time.sleep(min(0.025, remaining))
+            if not _lock_matches_instance(path, fd):
+                raise PermissionError("XRAY_WRITER_LOCK_CHANGED")
             lock_acquired = True
             _XRAY_WRITER_LOCAL.fd = fd
+            _XRAY_WRITER_LOCAL.owner = owner
+        elif owner != _XRAY_WRITER_LOCAL.owner or not _lock_matches_instance(path, _XRAY_WRITER_LOCAL.fd):
+            raise PermissionError("XRAY_WRITER_INSTANCE_CHANGED")
         _XRAY_WRITER_LOCAL.depth = depth + 1
         try:
             yield
@@ -65,10 +104,14 @@ def xray_writer_guard(*, timeout_seconds: float | None = None) -> Iterator[None]
                 held_fd = getattr(_XRAY_WRITER_LOCAL, "fd", None)
                 if held_fd is not None:
                     try:
-                        fcntl.flock(held_fd, fcntl.LOCK_UN)
+                        # A fork inherits the same open file description. The
+                        # child must never unlock the parent's lease.
+                        if owner == os.getpid():
+                            fcntl.flock(held_fd, fcntl.LOCK_UN)
                     finally:
                         os.close(held_fd)
                         del _XRAY_WRITER_LOCAL.fd
+                        del _XRAY_WRITER_LOCAL.owner
     finally:
         if depth == 0 and fd is not None and not lock_acquired:
             os.close(fd)
@@ -77,7 +120,9 @@ def xray_writer_guard(*, timeout_seconds: float | None = None) -> Iterator[None]
 
 def xray_writer_guard_is_held() -> bool:
     """Return whether the current thread already owns the shared writer guard."""
-    return int(getattr(_XRAY_WRITER_LOCAL, "depth", 0)) > 0
+    return (int(getattr(_XRAY_WRITER_LOCAL, "depth", 0)) > 0
+            and _XRAY_WRITER_LOCAL.owner == os.getpid()
+            and _lock_matches_instance(get_settings().paths.run_dir / "xray-writer.lock", _XRAY_WRITER_LOCAL.fd))
 
 
 @contextmanager
@@ -90,27 +135,20 @@ def xray_writer_read_guard() -> Iterator[bool]:
     proof requested from inside a writer operation is rejected to avoid self
     deadlock.
     """
-    if xray_writer_guard_is_held():
+    if getattr(_XRAY_WRITER_LOCAL, "depth", 0):
         yield False
         return
+    owner = os.getpid()
     lock_path = get_settings().paths.run_dir / "xray-writer.lock"
     try:
         descriptor = os.open(
-            lock_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
         )
     except OSError:
         yield False
         return
     try:
-        info = os.fstat(descriptor)
-        try:
-            current = os.stat(lock_path, follow_symlinks=False)
-        except OSError:
-            yield False
-            return
-        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(current.st_mode)
-                or current.st_dev != info.st_dev or current.st_ino != info.st_ino
-                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077):
+        if not _lock_matches_instance(lock_path, descriptor):
             yield False
             return
         try:
@@ -118,22 +156,22 @@ def xray_writer_read_guard() -> Iterator[bool]:
         except BlockingIOError:
             yield False
             return
-        yield True
+        if not _lock_matches_instance(lock_path, descriptor):
+            yield False
+            return
+        already_reading = getattr(_XRAY_WRITER_LOCAL, "reading", False)
+        _XRAY_WRITER_LOCAL.reading = True
         try:
-            after = os.stat(lock_path, follow_symlinks=False)
-            held = os.fstat(descriptor)
-        except OSError as exc:
-            raise RuntimeError("XRAY_READ_LOCK_CHANGED") from exc
-        if ((after.st_dev, after.st_ino) != (info.st_dev, info.st_ino)
-                or (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino)
-                or stat.S_ISLNK(after.st_mode) or after.st_uid != os.geteuid()
-                or held.st_uid != info.st_uid
-                or stat.S_IMODE(after.st_mode) & 0o077
-                or stat.S_IMODE(held.st_mode) & 0o077):
+            yield True
+        finally:
+            _XRAY_WRITER_LOCAL.reading = already_reading
+        if (owner != os.getpid() or get_settings().paths.run_dir / "xray-writer.lock" != lock_path
+                or not _lock_matches_instance(lock_path, descriptor)):
             raise RuntimeError("XRAY_READ_LOCK_CHANGED")
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if owner == os.getpid():
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 

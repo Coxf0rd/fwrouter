@@ -22,7 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-REVIEWED_AUTHORITY_SHA256 = "1f7a21ab70c6999d8f9aefa4fc95c36053574fb11988b5389f9251e02844e0ef"
+# GET /jobs summary uses the same local admission and only reads the queue.
+REVIEWED_AUTHORITY_SHA256 = "b6a24654ebae872dbd5ed3e622bb2d1d49d642b8bd35601a1d78a1a993636f58"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",

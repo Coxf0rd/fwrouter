@@ -14,7 +14,10 @@ from uuid import uuid4
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.db import provider_managed as store
-from fwrouter_api.services.provider_adapters import provider_adapter, configured_provider_binding as configured_provider_binding, SUPPORTED_PROTOCOLS, provider_metrics, ProviderError, RequestBudget
+from fwrouter_api.services.provider_adapters import (
+    DEFAULT_PROVIDER_ID, SUPPORTED_PROTOCOLS, ProviderError, RequestBudget,
+    configured_provider_binding as configured_provider_binding, provider_adapter, provider_choices, provider_metrics,
+)
 
 _MATERIAL: ContextVar[dict[str, Any] | None] = ContextVar("provider_material", default=None)
 _PROVIDER_OPERATION_RESERVED: ContextVar[bool] = ContextVar("provider_operation_reserved", default=False)
@@ -308,9 +311,13 @@ def provider_projection() -> dict[str, Any]:
     existing = {b["source_ref"] for b in bindings}
     bindings.extend({"source_ref": ref, "enabled": False, "configured": False, "members": [],
                      "supported_protocols": [], "last_outcome": "disabled"} for ref in sorted(refs-existing))
-    return {"bindings": bindings, "configured": True, "providers": [{"id": "stealthsurf", "label": "StealthSurf"}],
+    selected = {item["provider_id"] for item in bindings if item.get("enabled") and item.get("provider_id")}
+    metrics = {provider: provider_metrics(provider) for provider in sorted(selected or {DEFAULT_PROVIDER_ID})}
+    return {"bindings": bindings, "configured": True, "providers": provider_choices(),
+            "default_provider_id": DEFAULT_PROVIDER_ID,
             "effective_override": "emergency_direct" if emergency_override() else None,
-            "metrics": provider_metrics("stealthsurf")}
+            "metrics_by_provider": metrics,
+            "metrics": next(iter(metrics.values())) if len(metrics) == 1 else {"available": False}}
 
 
 def provider_candidates(source_ref: str | None = None, *, exclude_active: bool = True, automatic: bool = True, initialization: bool = False) -> list[dict[str, Any]]:
@@ -1354,10 +1361,14 @@ def save_provider_configuration(source_ref: str, *, enabled: bool | None = None,
                            and provider_id is None and api_key is None and resource_id is None
                            and protocol is None)
             if not policy_only:
-                provider = provider_id or (previous or {}).get("provider_id") or "stealthsurf"
-                if provider not in SUPPORTED_PROTOCOLS:
+                provider = provider_id or (previous or {}).get("provider_id") or DEFAULT_PROVIDER_ID
+                if not SUPPORTED_PROTOCOLS.get(provider):
                     raise ProviderError("PROVIDER_NOT_CONFIGURED")
-                selected_protocol = protocol or (previous or {}).get("protocol") or SUPPORTED_PROTOCOLS[provider][0]
+                switching = previous is not None and previous["provider_id"] != provider
+                if switching and not api_key:
+                    raise ProviderError("PROVIDER_BINDING_REQUIRED")
+                previous_protocol = None if switching else (previous or {}).get("protocol")
+                selected_protocol = protocol or previous_protocol or SUPPORTED_PROTOCOLS[provider][0]
                 if selected_protocol not in SUPPORTED_PROTOCOLS[provider]:
                     raise ProviderError("PROVIDER_PROTOCOL_UNSUPPORTED")
                 chosen_resource = str(resource_id) if resource_id is not None else ("" if api_key is not None else (previous or {}).get("resource_id", ""))

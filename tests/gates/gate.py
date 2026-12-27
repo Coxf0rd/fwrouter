@@ -1049,6 +1049,7 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
     exceeded = False
     stop_code: int | None = None
     deadline = time.monotonic() + timeout
+    output_eof = False
     finished = False
     force_attempts = 0
     while not finished:
@@ -1070,10 +1071,12 @@ def run_process(argv: list[str], timeout: int, output_limit: int, cwd: Path = RO
         try:
             block = chunks.get(timeout=0.05 if remaining > 0 else 0.2)
         except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
-                finished = True
+            # A timeout can race the reader publishing its final bytes.
+            # Only the FIFO sentinel guarantees that all output was consumed.
+            finished = output_eof and proc.poll() is not None
             continue
         if block is None:
+            output_eof = True
             finished = proc.poll() is not None
             continue
         seen += len(block)

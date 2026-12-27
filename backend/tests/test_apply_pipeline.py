@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
 from fwrouter_api.adapters.dataplane import DataplaneOperation, DataplanePlan, NftOwnedTableAdapter
 from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import ScriptResult
@@ -626,6 +627,16 @@ def _enable_vpn_module() -> None:
         assert result.rowcount == 1, "initialize_database must seed exactly one VPN module row"
 
 
+def _configure_optional_vpn_for_apply() -> None:
+    from fwrouter_api.adapters.managed_components import MIHOMO_AVAILABLE
+
+    if MIHOMO_AVAILABLE:
+        _enable_vpn_module()
+    else:
+        with db_session() as connection:
+            assert connection.execute("SELECT 1 FROM modules WHERE module_name='vpn'").fetchone() is None
+
+
 def _live_mode_probe(mode: str, *, selective_default: str | None = None) -> dict[str, object]:
     return {
         "ok": True,
@@ -940,7 +951,7 @@ def _capture_classify_hot_swap(monkeypatch, tmp_path):
         stdout = ""
         stderr = ""
 
-    def _fake_run(argv, *, check=False, capture_output=True, text=True):  # noqa: ANN001
+    def _fake_run(argv, *, check=False, capture_output=True, text=True, timeout=None):  # noqa: ANN001
         if argv[:4] == ["ip", "-json", "address", "show"]:
             completed = _Completed()
             completed.stdout = "[]"
@@ -967,7 +978,7 @@ def test_apply_pipeline_hot_swaps_global_mode_classify_chain(
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _enable_vpn_module()
+    _configure_optional_vpn_for_apply()
     job = _create_apply_job()
     check_payload = json.loads(_success_check_result(table_exists=True).stdout)
     check_payload["vpn_contract_ready"] = True
@@ -3111,6 +3122,8 @@ def test_apply_pipeline_apply_mode_records_selective_ip_only_success(
 @pytest.mark.parametrize("case", [
     "verified", "unverified", "mixed", "missing", "malformed", "missing-protection",
     "repair-verified", "repair-unverified", "swap-verified", "swap-unverified", "missing-table",
+    "boot-ok", "boot-race", "boot-old-host", "boot-snapshot-race", "boot-bad-post", "boot-dns",
+    "boot-table-stale", "boot-routing-stale", "boot-late-failure",
 ])
 def test_core_only_selective_promotes_only_verified_direct_policy(
     monkeypatch, tmp_path: Path, isolated_host_observations, case: str,
@@ -3125,15 +3138,44 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
     # an initial transition falls back to the full-table adapter.
     if case in {"verified", "unverified"}:
         monkeypatch.setattr("fwrouter_api.services.apply_hot_swap._extract_classify_rules", lambda _: [])
-    reapply = case.startswith("repair-")
+    cold = case.startswith("boot-")
+    reapply = case.startswith("repair-") or cold
     swap = case.startswith("swap-")
     payloads = _capture_classify_hot_swap(monkeypatch, tmp_path) if swap else []
-    table_exists = case != "missing-table"
+    check = _success_check_result(table_exists=case != "missing-table" and not cold)
+    apply = _success_apply_result("missing" if cold else "present")
+    if cold:
+        from fwrouter_api.services import dataplane_live, native_proof
+
+        if case != "boot-old-host":
+            check = _script_result("dataplane_check", stdout_payload={
+                **json.loads(check.stdout), "restore_missing_core_table": True,
+            })
+        missing = {"ok": False, "mode": "unknown", "table_exists": False, "error_code": "NFT_CHAIN_READ_FAILED"}
+        monkeypatch.setattr(dataplane_live, "_probe_live_global_mode_uncached", lambda: missing)
+        monkeypatch.setattr(native_proof, "owned_nft_table_absent", lambda probe: probe == missing and case != "boot-race")
+        failures = {
+            "boot-snapshot-race": ("snapshot", "NFT_RESTORE_PRECONDITION_CHANGED"),
+            "boot-table-stale": ("apply", "NFT_SNAPSHOT_STALE"),
+            "boot-routing-stale": ("apply", "IP_ROUTING_SNAPSHOT_STALE"),
+            "boot-late-failure": ("verify", "NFT_SNAPSHOT_STALE"),
+        }
+        if case in failures:
+            stage, error = failures[case]
+            apply = _script_result("dataplane_apply", returncode=1, stdout_payload={
+                "ok": False, "stage": stage, "error_code": error,
+            })
+        if case == "boot-bad-post":
+            apply = _script_result("dataplane_apply", stdout_payload={
+                **json.loads(apply.stdout), "required_chains": {"fwrouter_classify": True},
+            })
+        if case == "boot-dns":
+            monkeypatch.setattr("fwrouter_api.services.dnsmasq.inspect_dnsmasq_selective_status", lambda: {"ok": False})
     fake_runner = _FakeRunner(
         {
-            "dataplane_check": [_success_check_result(table_exists=table_exists)],
-            "dataplane_apply": [_success_apply_result("present")],
-            "dataplane_rollback": [_success_rollback_result("present")],
+            "dataplane_check": [check],
+            "dataplane_apply": [apply],
+            "dataplane_rollback": [_success_rollback_result("missing" if cold else "present")],
         }
     )
     monkeypatch.setattr(
@@ -3153,7 +3195,7 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
             return {**real_enforcement(**kwargs), "traffic_enforcement_guaranteed": False}
 
         monkeypatch.setattr(apply_service, "build_applied_runtime_enforcement", unverified)
-    rules_text = "DIRECT 192.0.2.0/24"
+    rules_text = "DIRECT cold.example" if case == "boot-dns" else "DIRECT 192.0.2.0/24"
     if case == "mixed":
         rules_text += "\nVPN 198.51.100.0/24"
     artifact = build_effective_rules_artifact(
@@ -3176,7 +3218,7 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
         mode=ApplyMode.APPLY,
         input_data={
             "intent": "set_global_mode", "mode": "selective", "core_only_selective": True,
-            "repair_owned_table": reapply,
+            "repair_owned_table": reapply, "restore_missing_core_table": cold,
         },
         manifest_state={
             "routing_global_state": {
@@ -3194,14 +3236,18 @@ def test_core_only_selective_promotes_only_verified_direct_policy(
         assert len(payloads) == 1 and "flush chain inet fwrouter_v2 fwrouter_classify" in payloads[0]
         assert result["dataplane"]["details"]["hot_swap_verify"]["ok"] is True
     publication = ["dataplane_check"] if swap else ["dataplane_check", "dataplane_apply"]
-    if case in {"verified", "repair-verified", "swap-verified"}:
+    if case in {"verified", "repair-verified", "swap-verified", "boot-ok"}:
         assert result["ok"] and result["traffic_enforcement_guaranteed"]
         assert result["enforcement_level"] == "global_selective_enforced"
         assert applied.exists()
         assert calls == publication
     else:
         assert not result["ok"] and not applied.exists()
-        if case in {"mixed", "missing", "malformed", "missing-protection", "missing-table"}:
+        if cold and case in failures:
+            assert result["dataplane"]["error_code"] == failures[case][1]
+            assert calls == publication + (["dataplane_rollback"] if case == "boot-late-failure" else [])
+        elif case in {"mixed", "missing", "malformed", "missing-protection", "missing-table",
+                      "boot-race", "boot-old-host", "boot-dns"}:
             assert result["dataplane"]["error_code"] == "CORE_ONLY_SELECTIVE_NOT_READY"
             assert calls == ["dataplane_check"]
         else:
@@ -3342,7 +3388,7 @@ def test_apply_pipeline_subject_only_fast_apply_reconciles_dnsmasq_but_skips_glo
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _enable_vpn_module()
+    _configure_optional_vpn_for_apply()
     job = _create_apply_job()
     fake_runner = _FakeRunner(
         {
@@ -3379,6 +3425,7 @@ def test_apply_pipeline_subject_only_fast_apply_reconciles_dnsmasq_but_skips_glo
         "_verify_fast_subject_apply",
         lambda context: {
             "ok": True,
+            "mode": "direct",
             "error_code": None,
             "error_message": None,
             "subject_id": context["subject_id"],
@@ -3455,18 +3502,23 @@ def test_apply_pipeline_subject_only_fast_apply_reconciles_dnsmasq_but_skips_glo
     assert result["dataplane"]["details"]["fast_subject_verify"]["ok"] is True
 
 
+@pytest.mark.parametrize("global_drift", [False, True])
 def test_apply_pipeline_subject_only_fast_apply_hot_swaps_classify_chain(
     monkeypatch,
     tmp_path: Path,
     isolated_host_observations,
+    global_drift,
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     initialize_database()
-    _enable_vpn_module()
+    _configure_optional_vpn_for_apply()
     job = _create_apply_job()
     fake_runner = _FakeRunner(
-        {"dataplane_check": [_success_check_result(table_exists=True)]}
+        {
+            "dataplane_check": [_success_check_result(table_exists=True)],
+            "dataplane_rollback": [_success_rollback_result("present")],
+        }
     )
     monkeypatch.setattr(
         apply_service,
@@ -3479,33 +3531,30 @@ def test_apply_pipeline_subject_only_fast_apply_hot_swaps_classify_chain(
         "reconcile_dnsmasq_rules",
         lambda: (_ for _ in ()).throw(AssertionError("dnsmasq reconcile must be skipped for direct subject hot-swap")),
     )
-    monkeypatch.setattr(
-        apply_service,
-        "_verify_fast_subject_apply",
-        lambda context: {
-            "ok": True,
-            "error_code": None,
-            "error_message": None,
-            "subject_id": context["subject_id"],
-            "target_mode": context["target_mode"],
-            "raw_chain": "",
-        },
-    )
     observed_nft_payloads: list[str] = []
+    reads = 0
 
     class _Completed:
         returncode = 0
         stdout = ""
         stderr = ""
 
-    def _fake_run(argv, *, check=False, capture_output=True, text=True):  # noqa: ANN001
+    def _fake_run(argv, *, check=False, capture_output=True, text=True, timeout=None):  # noqa: ANN001
         if argv[:4] == ["ip", "-json", "address", "show"]:
             completed = _Completed()
             completed.stdout = "[]"
             return completed
         if argv == ["nft", "list", "chain", "inet", "fwrouter_v2", "fwrouter_classify"]:
             completed = _Completed()
+            nonlocal reads
+            reads += 1
             completed.stdout = observed_nft_payloads[-1] if observed_nft_payloads else ""
+            completed.stdout = completed.stdout.replace("add rule inet fwrouter_v2 fwrouter_classify ", "")
+            if global_drift and reads > 1:
+                completed.stdout = completed.stdout.replace(
+                    'goto fwrouter_direct comment "global direct v1"',
+                    'goto fwrouter_vpn_full comment "global vpn v1"',
+                )
             return completed
         assert argv[:2] == ["nft", "-f"]
         observed_nft_payloads.append(Path(argv[2]).read_text(encoding="utf-8"))
@@ -3579,6 +3628,11 @@ def test_apply_pipeline_subject_only_fast_apply_hot_swaps_classify_chain(
         },
     )
 
+    if global_drift:
+        assert not result["ok"]
+        assert result["dataplane"]["details"]["live_mode_probe"]["mode"] == "vpn"
+        assert result["rollback"]["ok"] is True
+        return
     assert result["ok"] is True
     assert result["dataplane"]["details"]["hot_swap"] is True
     assert result["dataplane"]["details"]["hot_swap_kind"] == "subject_mode"
@@ -4244,14 +4298,16 @@ def test_apply_pipeline_detects_live_mode_mismatch_and_rolls_back(
     assert not Path(result["manifest"]["paths"]["current_manifest_path"]).exists()
 
 
+@pytest.mark.parametrize("partial_bytes", [True, False])
 def test_apply_pipeline_timeout_returns_failed_without_promotion(
     monkeypatch,
+    partial_bytes,
     tmp_path: Path,
     isolated_host_observations,
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _enable_vpn_module()
+    _configure_optional_vpn_for_apply()
     job = _create_apply_job()
     fake_runner = _FakeRunner(
         {
@@ -4261,8 +4317,8 @@ def test_apply_pipeline_timeout_returns_failed_without_promotion(
                     script_id="dataplane_apply",
                     argv=("dataplane_apply",),
                     returncode=124,
-                    stdout="",
-                    stderr="Command timed out after 20 seconds.",
+                    stdout=b'{"ok":true}' if partial_bytes else "",
+                    stderr=b"private partial output" if partial_bytes else "Command timed out after 20 seconds.",
                     duration_seconds=20.0,
                 )
             ],
@@ -4284,7 +4340,8 @@ def test_apply_pipeline_timeout_returns_failed_without_promotion(
 
     assert result["ok"] is False
     assert result["dataplane"]["error_code"] == "DATAPLANE_APPLY_TIMEOUT"
-    assert result["rollback"] is not None
+    assert "private partial output" not in json.dumps(result)
+    assert result["rollback"]["ok"] is True
     assert not Path(result["manifest"]["paths"]["applied_manifest_path"]).exists()
 
 
@@ -4366,9 +4423,151 @@ def test_global_mode_hot_swap_rejects_owned_table_repair_before_chain_optimizati
     candidate = tmp_path / "candidate.nft"
     candidate.write_text('chain fwrouter_classify {\nreturn comment "global direct v1"\n}\n')
     arguments = dict(manifest={"routing_global_state": {"desired_mode": "direct"}},
-                     check_details={"table_exists": True, "required_chains": {"fwrouter_classify": True}},
+                     check_details={"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)},
                      preflight={"can_enforce_global_direct": True}, candidate_path=str(candidate))
     assert _global_mode_hot_swap_context(input_data={"intent": "set_global_mode"}, **arguments) is not None
     assert _global_mode_hot_swap_context(
         input_data={"intent": "set_global_mode", "repair_owned_table": True}, **arguments,
     ) is None
+
+
+@pytest.mark.parametrize("case", ["match", "prefix", "wrong-address", "no-source", "missing-subject"])
+def test_split_scoped_recovery_rolls_back_incomplete_policy(monkeypatch, tmp_path, isolated_host_observations, case):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    job = _create_apply_job()
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(native_proof_service, "write_core_native_apply_receipt", lambda **_: False)
+    runner = _FakeRunner({
+        "dataplane_check": [_success_check_result(table_exists=True)],
+        "dataplane_apply": [_success_apply_result("present")],
+        "dataplane_rollback": [_success_rollback_result("present")],
+    })
+    monkeypatch.setattr(apply_service, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=runner))
+    match = case == "match"
+    ident = "lan:xx" if case == "prefix" else "lan:x"
+    source = {"wrong-address": "ip saddr 192.0.2.11 ", "no-source": ""}.get(case, "ip saddr 192.0.2.10 ")
+    subject = {
+        "subject_id": "lan:x", "subject_type": "lan", "display_name": "LAN", "desired_mode": "direct",
+        "applied_mode": "direct", "runtime_state": "active", "is_active": True, "detail": {"ip_address": "192.0.2.10"},
+        "effective_state": {
+            "effective_mode": "direct", "mode_source": "admin_locked", "dataplane_path": "direct",
+            "selected_server_id": None, "selected_server_source": "direct", "runtime_enforcement": {},
+            "scoped_runtime": {"status": "applied", "eligible": True, "applied": True, "matcher": {
+                "family": "ipv4", "nft_expr": "ip saddr", "value": "192.0.2.10",
+            }},
+        },
+    }
+    monkeypatch.setattr(apply_service, "probe_live_global_mode", lambda: {
+        **_live_mode_probe("direct"), "raw_chain": f'{source}goto fwrouter_direct comment "scoped direct override: {ident}"',
+    })
+    result = run_apply_pipeline(
+        job_id=str(job["job_id"]), reason="restore_scoped_rules", mode=ApplyMode.APPLY,
+        input_data={"restore_scoped_rules": {"lan:x": "direct"}},
+        manifest_state={"routing_global_state": {
+            "desired_mode": "direct", "applied_mode": "direct", "selective_default": "direct", "server_mode": "auto",
+        }, "subjects": [] if case == "missing-subject" else [subject]},
+    )
+    assert result["ok"] is match
+    if not match:
+        assert result["dataplane"]["error_code"] == "SCOPED_RECOVERY_VERIFY_FAILED"
+        assert result["rollback"]["ok"] is True
+    else:
+        assert result["rollback"] is None
+
+
+@pytest.mark.parametrize("failure", ["disk", "timeout", "decode"])
+def test_split_dataplane_diagnostics_cannot_interrupt_rollback(monkeypatch, tmp_path, isolated_host_observations, failure):
+    from fwrouter_api.adapters import dataplane
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    job = _create_apply_job()
+    monkeypatch.setattr(dataplane_status_service, "_read_live_dataplane_payload", lambda: None)
+    monkeypatch.setattr(dataplane, "build_runtime_enforcement_state",
+                        lambda: (_ for _ in ()).throw(RuntimeError("optional observation unavailable")))
+
+    class Runner(_FakeRunner):
+        def run(self, script_id, **kwargs):
+            if script_id == "dataplane_apply" and failure == "decode":
+                self.calls.append((script_id, []))
+                raise UnicodeError("private diagnostic")
+            return super().run(script_id, **kwargs)
+
+    runner = Runner({
+        "dataplane_check": [_success_check_result(table_exists=True)],
+        "dataplane_apply": [_success_apply_result("present") if failure != "timeout" else
+                            ScriptResult("dataplane_apply", (), 124, b"partial", b"private diagnostic")],
+        "dataplane_rollback": [_success_rollback_result("present")],
+    })
+
+    def record(_job_id, name, text):
+        if not name.startswith("dataplane/check"):
+            raise OSError("private diagnostic")
+
+    monkeypatch.setattr(dataplane, "write_job_text_artifact", record)
+    monkeypatch.setattr(apply_service, "DEFAULT_DATAPLANE_ADAPTER", NftOwnedTableAdapter(runner=runner))
+    result = run_apply_pipeline(
+        job_id=str(job["job_id"]), reason="diagnostics", mode=ApplyMode.APPLY, input_data={"source": "pytest"},
+    )
+    assert result["ok"] is False
+    assert result["dataplane"]["error_code"] == {
+        "disk": "DATAPLANE_DIAGNOSTICS_UNAVAILABLE", "timeout": "DATAPLANE_APPLY_TIMEOUT",
+        "decode": "NFT_NOT_AVAILABLE",
+    }[failure]
+    assert [name for name, _ in runner.calls] == ["dataplane_check", "dataplane_apply", "dataplane_rollback"]
+    assert result["rollback"]["ok"] is True
+    assert result["rollback"]["details"]["diagnostics_unavailable"] is True
+    assert "private diagnostic" not in json.dumps(result)
+    assert not Path(result["manifest"]["paths"]["applied_manifest_path"]).exists()
+
+
+def test_split_fast_subject_uses_own_terminal_and_actual_global_mode(monkeypatch):
+    from fwrouter_api.services import apply_hot_swap
+
+    context = {"subject_id": "lan:x", "target_mode": "direct"}
+    chain = 'goto fwrouter_direct comment "global direct v1"'
+    monkeypatch.setattr(apply_hot_swap, "_probe_live_global_mode_uncached", lambda: {
+        "ok": True, "raw_chain": chain, "mode": "direct", "selective_default": None,
+    })
+    verify = apply_hot_swap._verify_fast_subject_apply
+    assert verify(context)["ok"]
+    chain += '\ngoto fwrouter_vpn_full comment "scoped vpn override: lan:xx"'
+    assert verify(context)["ok"]
+    assert not verify({**context, "target_mode": "vpn"})["ok"]
+    terminal = '\ndrop comment "scoped selective degraded default vpn blocked: lan:x"'
+    chain += terminal
+    assert not verify(context)["ok"]
+    context.update(target_mode="selective", selective_default="vpn")
+    branches = (
+        'goto fwrouter_direct comment "scoped selective direct IPv4: lan:x"\n'
+        'goto fwrouter_direct comment "scoped selective dns direct IPv4: lan:x"\n'
+        'drop comment "scoped selective degraded block VPN IPv4: lan:x"'
+    )
+    chain = branches + terminal
+    assert not verify(context)["ok"]
+    chain = branches + '\ndrop comment "scoped selective degraded block DNS VPN IPv4: lan:x"' + terminal
+    assert verify(context)["ok"]
+    assert not verify({**context, "selective_default": "direct"})["ok"]
+    chain = chain.replace("blocked: lan:x", "blocked: lan:xx")
+    assert not verify(context)["ok"]
+
+
+@pytest.mark.parametrize("failure", ["wrong-action", "timeout"])
+def test_split_hot_swap_cannot_confirm_wrong_verdict_or_timed_out_write(monkeypatch, tmp_path, failure):
+    from fwrouter_api.services import apply_hot_swap
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    rule = 'goto fwrouter_direct comment "global direct v1"'
+
+    def run(argv, **kwargs):
+        assert kwargs["timeout"] > 0
+        if argv[1] == "-f" and failure == "timeout":
+            raise apply_hot_swap.subprocess.TimeoutExpired(argv, 10, output=b"partial")
+        return apply_hot_swap.subprocess.CompletedProcess(argv, 0, rule.replace("direct comment", "vpn_full comment"), "")
+
+    monkeypatch.setattr(apply_hot_swap.subprocess, "run", run)
+    result = apply_hot_swap._apply_global_mode_hot_swap(context={"rules": [rule]}, plan=None, check_details={})
+    assert not result.ok
+    assert result.details["stage"] == ("apply" if failure == "timeout" else "verify")
+    assert not list(tmp_path.glob("fwrouter-global-hot-swap-*.nft"))

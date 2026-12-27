@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -11,7 +10,7 @@ from fwrouter_api.adapters.scripts import (
     ScriptRunner,
     ScriptRunnerError,
 )
-from fwrouter_api.services.artifacts import write_job_text_artifact
+from fwrouter_api.services.artifacts import decode_artifact_json, write_job_text_artifact
 from fwrouter_api.services.dataplane_nft import OWNED_TABLE, REQUIRED_CHAINS
 from fwrouter_api.services.dataplane_status import build_runtime_enforcement_state
 from fwrouter_api.services.server_layout import SERVER_LAYOUT_CONTRACT_VERSION
@@ -69,10 +68,7 @@ class NftOwnedTableAdapter(DataplaneAdapter):
         self._runner = runner or DEFAULT_SCRIPT_RUNNER
 
     def check(self, plan: DataplanePlan) -> DataplaneResult:
-        extra_args = []
-        if plan.generated_path:
-            extra_args.append(plan.generated_path)
-        extra_args.append(str(plan.manifest_path or ""))
+        extra_args = [str(plan.generated_path or ""), str(plan.manifest_path or "")]
         return self._run_operation(
             script_id="dataplane_check",
             operation=DataplaneOperation.CHECK,
@@ -127,24 +123,44 @@ class NftOwnedTableAdapter(DataplaneAdapter):
 
         try:
             script_result = self._runner.run(script_id, extra_args=extra_args)
-        except ScriptRunnerError as exc:
+        except (ScriptRunnerError, OSError, UnicodeError) as exc:
+            diagnostic = str(exc) if isinstance(exc, ScriptRunnerError) else "Dataplane command unavailable."
+            details = self._base_details(plan, error_stage=operation.value)
             if job_id:
-                write_job_text_artifact(job_id, stdout_name, "")
-                write_job_text_artifact(job_id, stderr_name, str(exc))
+                try:
+                    write_job_text_artifact(job_id, stdout_name, "")
+                    write_job_text_artifact(job_id, stderr_name, diagnostic)
+                except OSError:
+                    details["diagnostics_unavailable"] = True
             return DataplaneResult(
                 ok=False,
                 operation=operation,
                 message="nftables tooling is not available.",
-                details=self._base_details(plan, error_stage=operation.value),
+                details=details,
                 error_code="NFT_NOT_AVAILABLE",
-                error_message=str(exc),
+                error_message=diagnostic,
             )
 
+        # TimeoutExpired can carry undecoded bytes even for text-mode commands.
+        # A partial response is never evidence, and must not interrupt rollback.
+        if script_result.returncode == 124:
+            script_result = replace(script_result, stdout="", stderr="Dataplane command timed out.")
+        result = self._result_from_script(script_result=script_result, operation=operation, plan=plan)
         if job_id:
-            write_job_text_artifact(job_id, stdout_name, script_result.stdout)
-            write_job_text_artifact(job_id, stderr_name, script_result.stderr)
-
-        return self._result_from_script(script_result=script_result, operation=operation, plan=plan)
+            try:
+                write_job_text_artifact(job_id, stdout_name, script_result.stdout)
+                write_job_text_artifact(job_id, stderr_name, script_result.stderr)
+            except OSError:
+                # The command may have changed live state. Return a failure to
+                # the rollback owner even if the diagnostic volume is full.
+                result.details["diagnostics_unavailable"] = True
+                if result.ok and operation != DataplaneOperation.ROLLBACK:
+                    return replace(
+                        result, ok=False, error_code="DATAPLANE_DIAGNOSTICS_UNAVAILABLE",
+                        message="Could not persist dataplane command output.",
+                        error_message="Could not persist dataplane command output.",
+                    )
+        return result
 
     def _result_from_script(
         self,
@@ -153,7 +169,6 @@ class NftOwnedTableAdapter(DataplaneAdapter):
         operation: DataplaneOperation,
         plan: DataplanePlan,
     ) -> DataplaneResult:
-        payload = self._parse_payload(script_result.stdout)
         if script_result.returncode == 124:
             return DataplaneResult(
                 ok=False,
@@ -167,6 +182,7 @@ class NftOwnedTableAdapter(DataplaneAdapter):
                 error_code=f"DATAPLANE_{operation.value.upper()}_TIMEOUT",
                 error_message=script_result.stderr or "Dataplane operation timed out.",
             )
+        payload = self._parse_payload(script_result.stdout)
         if payload is None:
             return DataplaneResult(
                 ok=False,
@@ -181,7 +197,7 @@ class NftOwnedTableAdapter(DataplaneAdapter):
             **self._base_details(plan, script_result=script_result, error_stage=str(payload.get("stage") or operation.value)),
             **payload,
         }
-        ok = bool(payload.get("ok")) and script_result.ok
+        ok = payload.get("ok") is True and script_result.ok
 
         return DataplaneResult(
             ok=ok,
@@ -195,8 +211,8 @@ class NftOwnedTableAdapter(DataplaneAdapter):
     @staticmethod
     def _parse_payload(stdout: str) -> dict[str, Any] | None:
         try:
-            payload = json.loads(stdout or "{}")
-        except json.JSONDecodeError:
+            payload = decode_artifact_json(stdout or "{}")
+        except ValueError:
             return None
         if not isinstance(payload, dict):
             return None
@@ -209,6 +225,12 @@ class NftOwnedTableAdapter(DataplaneAdapter):
         script_result: ScriptResult | None = None,
         error_stage: str,
     ) -> dict[str, Any]:
+        try:
+            enforcement = build_runtime_enforcement_state()
+        except (OSError, RuntimeError, ValueError):
+            # Supplemental status must not prevent returning the command
+            # result to the apply/rollback owner.
+            enforcement = {"enforcement_level": "unknown", "traffic_enforcement_guaranteed": False}
         details: dict[str, Any] = {
             "adapter": "nft-owned-table",
             "owned_table": OWNED_TABLE,
@@ -217,7 +239,7 @@ class NftOwnedTableAdapter(DataplaneAdapter):
             "manifest_path": plan.manifest_path,
             "artifact_paths": plan.artifact_paths,
             "error_stage": error_stage,
-            **build_runtime_enforcement_state(),
+            **enforcement,
         }
         if script_result is not None:
             details["script"] = script_result.to_dict()

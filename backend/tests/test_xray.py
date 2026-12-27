@@ -7975,3 +7975,122 @@ def test_xray_subject_sync_fails_when_runtime_binding_materialization_fails(monk
     assert operational[0]["event_type"] == "xray_subjects_sync_failed"
     assert operational[0]["level"] == "warning"
     assert technical[0]["event_type"] == "xray_subjects_sync_failed"
+
+
+@pytest.mark.parametrize("action", ["compose_ps", "runtime_config_archive", "reload", "test_config"])
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_xray_docker_unavailable_returns_bounded_failure(monkeypatch, tmp_path, action, timed_out):
+    calls = []
+
+    def unavailable(command, **kwargs):
+        calls.append(command)
+        if action != "runtime_config_archive":
+            assert 0 < kwargs["timeout"] <= 60
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, 1)
+        raise FileNotFoundError("sensitive path")
+
+    monkeypatch.setattr(xray_real, "DOCKER_CLI_STATE_DIR", tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", unavailable)
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    adapter = xray_real.RealXrayAdapter(config_path=tmp_path / "config.json", compose_path=tmp_path / "compose.yml")
+    result = adapter._default_runner(action, {"container_id": "a" * 64, "path": tmp_path / "candidate.json"})
+    assert not result.ok and len(calls) == 1
+    assert result.error_code in {"XRAY_CONTAINER_UNAVAILABLE", "XRAY_RUNTIME_READBACK_TIMEOUT",
+                                 "XRAY_CONTAINER_OPERATION_TIMEOUT"}
+    assert "sensitive path" not in repr(result)
+
+
+@pytest.mark.parametrize("clients", [None, {}, [None], [{}], [{"id": "one"}, {"id": "one"}],
+                                        [{"id": "one", "enable": "false"}]])
+def test_split_xray_invalid_inventory_is_never_an_empty_snapshot(tmp_path, clients):
+    config = tmp_path / "config.json"
+    _write_xray_config(config, [])
+    data = json.loads(config.read_text())
+    data["inbounds"][0]["settings"]["clients"] = clients
+    config.write_text(json.dumps(data))
+    adapter = RealXrayAdapter(config_path=config)
+    with pytest.raises(XrayAdapterError) as error:
+        adapter.list_clients()
+    assert error.value.code == "XRAY_CLIENTS_INVALID"
+    config.write_text('{"inbounds":[],' + json.dumps(data)[1:])
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+
+
+@pytest.mark.parametrize(("output", "running"), [
+    ('{"Service":"fwrouter-xray","State":"running"}', True),
+    ('[{"Service":"fwrouter-xray","State":"running","Health":"healthy"}]', True),
+    ('{"Service":"other","State":"running"}', False),
+    ('{"Service":"fwrouter-xray","State":"exited","Status":"not running"}', False),
+    ('{"Service":"fwrouter-xray","State":"running","Health":"unhealthy"}', False),
+    ('{"Service":"fwrouter-xray","State":"exited","State":"running"}', False),
+    ('{"Service":"fwrouter-xray","State":"running"}\n{"Service":"fwrouter-xray","State":"running"}', False),
+    ('not running', False),
+])
+def test_split_xray_compose_requires_exact_service_state(monkeypatch, tmp_path, output, running):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    config_path, _ = _xray_paths()
+    _write_xray_config(config_path, [])
+    runner = _FakeRunner()
+    runner.compose_stdout = output
+    adapter = _build_adapter(tmp_path, runner=runner)
+    result = adapter.health()
+    assert (result.runtime_state == XrayRuntimeState.RUNNING) is running
+    assert "stdout" not in result.details["compose"]
+    assert result.details["traffic_available"] is False
+
+
+@pytest.mark.parametrize("output", ["a", "a" * 65, "a" * 64 + "\n" + "b" * 64, "z" * 64])
+def test_split_xray_requires_one_container_for_proof_and_config(monkeypatch, tmp_path, output):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.runtime_container_id_stdout = output
+    adapter = _build_adapter(tmp_path, runner=runner)
+    for probe in (adapter.get_runtime_incarnation, adapter.get_runtime_config_sha256):
+        with pytest.raises(XrayAdapterError) as error:
+            probe()
+        assert error.value.code == "XRAY_RUNTIME_ID_UNAVAILABLE"
+    assert runner.calls == [("runtime_container_id", {})] * 2
+
+
+@pytest.mark.parametrize("tail", ["|true|2026-10-04", "f|true|2026-10-04T12:00:00Z", "|true|2026-02-31T12:00:00Z"])
+def test_split_xray_rejects_malformed_process_evidence(monkeypatch, tmp_path, tail):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.runtime_inspect_stdout = "a" * 64 + tail
+    with pytest.raises(XrayAdapterError):
+        _build_adapter(tmp_path, runner=runner).get_runtime_incarnation()
+
+
+def test_split_xray_inventory_agrees_with_managed_readback_tag(tmp_path):
+    config = tmp_path / "config.json"
+    _write_xray_config(config, [{"id": "managed"}])
+    data = json.loads(config.read_text())
+    target = data["inbounds"][0]
+    other = {**target, "settings": {"clients": []}}
+    data["inbounds"].insert(0, other)
+    adapter = RealXrayAdapter(config_path=config)
+    config.write_text(json.dumps(data))
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+    target["tag"] = "vless-ws"
+    config.write_text(json.dumps(data))
+    assert [client.client_id for client in adapter.list_clients()] == ["managed"]
+    other["tag"] = target["tag"]
+    config.write_text(json.dumps(data))
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+
+
+@pytest.mark.parametrize("email, client_id", [(42, "user"), ("u@example.test", ["user"])])
+def test_split_xray_loaded_identity_requires_strings(monkeypatch, tmp_path, email, client_id):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.loaded_users_stdout = json.dumps({"users": [{
+        "email": email, "account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": client_id},
+    }]})
+    with pytest.raises(XrayAdapterError) as error:
+        _build_adapter(tmp_path, runner=runner).list_loaded_client_identities()
+    assert error.value.code == "XRAY_API_READBACK_INVALID_IDENTITY"

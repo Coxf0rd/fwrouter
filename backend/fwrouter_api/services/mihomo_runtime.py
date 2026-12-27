@@ -9,8 +9,13 @@ from typing import Any
 
 import httpx
 
+from fwrouter_api.adapters.managed_components import MIHOMO_AVAILABLE
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
 from fwrouter_api.services.modules import managed_runtime_operation_blocked
+
+
+if MIHOMO_AVAILABLE:
+    from fwrouter_api.adapters import mihomo_http
 
 
 MIHOMO_COMPOSE_FILE = Path("/opt/fwrouter-mihomo/docker-compose.yml")
@@ -18,70 +23,20 @@ MIHOMO_COMPOSE_SERVICE = "mihomo"
 DOCKER_CLI_STATE_DIR = Path("/run/fwrouter-v2/docker-cli")
 
 
-def _run_compose_command(args: list[str], *, timeout_seconds: int = 30) -> dict[str, Any]:
-    """Run docker compose command for the Mihomo runtime project."""
-
-    command = [
-        "docker",
-        "compose",
-        "-f",
-        str(MIHOMO_COMPOSE_FILE),
-        *args,
-    ]
-
-    DOCKER_CLI_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        "DOCKER_CONFIG": str(DOCKER_CLI_STATE_DIR),
-        "HOME": str(DOCKER_CLI_STATE_DIR),
-    }
-
-    result = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        env=env,
-    )
-
-    return {
-        "command": command,
-        "returncode": result.returncode,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "ok": result.returncode == 0,
-    }
+def _run_compose_command(args: list[str], *, timeout_seconds: float = 30) -> dict[str, Any]:
+    if not MIHOMO_AVAILABLE:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "error_code": "MIHOMO_ADAPTER_UNAVAILABLE"}
+    return mihomo_http.compose_command(MIHOMO_COMPOSE_FILE, DOCKER_CLI_STATE_DIR, args, timeout_seconds)
 
 
 def get_mihomo_runtime_incarnation(*, timeout_seconds: float | None = None) -> str | None:
     """Read the container ID and StartedAt value as a restart fence."""
-    if os.environ.get("FWROUTER_ENVIRONMENT", "production").strip().lower() == "test":
+    if not MIHOMO_AVAILABLE or os.environ.get("FWROUTER_ENVIRONMENT", "production").strip().lower() == "test":
         return None
-    deadline = time.monotonic() + max(0.1, float(timeout_seconds)) if timeout_seconds is not None else None
-    listed = _run_compose_command(["ps", "-q", MIHOMO_COMPOSE_SERVICE],
-                                  timeout_seconds=max(0.1, deadline - time.monotonic()) if deadline else 5)
-    container_id = str(listed.get("stdout") or "").strip().splitlines()
-    if not listed.get("ok") or not container_id:
-        return None
-    if deadline is not None and deadline <= time.monotonic():
-        return None
-    state_dir = DOCKER_CLI_STATE_DIR
-    state_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "DOCKER_CONFIG": str(state_dir), "HOME": str(state_dir)}
-    try:
-        inspected = subprocess.run(
-            ["docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", container_id[-1]],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=(max(0.1, deadline - time.monotonic()) if deadline else 5),
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    value = str(inspected.stdout or "").strip()
-    return value if inspected.returncode == 0 and value and "|" in value else None
+    return mihomo_http.container_incarnation(
+        MIHOMO_COMPOSE_FILE, DOCKER_CLI_STATE_DIR, MIHOMO_COMPOSE_SERVICE, timeout_seconds,
+    )
 
 
 def get_mihomo_container_status() -> dict[str, Any]:
@@ -99,6 +54,7 @@ def get_mihomo_container_status() -> dict[str, Any]:
         "returncode": result["returncode"],
         "stdout": result["stdout"],
         "stderr": result["stderr"],
+        **({"error_code": result["error_code"]} if result.get("error_code") else {}),
     }
 
 
@@ -110,6 +66,8 @@ def wait_for_mihomo_controller(
 ) -> dict[str, Any]:
     """Wait until the local Mihomo controller is reachable after restart."""
 
+    if not MIHOMO_AVAILABLE:
+        return {"ok": False, "attempts": 0, "policy_proven": False, "error_code": "MIHOMO_ADAPTER_UNAVAILABLE"}
     deadline = time.monotonic() + timeout_seconds
     attempts = 0
     last_readiness: dict[str, Any] | None = None
@@ -184,10 +142,12 @@ def _restart_mihomo_container(
     if heartbeat is not None:
         heartbeat()
 
-    status_result = get_mihomo_container_status()
+    status_result = (get_mihomo_container_status() if restart_result["ok"]
+                     else {"ok": False, "skipped": True})
     if heartbeat is not None:
         heartbeat()
-    controller_wait = wait_for_mihomo_controller(heartbeat=heartbeat)
+    controller_wait = (wait_for_mihomo_controller(heartbeat=heartbeat) if status_result["ok"]
+                       else {"ok": False, "skipped": True, "policy_proven": False})
     selector_restore = None
     if controller_wait["ok"]:
         if generation_verification_callback is None:

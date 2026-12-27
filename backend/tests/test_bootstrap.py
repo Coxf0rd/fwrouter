@@ -177,6 +177,79 @@ def test_bootstrap_normalizes_legacy_tailscale_subjects(monkeypatch, tmp_path: P
     assert subject["implementation_kind"] == "tailscale"
 
 
+def test_conflicting_tailscale_aliases_are_never_promoted_or_replayed(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
+                   desired_mode, applied_mode, apply_state, runtime_state, is_active
+               ) VALUES (?, ?, ?, ?, ?, 'TS', 'vpn', 'direct', 'pending', 'active', 1)""",
+            [
+                ("ts1", "tailscale", "unknown", "unknown", "shared"),
+                ("ts2", "tailscale_node", "unknown", "unknown", "shared"),
+                ("ts3", "tailscale", "unknown", "other", "custom"),
+                ("ts4", "tailscale_node", "lan_client", "tailscale", "role"),
+                ("ts5", "tailscale", "unknown", "unknown", "reserved"),
+                ("owner", "external_network_client", "external_network_source", "other", "reserved"),
+            ],
+        )
+    for _ in range(2):
+        assert bootstrap._read_persisted_scoped_routing_subjects() == []
+        report = bootstrap.normalize_subject_taxonomy()
+        assert report["conflicting_tailscale_subjects_count"] == 5
+        assert report["normalized_external_network_client_count"] == 0
+
+
+def test_legacy_xray_normalization_preserves_intent_and_rejects_conflicts(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                display_name, desired_mode, applied_mode, apply_state, runtime_state,
+                is_active, is_deleted, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, 'vpn', 'disabled', 'pending', 'inactive', 0, 0, ?)""",
+            [
+                ("legacy", "xray", "unknown", "unknown", "legacy", "Legacy", '{"detail":{"email":"a"}}'),
+                ("custom", "xray", "vless_client", "custom", "custom", "Custom", "{}"),
+                ("wrong-role", "xray", "lan_client", "xray", "wrong-role", "Wrong role", "{}"),
+                ("collision", "xray", "vless_client", "xray", "same", "Collision", "{}"),
+                ("canonical", "explicit_external_client", "vless_client", "xray", "same", "Canonical", "{}"),
+                ("other", "tailscale", "external_network_source", "tailscale", "other", "Other", "{}"),
+            ],
+        )
+        connection.execute(
+            """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
+               VALUES ('legacy', 'direct', '2999-01-01', 'test')"""
+        )
+    first = bootstrap.normalize_subject_taxonomy()
+    assert first["normalized_explicit_external_client_count"] == 1
+    assert first["conflicting_xray_subjects_count"] == 1
+    with db_session() as connection:
+        row = connection.execute(
+            """SELECT subject_type, subject_role, implementation_kind, desired_mode, applied_mode,
+                      apply_state, runtime_state, is_active, is_deleted, metadata_json
+               FROM subjects WHERE subject_id = 'legacy'"""
+        ).fetchone()
+        assert tuple(row) == (
+            "explicit_external_client", "vless_client", "xray", "vpn", "disabled",
+            "pending", "inactive", 0, 0, '{"detail":{"email":"a"}}',
+        )
+        assert tuple(connection.execute(
+            "SELECT override_mode, override_until, created_by FROM subject_user_overrides WHERE subject_id = 'legacy'"
+        ).fetchone()) == ("direct", "2999-01-01", "test")
+        untouched = dict(connection.execute(
+            "SELECT subject_id, subject_type FROM subjects WHERE subject_id IN ('custom', 'wrong-role', 'collision')"
+        ).fetchall())
+        assert untouched == {"custom": "xray", "wrong-role": "xray", "collision": "xray"}
+    second = bootstrap.normalize_subject_taxonomy()
+    assert second["normalized_explicit_external_client_count"] == 0
+    assert second["conflicting_xray_subjects_count"] == 1
+
+
 def test_bootstrap_preserves_builtin_timestamps_when_rows_are_already_canonical(
     monkeypatch,
     tmp_path: Path,
@@ -502,7 +575,7 @@ def test_bootstrap_reapplies_intended_non_direct_mode_when_live_drifts(monkeypat
     applied: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
-        lambda mode, requested_by="api": applied.append((mode, requested_by)) or {"ok": True, "mode": mode},
+        lambda mode, requested_by="api", *, startup_routing: applied.append((mode, requested_by)) or {"ok": True, "mode": mode},
     )
     logs: list[dict] = []
     monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: logs.append(kwargs))
@@ -556,6 +629,7 @@ def test_recover_startup_intended_routing_logs_failed_apply_as_warning(monkeypat
 
 
 def test_bootstrap_skips_intended_reapply_when_live_matches(monkeypatch, tmp_path: Path) -> None:
+    _verified_repair(monkeypatch)
     _configure_env(monkeypatch, tmp_path)
     _enable_isolated_intended_mode_recovery(monkeypatch)
     monkeypatch.setattr(
@@ -612,6 +686,7 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
+    _verified_repair(monkeypatch)
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     ensure_routing_global_state()
@@ -667,9 +742,9 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
     )
     applied: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
-        lambda subject_id, mode, requested_by="api": applied.append((subject_id, mode, requested_by))
-        or {"ok": True, "subject_id": subject_id, "mode": mode},
+        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
+        lambda *, intent, payload, requested_by: applied.append((payload["subject_id"], payload["mode"], requested_by))
+        or {"ok": intent == "restore_scoped_rules", **payload},
     )
     monkeypatch.setattr(
         "fwrouter_api.services.bootstrap.probe_live_global_mode",
@@ -729,8 +804,9 @@ def test_scoped_startup_recovery_selects_only_normalized_tailscale_subjects(
     })
     applied = []
     monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
-        lambda sid, mode, requested_by="api": applied.append((sid, mode, requested_by)) or {"ok": True},
+        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
+        lambda *, intent, payload, requested_by: applied.append((payload["subject_id"], payload["mode"], requested_by))
+        or {"ok": intent == "restore_scoped_rules"},
     )
     monkeypatch.setattr(bootstrap, "probe_live_global_mode", lambda: {"ok": False})
     monkeypatch.setattr(bootstrap, "write_technical_log", lambda **_kwargs: None)
@@ -784,7 +860,7 @@ def test_scoped_startup_preserves_tailscale_override_after_normalization(monkeyp
     bootstrap.normalize_subject_taxonomy()
     monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {"ok": True, "raw_chain": ""})
     monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
         lambda *_args, **_kwargs: pytest.fail("startup must preserve conflicting override intent"),
     )
 
@@ -820,7 +896,7 @@ def test_recover_startup_scoped_subject_routing_logs_failed_apply_as_warning(
     )
     recovery = {"ok": False, "error_code": "SCOPED_APPLY_FAILED", "diagnostics": {"stage": "apply"}}
     monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
         lambda *_args, **_kwargs: recovery,
     )
     logs: list[dict] = []
@@ -873,18 +949,27 @@ def test_recover_startup_scoped_subject_routing_skips_when_live_rules_exist(
             )
             """
         )
+        connection.execute(
+            "INSERT INTO subject_lan (subject_id, ip_address) VALUES ('lan:fc-41-16-df-f3-5e', '192.168.0.71')"
+        )
 
     monkeypatch.setattr(
         "fwrouter_api.services.bootstrap._read_live_classify_chain",
         lambda: {
             "ok": True,
-            "raw_chain": 'ip saddr 192.168.0.71 goto fwrouter_direct comment "scoped selective default direct: lan:fc-41-16-df-f3-5e"',
+            "raw_chain": "\n".join([
+                'ip saddr 192.168.0.71 ip daddr @direct_ipv4 goto fwrouter_direct comment "scoped selective direct IPv4: lan:fc-41-16-df-f3-5e"',
+                'ip saddr 192.168.0.71 ip daddr @dns_direct_ipv4 goto fwrouter_direct comment "scoped selective dns direct IPv4: lan:fc-41-16-df-f3-5e"',
+                'ip saddr 192.168.0.71 ip daddr @vpn_ipv4 goto fwrouter_vpn comment "scoped selective vpn IPv4: lan:fc-41-16-df-f3-5e"',
+                'ip saddr 192.168.0.71 ip daddr @dns_vpn_ipv4 goto fwrouter_vpn comment "scoped selective dns vpn IPv4: lan:fc-41-16-df-f3-5e"',
+                'ip saddr 192.168.0.71 goto fwrouter_direct comment "scoped selective default direct: lan:fc-41-16-df-f3-5e"',
+            ]),
             "error_code": None,
             "error_message": None,
         },
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.set_subject_admin_mode",
+        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected reapply")),
     )
 
@@ -1420,7 +1505,7 @@ def test_startup_live_recovery_preserves_intended_selective_mode(monkeypatch, tm
     applied: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
-        lambda mode, requested_by="api": applied.append((mode, requested_by)) or {"ok": True, "mode": mode},
+        lambda mode, requested_by="api", *, startup_routing: applied.append((mode, requested_by)) or {"ok": True, "mode": mode},
     )
 
     recovery = recover_startup_live_routing_from_persisted_mode()
@@ -1596,7 +1681,7 @@ def test_startup_recovery_requires_adapter_health_authority(monkeypatch, tmp_pat
     monkeypatch.setattr(bootstrap, "write_technical_log", lambda **log: logs.append(log["event_type"]))
     monkeypatch.setattr(
         "fwrouter_api.services.apply_orchestrator.apply_global_mode_immediately",
-        lambda mode, *, requested_by: applied.append((mode, requested_by)) or {"ok": True},
+        lambda mode, *, requested_by, startup_routing: applied.append((mode, requested_by)) or {"ok": True},
     )
 
     if entry == "live":
@@ -2095,3 +2180,249 @@ def test_startup_preserves_pending_fixed_owner_and_checkpoint_gate(monkeypatch, 
         assert result["error_code"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
     with db_session() as connection:
         assert pending._load_row(connection) == marker
+
+
+@pytest.mark.parametrize("case", ["busy", "bad-revision", "unreadable"])
+def test_split_startup_preserves_pending_xray_and_continues_dns(monkeypatch, case):
+    from contextlib import contextmanager
+    from fwrouter_api.adapters import xray_common
+    from fwrouter_api.services import bootstrap, xray_vpn_auto_pending as pending
+
+    @contextmanager
+    def guard(*, timeout_seconds):
+        assert 0 < timeout_seconds <= 5
+        if case == "busy":
+            raise TimeoutError("private diagnostic")
+        yield
+
+    def load():
+        if case == "unreadable":
+            raise ValueError("private diagnostic")
+        return {"pending": True, "revision": True}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unavailable recovery touched managed state")
+
+    monkeypatch.setattr(xray_common, "xray_writer_guard", guard)
+    monkeypatch.setattr(pending, "get_xray_vpn_auto_pending_state", load)
+    monkeypatch.setattr(pending, "clear_pending_revision_after_success", forbidden)
+    monkeypatch.setattr(bootstrap, "_recover_startup_xray_subscription_profiles_under_guard", forbidden)
+    monkeypatch.setattr(bootstrap, "recover_startup_intended_routing", lambda: {"ok": True})
+    monkeypatch.setattr(bootstrap, "recover_startup_scoped_subject_routing", lambda: {"ok": True})
+    monkeypatch.setattr(bootstrap, "_run_startup_dnsmasq_reconcile_step", lambda: {"ok": True})
+    result = bootstrap._run_startup_apply_reconcile_steps(enabled=True)
+    profile = result["xray_subscription_profiles"]
+    assert profile["ok"] is False and profile["pending"] is True
+    assert "private diagnostic" not in repr(result)
+    assert result["dnsmasq_reconcile"]["ok"] is True
+
+
+def _verified_repair(monkeypatch):
+    def readback(snapshot, *, _verify_failed_routing):
+        assert _verify_failed_routing and snapshot["routing"]["apply_state"] == "failed"
+        return {"applied_manifest_mode_status": "MATCH", "native_rule_semantics_match_owner_receipt": True,
+                "live_mode": snapshot["routing"]["desired_mode"]}
+
+    monkeypatch.setattr("fwrouter_api.services.native_proof._core_readback", readback)
+
+
+@pytest.mark.parametrize("case", ["missing", "stale", "selection", "changed", "pending", "applying", "deleted"])
+def test_split_startup_does_not_clear_unproven_or_superseded_failure(monkeypatch, tmp_path, case):
+    from fwrouter_api.services.vpn_auto_selection_state import SELECTION_REVISION_KEY
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    state = case if case in {"pending", "applying"} else "failed"
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET applied_mode='direct', apply_state=?, error_code='OLD'",
+                           (state,))
+
+    def readback(snapshot, *, _verify_failed_routing):
+        assert _verify_failed_routing and snapshot["routing"]["error_code"] == "OLD"
+        assert state == "failed"
+        if case == "missing":
+            raise ValueError("CORE_NATIVE_OWNER_RECEIPT_UNAVAILABLE")
+        with db_session() as connection:
+            if case == "changed":
+                connection.execute("UPDATE routing_global_state SET error_code='NEW'")
+            if case == "deleted":
+                connection.execute("DELETE FROM routing_global_state")
+            if case == "selection":
+                connection.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, '99')",
+                                   (SELECTION_REVISION_KEY,))
+        return {"applied_manifest_mode_status": "STALE_MANIFEST" if case == "stale" else "MATCH",
+                "native_rule_semantics_match_owner_receipt": True, "live_mode": "direct"}
+
+    monkeypatch.setattr("fwrouter_api.services.native_proof._core_readback", readback)
+    monkeypatch.setattr(bootstrap, "probe_live_global_mode", lambda: {"ok": True, "mode": "direct"})
+    result = bootstrap.recover_startup_intended_routing()
+    assert result["runtime_state_repaired"] is False
+    with db_session() as connection:
+        row = connection.execute("SELECT apply_state, error_code FROM routing_global_state").fetchone()
+    if case == "deleted":
+        assert row is None
+    else:
+        assert row["error_code"] == ("NEW" if case == "changed" else "OLD")
+        assert row["apply_state"] == state
+
+
+@pytest.mark.parametrize("case", ["override", "pending", "unreadable", "prefix", "wrong-mode", "wrong-action", "stale-ip", "invalid-ip", "matching"])
+def test_split_scoped_recovery_only_uses_exact_persisted_policy(monkeypatch, tmp_path, case):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET applied_mode='direct'")
+        connection.execute(
+            "INSERT INTO subjects (subject_id, subject_type, stable_key, desired_mode, applied_mode, "
+            "apply_state, is_active) VALUES ('lan:x', 'lan', 'lan:x', 'direct', 'direct', ?, 1)",
+            ("pending" if case == "pending" else "clean",),
+        )
+        connection.execute("INSERT INTO subject_lan (subject_id, ip_address) VALUES ('lan:x', ?)",
+                           ("invalid" if case == "invalid-ip" else "192.0.2.14",))
+        if case == "override":
+            connection.execute(
+                "INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by) "
+                "VALUES ('lan:x', 'vpn', datetime('now', '+1 day'), 'user')"
+            )
+    chain = {
+        "prefix": 'goto fwrouter_direct comment "scoped direct override: lan:xx"',
+        "wrong-mode": 'goto fwrouter_vpn_full comment "scoped vpn override: lan:x"',
+        "wrong-action": 'goto fwrouter_vpn_full comment "scoped direct override: lan:x"',
+        "stale-ip": 'goto fwrouter_direct comment "scoped direct override: lan:x"',
+        "invalid-ip": 'goto fwrouter_direct comment "scoped direct override: lan:x"',
+        "matching": 'goto fwrouter_direct comment "scoped direct override: lan:x"',
+    }.get(case, "")
+    if chain:
+        chain = ("ip saddr 192.0.2.15 " if case == "stale-ip" else "ip saddr 192.0.2.14 ") + chain
+    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {"ok": case != "unreadable", "raw_chain": chain})
+    calls = []
+    monkeypatch.setattr("fwrouter_api.services.apply_orchestrator.run_apply_mutation",
+                        lambda payload, **kw: calls.append((payload["subject_id"], payload["mode"])) or {"ok": False})
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: None)
+    result = recover_startup_scoped_subject_routing()
+    recover = case in {"prefix", "wrong-mode", "wrong-action", "stale-ip", "invalid-ip"}
+    assert calls == ([("lan:x", "direct")] if recover else [])
+    if case == "unreadable":
+        assert result["reapply_skipped"] is True
+    if case == "override":
+        with db_session() as connection:
+            assert connection.execute("SELECT override_mode FROM subject_user_overrides").fetchone()[0] == "vpn"
+
+
+@pytest.mark.parametrize("returncode", [0, 1, 124])
+def test_split_startup_check_requires_process_success_and_second_manifest_argument(monkeypatch, tmp_path, returncode):
+    from fwrouter_api.adapters.scripts import ScriptResult
+    from fwrouter_api.services import dataplane_status
+
+    _configure_env(monkeypatch, tmp_path)
+    path = get_settings().paths.generated_dir / "dataplane" / "applied-manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}")
+
+    def run(script_id, extra_args):
+        assert script_id == "dataplane_check" and extra_args == ["", str(path)]
+        return ScriptResult(script_id, (), returncode, '{"ok":true,"table_exists":true}', "")
+
+    for module in (bootstrap, dataplane_status):
+        monkeypatch.setattr(module, "DEFAULT_SCRIPT_RUNNER", SimpleNamespace(run=run))
+        monkeypatch.setattr(module, "applied_nft_markers_match_live", lambda _: {"ok": True})
+    monkeypatch.setattr(dataplane_status, "inspect_transparent_path_counters", lambda: {})
+    for check in (bootstrap._read_startup_dataplane_payload, dataplane_status._read_live_dataplane_payload):
+        assert (check() is not None) is (returncode == 0)
+
+
+@pytest.mark.parametrize("case", ["missing", "blocked", "flag", "xray", "mihomo", "promotion", "exception"])
+def test_split_xray_recovery_requires_exact_success_from_each_owner(monkeypatch, case):
+    from fwrouter_api.adapters import managed_components
+    from fwrouter_api.services import xray_vpn_auto_pending as pending, xray_subscription_service as service
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unavailable adapter or unverified receipt authorized a mutation")
+
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kw: None)
+    monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", case not in {"missing", "blocked"})
+    monkeypatch.setattr(pending, "get_xray_vpn_auto_pending_state",
+                        lambda: {"pending": "false" if case == "flag" else True, "revision": 7})
+    monkeypatch.setattr(pending, "clear_pending_revision_after_success", unexpected)
+    monkeypatch.setattr("fwrouter_api.services.xray_runtime_state._module_state",
+                        lambda _: {"desired_state": "enabled", "lifecycle_mode": "managed"})
+    monkeypatch.setattr(service, "subscription_inventory_checkpoint_write_gate",
+                        lambda: {"ok": case != "blocked", "error_code": "CHECKPOINT"})
+    monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state",
+                        lambda: {"status": "success", "last_success_at": "2026-09-27 12:00:00"})
+    monkeypatch.setattr(service, "reconcile_xray_subscription_profile_nodes", unexpected)
+
+    def converge(**kwargs):
+        if case in {"missing", "blocked", "flag"}:
+            unexpected()
+        if case == "exception":
+            raise RuntimeError("private diagnostic")
+        return {"ok": "false" if case == "xray" else True, "status": "success"}
+
+    monkeypatch.setattr(service, "reconcile_xray_vpn_auto_subscription", converge)
+    monkeypatch.setattr("fwrouter_api.services.mihomo_config.reconcile_mihomo_runtime",
+                        lambda: {"ok": 1 if case == "mihomo" else True})
+    monkeypatch.setattr("fwrouter_api.services.subscription_profiles.list_desired_subscription_xray_clients", lambda: [])
+    monkeypatch.setattr("fwrouter_api.services.subscription_profiles.promote_runtime_verified_subscription_nodes",
+                        (lambda _: {"nodes_count": 0, "profiles_count": True}) if case == "promotion" else unexpected)
+    result = recover_startup_xray_subscription_profiles()
+    if case == "missing":
+        assert result["status"] == "skipped" and result["last_good_retained"]
+    else:
+        assert result["ok"] is False
+    if case == "blocked":
+        assert result["error_code"] == "CHECKPOINT"
+    assert "private diagnostic" not in repr(result)
+
+
+@pytest.mark.parametrize("case", ["ready", "ok", "missing", "raised", "skipped"])
+def test_split_unverified_selector_response_cannot_confirm_restore(monkeypatch, tmp_path, case):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    adapter = {"adapter_id": "external-selector", "lifecycle_mode": "external",
+               "ready": "false" if case == "ready" else True,
+               "capabilities": ["health", "list_servers", "apply_selector"]}
+
+    def restore(**kwargs):
+        if case == "ready":
+            pytest.fail("unverified readiness reached the selector")
+        if case == "raised":
+            raise RuntimeError("private diagnostic")
+        if case == "missing":
+            return None
+        return {"ok": "false" if case == "ok" else True, "skipped": case == "skipped",
+                "vpn_global_restore": {"ok": True, "changed": True}}
+
+    logs = []
+    monkeypatch.setattr("fwrouter_api.services.selector._active_selector_runtime", lambda: (adapter, object()))
+    monkeypatch.setattr("fwrouter_api.services.selector.restore_mihomo_selector_state", restore)
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kw: logs.append(kw))
+    result = recover_startup_mihomo_selector()
+    assert result["restored"] is False and result["changed"] is False
+    assert "private diagnostic" not in repr((logs, result))
+
+
+@pytest.mark.parametrize("live_ip", ["100.64.0.8", "100.64.0.9"])
+def test_split_scoped_tailscale_recovery_binds_normalized_address(monkeypatch, tmp_path, live_ip):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode,
+                   applied_mode, apply_state, runtime_state, is_active, metadata_json
+               ) VALUES ('ts:7', 'external_network_client', 'external_network_source', 'tailscale',
+                         'ts:7', 'direct', 'direct', 'clean', 'active', 1, ?)""",
+            ('{"detail":{"tailscale_ip":"100.64.0.8"}}',),
+        )
+    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {
+        "ok": True, "raw_chain": f'ip saddr {live_ip} goto fwrouter_direct comment "scoped direct override: ts:7"',
+    })
+    calls = []
+    monkeypatch.setattr("fwrouter_api.services.apply_orchestrator.run_apply_mutation",
+                        lambda payload, **kw: calls.append(payload["subject_id"]) or {"ok": False})
+    monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: None)
+    result = recover_startup_scoped_subject_routing()
+    assert result["missing_subject_ids"] == calls == ([] if live_ip == "100.64.0.8" else ["ts:7"])

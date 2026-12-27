@@ -4,10 +4,10 @@ from typing import Any
 
 from fwrouter_api.services.apply import ApplyMode
 from fwrouter_api.services.core_bypass import get_core_bypass_state
+from fwrouter_api.adapters.external_services.catalog import client_adapter_for
 from fwrouter_api.services.subject_taxonomy import (
-    explicit_external_client_runtime_binding,
+    explicit_external_client_contract, explicit_external_client_contract_for_subject,
 )
-from fwrouter_api.services.xray import materialize_xray_runtime_bindings
 
 from fwrouter_api.services.apply import (
     run_apply_pipeline as run_apply_pipeline,
@@ -70,13 +70,15 @@ def materialize_explicit_external_client_runtime_bindings(
     *,
     requested_by: str,
     prepare_mihomo_handoff: bool,
+    implementation_kind: str | None = None,
 ) -> dict[str, Any]:
-    runtime_binding = explicit_external_client_runtime_binding(subject_type)
-    if runtime_binding == "xray_runtime_bindings":
-        return materialize_xray_runtime_bindings(
-            requested_by=requested_by,
-            prepare_mihomo_handoff=prepare_mihomo_handoff,
-        )
+    contract = (
+        explicit_external_client_contract_for_subject(subject_type, implementation_kind)
+        if implementation_kind is not None else explicit_external_client_contract(subject_type)
+    )
+    adapter = client_adapter_for(contract)
+    if adapter:
+        return adapter.materialize(requested_by=requested_by, prepare_handoff=prepare_mihomo_handoff)
     return {
         "ok": False,
         "error_code": "EXPLICIT_CLIENT_RUNTIME_BINDING_UNSUPPORTED",

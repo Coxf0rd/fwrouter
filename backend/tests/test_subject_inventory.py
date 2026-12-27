@@ -4,6 +4,8 @@ from fwrouter_api.db.connection import initialize_database
 
 
 import json
+
+import pytest
 from pathlib import Path
 from typing import Any
 
@@ -427,7 +429,11 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     both = {"connection-a:shared-node", "connection-b:shared-node", "connection-b:extra"}
     assert active_sources() == both
 
-    for invalid in ("{", {}, {"Peer": None}, {"Peer": [None]}, {"Peer": {}, "complete": False}):
+    for invalid in (
+        "{", {}, {"Peer": None}, {"Peer": [None]}, {"Peer": {}, "complete": False},
+        {"Peer": {}, "Self": {"Online": False}}, {"Peer": {}, "BackendState": "NeedsLogin"},
+        {"Peer": [], "Peers": [{"ID": "other", "Online": True}]},
+    ):
         payloads["lab"] = invalid
         result = sync_subject_inventory(
             requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["tailscale"],
@@ -1208,3 +1214,114 @@ def test_missing_subjects_respect_stored_aliases_and_connection_scope(monkeypatc
     assert active() == {"ts:other", "xr:old", "xr:new"}
     assert _mark_missing_subjects(explicit, set(), connection_id="a") == 2
     assert active() == {"ts:other"}
+
+
+@pytest.mark.parametrize("failure", [
+    "malformed", "bad_shape", "missing_id", "incomplete", "identity_changed",
+    "duplicate", "timeout", "missing_helper", "permission",
+])
+def test_docker_partial_snapshot_preserves_last_good_subjects(monkeypatch, failure):
+    from fwrouter_api.adapters.scripts import ScriptRunnerError
+    from fwrouter_api.services import subject_inventory
+
+    record = {"ID": "abc", "Names": "service", "IPAddress": "172.20.0.5",
+              "Inspect": {"Id": "abc" + "0" * 61}}
+    snapshot = json.dumps(record)
+    monkeypatch.setattr(subject_inventory, "_run_script", lambda name: _FakeScriptResult(name, snapshot))
+    assert sync_subject_inventory()["synced_counts"]["docker"] == 1
+    with db_session() as connection:
+        connection.execute("UPDATE subjects SET desired_mode='vpn' WHERE subject_id='docker:service'")
+
+    def saved():
+        with db_session() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT s.*, d.* FROM subjects s JOIN subject_docker d USING (subject_id) ORDER BY s.subject_id"
+            )]
+
+    before = saved()
+    assert len(before) == 1
+
+    def broken(name):
+        assert name == "docker_inventory"
+        if failure == "timeout":
+            return _FakeScriptResult(name, "", ok=False, stderr="private diagnostic")
+        if failure == "missing_helper":
+            raise ScriptRunnerError("private diagnostic")
+        if failure == "permission":
+            raise PermissionError("private diagnostic")
+        additional = {
+            "malformed": "{", "bad_shape": "null", "missing_id": "{}",
+            "identity_changed": json.dumps({"ID": "def", "Inspect": {"Id": "abc"}}),
+            "incomplete": json.dumps({"ID": "def", "Inspect": {"Id": None}}),
+            "duplicate": snapshot,
+        }
+        changed = json.dumps({**record, "IPAddress": "172.20.0.9"})
+        return _FakeScriptResult(name, changed + "\n" + additional[failure])
+
+    monkeypatch.setattr(subject_inventory, "_run_script", broken)
+    result = sync_subject_inventory()
+    assert result["warnings"] and "private diagnostic" not in repr(result)
+    assert result["synced_counts"]["docker"] == 0
+    assert "docker" not in result["stale_counts"] and saved() == before
+
+    # A verified empty inventory must still report a real removal.
+    monkeypatch.setattr(subject_inventory, "_run_script", lambda name: _FakeScriptResult(name, ""))
+    assert sync_subject_inventory()["stale_counts"]["docker"] == 1
+
+
+@pytest.mark.parametrize("bad", ["", "{}", "[null]", '[{"systemd_unit":"a.service","is_active":"true"}]',
+                                 '[{"systemd_unit":"a.service"},{"systemd_unit":"a.service"}]'])
+def test_split_host_inventory_preserves_previous_subjects(monkeypatch, tmp_path, bad):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
+    responses = iter(['[{"systemd_unit":"example.service","is_active":true}]', bad])
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script",
+                        lambda name: _FakeScriptResult(name, next(responses)))
+    args = dict(requested_by="pytest", discover_docker=False, discover_host=True, discover_xray=False)
+    sync_subject_inventory(**args)
+    result = sync_subject_inventory(**args)
+    assert "host" not in result["stale_counts"]
+    assert result["warnings"][0]["error_code"] == "HOST_DISCOVERY_ERROR"
+    assert list_subjects(subject_type="host")[0]["is_active"] is True
+
+
+def test_split_xray_duplicate_subject_and_foreign_collector_do_not_replace_inventory(monkeypatch, tmp_path):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_active_xray_subject()
+    upsert_external_connection_record({
+        "connection_id": "foreign", "system_id": "foreign", "label": "foreign",
+        "connection_type": "external_network_source", "runtime_type": "tailscale",
+        "integration_mode": "command_probe", "refresh_mode": "manual",
+        "collector_config": {"script_id": "dataplane_apply"},
+    })
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script",
+                        lambda *args, **kwargs: pytest.fail("unexpected command"))
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory.DEFAULT_XRAY_ADAPTER.list_clients",
+                        lambda: [XrayClient(client_id=value, client_uuid=value) for value in ("A-B", "a_b")])
+    result = sync_subject_inventory(requested_by="pytest", discover_tailscale=True,
+                                    discover_docker=False, discover_host=False, discover_xray=True)
+    assert {item["error_code"] for item in result["warnings"]} == {
+        "EXTERNAL_INGRESS_COLLECTOR_NOT_CONFIGURED", "XRAY_DISCOVERY_ERROR",
+    }
+    subjects = list_subjects(subject_type="explicit_external_client")
+    assert len(subjects) == 1 and subjects[0]["is_active"] is True
+
+
+@pytest.mark.parametrize("discover", [False, True])
+def test_split_explicit_host_rows_do_not_retire_unobserved_services(monkeypatch, tmp_path, discover):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
+    responses = iter(['[{"systemd_unit":"existing.service"}]', "invalid"])
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script",
+                        lambda name: _FakeScriptResult(name, next(responses)))
+    sync_subject_inventory(discover_docker=False, discover_host=True)
+    result = sync_subject_inventory(discover_docker=False, discover_host=discover,
+                                    host_services=[{"systemd_unit": "added.service"}])
+    assert "host" not in result["stale_counts"]
+    assert {row["subject_id"] for row in list_subjects(subject_type="host") if row["is_active"]} == {
+        "host:existing-service", "host:added-service",
+    }

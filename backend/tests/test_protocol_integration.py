@@ -19,7 +19,7 @@ def test_vless_reality_contract_keeps_projection_and_health_capabilities_separat
     assert "json_profile" in capabilities.source_import_formats
     assert capabilities.mihomo_projection == "supported"
     assert capabilities.mihomo_native_validation_required is True
-    assert capabilities.native_xray_egress_projection == "not_implemented"
+    assert capabilities.native_xray_egress_projection == "per_entry"
     assert capabilities.health_latency == "canonical_after_apply_via_active_runtime_adapter"
     assert "independent" in capabilities.public_profile_export_scope
 
@@ -149,7 +149,7 @@ def test_hysteria2_uri_projects_only_supported_uri_fields_to_mihomo() -> None:
     capabilities = integration_for_proxy(result.proxy).capabilities
     assert capabilities.mihomo_projection == "supported"
     assert capabilities.mihomo_native_validation_required is True
-    assert capabilities.native_xray_egress_projection == "not_implemented"
+    assert capabilities.native_xray_egress_projection == "per_entry"
     assert capabilities.public_profile_export_formats == ()
 
     from fwrouter_api.adapters.subscription import _proxy_from_uri

@@ -50,6 +50,23 @@ The external system is still owned by the developer or operator. FWRouter does n
 
 `external` and `custom` mean the same lifecycle in this context: the user owns the runtime. `custom` means a persisted registry connection. Provider contracts such as Tailscale may be registered in `fwrouter_api.services.external_provider_registry`, but a concrete connection instance should exist only after UI/API creation or a one-time migration of an existing installation.
 
+## Machine-readable roles
+
+Read `data.contract` from preview or the saved contract endpoint. The same object is available as `external_connection.api_guide`. Version 1 derives `role` and `operations` from the connection type, registered runtime target and explicit accounting selection. Use `connection_id` for identity. Changing a label, provider name, display tag or advertised capability cannot grant operations. Discovery alone creates no registration.
+
+| Connection | Role | Service implementation | Adapter-dependent work |
+| --- | --- | --- | --- |
+| Management | `management_client` | Call the HTTP API from your own client | No service-specific adapter required |
+| VPN, transparent target | `vpn_dataplane` | Expose transparent ports and optionally send counters or VPN response evidence | Selector failover |
+| VPN, explicit-client target | `explicit_client_runtime` | Expose client endpoints and optionally send counters | Client management |
+| Network source | `network_source` | Describe the network and optionally send counters | Importing subjects |
+| Network source with `accounting_source=true` | `traffic_accounting` | Serve complete snapshots and monthly data | A registered metrics adapter is required |
+| Display entry | `display_only` | No API or collector operations | None |
+
+`adapter_operations` maps each extension to its adapter family. It does not claim that a compatible implementation is installed. Use the existing [adapter SDK](../backend/fwrouter_api/adapters/README.md) only for the behavior you need. `delivery` describes who initiates collection, its mode and cadence, and whether a non-dry collector is configured to apply traffic. `api_push` has no generic inbound inventory endpoint. For ordinary counter submissions use the role's `traffic_accounting.body` with `use_script=false`, even when the status collector runs separately. A selected accounting owner blocks all direct submissions.
+
+`api_access.grants_access` is always false. A registered connection never creates an API client, binds credentials or grants scopes. Management clients can use `api_access.registry_routes` to discover the two separately scoped routes. An integration credential uses loopback without an Origin header. The event reader requires `events.read`. The client-list settings PATCH requires `ui.client-list.write` and a current If-Match validator. Neither scope covers routing, selector jobs or traffic collection. The management examples describe request attribution only. The API and its route-specific admission rules remain authoritative.
+
 ## Runtime And Generated State
 
 The persistent registry is the only source of concrete external connection instances. Provider contracts are capabilities; they do not create runtime state by themselves. Generic subject taxonomy exposes only generic external subject classes such as `external_network_client` and `explicit_external_client`; concrete provider fields stay in provider registry contracts, adapter/parser code, or subject metadata/detail.
@@ -62,7 +79,7 @@ Saving UI display settings, including visibility, must not create, remove, or ov
 
 ## Data Delivery
 
-Each connection can declare `integration_mode`:
+Active integrations can declare `integration_mode`. Display-only connections never run a manual or scheduled collector.
 
 - `api_push`
   The external system sends updates to FWRouter API when its state changes. The backend does not poll. This is the default.
@@ -120,7 +137,7 @@ Common accepted fields:
 
 Allowed `location`: `docker`, `host`, `ip`, `manual`.
 
-Allowed `replacement_target`: empty, `mihomo`, `xray`. For selection, the Mihomo resolver treats a legacy blank target as `mihomo` and still requires both valid transparent ports and its runtime readiness check; HTTP/SOCKS endpoints alone do not qualify. `xray` is only the explicit-client replacement contract. Its resolver checks for a configured controller or health-check URL, not reachability, egress, or authority to manage the runtime.
+A replacement target may be blank or registered for the `vpn_dataplane` or `explicit_client_runtime` role. Built-in targets are `mihomo` and `xray`. An unregistered target is rejected on creation. A stored target whose adapter is no longer available remains visible as `unsupported` with no operations. For selection, the Mihomo resolver treats a legacy blank target as `mihomo` and still requires both valid transparent ports and its runtime readiness check; HTTP/SOCKS endpoints alone do not qualify. `xray` is only the explicit-client replacement contract. Its resolver checks for a configured controller or health-check URL, not reachability, egress, or authority to manage the runtime.
 
 Allowed `endpoints` keys:
 
@@ -170,13 +187,15 @@ external owner.
 Allowed `collector_config` base keys:
 
 ```text
-interval_seconds, timeout_seconds, apply_traffic, accounting_source, trigger
+payload_adapter, interval_seconds, timeout_seconds, apply_traffic, accounting_source, trigger
 ```
 
 `accounting_source` is a boolean and only one connection can own traffic accounting.
 `trigger` is accepted on input for compatibility. Its supplied value is ignored; the effective trigger is derived from integration and refresh mode.
 
 Mode-specific `collector_config` keys:
+
+`payload_adapter` selects a registered `external.payload` decoder for pull modes. The default `standard_json` preserves the current object shape. A decoder may normalize a service-specific client list, but it cannot change the connection role, authorization or traffic ownership.
 
 ```text
 http_poll: url, status_url, data_url
@@ -220,7 +239,7 @@ Preview requires a draft `connection_id`. It validates the draft without saving 
 }
 ```
 
-HTTP 200 with top-level `ok: true` means the draft was normalized. Check `data.validation.ok` and `data.validation.readiness` for completeness (`ready` or `incomplete`). A saved connection can separately report `active` when its `connection_id` matches the selected runtime descriptor. Neither a ready draft nor that selection proves traffic delivery or grants runtime management authority.
+HTTP 200 with top-level `ok: true` means the draft was normalized. An accounting draft also checks the installed metrics descriptor and the configured loopback origin without contacting the service. An incompatible pair reports `compatible_metrics_endpoint` in the missing fields. Saving still checks exclusive ownership. Check `data.validation.ok` and `data.validation.readiness` for completeness (`ready` or `incomplete`). A saved connection can separately report `active` when its `connection_id` matches the selected runtime descriptor. Neither a ready draft nor that selection proves traffic delivery or grants runtime management authority.
 
 To create with `POST /api/v2/ui/external-connections`, omit both `connection_id` and `id`; the backend allocates the ID. `PUT /api/v2/ui/external-connections/<connection-id>` creates or fully replaces the record at that path. `PATCH` on the same path updates an existing record only. `system_id` is a mutable display identifier, not the connection's identity.
 
@@ -479,6 +498,7 @@ If the external runtime reports traffic accounting itself, the sample should be 
 {
   "requested_by": "external_client:<connection-id>",
   "collector": "external_connection:<connection-id>",
+  "use_script": false,
   "samples": [
     {
       "counter_key": "<connection-id>:<subject-id>:vpn",
@@ -496,9 +516,9 @@ If the external runtime reports traffic accounting itself, the sample should be 
 }
 ```
 
-The backend validates `metadata.connection_id` against `Settings -> Connections`. Unknown records are rejected; `external_management` records cannot submit traffic samples. Legacy `external_system_id` may still appear in stored/enriched metadata for compatibility, but it is not accepted as input identity.
+The backend validates `metadata.connection_id` against `Settings -> Connections`. An external collector ID and an explicit sample ID must agree. Disabled, unknown, management and display-only connections cannot submit samples. The backend derives the stored role and type from the registry. Legacy `external_system_id` may still appear in stored/enriched metadata for compatibility, but it is not accepted as input identity.
 
-Traffic accounting samples from external systems are not watchdog health signals by default. If an external VPN module reports its own response counter as fallback evidence, the sample metadata must explicitly declare the role:
+Traffic accounting samples from external systems are not watchdog health signals by default. A registered `vpn_dataplane` reporting actual responses on the VPN path can supply fallback evidence in sample metadata.
 
 ```json
 {
@@ -509,7 +529,7 @@ Traffic accounting samples from external systems are not watchdog health signals
 }
 ```
 
-External management clients and external network sources must not send this role.
+Other roles cannot claim a response signal. The legacy signal name `external_vpn_module_response` follows the same rule. Generic external samples cannot assert `watchdog_signal=dataplane` or claim the native `nftables` source. The existing validated accounting snapshot path preserves native counter evidence.
 
 Watchdog uses the active VPN dataplane adapter, not a hardcoded runtime name. When a ready `external_vpn_module` is the active adapter, watchdog can treat its authoritative traffic samples as runtime evidence and will not call Mihomo selector APIs. Automatic server failover is still adapter-specific: managed Mihomo can switch `vpn-auto`; an external runtime needs its own compatible failover/selector adapter before FWRouter can change nodes inside that external system. Without that adapter, a confirmed traffic stall is logged as `WATCHDOG_EXTERNAL_FAILOVER_UNAVAILABLE` instead of trying to switch Mihomo.
 

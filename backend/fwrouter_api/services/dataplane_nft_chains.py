@@ -25,7 +25,7 @@ def _external_ingress_immunity_lines() -> list[str]:
     for contract in external_ingress_contracts():
         interface = str(contract.get("ingress_interface") or "").strip()
         provider = str(contract.get("provider") or "external_ingress").strip() or "external_ingress"
-        if interface:
+        if interface and contract.get("service_traffic_policy") == "direct_immune":
             lines.append(f'        oifname "{interface}" accept comment "immunity: {provider} egress"')
     return lines
 

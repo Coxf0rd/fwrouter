@@ -119,7 +119,10 @@ def test_core_native_proof_preserves_live_read_order_and_rejects_stale_context(m
             "active_auto_server_id": None,
         },
     }
-    monkeypatch.setattr(service, "db_session", lambda: _connection_scope(connection))
+    from fwrouter_api.services import core_native_proof
+
+    assert service._collect_legacy_admission_core_native_proof is core_native_proof.collect_core_native_proof
+    monkeypatch.setattr(core_native_proof, "db_session", lambda: _connection_scope(connection))
     contexts = iter(({"runtime": 1}, {"runtime": 2}))
     monkeypatch.setattr(core_intent, "read_core_runtime_context", lambda: trace.append("core_context") or next(contexts))
     monkeypatch.setattr(core_intent, "read_core_intent_revision", lambda _connection: 7)

@@ -67,7 +67,7 @@ export default {
   settingsTitle: "Настройки и журнал",
   settingsSubtitle: "События, правила маршрутизации, подписки и диагностика.",
   journalHelp: "События и инструменты FWRouter",
-  updateRefilter: "Обновить Re-filter",
+  updateRefilter: "Обновить правила",
   currentPolicy: "Текущая политика",
   readPolicy: "Считать состояние",
   mainSettings: "Открыть настройки основного интерфейса",

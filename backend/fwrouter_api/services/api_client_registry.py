@@ -167,6 +167,11 @@ def valid_origin(value: object) -> bool:
         return False
 
 
+def is_registry_selector(value: object) -> bool:
+    return (isinstance(value, dict) and type(value.get("schema_version")) is int
+            and value == {"schema_version": 2, "provider": "client_registry_v1"})
+
+
 def validate_legacy_selector(value: object) -> dict[str, Any]:
     scope_re = re.compile(r"[a-z][a-z0-9.-]{0,63}")
     if (not isinstance(value, dict) or set(value) != LEGACY_SELECTOR_KEYS
@@ -459,7 +464,7 @@ def _pending_state(path: Path | None = None) -> dict[str, Any] | None:
                 raise ValueError("origin update cannot initialize registry")
         else:
             selector = json.loads(prepared.decode("utf-8"), object_pairs_hook=_strict_object)
-            if selector != {"schema_version": 2, "provider": "client_registry_v1"}:
+            if not is_registry_selector(selector):
                 raise ValueError("invalid prepared selector")
         value["_prepared"] = prepared
         return value
@@ -496,7 +501,7 @@ def selector_mode(*, selector_path: Path | None = None, fence_path: Path | None 
         if fenced is not None:
             raise RegistryError("API_CLIENT_CUTOVER_REQUIRED")
         return "legacy", validate_legacy_selector(selector)
-    if selector == {"schema_version": 2, "provider": "client_registry_v1"}:
+    if is_registry_selector(selector):
         if fenced is None:
             raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
         policy = load_policy(registry_path)
@@ -661,8 +666,7 @@ def publish_target(target: str, prepared: bytes, policy_revision: int) -> None:
         policy = _decode_policy(prepared)
         if policy["policy_revision"] != policy_revision:
             raise RegistryError("API_CLIENT_REGISTRY_INVALID")
-    elif json.loads(prepared.decode("utf-8"), object_pairs_hook=_strict_object) != {
-            "schema_version": 2, "provider": "client_registry_v1"}:
+    elif not is_registry_selector(json.loads(prepared.decode("utf-8"), object_pairs_hook=_strict_object)):
         raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
     previous = _read_fixed(path, MAX_REGISTRY_BYTES, required=False)
     if target in {"registry", "registry_origin"}:

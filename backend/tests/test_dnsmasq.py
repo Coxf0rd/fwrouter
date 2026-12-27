@@ -404,6 +404,17 @@ def test_reconcile_dnsmasq_rules_forces_android_connectivity_domains_direct(
     ]
 
 
+def test_tailscale_dns_fragment_is_listener_only(monkeypatch, tmp_path: Path) -> None:
+    fragment = tmp_path / "fwrouter-external-dns.conf"
+    monkeypatch.setattr(dnsmasq_service, "DNSMASQ_EXTERNAL_DNS_CONF_PATH", fragment)
+    text = dnsmasq_service._build_external_dnsmasq_text(["tailscale0", "tailscale0"])
+    fragment.write_text(text, encoding="utf-8")
+
+    assert text.splitlines()[-2:] == ["interface=tailscale0", "no-dhcp-interface=tailscale0"]
+    assert "dhcp-option-force" not in text
+    assert "100.64.0.0/10" not in text
+
+
 def test_reconcile_dnsmasq_rules_restarts_when_nftset_probe_is_unhealthy(
     monkeypatch,
     tmp_path: Path,
@@ -655,6 +666,7 @@ def test_reconcile_uses_real_discovery_for_lan_dhcp_hosts_and_capture_candidates
         "DNSMASQ_DHCP_DNS_CONF_PATH": tmp_path / "fwrouter-dhcp-dns.conf",
         "DNSMASQ_IPV6_LAN_CONF_PATH": tmp_path / "fwrouter-ipv6-lan.conf",
         "DNSMASQ_LOCAL_HOSTS_CONF_PATH": tmp_path / "fwrouter-local-hosts.conf",
+        "DNSMASQ_EXTERNAL_DNS_CONF_PATH": tmp_path / "fwrouter-external-dns.conf",
     }
     for name, path in paths.items():
         monkeypatch.setattr(dnsmasq_service, name, path)
@@ -717,6 +729,12 @@ def test_reconcile_uses_real_discovery_for_lan_dhcp_hosts_and_capture_candidates
     assert result["router_dns_ipv4"] == expected_addresses
     assert result["dns_capture"]["bindings"] == expected_bindings
     assert result["dns_capture"]["interfaces"] == ["bridge0", "lan0", "tun-custom", "vlan100"]
+    assert result["external_dns_interfaces"] == ["tailscale0"]
+    assert paths["DNSMASQ_EXTERNAL_DNS_CONF_PATH"].read_text(encoding="utf-8").splitlines()[-2:] == [
+        "interface=tailscale0",
+        "no-dhcp-interface=tailscale0",
+    ]
+    assert "100.64.0.1" not in paths["DNSMASQ_DHCP_DNS_CONF_PATH"].read_text(encoding="utf-8")
     assert paths["DNSMASQ_DHCP_DNS_CONF_PATH"].read_text(encoding="utf-8").splitlines()[-1] == (
         "dhcp-option-force=option:dns-server," + ",".join(expected_addresses)
     )

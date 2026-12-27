@@ -65,20 +65,31 @@ class UpdateGlobalRoutingRequest(BaseModel):
     run_now: bool = True
 
 
-class CustomHttpsProxyServerRequest(BaseModel):
+class CustomHttpsProxyServerRequest(BaseModel, extra="forbid"):
     server_name: str
     proxy_type: str = "http"
     host: str
     port: int
     username: str | None = None
     password: str | None = None
-    tls: bool = True
+    tls: bool = Field(default=True, description="Defaults to true for HTTP and false for SOCKS5.")
     sni: str | None = None
     skip_cert_verify: bool = False
     path: str | None = None
     vpn_auto: bool = False
     global_list: bool = True
     requested_by: str | None = "api"
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_proxy_fields(cls, values: object) -> object:
+        if not isinstance(values, dict):
+            return values
+        # Validation errors echo unknown input values. Never reflect proxy credentials.
+        fields = {k: v if k in cls.model_fields else None for k, v in values.items()}
+        if str(fields.get("proxy_type")).strip().lower() == "socks5":
+            fields.setdefault("tls", False)
+        return fields
 
 
 class ExpectedServerPreferences(BaseModel, strict=True, extra="forbid"):

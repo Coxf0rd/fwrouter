@@ -8,9 +8,8 @@ from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import get_db_path
-from fwrouter_api.db.connection import db_session
-from fwrouter_api.jobs.base import JobStatus, utc_now
+from fwrouter_api.db.connection import db_session, get_db_path, readonly_db_session_scope
+from fwrouter_api.jobs.base import PUBLIC_JOB_TYPES, JobStatus, utc_now
 from fwrouter_api.services.event_contract import isolated_event_context, sanitize_value
 from fwrouter_api.services.api_client_attribution import (
     attribution_from_snapshot,
@@ -465,10 +464,11 @@ def list_jobs(
     limit: int = 50,
     job_type: str | None = None,
     status: str | None = None,
+    summary: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return recent jobs, newest first."""
-
-    cleanup_stale_running_jobs()
+    """Read persisted summaries without cleanup. Preserve legacy full-list semantics."""
+    if not summary:
+        cleanup_stale_running_jobs()
 
     safe_limit = max(1, min(limit, 200))
 
@@ -484,6 +484,24 @@ def list_jobs(
         params.append(status)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+
+    if summary:
+        # Keep payloads, actor attribution, lock keys and diagnostics out of
+        # this query. Reading the queue must never expire a job or emit events.
+        with readonly_db_session_scope(), db_session() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT job_id, job_type, status, created_at
+                FROM jobs {where_sql}
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (*params, safe_limit),
+            ).fetchall()
+        return [
+            {**dict(row), "job_type": row["job_type"] if row["job_type"] in PUBLIC_JOB_TYPES else "other"}
+            for row in rows
+        ]
 
     with db_session() as connection:
         rows = connection.execute(

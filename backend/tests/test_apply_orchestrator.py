@@ -727,17 +727,23 @@ def test_core_only_selective_reapply_requires_owned_unchanged_policy(
     def unexpected(*args, **kwargs):
         pytest.fail("The history gate must not read native state or use a precompiled profile")
 
+    expect_missing = False
+
     def repair(**kwargs):
         assert case == "owned" and xray_writer_guard_is_held()
         assert kwargs["routing"]["applied_mode"] == "selective"
         assert kwargs["core_intent_revision"] == revision
         assert kwargs["input_data"]["core_only_selective"] is True
         assert kwargs["input_data"]["repair_owned_table"] is True
+        assert kwargs["input_data"].get("restore_missing_core_table", False) is expect_missing
         assert kwargs["extra"]["rules_effective"] is candidate
         return {"ok": True, "apply_id": "verified-reapply"}
 
     def commit(**kwargs):
         assert case == "owned" and kwargs["expected_apply_id"] == "verified-reapply"
+        if kwargs["expected_recovery_routing"] is not None:
+            assert kwargs["expected_recovery_routing"] == routing
+            assert type(kwargs["expected_selection_revision"]) is int
         return routing
 
     fallback = []
@@ -752,7 +758,7 @@ def test_core_only_selective_reapply_requires_owned_unchanged_policy(
     monkeypatch.setattr(dataplane_nft_artifacts, "get_dataplane_artifact_paths", lambda **_: files)
     monkeypatch.setattr(handlers, "vpn_runtime_owner_absent", lambda: case != "runtime-owner")
     monkeypatch.setattr(handlers, "_current_routing_drift", lambda **_: {
-        "detected": True, "live_probe": {"ok": case != "unknown-live", "mode": "direct"},
+        "detected": True, "live_probe": {"ok": case != "unknown-live", "mode": "direct", "table_exists": True},
     })
     monkeypatch.setattr(handlers, "_applied_manifest_routing_drift", lambda **_: {"detected": False})
     monkeypatch.setattr(handlers, "read_effective_rules_artifact", lambda *, fresh: candidate)
@@ -769,6 +775,65 @@ def test_core_only_selective_reapply_requires_owned_unchanged_policy(
         "enforcement_level": "unknown", "traffic_enforcement_guaranteed": False,
     })
     monkeypatch.setattr(results, "get_dataplane_capability", lambda: "unknown")
+    # Exercise the actual startup dispatch with the same receipt and policy
+    # permutations. The restricted job must never reach the normal fallback.
+    from fwrouter_api.services import bootstrap, apply_orchestrator_public, runtime_adapters
+
+    def dispatch(*, intent, payload, requested_by):
+        assert payload["require_core_only_reapply"] is True
+        assert payload["expected_core_revision"] == revision
+        assert payload["expected_core_snapshot"] == ["enabled", "managed", "clean"]
+        assert type(payload["expected_selection_revision"]) is int
+        return handlers._execute_set_global_mode(
+            {"job_id": "startup-recovery", "requested_by": requested_by}, payload,
+        )
+
+    if case not in {"runtime-owner", "dns-unverified"}:
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_adapters, "vpn_runtime_owner_absent", lambda: True)
+            patch.setattr("fwrouter_api.adapters.managed_components.MIHOMO_AVAILABLE", False)
+            patch.setattr(bootstrap, "probe_live_global_mode", lambda: {
+                "ok": case != "unknown-live", "mode": "direct", "table_exists": True,
+            })
+            patch.setattr(bootstrap, "_wait_for_startup_vpn_dataplane_ready", unexpected)
+            patch.setattr(bootstrap, "write_technical_log", lambda **kwargs: None)
+            patch.setattr(apply_orchestrator_public, "run_apply_mutation", dispatch)
+            startup = bootstrap.recover_startup_intended_routing()
+            assert startup["reapplied"] is (case == "owned")
+            if case in {"unknown-live", "missing-receipt", "wrong-revision", "wrong-plan", "changed-last-good"}:
+                assert "recovery" not in startup
+                assert startup["reapply_skip_reason"] == "core_only_selective_recovery_unproven"
+            elif case != "owned":
+                assert startup["recovery"]["code"] == "CORE_ONLY_RECOVERY_UNPROVEN"
+            assert fallback == []
+            if case == "owned":
+                # Boot may lose the whole table. A second observation under
+                # the writer guard must still prove absence before mutation.
+                missing = {"ok": False, "table_exists": False, "mode": "unknown",
+                           "error_code": "NFT_CHAIN_READ_FAILED"}
+                patch.setattr(bootstrap, "probe_live_global_mode", lambda: missing)
+                patch.setattr(bootstrap, "_read_startup_dataplane_payload", lambda: {"table_exists": False})
+                patch.setattr(handlers, "_current_routing_drift", lambda **kw: {
+                    "detected": True, "live_probe": missing,
+                })
+                for still_absent in (True, False):
+                    calls = []
+
+                    def observe(probe):
+                        assert probe == missing
+                        calls.append(xray_writer_guard_is_held())
+                        return len(calls) == 1 or still_absent
+
+                    patch.setattr(native_proof, "owned_nft_table_absent", observe)
+                    expect_missing = True
+                    cold = bootstrap.recover_startup_live_routing_from_persisted_mode()
+                    expect_missing = False
+                    assert calls == [False, True]
+                    assert cold["recovered"] is still_absent
+                    if not still_absent:
+                        assert cold["recovery"]["code"] == "CORE_ONLY_RECOVERY_UNPROVEN"
+                    assert fallback == []
+
     outcome = handlers._execute_set_global_mode(
         {"job_id": "synthetic-selective-reapply", "requested_by": "pytest"}, {"mode": "selective"},
     )
@@ -1702,3 +1767,141 @@ def test_future_subject_projection_keeps_inputs_and_matches_overrides_by_id(grou
         {"subject_id": "a", "desired_mode": target, "user": None, "server": server["a"]},
     ]
     assert rows == [{"subject_id": key, "desired_mode": "global"} for key in ("b", "c", "a")]
+
+@pytest.mark.parametrize("change", ["selection", "invalid-selection", "deleted", "routing", "unchanged"])
+def test_split_recovery_rechecks_selection_and_routing_inside_commit(change):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.apply_orchestrator_commits import _commit_global_mode
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+    from fwrouter_api.services.server_state import get_routing_global_state
+    from fwrouter_api.services.vpn_auto_selection_state import SELECTION_REVISION_KEY, read_selection_revision
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET desired_mode='selective', applied_mode='selective'")
+        connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                           "apply_state='clean' WHERE module_name='core'")
+        revision = read_core_intent_revision(connection)
+        selection = read_selection_revision(connection)
+        connection.execute(
+            "INSERT INTO apply_versions (apply_id, manifest_path, status, summary_json, core_intent_revision) "
+            "VALUES ('repair', 'synthetic', 'applied', '{}', ?)", (revision,),
+        )
+    before = get_routing_global_state()
+    with db_session() as connection:
+        if change in {"selection", "invalid-selection"}:
+            connection.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)",
+                               (SELECTION_REVISION_KEY, "true" if change == "invalid-selection" else str(selection + 1)))
+        if change == "routing":
+            connection.execute("UPDATE routing_global_state SET desired_mode='direct', apply_state='pending'")
+        if change == "deleted":
+            connection.execute("DELETE FROM routing_global_state")
+    current = get_routing_global_state()
+    arguments = dict(mode="selective", expected_core_revision=revision, expected_apply_id="repair",
+                     expected_core_snapshot=("enabled", "managed", "clean"), expected_selection_revision=selection,
+                     expected_recovery_routing=before)
+    if change == "unchanged":
+        assert _commit_global_mode(**arguments)["apply_state"] == "clean"
+    else:
+        reason = "SELECTION_INTENT_STALE" if "selection" in change else "ROUTING_INTENT_STALE"
+        with pytest.raises(RuntimeError, match=reason):
+            _commit_global_mode(**arguments)
+        assert get_routing_global_state() == current
+
+
+@pytest.mark.parametrize("case", ["missing", "race", "failed", "present", "changed-ip", "stale-ip", "unresolved"])
+def test_split_scoped_recovery_never_stages_admin_intent(monkeypatch, case):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_subject_handlers as handlers, dataplane_live
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET desired_mode='direct', applied_mode='direct', apply_state='clean'")
+        connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                           "apply_state='clean' WHERE module_name='core'")
+        connection.execute("INSERT INTO subjects (subject_id, subject_type, stable_key, desired_mode, applied_mode, "
+                           "apply_state, is_active) VALUES ('lan:test7','lan','lan:test7','direct','direct','clean',1)")
+        if case != "unresolved":
+            connection.execute("INSERT INTO subject_lan (subject_id, ip_address) VALUES ('lan:test7','192.0.2.21')")
+        before = dict(connection.execute("SELECT * FROM subjects WHERE subject_id='lan:test7'").fetchone())
+
+    def project(**kwargs):
+        if case == "changed-ip":
+            with db_session() as connection:
+                connection.execute("UPDATE subject_lan SET ip_address='192.0.2.22' WHERE subject_id='lan:test7'")
+        if case == "race":
+            with db_session() as connection:
+                connection.execute(
+                    "INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by) "
+                    "VALUES ('lan:test7', 'vpn', datetime('now', '+1 day'), 'user')"
+                )
+        return [before]
+
+    calls = []
+    monkeypatch.setattr(handlers, "_project_mode_change", project)
+    monkeypatch.setattr(handlers, "_stage_subject_admin_mode", lambda **kw: pytest.fail("staged"))
+    monkeypatch.setattr(handlers, "_commit_subject_admin_mode", lambda **kw: pytest.fail("committed"))
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", lambda **kw: calls.append(kw) or {"ok": case != "failed"})
+    ip = "192.0.2.22" if case == "stale-ip" else "192.0.2.21"
+    rule = f'ip saddr {ip} goto fwrouter_direct comment "scoped direct override: lan:test7"'
+    monkeypatch.setattr(dataplane_live, "_probe_live_global_mode_uncached", lambda: {
+        "ok": True, "raw_chain": rule if case in {"present", "stale-ip"} else "",
+    })
+    result = handlers._execute_set_subject_admin_mode(
+        {"job_id": "repair", "requested_by": "startup-scoped-subject-recovery"},
+        {"subject_id": "lan:test7", "mode": "direct"},
+    )
+    assert result["ok"] is (case in {"missing", "present", "stale-ip"})
+    assert len(calls) == int(case in {"missing", "failed", "stale-ip"})
+    if calls:
+        assert calls[0]["input_data"]["restore_scoped_rules"] == {"lan:test7": "direct"}
+    with db_session() as connection:
+        assert dict(connection.execute("SELECT * FROM subjects WHERE subject_id='lan:test7'").fetchone()) == before
+        if case == "race":
+            assert connection.execute("SELECT override_mode FROM subject_user_overrides "
+                                      "WHERE subject_id='lan:test7'").fetchone()[0] == "vpn"
+
+
+@pytest.mark.parametrize("change", ["pending", "server", "new-error", "deleted", "revision", "selection", "mismatch"])
+def test_split_startup_job_cannot_supersede_newer_global_intent(monkeypatch, change):
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services import apply_orchestrator_public as public, apply_orchestrator_global_handlers as handlers
+    from fwrouter_api.services.server_state import get_routing_global_state
+    from fwrouter_api.services.vpn_auto_selection_state import SELECTION_REVISION_KEY
+
+    _seed_clean_direct_server_mode_intent()
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET applied_mode='direct', desired_mode='direct'")
+        if change == "mismatch":
+            connection.execute("UPDATE routing_global_state SET desired_mode='selective'")
+    routing = get_routing_global_state(expire_ttl=False)
+    monkeypatch.setattr(handlers, "_current_routing_drift", lambda **kw: pytest.fail("stale job reached drift"))
+    monkeypatch.setattr(handlers, "_run_pipeline_for_state", lambda **kw: pytest.fail("stale job reached apply"))
+
+    def dispatch(*, intent, payload, requested_by):
+        assert len(payload["startup_routing_digest"]) == 64
+        with db_session() as connection:
+            if change == "selection":
+                connection.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)",
+                                   (SELECTION_REVISION_KEY, str(payload["expected_selection_revision"] + 1)))
+            elif change == "revision":
+                connection.execute("UPDATE settings SET value_json=? WHERE key='core.intent_revision'",
+                                   (str(payload["expected_core_revision"] + 1),))
+            elif change == "pending":
+                connection.execute("UPDATE routing_global_state SET desired_mode='vpn', apply_state='pending'")
+            elif change == "server":
+                connection.execute("UPDATE routing_global_state SET server_mode='fixed'")
+            elif change == "new-error":
+                connection.execute("UPDATE routing_global_state SET error_code='NEW', apply_state='failed'")
+            elif change == "deleted":
+                connection.execute("DELETE FROM routing_global_state")
+        before = get_routing_global_state(expire_ttl=False)
+        result = handlers._execute_set_global_mode({"requested_by": requested_by, "job_id": "repair"}, payload)
+        assert before == get_routing_global_state(expire_ttl=False)
+        return result
+
+    monkeypatch.setattr(public, "run_apply_mutation", dispatch)
+    result = public.apply_global_mode_immediately("direct", requested_by="startup-direct-recovery", startup_routing=routing)
+    assert not result["ok"] and result["code"] == {
+        "selection": "SELECTION_INTENT_STALE", "revision": "CORE_INTENT_STALE",
+    }.get(change, "ROUTING_INTENT_STALE")

@@ -720,3 +720,30 @@ def test_custom_server_transfer_redacts_credentials_by_default_and_imports_with_
     assert row is not None
     assert row["username"] == "carol"
     assert row["password"] == "secret-transfer"
+
+
+@pytest.mark.parametrize("route", ["https", "proxy"])
+def test_proxy_options_are_not_silently_discarded(monkeypatch, tmp_path, route):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    url = f"/api/v2/servers/custom/{route}"
+    payload = {"server_name": "Office", "host": "proxy.example.test", "port": 1080, "proxy_type": "socks5", "global_list": False}
+    with _client() as client:
+        for option in ({"tls": True}, {"sni": "example.test"}, {"skip_cert_verify": True}, {"path": "/test"}):
+            rejected = client.post(url, json={**payload, **option}).json()
+            assert rejected["ok"] is False
+            assert rejected["error"]["code"] == "CUSTOM_SERVER_OPTION_UNSUPPORTED"
+        invalid = client.post(url, json={**payload, "unknown_option": "private-value"})
+        assert invalid.status_code == 422
+        assert "private-value" not in invalid.text
+        created = client.post(url, json=payload).json()["data"]["custom_server"]["server"]
+        assert created["custom_proxy"]["tls"] is False
+        update = client.put(f"{url}/{created['server_id']}", json={**payload, "port": 1081, "sni": "example.test"})
+        assert update.json()["error"]["code"] == "CUSTOM_SERVER_OPTION_UNSUPPORTED"
+        with db_session() as connection:
+            row = connection.execute(
+                "SELECT port, tls, sni FROM server_custom_https_proxy WHERE server_id = ?", (created["server_id"],)
+            ).fetchone()
+            assert tuple(row) == (1080, 0, None)
+        https = client.post(url, json={**payload, "server_name": "HTTPS", "proxy_type": "http"}).json()
+        assert https["data"]["custom_server"]["server"]["custom_proxy"]["tls"] is True

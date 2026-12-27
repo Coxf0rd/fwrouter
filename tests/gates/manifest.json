@@ -2225,6 +2225,34 @@
       "duration_measured_seconds": null,
       "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
       "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_external_service_roles",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_external_service_roles.py",
+      "primary_level": "L3",
+      "risk_notes": "In-process API and temporary database. No live collectors or credentials.",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 60,
+      "execution_group": "local-integration",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "backend/tests/conftest.py",
       "id": "test_external_ingress",
       "isolation": "temporary test state and fake adapters per backend conftest",
       "max_artifact_bytes": 1048576,
@@ -3584,6 +3612,34 @@
       "path": "backend/tests/test_runtime_adapters.py",
       "primary_level": "L1",
       "risk_notes": "file-level default; node overrides may refine mixed tests",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "services-events",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "runtime",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_adapter_extension_points",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_adapter_extension_points.py",
+      "primary_level": "L1",
+      "risk_notes": "Registry metadata and sink admission only. No transport execution.",
       "runtime_dependencies": [
         "Python 3.11",
         "pytest (project dev constraint)"
@@ -5018,6 +5074,34 @@
       "path": "backend/tests/test_xray_debounce.py",
       "primary_level": "L1",
       "risk_notes": "file-level default; node overrides may refine mixed tests",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "routing-adapters",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "xray",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_xray_docker_unavailable",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_xray_docker_unavailable.py",
+      "primary_level": "L1",
+      "risk_notes": "Fake process and selector only. Real Docker and subprocess execution are forbidden.",
       "runtime_dependencies": [
         "Python 3.11",
         "pytest (project dev constraint)"
@@ -7567,7 +7651,7 @@
       "runner": "node"
     }
   ],
-  "version": "2026.11.05.2",
+  "version": "2026.12.27.1",
   "node_execution_profiles": [
     {
       "nodeid": "tests/application_acceptance/test_browser_locale.py::test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate",

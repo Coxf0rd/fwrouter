@@ -7,6 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from fwrouter_api.adapters.rule_sources.git import GitTransport
 from fwrouter_api.adapters.rules_sources import (
     RulesSourceAdapter,
     RulesSourceFetchError,
@@ -565,9 +566,9 @@ def test_populated_static_direct_rules_have_distinct_effective_count(monkeypatch
 
 def test_big_vpn_git_source_requires_explicit_paths() -> None:
     with pytest.raises(RulesSourceFetchError) as exc_info:
-        RulesSourceAdapter._parse_git_source(
+        RulesSourceAdapter()._fetch_channel(
             "big_vpn",
-            "git+https://github.com/1andrevich/Re-filter-lists.git?ref=main",
+            ["git+https://github.com/1andrevich/Re-filter-lists.git?ref=main"],
         )
 
     assert exc_info.value.code == "RULES_SOURCE_POLICY_VIOLATION"
@@ -614,7 +615,7 @@ def test_github_git_source_fetches_commit_date_without_clone(
 
     adapter = RulesSourceAdapter(http_get=_fake_http_get)
     monkeypatch.setattr(
-        adapter,
+        GitTransport,
         "_run_git",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("git clone fallback should not be used")),
     )

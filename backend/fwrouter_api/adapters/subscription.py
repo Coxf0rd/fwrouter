@@ -2,19 +2,23 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-import base64
 import errno
 import hashlib
 import json
-import re
 import socket
 import ssl
 from typing import Any
+from types import MappingProxyType
 from urllib.parse import urlparse
 
 import httpx
 import yaml
 
+from fwrouter_api.adapters.registry import CONTRACT_VERSION, AdapterContractError, AdapterRegistry, check_version
+from fwrouter_api.adapters.subscriptions.catalog import registrations
+from fwrouter_api.adapters.subscriptions.formats import (
+    _decode_base64_subscription, _looks_like_placeholder, _non_empty_lines,
+)
 from fwrouter_api.adapters.protocol_integration import (
     normalize_protocol_proxy,
     parse_ini_protocol_payload,
@@ -172,28 +176,6 @@ SUBSCRIPTION_REQUEST_PROFILES: dict[str, SubscriptionRequestProfile] = {
 }
 
 
-CURRENT_PARSER_FORMAT = "clash_yaml"
-FULL_PAYLOAD_FORMAT_RANK: dict[str, int] = {
-    "base64_subscription": 40,
-    "plain_uri_lines": 40,
-    "json_profile": 30,
-    "clash_yaml": 20,
-}
-URI_SCHEME_RE = re.compile(
-    r"^[a-zA-Z][a-zA-Z0-9+.-]*://",
-    re.IGNORECASE,
-)
-PLACEHOLDER_MARKERS = (
-    "unsupported app",
-    "unsupported client",
-    "not supported",
-    "не поддерживается",
-    "передачу hwid",
-    "enable hwid",
-    "hwid",
-)
-
-
 def _safe_url_metadata(url: str) -> dict[str, Any]:
     parsed = urlparse(url)
     hostname = parsed.hostname or ""
@@ -267,10 +249,6 @@ def _base_fetch_metadata(
     }
 
 
-def _non_empty_lines(text: str) -> list[str]:
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
 def _stable_digest(value: bytes | str) -> str:
     data = value if isinstance(value, bytes) else value.encode("utf-8")
     return hashlib.sha256(data).hexdigest()
@@ -297,47 +275,6 @@ def _canonical_json(value: Any) -> str:
 def _runtime_name(display_name: str, server_id: str) -> str:
     suffix = server_id.removeprefix("sub:")[:8]
     return f"{display_name} [{suffix}]" if display_name else f"subscription [{suffix}]"
-
-
-def _looks_like_placeholder(text: str, *, names: list[str] | None = None) -> bool:
-    haystack = text.lower()
-    if any(marker in haystack for marker in PLACEHOLDER_MARKERS):
-        return True
-    if names:
-        joined = "\n".join(names).lower()
-        if any(marker in joined for marker in PLACEHOLDER_MARKERS):
-            return True
-    return False
-
-
-def _decode_base64_subscription(text: str) -> str | None:
-    compact = "".join(text.strip().split())
-    if not compact:
-        return None
-    try:
-        decoded = base64.b64decode(
-            compact + "=" * (-len(compact) % 4),
-            validate=False,
-        )
-        decoded_text = decoded.decode("utf-8", errors="replace")
-    except Exception:
-        return None
-    lines = _non_empty_lines(decoded_text)
-    if any(URI_SCHEME_RE.match(line) for line in lines):
-        return decoded_text
-    return None
-
-
-def _raw_payload_entries(text: str, detection: SubscriptionPayloadDetection) -> Any:
-    if detection.detected_format == "base64_subscription":
-        return _non_empty_lines(_decode_base64_subscription(text) or "")
-    if detection.detected_format == "plain_uri_lines":
-        return _non_empty_lines(text)
-    if detection.detected_format == "json_profile":
-        return json.loads(text)
-    if detection.detected_format == "clash_yaml":
-        return yaml.safe_load(text) or {}
-    return text
 
 
 def _country_code_from_display_name(name: str) -> str | None:
@@ -458,23 +395,6 @@ def _xray_outbound_to_proxy(outbound: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _walk_json_vless_outbounds(payload: Any) -> list[dict[str, Any]]:
-    outbounds: list[dict[str, Any]] = []
-    def walk(value: Any) -> None:
-        if isinstance(value, dict):
-            if isinstance(value.get("outbounds"), list):
-                for outbound in value["outbounds"]:
-                    if isinstance(outbound, dict):
-                        outbounds.append(outbound)
-            for child in value.values():
-                walk(child)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child)
-    walk(payload)
-    return outbounds
-
-
 def _json_profile_objects(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
         return [payload] if isinstance(payload.get("outbounds"), list) else []
@@ -563,12 +483,11 @@ def _logical_proxy_from_json_profile(profile: dict[str, Any]) -> tuple[dict[str,
         if isinstance(item, dict) and isinstance(item.get("strategy"), dict)
     }
     source_semantic = "least_load" if "leastload" in strategies else "unspecified"
+    # The normalized runtime object belongs to the protocol adapter. Do not
+    # maintain a second list of protocol-specific credentials and transport keys.
     proxy = {
+        **primary["runtime"],
         "name": display_name,
-        "type": str(primary.get("protocol") or "vless"),
-        "server": primary.get("host"),
-        "port": primary.get("port"),
-        "network": primary.get("network"),
         "_fwrouter_topology": {
             "kind": "logical_profile",
             "endpoints": endpoints,
@@ -580,13 +499,6 @@ def _logical_proxy_from_json_profile(profile: dict[str, Any]) -> tuple[dict[str,
             "unsupported": unsupported,
         },
     }
-    if primary.get("security"):
-        proxy["security"] = primary.get("security")
-        proxy["tls"] = primary.get("security") in {"tls", "reality"}
-    runtime = primary.get("runtime") if isinstance(primary.get("runtime"), dict) else {}
-    for key in ("uuid", "flow", "servername", "client-fingerprint", "reality-opts", "grpc-opts", "ws-opts", "xhttp-opts"):
-        if key in runtime:
-            proxy[key] = runtime[key]
     return proxy, proxy["_fwrouter_topology"]
 
 
@@ -651,7 +563,17 @@ def parse_subscription_payload(
     text: str,
     *,
     metadata: dict[str, Any] | None = None,
+    contract_version: int = CONTRACT_VERSION,
 ) -> SubscriptionRefreshResult:
+    try:
+        check_version(contract_version)
+    except AdapterContractError as exc:
+        return SubscriptionRefreshResult(
+            status=SubscriptionRefreshStatus.FAILED, error_code="SUBSCRIPTION_FORMAT_UNSUPPORTED",
+            message="Unsupported subscription adapter contract.",
+            error_message="Unsupported subscription adapter contract.",
+            metadata={**(metadata or {}), "adapter_error_code": exc.code},
+        )
     detection = detect_subscription_payload(
         text,
         content_type=(metadata or {}).get("content_type"),
@@ -664,63 +586,100 @@ def parse_subscription_payload(
             error_message="Provider returned placeholder or unsupported-client content.",
             metadata={**(metadata or {}), **detection.to_metadata()},
         )
-    if detection.detected_format == "clash_yaml":
-        return parse_mihomo_subscription_yaml(text, metadata={**(metadata or {}), **detection.to_metadata()})
-    if detection.detected_format == "wireguard_ini":
-        parsed = parse_ini_protocol_payload(text)
-        if parsed is None or parsed.issues or not parsed.proxy:
-            issue = parsed.issues[0] if parsed and parsed.issues else None
-            return SubscriptionRefreshResult(
-                status=SubscriptionRefreshStatus.FAILED,
-                message="Subscription protocol configuration is invalid.",
-                error_code="SUBSCRIPTION_PROTOCOL_ENTRY_INVALID",
-                error_message="A protocol endpoint field failed validation.",
-                metadata={
-                    **(metadata or {}), **detection.to_metadata(), "parsed_count": 0,
-                    "protocol_validation_failure_count": 1,
-                    "entry_diagnostics": [{"index": 1, "category": "protocol_validation_failure",
-                                           "reason": issue.code if issue else "invalid_protocol_payload",
-                                           "field": issue.field if issue else "ini"}],
-                },
-            )
-        server = _server_from_proxy_dict(
-            parsed.proxy,
-            identity=text,
-            parser_format="wireguard_ini",
-            source_format="wireguard_ini",
+    context = {**(metadata or {}), **detection.to_metadata()}
+    try:
+        selected = SUBSCRIPTION_REGISTRY.select(
+            "subscription", detection.detected_format, version=contract_version, requires=("parse",),
         )
-        if server is None:
-            return SubscriptionRefreshResult(
-                status=SubscriptionRefreshStatus.FAILED,
-                message="Subscription contains no usable servers.",
-                error_code="SUBSCRIPTION_SERVERS_EMPTY",
-                error_message="No supported entries were parsed.",
-                metadata={**(metadata or {}), **detection.to_metadata(), "parsed_count": 0},
-            )
-        return SubscriptionRefreshResult(
-            status=SubscriptionRefreshStatus.SUCCESS,
-            servers=[server],
-            message="Subscription parsed successfully.",
-            metadata={**(metadata or {}), **detection.to_metadata(), "parsed_count": 1,
-                      "protocol_integrations": _protocol_integration_metadata([server])},
-        )
-    if detection.detected_format == "base64_subscription":
-        servers, diagnostics = _servers_from_uri_lines(
-            _non_empty_lines(_decode_base64_subscription(text) or ""),
-            source_format="base64_subscription",
-        )
-    elif detection.detected_format == "plain_uri_lines":
-        servers, diagnostics = _servers_from_uri_lines(_non_empty_lines(text), source_format="plain_uri_lines")
-    elif detection.detected_format == "json_profile":
-        servers, diagnostics = _servers_from_json_profile(json.loads(text))
-    else:
+    except AdapterContractError as exc:
+        if exc.code != "ADAPTER_NOT_REGISTERED":
+            context["adapter_error_code"] = exc.code
         return SubscriptionRefreshResult(
             status=SubscriptionRefreshStatus.FAILED,
             message="Subscription format is unsupported.",
             error_code="SUBSCRIPTION_FORMAT_UNSUPPORTED",
             error_message=detection.unsupported_reason or "unsupported_format",
-            metadata={**(metadata or {}), **detection.to_metadata()},
+            metadata=context,
         )
+    return _FORMATS[selected.adapter_id].read(text, context)
+
+
+def _read_wireguard(text: str, metadata: dict[str, Any]) -> SubscriptionRefreshResult:
+    parsed = parse_ini_protocol_payload(text)
+    if parsed is None or parsed.issues or not parsed.proxy:
+        issue = parsed.issues[0] if parsed and parsed.issues else None
+        return SubscriptionRefreshResult(
+            status=SubscriptionRefreshStatus.FAILED,
+            message="Subscription protocol configuration is invalid.",
+            error_code="SUBSCRIPTION_PROTOCOL_ENTRY_INVALID",
+            error_message="A protocol endpoint field failed validation.",
+            metadata={
+                **metadata, "parsed_count": 0,
+                "protocol_validation_failure_count": 1,
+                "entry_diagnostics": [{"index": 1, "category": "protocol_validation_failure",
+                                       "reason": issue.code if issue else "invalid_protocol_payload",
+                                       "field": issue.field if issue else "ini"}],
+            },
+        )
+    server = _server_from_proxy_dict(
+        parsed.proxy,
+        identity=text,
+        parser_format="wireguard_ini",
+        source_format="wireguard_ini",
+    )
+    if server is None:
+        return SubscriptionRefreshResult(
+            status=SubscriptionRefreshStatus.FAILED,
+            message="Subscription contains no usable servers.",
+            error_code="SUBSCRIPTION_SERVERS_EMPTY",
+            error_message="No supported entries were parsed.",
+            metadata={**metadata, "parsed_count": 0},
+        )
+    return SubscriptionRefreshResult(
+        status=SubscriptionRefreshStatus.SUCCESS,
+        servers=[server],
+        message="Subscription parsed successfully.",
+        metadata={**metadata, "parsed_count": 1,
+                  "protocol_integrations": _protocol_integration_metadata([server])},
+    )
+
+
+def _read_uri_lines(text: str, metadata: dict[str, Any]) -> SubscriptionRefreshResult:
+    entries = _servers_from_uri_lines(_non_empty_lines(text), source_format="plain_uri_lines")
+    return _finish_entries(*entries, metadata)
+
+
+def _read_base64(text: str, metadata: dict[str, Any]) -> SubscriptionRefreshResult:
+    lines = _non_empty_lines(_decode_base64_subscription(text) or "")
+    return _finish_entries(*_servers_from_uri_lines(lines, source_format="base64_subscription"), metadata)
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate subscription field.")
+        result[key] = value
+    return result
+
+
+def _read_json(text: str, metadata: dict[str, Any]) -> SubscriptionRefreshResult:
+    try:
+        profile = json.loads(text, object_pairs_hook=_unique_json_fields)
+    except (ValueError, RecursionError):
+        return SubscriptionRefreshResult(
+            status=SubscriptionRefreshStatus.FAILED,
+            message="Invalid subscription JSON.",
+            error_code="SUBSCRIPTION_JSON_INVALID",
+            error_message="Subscription JSON has invalid or ambiguous fields.",
+            metadata=metadata,
+        )
+    return _finish_entries(*_servers_from_json_profile(profile), metadata)
+
+
+def _finish_entries(
+    servers: list[SubscriptionServer], diagnostics: list[dict[str, Any]], metadata: dict[str, Any],
+) -> SubscriptionRefreshResult:
     protocol_failures = [
         item for item in diagnostics if item.get("category") == "protocol_validation_failure"
     ]
@@ -731,8 +690,7 @@ def parse_subscription_payload(
             error_code="SUBSCRIPTION_PROTOCOL_ENTRY_INVALID",
             error_message="A protocol endpoint field failed validation.",
             metadata={
-                **(metadata or {}),
-                **detection.to_metadata(),
+                **metadata,
                 "parsed_count": len(servers),
                 "protocol_integrations": _protocol_integration_metadata(servers),
                 "protocol_validation_failure_count": len(protocol_failures),
@@ -746,8 +704,7 @@ def parse_subscription_payload(
             error_code="SUBSCRIPTION_SERVERS_EMPTY",
             error_message="No supported entries were parsed.",
             metadata={
-                **(metadata or {}),
-                **detection.to_metadata(),
+                **metadata,
                 "parsed_count": 0,
                 "unsupported_count": len(diagnostics),
                 "entry_diagnostics": diagnostics,
@@ -761,8 +718,7 @@ def parse_subscription_payload(
         servers=servers,
         message="Subscription parsed successfully.",
         metadata={
-            **(metadata or {}),
-            **detection.to_metadata(),
+            **metadata,
             "parsed_count": len(servers),
             "protocol_integrations": _protocol_integration_metadata(servers),
             "servers_count": len(servers),
@@ -774,16 +730,6 @@ def parse_subscription_payload(
             "entry_diagnostics": diagnostics[:50],
         },
     )
-
-
-def _json_profile_entry_count(payload: Any) -> int:
-    if isinstance(payload, list):
-        return len(payload)
-    if isinstance(payload, dict):
-        outbounds = payload.get("outbounds")
-        if isinstance(outbounds, list):
-            return len(outbounds)
-    return 1
 
 
 def detect_subscription_payload(text: str, *, content_type: str | None = None) -> SubscriptionPayloadDetection:
@@ -799,73 +745,25 @@ def detect_subscription_payload(text: str, *, content_type: str | None = None) -
             unsupported_reason="empty_payload",
         )
 
-    if stripped.lower().startswith("[interface]") and "[peer]" in stripped.lower():
-        placeholder = _looks_like_placeholder(text)
+    for item in _FORMATS.values():
+        match = item.detect(text)
+        if match is None:
+            continue
+        count, placeholder = match
+        if type(count) is not int or count < 0 or type(placeholder) is not bool:
+            raise AdapterContractError("ADAPTER_DETECTION_INVALID")
         return SubscriptionPayloadDetection(
-            detected_format="wireguard_ini",
-            raw_entry_count=1,
-            parseable_by_current_parser=not placeholder,
+            detected_format=item.adapter_id,
+            raw_entry_count=count,
+            parseable_by_current_parser=item.legacy_parseable and not placeholder,
             provider_placeholder=placeholder,
-            unsupported_reason="provider_placeholder" if placeholder else None,
-        )
-
-    try:
-        parsed_yaml = yaml.safe_load(text)
-    except yaml.YAMLError:
-        parsed_yaml = None
-    if isinstance(parsed_yaml, dict) and isinstance(parsed_yaml.get("proxies"), list):
-        proxies = parsed_yaml.get("proxies") or []
-        names = [
-            str(proxy.get("name") or "")
-            for proxy in proxies
-            if isinstance(proxy, dict)
-        ]
-        placeholder = _looks_like_placeholder(text, names=names)
-        return SubscriptionPayloadDetection(
-            detected_format=CURRENT_PARSER_FORMAT,
-            raw_entry_count=len(proxies),
-            parseable_by_current_parser=not placeholder,
-            provider_placeholder=placeholder,
-            unsupported_reason="provider_placeholder" if placeholder else None,
+            unsupported_reason=(
+                "provider_placeholder" if placeholder else
+                None if item.legacy_parseable else "format_not_supported_by_current_parser"
+            ),
         )
 
     lines = _non_empty_lines(text)
-    if lines and any(URI_SCHEME_RE.match(line) for line in lines):
-        placeholder = _looks_like_placeholder(text)
-        return SubscriptionPayloadDetection(
-            detected_format="plain_uri_lines",
-            raw_entry_count=len(lines),
-            parseable_by_current_parser=False,
-            provider_placeholder=placeholder,
-            unsupported_reason="provider_placeholder" if placeholder else "format_not_supported_by_current_parser",
-        )
-
-    decoded_text = _decode_base64_subscription(text)
-    if decoded_text is not None:
-        decoded_lines = _non_empty_lines(decoded_text)
-        placeholder = _looks_like_placeholder(decoded_text)
-        return SubscriptionPayloadDetection(
-            detected_format="base64_subscription",
-            raw_entry_count=len(decoded_lines),
-            parseable_by_current_parser=False,
-            provider_placeholder=placeholder,
-            unsupported_reason="provider_placeholder" if placeholder else "format_not_supported_by_current_parser",
-        )
-
-    try:
-        parsed_json = json.loads(text)
-    except json.JSONDecodeError:
-        parsed_json = None
-    if parsed_json is not None:
-        placeholder = _looks_like_placeholder(text)
-        return SubscriptionPayloadDetection(
-            detected_format="json_profile",
-            raw_entry_count=_json_profile_entry_count(parsed_json),
-            parseable_by_current_parser=False,
-            provider_placeholder=placeholder,
-            unsupported_reason="provider_placeholder" if placeholder else "format_not_supported_by_current_parser",
-        )
-
     placeholder = _looks_like_placeholder(text)
     return SubscriptionPayloadDetection(
         detected_format="unsupported",
@@ -961,12 +859,7 @@ class HttpMihomoSubscriptionAdapter(SubscriptionAdapter):
         *,
         request_profiles: list[SubscriptionRequestProfile] | None = None,
     ) -> list[SubscriptionFetchResult]:
-        """Fetch explicit profiles for diagnostics or future parser rollout.
-
-        Normal refresh does not call this method, so ordinary production refresh
-        remains a single legacy-profile network fetch until Phase 2C can parse
-        and persist non-YAML payloads.
-        """
+        """Fetch the selected profiles for diagnostics and normal refresh."""
 
         profiles = request_profiles or [
             LEGACY_FLCLASH_PROFILE,
@@ -1030,7 +923,7 @@ def _choose_preferred_parsed_fetch_result(
         if result.ok
         and result.detection is not None
         and not result.detection.provider_placeholder
-        and result.detection.detected_format in FULL_PAYLOAD_FORMAT_RANK
+        and result.detection.detected_format in _FORMATS
         and result.detection.raw_entry_count > 0
     ]
     if not candidates:
@@ -1045,7 +938,7 @@ def _choose_preferred_parsed_fetch_result(
     selected = max(
         preferred,
         key=lambda item: (
-            FULL_PAYLOAD_FORMAT_RANK[item[0].detection.detected_format],
+            _FORMATS[item[0].detection.detected_format].rank,
             item[0].detection.raw_entry_count,
         ),
     )
@@ -1065,6 +958,25 @@ def _country_code_from_regional_indicator_emoji(text: str) -> str | None:
     return None
 
 
+class _SubscriptionLoader(yaml.SafeLoader):
+    """Reject duplicate explicit keys while preserving YAML merge precedence."""
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        if isinstance(node, yaml.MappingNode):
+            seen = set()
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    continue
+                key = self.construct_object(key_node, deep=False)
+                try:
+                    if key in seen:
+                        raise yaml.YAMLError("Duplicate subscription field.")
+                    seen.add(key)
+                except TypeError as exc:
+                    raise yaml.YAMLError("Invalid subscription field.") from exc
+        return super().construct_mapping(node, deep=deep)
+
+
 def parse_mihomo_subscription_yaml(
     text: str,
     *,
@@ -1073,13 +985,13 @@ def parse_mihomo_subscription_yaml(
     """Parse Mihomo/Clash YAML subscription text."""
 
     try:
-        parsed = yaml.safe_load(text) or {}
-    except yaml.YAMLError as exc:
+        parsed = yaml.load(text, Loader=_SubscriptionLoader) or {}
+    except (yaml.YAMLError, RecursionError, ValueError):
         return SubscriptionRefreshResult(
             status=SubscriptionRefreshStatus.FAILED,
             message="Subscription YAML parse failed.",
             error_code="SUBSCRIPTION_YAML_INVALID",
-            error_message=str(exc),
+            error_message="Subscription YAML has invalid or ambiguous fields.",
             metadata=metadata or {},
         )
 
@@ -1243,4 +1155,13 @@ def parse_mihomo_subscription_yaml(
     )
 
 
+_REGISTERED_FORMATS = registrations(
+    read_wireguard=_read_wireguard,
+    read_clash=lambda text, context: parse_mihomo_subscription_yaml(text, metadata=context),
+    read_uri_lines=_read_uri_lines,
+    read_base64=_read_base64,
+    read_json=_read_json,
+)
+SUBSCRIPTION_REGISTRY = AdapterRegistry(item.manifest() for item in _REGISTERED_FORMATS)
+_FORMATS = MappingProxyType({item.adapter_id: item for item in _REGISTERED_FORMATS})
 DEFAULT_SUBSCRIPTION_ADAPTER = HttpMihomoSubscriptionAdapter()

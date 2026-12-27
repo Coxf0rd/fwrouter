@@ -684,8 +684,8 @@
       const missingFields = readiness && Array.isArray(readiness.missing_fields) ? readiness.missing_fields : [];
       const infoItems = [
         system.connection_id ? ["connection_id", system.connection_id] : null,
-        system.integration_mode ? [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)] : null,
-        system.refresh_mode ? [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)] : null,
+        system.connection_type !== "display_only" && system.integration_mode ? [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)] : null,
+        connectionType !== "display_only" && system.refresh_mode ? [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)] : null,
         system.replacement_target ? [t("settings.connections.info.replaces"), replacementTargetLabel(system.replacement_target)] : null,
         system.runtime_type ? [t("settings.connections.info.runtime"), system.runtime_type] : null,
         system.location ? [t("settings.connections.info.location"), connectionLocationLabel(system.location)] : null,
@@ -693,8 +693,8 @@
         readiness?.state ? [t("settings.connections.info.readiness"), readinessLabel(readiness.state)] : null,
         readinessDetails.active_as_runtime_adapter ? [t("settings.connections.info.runtime_adapter"), t("runtime.active")] : null,
         readinessDetails.runtime_adapter_role ? [t("settings.connections.info.role"), readinessDetails.runtime_adapter_role] : null,
-        readinessDetails.tcp_redir_port_present === false ? ["TCP redir", t("settings.connections.not_set")] : null,
-        readinessDetails.udp_tproxy_port_present === false ? ["UDP TProxy", t("settings.connections.not_set")] : null,
+        readinessDetails.role === "vpn_dataplane" && readinessDetails.tcp_redir_port_present === false ? ["TCP redir", t("settings.connections.not_set")] : null,
+        readinessDetails.role === "vpn_dataplane" && readinessDetails.udp_tproxy_port_present === false ? ["UDP TProxy", t("settings.connections.not_set")] : null,
         missingFields.length ? [t("settings.connections.info.missing"), missingFields.join(", ")] : null,
         system.last_seen_at ? [t("settings.connections.info.last_seen"), formatTs(system.last_seen_at)] : null,
         system.last_action ? [t("settings.connections.info.action"), system.last_action] : null,
@@ -725,7 +725,7 @@
           </div>
           <div class="settings-system-row__badges">
             <span class="pill settings-system-row__kind">${escapeHtml(kindLabel[kind] || kind)}</span>
-            ${connectionType ? `<span class="pill settings-system-row__kind">${escapeHtml(connectionTypeLabel(connectionType))}</span>` : ""}
+            ${connectionType ? `<span class="pill settings-system-row__kind">${escapeHtml(connectionRoleLabel(system))}</span>` : ""}
             ${count ? `<span class="pill mono">${escapeHtml(String(count))}</span>` : ""}
             <button
               class="pill settings-system-row__toggle${visible ? " is-shown" : " is-hidden"}"
@@ -765,8 +765,7 @@
 
   function settingsSystemI18nKey(system, field) {
     const systemId = String(system?.system_id || "").trim();
-    const builtinIds = new Set(["lan", "external_network_source", "vless_client", "vpn_runtime", "mihomo", "tailscale", "docker", "host"]);
-    if (!builtinIds.has(systemId)) return "";
+    if (!systemId || system?.custom) return "";
     return `display.system.${field}.${systemId}`;
   }
 
@@ -786,6 +785,15 @@
       if (description !== key) return description;
     }
     return String(system?.description || system?.status_text || "").trim();
+  }
+
+  function connectionRoleLabel(system) {
+    const role = system.api_guide?.role || system.readiness?.details?.role;
+    if (role === "traffic_accounting") return t("settings.connections.role.traffic_accounting");
+    if (role === "explicit_client_runtime") return t("settings.connections.replacement_external_client");
+    if (role === "vpn_dataplane") return t("settings.connections.replacement_vpn_dataplane");
+    if (role === "unsupported") return t("settings.connections.target_unavailable");
+    return connectionTypeLabel(system.connection_type);
   }
 
   function connectionTypeLabel(value) {
@@ -823,11 +831,21 @@
     return raw || "—";
   }
 
+  function runtimeReplacementTargets() {
+    const targets = settingsWorkspace?.runtime_replacement_targets;
+    return Array.isArray(targets) ? targets : [];
+  }
+
   function replacementTargetLabel(value) {
     const raw = String(value || "").toLowerCase();
-    if (raw === "mihomo") return t("settings.connections.replacement_vpn_dataplane");
-    if (raw === "xray") return t("settings.connections.replacement_external_client");
-    return raw || "—";
+    const targets = runtimeReplacementTargets();
+    const target = targets.find((item) => item.target === raw);
+    if (!target) return raw || "—";
+    const label = target.role === "vpn_dataplane"
+      ? t("settings.connections.replacement_vpn_dataplane")
+      : t("settings.connections.replacement_external_client");
+    return targets.some((item) => item.role === target.role && item.target !== raw)
+      ? `${label} (${raw})` : label;
   }
 
   function connectionLocationLabel(value) {
@@ -905,9 +923,9 @@
       [t("settings.connections.info.connection_id"), system.connection_id || ""],
       [t("settings.connections.info.requested_by"), system.requested_by || ""],
       [t("settings.connections.info.collector"), system.collector || ""],
-      [t("settings.connections.info.role"), connectionTypeLabel(system.connection_type)],
-      [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)],
-      [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)],
+      [t("settings.connections.info.role"), connectionRoleLabel(system)],
+      [t("settings.connections.info.integration"), system.connection_type === "display_only" ? "" : integrationModeLabel(system.integration_mode)],
+      [t("settings.connections.info.refresh"), system.connection_type === "display_only" ? "" : refreshModeLabel(system.refresh_mode)],
       [t("settings.connections.info.replaces"), replacementTargetLabel(system.replacement_target)],
       [t("settings.connections.info.runtime"), system.runtime_type || ""],
       [t("settings.connections.info.location"), connectionLocationLabel(system.location)],
@@ -943,7 +961,7 @@
         <div class="settings-connection-dialog__head">
           <div>
             <h3>${escapeHtml(title)}</h3>
-            <div class="settings-connection-detail__subtitle">${escapeHtml(connectionTypeLabel(system.connection_type))}</div>
+            <div class="settings-connection-detail__subtitle">${escapeHtml(connectionRoleLabel(system))}</div>
           </div>
           <button class="settings-connection-dialog__close" type="button" data-settings-connection-detail-close aria-label="${escapeHtml(t("settings.connections.close"))}">×</button>
         </div>
@@ -1011,7 +1029,8 @@
     const refreshMode = normalizeRefreshMode(system.refresh_mode, integrationMode);
     const endpoints = keyValueLine(system.endpoints || {});
     const collectorConfig = JSON.stringify(system.collector_config || JSON.parse(externalCollectorPlaceholder(integrationMode, refreshMode)), null, 2);
-    const showRuntime = connectionType !== "external_management";
+    const displayOnly = connectionType === "display_only";
+    const showRuntime = !displayOnly && connectionType !== "external_management";
     return `
       <form
         class="settings-connection-detail__edit"
@@ -1026,7 +1045,7 @@
           </label>
           <label class="field">
             <span>${escapeHtml(t("html.settings.type"))}</span>
-            <input class="input" value="${escapeHtml(connectionTypeLabel(connectionType))}" disabled />
+            <input class="input" value="${escapeHtml(connectionRoleLabel(system))}" disabled />
           </label>
           <label class="field">
             <span>${escapeHtml(t("settings.connections.info.replaces"))}</span>
@@ -1050,6 +1069,7 @@
               <input class="input" name="runtime_type" autocomplete="off" value="${escapeHtml(system.runtime_type || "")}" />
             </label>
           ` : ""}
+          ${displayOnly ? "" : `
           <label class="field">
             <span>${escapeHtml(t("settings.connections.integration_mode"))}</span>
             <select class="input" name="integration_mode" data-settings-connection-edit-integration>
@@ -1076,6 +1096,7 @@
             <span>${escapeHtml(t("settings.connections.collector_config"))}</span>
             <textarea class="input" name="collector_config" rows="6" spellcheck="false">${escapeHtml(collectorConfig)}</textarea>
           </label>
+          `}
         </div>
         <div class="settings-connection-detail__edit-actions">
           <button class="btn btn--primary" type="submit">${escapeHtml(t("inventory.save"))}</button>
@@ -1255,7 +1276,14 @@
    if (!intentEnabled) return;
     const automaticSwitchAllowed = binding?.allow_automatic_member_switch === true;
     body.innerHTML += `<label class="settings-provider-intent" title="${escapeHtml(t("settings.provider.allow_automatic_member_switch_hint"))}"><input type="checkbox" data-provider-auto-switch${automaticSwitchAllowed ? " checked" : ""}/> ${escapeHtml(t("settings.provider.allow_automatic_member_switch"))}</label>`;
-    const providerId = String(binding?.provider_id || "stealthsurf");
+    const providers = Array.isArray(provider.providers) ? provider.providers.filter((item) => item?.id) : [];
+    const providerId = String(binding?.provider_id || provider.default_provider_id || "");
+    if (providerId && !providers.some((item) => item.id === providerId)) {
+      providers.unshift({ id: providerId, label: providerId });
+    }
+    const providerOptions = providers.map((item) =>
+      `<option value="${escapeHtml(String(item.id))}"${item.id === providerId ? " selected" : ""}>${escapeHtml(String(item.label || item.id))}</option>`
+    ).join("");
     const configured = binding?.configured === true;
     const resourceId = typeof binding?.resource_id === "number" ? binding.resource_id : NaN;
     const hasResource = Number.isInteger(resourceId) && resourceId > 0;
@@ -1269,7 +1297,7 @@
     const configOptions = configRows.map((item) => `<option value="${escapeHtml(String(item.resource_id))}"${String(item.resource_id) === String(binding?.resource_id ?? "") ? " selected" : ""}>${escapeHtml(String(item.label || item.resource_id))}</option>`).join("");
     const selectedConfig = hasResource ? resourceId : "";
     const details = `<div class="settings-provider-config">
-        <label>${escapeHtml(t("settings.provider.provider"))}<select class="input" data-provider-id><option value="stealthsurf"${providerId === "stealthsurf" ? " selected" : ""}>StealthSurf</option></select></label>
+        <label>${escapeHtml(t("settings.provider.provider"))}<select class="input" data-provider-id>${providerOptions}</select></label>
         <div class="settings-provider-key-row"><label>${escapeHtml(t("settings.provider.api_key"))}<input class="input" type="password" autocomplete="new-password" value="" data-provider-key placeholder="${escapeHtml(configured ? t("settings.provider.key_saved") : "")}"${configured ? " disabled" : ""} /></label>
         <label class="settings-provider-preference"><input type="checkbox" data-provider-replace-key/> ${escapeHtml(t("settings.provider.replace_key"))}</label></div>
         <label>${escapeHtml(t("settings.provider.resource_id"))}<input class="input" type="number" min="1" step="1" value="${escapeHtml(String(selectedConfig))}" data-provider-resource-id /></label>
@@ -1349,9 +1377,11 @@
     if (action === "discover" && !binding?.configured) return;
     const payload = {};
     if (action === "save_config") {
-      payload.provider_id = String(root.querySelector("[data-provider-id]")?.value || "stealthsurf");
+      payload.provider_id = String(root.querySelector("[data-provider-id]")?.value || binding?.provider_id || "");
+      if (!payload.provider_id) return;
       const key = String(root.querySelector("[data-provider-key]")?.value || "");
-      const replaceKey = Boolean(root.querySelector("[data-provider-replace-key]")?.checked);
+      const replaceKey = Boolean(root.querySelector("[data-provider-replace-key]")?.checked)
+        || Boolean(binding?.provider_id && binding.provider_id !== payload.provider_id);
       if ((!binding?.configured || replaceKey) && !key) { setText("providerManagedState", t("settings.provider.key_required")); return; }
       if (!binding?.configured || replaceKey) payload.api_key = key;
       const chosen = root.querySelector("[data-provider-config-choice]")?.value;
@@ -2459,9 +2489,7 @@
       const effectiveCounts = effectiveMeta.metadata_json?.effective_counts || {};
       const sourceCounts = effectiveMeta.metadata_json?.source_counts || {};
       const configuredVpn = Array.isArray(configured.big_vpn) ? configured.big_vpn : [];
-      const sourceLabel = configuredVpn.some((url) => String(url || "").includes("Re-filter"))
-        ? "Re-filter"
-        : (configuredVpn.length ? t("settings.rules.source.vpn_list") : t("settings.rules.source.not_set"));
+      const sourceLabel = configuredVpn.length ? t("settings.rules.source.vpn_list") : t("settings.rules.source.not_set");
       const apply = {
         pending: ["running", "pending", "applying"].includes(String(state.status || "").toLowerCase()),
         done: Boolean(state.last_apply_job_id || state.last_update_job_id),
@@ -3350,15 +3378,16 @@
   }
 
   async function createSettingsProxy() {
+    const proxyType = String(el("settingsProxyType")?.value || "http").trim();
     const payload = {
       server_name: String(el("settingsProxyName")?.value || "").trim(),
-      proxy_type: String(el("settingsProxyType")?.value || "http").trim(),
+      proxy_type: proxyType,
       host: String(el("settingsProxyHost")?.value || "").trim(),
       port: Number(el("settingsProxyPort")?.value || 0),
       username: String(el("settingsProxyUsername")?.value || "").trim() || null,
       password: String(el("settingsProxyPassword")?.value || "").trim() || null,
       requested_by: "ui",
-      tls: true,
+      tls: proxyType === "http",
       global_list: true,
       vpn_auto: true,
     };
@@ -3807,6 +3836,7 @@
             >
               <option value="external_management">${escapeHtml(t("settings.connections.type_option.external_management"))}</option>
               <option value="external_vpn_module" selected>${escapeHtml(t("settings.connections.type_option.external_vpn_module"))}</option>
+              <option value="display_only">${escapeHtml(t("settings.connections.type.display_only"))}</option>
               <option value="external_network_source">${escapeHtml(t("settings.connections.type_option.external_network_source"))}</option>
             </select>
             <small class="settings-connection-type-hint" data-settings-connection-type-hint></small>
@@ -3835,9 +3865,9 @@
           <label class="field" data-settings-replacement-field>
             <span>${escapeHtml(t("settings.connections.info.replaces"))}</span>
             <select class="input" name="replacement_target" title="${escapeHtml(t("settings.connections.replacement_title"))}">
-              <option value="">${escapeHtml(t("settings.connections.replacement_none"))}</option>
-              <option value="mihomo" selected>${escapeHtml(t("settings.connections.replacement_vpn_dataplane"))}</option>
-              <option value="xray">${escapeHtml(t("settings.connections.replacement_external_client"))}</option>
+              ${runtimeReplacementTargets().map((item) => `
+                <option value="${escapeHtml(item.target)}" ${item.default ? "selected" : ""}>${escapeHtml(replacementTargetLabel(item.target))}</option>
+              `).join("")}
             </select>
           </label>
           <label class="field settings-connection-dialog__wide" data-settings-endpoints-field>
@@ -3887,7 +3917,9 @@
     if (!root) return;
     const connectionType = String(root.querySelector("[name='connection_type']")?.value || "external_vpn_module");
     const hint = root.querySelector("[data-settings-connection-type-hint]");
-    if (hint) hint.textContent = externalConnectionTypeHint(connectionType);
+    const target = root.querySelector("[name='replacement_target']")?.value;
+    const role = runtimeReplacementTargets().find((item) => item.target === target)?.role;
+    if (hint) hint.textContent = externalConnectionTypeHint(connectionType, role);
     const runtimeField = root.querySelector("[data-settings-runtime-field]");
     const replacementField = root.querySelector("[data-settings-replacement-field]");
     const endpointsField = root.querySelector("[data-settings-endpoints-field]");
@@ -3896,12 +3928,19 @@
     const refreshModeInput = root.querySelector("[name='refresh_mode']");
     const collectorInput = root.querySelector("[name='collector_config']");
     const collectorHint = root.querySelector("[data-settings-collector-hint]");
-    const showRuntime = connectionType !== "external_management";
+    const displayOnly = connectionType === "display_only";
+    const showRuntime = !displayOnly && connectionType !== "external_management";
+    for (const control of [root.querySelector("[name='integration_mode']"), refreshModeInput, collectorInput]) {
+      if (!control) continue;
+      control.disabled = displayOnly;
+      const field = control.closest("label");
+      if (field) field.hidden = displayOnly;
+    }
     if (runtimeField) runtimeField.hidden = !showRuntime;
-    if (replacementField) replacementField.hidden = connectionType === "external_management";
-    if (endpointsField) endpointsField.hidden = connectionType === "external_management";
+    if (replacementField) replacementField.hidden = connectionType !== "external_vpn_module";
+    if (endpointsField) endpointsField.hidden = !showRuntime;
     if (endpointsInput && !endpointsInput.dataset.userEdited) {
-      endpointsInput.value = externalConnectionEndpointPlaceholder(connectionType);
+      endpointsInput.value = externalConnectionEndpointPlaceholder(connectionType, role);
     }
     if (refreshModeInput && integrationMode === "api_push") {
       refreshModeInput.value = "on_change";
@@ -3924,11 +3963,18 @@
     const rawLocation = String(formData.get("location") || "manual").trim().toLowerCase();
     const location = ["docker", "host", "ip", "manual"].includes(rawLocation) ? rawLocation : "manual";
     const address = String(formData.get("address") || "").trim();
+    if (connectionType === "display_only") {
+      return { label, connection_type: connectionType, location, address };
+    }
     const runtimeType = connectionType === "external_management"
       ? ""
       : String(formData.get("runtime_type") || "generic").trim();
     const rawReplacementTarget = String(formData.get("replacement_target") || "").trim().toLowerCase();
-    const replacementTarget = ["mihomo", "xray"].includes(rawReplacementTarget) ? rawReplacementTarget : "";
+    const replacementTarget = connectionType === "external_vpn_module" ? rawReplacementTarget : "";
+    const replacement = runtimeReplacementTargets().find((item) => item.target === replacementTarget);
+    if (connectionType === "external_vpn_module" && !replacement) {
+      throw new Error(t("settings.connections.target_unavailable"));
+    }
     const endpoints = connectionType === "external_management"
       ? {}
       : parseKeyValueList(String(formData.get("endpoints") || ""));
@@ -3948,7 +3994,7 @@
       integration_mode: integrationMode,
       refresh_mode: refreshMode,
       collector_config: collectorConfig,
-      description: externalConnectionDescription(connectionType),
+      description: externalConnectionDescription(connectionType, replacement?.role),
     };
   }
 
@@ -3999,6 +4045,13 @@
   function buildSettingsConnectionPatchPayload(form) {
     const formData = new FormData(form);
     const connectionType = String(form.dataset.settingsConnectionEditType || "external_management");
+    if (connectionType === "display_only") {
+      return {
+        label: String(formData.get("label") || "").trim(),
+        location: String(formData.get("location") || "manual").trim().toLowerCase(),
+        address: String(formData.get("address") || "").trim(),
+      };
+    }
     const integrationMode = normalizeIntegrationMode(formData.get("integration_mode"));
     const refreshMode = normalizeRefreshMode(formData.get("refresh_mode"), integrationMode);
     const endpoints = connectionType === "external_management"
@@ -4077,7 +4130,11 @@
     }
   }
 
-  function externalConnectionTypeHint(connectionType) {
+  function externalConnectionTypeHint(connectionType, role) {
+    if (connectionType === "display_only") return t("settings.connections.hint.display_only");
+    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+      return t("settings.connections.hint.explicit_client_runtime");
+    }
     if (connectionType === "external_management") {
       return t("settings.connections.hint.external_management");
     }
@@ -4087,7 +4144,10 @@
     return t("settings.connections.hint.external_vpn_module");
   }
 
-  function externalConnectionEndpointPlaceholder(connectionType) {
+  function externalConnectionEndpointPlaceholder(connectionType, role) {
+    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+      return "controller_url=http://127.0.0.1:8080, client_inventory_url=http://127.0.0.1:8080/clients";
+    }
     if (connectionType === "external_vpn_module") {
       return "http_proxy_url=http://127.0.0.1:7890, socks_proxy_url=socks5://127.0.0.1:7891, tcp_redir_port=7892, udp_tproxy_port=7893, controller_url=http://127.0.0.1:9090, healthcheck_url=http://127.0.0.1:9090/version";
     }
@@ -4156,7 +4216,10 @@
     throw new Error(t("settings.connections.invalid_collector_json"));
   }
 
-  function externalConnectionDescription(connectionType) {
+  function externalConnectionDescription(connectionType, role) {
+    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+      return t("settings.connections.description.explicit_client_runtime");
+    }
     if (connectionType === "external_vpn_module") {
       return t("settings.connections.description.external_vpn_module");
     }
@@ -4437,6 +4500,30 @@
       runProviderManagedAction(button);
     });
     el("providerManagedControls")?.addEventListener("change", (event) => {
+      const providerChoice = event.target.closest?.("[data-provider-id]");
+      if (providerChoice) {
+        const root = el("providerManagedControls");
+        const binding = settingsWorkspace?.subscription?.provider_managed?.bindings?.find(
+          (item) => item.source_ref === root.dataset.sourceRef
+        );
+        if (binding?.provider_id === providerChoice.value) {
+          renderProviderManagedControls();
+          return;
+        }
+        // A different provider must never inherit the previous account or discovery results.
+        const key = root.querySelector("[data-provider-key]");
+        const replace = root.querySelector("[data-provider-replace-key]");
+        if (key) { key.disabled = false; key.value = ""; key.placeholder = ""; }
+        if (replace) { replace.checked = true; replace.disabled = true; }
+        const resource = root.querySelector("[data-provider-resource-id]");
+        if (resource) resource.value = "";
+        const configs = root.querySelector("[data-provider-config-choice]");
+        if (configs) { configs.value = ""; configs.disabled = true; }
+        root.querySelectorAll("[data-provider-action]").forEach((button) => {
+          button.disabled = button.dataset.providerAction !== "save_config";
+        });
+        return;
+      }
       const toggle = event.target.closest?.("[data-provider-intent]");
       if (toggle) runProviderIntentToggle(toggle);
       const autoSwitchToggle = event.target.closest?.("[data-provider-auto-switch]");
@@ -4649,7 +4736,7 @@
         syncSettingsConnectionEditForm(ev.target);
         return;
       }
-      if (!ev.target.closest?.("[data-settings-connection-type], [data-settings-integration-mode], [data-settings-refresh-mode]")) return;
+      if (!ev.target.closest?.("[data-settings-connection-type], [name='replacement_target'], [data-settings-integration-mode], [data-settings-refresh-mode]")) return;
       const dialog = ev.target.closest(".settings-connection-dialog");
       const endpointsInput = dialog?.querySelector("[name='endpoints']");
       const collectorInput = dialog?.querySelector("[name='collector_config']");

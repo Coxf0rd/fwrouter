@@ -1,0 +1,80 @@
+"""Install one managed Compose definition without changing containers or generated state."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+
+import component_bundle
+import component_install_lock
+
+
+def _read(path: Path) -> bytes:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in {0, os.geteuid()}
+            or info.st_mode & 0o022 or not 0 < info.st_size <= 1024 * 1024):
+        raise ValueError("Unsafe Compose file")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Compose file changed before opening")
+        data = stream.read(info.st_size + 1)
+        if len(data) != info.st_size or info.st_mtime_ns != os.fstat(stream.fileno()).st_mtime_ns:
+            raise ValueError("Compose file changed while reading")
+        return data
+
+
+def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
+    component_install_lock.verify_inherited_lock(parent, fd, maintenance_mode="shared")
+    if name not in {"mihomo", "xray"}:
+        raise ValueError("Unknown managed runtime")
+    source = Path(__file__).resolve().parents[1] / "runtimes" / name
+    target = parent / f"fwrouter-{name}"
+    compose = target / "docker-compose.yml"
+    data = _read(source / compose.name)
+    digest = hashlib.sha256(data).hexdigest()
+    if not target.exists():
+        if expected is not None:
+            raise ValueError("No previous Compose definition")
+        with tempfile.TemporaryDirectory(dir=parent, prefix=f".{name}-") as work:
+            fresh = Path(work) / name
+            fresh.mkdir(mode=0o755)
+            (fresh / compose.name).write_bytes(data)
+            (fresh / "README.md").write_bytes(_read(source / "README.md"))
+            component_bundle.finish_bundle(fresh, target)
+        return digest
+    info = target.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("Unsafe runtime directory")
+    previous = _read(compose)
+    if expected is not None and hashlib.sha256(previous).hexdigest() != expected:
+        raise ValueError("Installed Compose definition does not match the expected digest")
+    if previous == data:
+        return digest
+    if expected is None:
+        raise ValueError("Changing an installed Compose definition requires --expected-compose")
+    with tempfile.TemporaryDirectory(dir=target, prefix=".compose-") as work:
+        staged = Path(work) / compose.name
+        with staged.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        if _read(compose) != previous:
+            raise ValueError("Installed Compose definition changed before publication")
+        os.replace(staged, compose)
+        component_bundle.sync_directory(target)
+    return digest
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--parent", type=Path, required=True)
+    parser.add_argument("--fd", type=int, required=True)
+    parser.add_argument("--runtime", required=True, choices=["mihomo", "xray"])
+    parser.add_argument("--expected")
+    args = parser.parse_args()
+    print(json.dumps({args.runtime: publish(args.parent, args.fd, args.runtime, args.expected)}))

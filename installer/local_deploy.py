@@ -211,6 +211,10 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     _emit_progress("\n".join(lines))
 
 
+BACKEND_LAYOUTS = {"bundled": None, "core": (), "mihomo": ("mihomo",),
+                   "xray": ("xray",), "both": ("mihomo", "xray")}
+
+
 @dataclass(frozen=True)
 class Paths:
     """Host paths; target_root is injectable only by this module's test driver."""
@@ -227,6 +231,8 @@ class Paths:
     stable_source: StableSource | None = None
     development_source: dict | None = None
     retire_paths: list[dict] | None = None
+    backend_layout: str | None = None
+    layout_from: str | None = None
 
     def target(self, relative: str) -> Path:
         return self.target_root / relative
@@ -485,6 +491,8 @@ def _write_config(path: Path, source: Path, commit: str, owner_uid: int) -> None
 
 def _source_modules(source: Path, paths: Paths, *, engine_source: Path | None = None
                    ) -> tuple[object, object, object]:
+    if paths.target("opt/fwrouter-api/fwrouter-components.json").exists() and not (source / "installer/split_install.py").is_file():
+        raise DeploymentIncomplete("Selected installer does not support split backends.")
     engine = engine_source or source
     installer = engine / "installer"
     lifecycle = _load_module(installer / "controlled_backend_lifecycle.py", "fwrouter_local_deploy_lifecycle")
@@ -1118,7 +1126,10 @@ def _read_identity(paths: Paths) -> dict:
                 and isinstance(history.get("acceptance"), dict)
                 and history["acceptance"].get("status") == "NOT_VERIFIED"
                 and isinstance(history.get("recorded_at"), str)))
-        return (valid_history and item.get("mode") == "DEV" and item.get("provenance") == "local_development_worktree"
+        layout_valid = (("backend_layout" not in item and "layout_from" not in item)
+                        or (isinstance(item.get("backend_layout"), str) and item["backend_layout"] in BACKEND_LAYOUTS
+                            and valid_digest(item.get("layout_from"))))
+        return (valid_history and layout_valid and item.get("mode") == "DEV" and item.get("provenance") == "local_development_worktree"
                 and item.get("qualification_status") == "NOT_VERIFIED"
                 and _hex(item.get("git_sha"), 40) and _hex(item.get("base_git_sha"), 40)
                 and isinstance(item.get("dirty"), bool) and valid_digest(item.get("content_sha256"))
@@ -1379,8 +1390,35 @@ def _write_identity(paths: Paths, value: dict) -> None:
                 pass
 
 
+def _selected_backend_manifest(source: Path, paths: Paths, lifecycle) -> list[dict]:
+    installed = paths.target("opt/fwrouter-api")
+    if paths.backend_layout is not None:
+        if (not callable(getattr(lifecycle, "_layout_manifest", None))
+                or not (source / "installer/split_install.py").is_file()):
+            raise DeploymentIncomplete("Selected source or pinned lifecycle cannot migrate components.")
+        return lifecycle._layout_manifest(source / "backend", BACKEND_LAYOUTS[paths.backend_layout])
+    project = getattr(lifecycle, "_source_backend_manifest", None)
+    if project is None:
+        if (installed / "fwrouter-components.json").exists():
+            raise DeploymentIncomplete("Pinned lifecycle owner cannot verify split backend exports.")
+        return lifecycle._backend_manifest(source / "backend")
+    return project(source / "backend", installed)
+
+
+def _check_layout_pin(paths: Paths, source: Path, lifecycle) -> None:
+    installed = paths.target("opt/fwrouter-api")
+    desired = lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle))
+    current = lifecycle._manifest_digest(lifecycle._backend_manifest(installed))
+    if current != paths.layout_from:
+        if current == desired and _read_identity(paths).get("dev_admission"):
+            return
+        raise DeploymentIncomplete("Installed backend changed since layout selection.")
+    if lifecycle._installed_components(installed) == BACKEND_LAYOUTS[paths.backend_layout]:
+        raise DeploymentIncomplete("Requested layout is already installed. Use a normal code update.")
+
+
 def _source_content_identity(source: Path, lifecycle, ui, paths: Paths) -> dict:
-    backend = lifecycle._manifest_digest(lifecycle._backend_manifest(source / "backend"))
+    backend = lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle))
     ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
     host = {source_rel: _digest(source / source_rel) for source_rel, _, _ in HOST_ROWS}
     return {"backend_sha256": backend, "ui_sha256": ui_digest, "host_pair_sha256": host}
@@ -1591,11 +1629,39 @@ def _record_operation(paths: Paths, lock_module, source: Path, commit: str, life
             lock_module.release(lock_fd)
 
 
+def _installed_runtimes(paths: Paths) -> tuple[str, ...]:
+    """The standalone updater reads data only, before loading a qualified lifecycle."""
+    marker = "opt/fwrouter-api/fwrouter-components.json"
+    try:
+        paths.target(marker).lstat()
+    except FileNotFoundError:
+        return ("mihomo", "xray")
+    data = _read_installed_runtime_config(paths, marker, limit=256)
+    for selected in ((), ("xray",), ("mihomo",), ("mihomo", "xray")):
+        if data != json.dumps({"runtimes": selected, "schema": 1}, separators=(",", ":")).encode() + b"\n":
+            continue
+        for name, file in (("xray", "xray_real.py"), ("mihomo", "mihomo_http.py")):
+            path = paths.target("opt/fwrouter-api/fwrouter_api/adapters") / file
+            if path.is_symlink() or path.exists() != (name in selected) or (name in selected and not path.is_file()):
+                raise DeploymentError("Installed runtime inventory changed.")
+        return selected
+    raise DeploymentError("Invalid installed runtime selection.")
+
+
+def _image_runtimes(paths: Paths) -> tuple[str, ...]:
+    # During preflight the destination may differ from the installed selection.
+    # The final native proof always re-reads the actual installed record.
+    if paths.backend_layout:
+        layout = BACKEND_LAYOUTS[paths.backend_layout]
+        return ("mihomo", "xray") if layout is None else layout
+    return _installed_runtimes(paths)
+
+
 def _observed_runtime_image_ids(paths: Paths) -> dict:
     if paths.test_driver or not Path("/usr/bin/docker").is_file():
         return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
-    observed = {}
-    for component in ("xray", "mihomo"):
+    observed = {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
+    for component in _image_runtimes(paths):
         try:
             result = _run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
                            "inspect", "--format", "{{.State.Running}} {{.Image}}", f"fwrouter-{component}"],
@@ -1664,12 +1730,13 @@ def _known_installed_backend(paths: Paths, digest: str) -> bool:
 
 def _installed_source_reconstruction_required(paths: Paths) -> bool:
     last = _read_identity(paths).get("last_verified_install") or {}
-    return paths.development_source is not None or last.get("mode") == "DEV"
+    return (paths.development_source is not None or last.get("mode") == "DEV"
+            or paths.target("opt/fwrouter-api/fwrouter-components.json").exists())
 
 
 def _prepare_backend_retirements(paths: Paths, source: Path, lifecycle) -> list[dict]:
     """Pin source-owned backend removals before stopping lifecycle units."""
-    selected = lifecycle._backend_manifest(source / "backend")
+    selected = _selected_backend_manifest(source, paths, lifecycle)
     selected_paths = {entry["path"] for entry in selected}
     installed = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
     installed_digest = lifecycle._manifest_digest(installed)
@@ -1710,7 +1777,7 @@ def _backend_retirement_plan(installed: list[dict], selected_paths: set[str]) ->
 def _checked_backend_retirements(paths: Paths, source: Path, lifecycle,
                                  retirement: list[dict]) -> list[tuple[Path, dict]]:
     """Check all remaining files before unlinking even the first one."""
-    selected = {entry["path"] for entry in lifecycle._backend_manifest(source / "backend")}
+    selected = {entry["path"] for entry in _selected_backend_manifest(source, paths, lifecycle)}
     plan = {item["path"]: item for item in retirement}
     if len(plan) != len(retirement) or selected.intersection(plan):
         raise DeploymentError("backend retirement contains duplicate or selected paths")
@@ -2031,9 +2098,16 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         result["previous_version"] = last.get("git_sha")
         progress("Acknowledged: DEV will replace the active Stable runtime; the qualified Stable rollback pin is retained")
 
+    recovery_source = (pending_dev or {}).get("requested_source") or admission or {}
+    if recovery_source.get("backend_layout"):
+        if paths.backend_layout and (paths.backend_layout != recovery_source["backend_layout"]
+                                     or paths.layout_from != recovery_source["layout_from"]):
+            raise DeploymentIncomplete("Resume the admitted backend selection and manifest.")
+        paths = replace(paths, backend_layout=recovery_source["backend_layout"],
+                        layout_from=recovery_source["layout_from"])
     policy = _require_acceptance_policy(paths)
     _stage(result, "Runtime images", "SKIP" if paths.test_driver else "PASS",
-           "disposable target" if paths.test_driver else "running image identities match local configuration")
+           "disposable target" if paths.test_driver else "managed image checks match installed components")
     superseding = False
     if pending_dev is not None:
         metadata = dict(pending_dev["requested_source"])
@@ -2077,6 +2151,15 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
 
     with _materialize_development_snapshot(paths, metadata) as (source, commit, scratch):
         retire_paths = metadata.pop("retire_paths", None)
+        if "backend_layout" in metadata:
+            if paths.backend_layout and (paths.backend_layout != metadata["backend_layout"]
+                                         or paths.layout_from != metadata["layout_from"]):
+                raise DeploymentIncomplete("Resume the admitted backend selection and manifest.")
+            paths = replace(paths, backend_layout=metadata["backend_layout"], layout_from=metadata["layout_from"])
+        elif paths.backend_layout:
+            if pending_dev or admission:
+                raise DeploymentIncomplete("An existing DEV admission cannot change backend layout.")
+            metadata.update(backend_layout=paths.backend_layout, layout_from=paths.layout_from)
         dev_source = {**metadata, "git_sha": commit, "mode": "DEV",
                       "qualification_status": "NOT_VERIFIED"}
         if not paths.test_driver and replacing_stable and current_mode == "UNKNOWN" and not identity.get("stable_current"):
@@ -2100,6 +2183,8 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         lifecycle, lock_module, ui = (_source_modules(source, selected) if engine_source == source
                                       else _source_modules(source, selected, engine_source=engine_source))
         _require_development_lifecycle_contract(engine_source, lifecycle)
+        if selected.backend_layout:
+            _check_layout_pin(selected, source, lifecycle)
         result["source_commit"] = metadata["base_git_sha"]
         result["source"] = {key: metadata[key] for key in
                              ("path", "base_git_sha", "dirty", "content_sha256", "file_count")}
@@ -2126,6 +2211,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
             _strict_database_preflight(paths, lifecycle, source)
             if "Backend" in changed:
                 _verify_dependency_compatibility(paths, source)
+                _verify_layout_ownership(selected, source, lifecycle)
             if not paths.test_driver:
                 checkpoint_path = paths.state_dir / "pending.json"
                 checkpoint = lifecycle._read_checkpoint(checkpoint_path) if checkpoint_path.exists() else {}
@@ -3702,6 +3788,12 @@ def _run_installer(source: Path, paths: Paths, components: list[str], *, host_pl
         argv.extend(("--target", str(paths.target_root)))
     if host_plan is not None:
         argv.extend(("--host-plan", str(host_plan)))
+    if "backend" in components and paths.backend_layout:
+        layout = BACKEND_LAYOUTS[paths.backend_layout]
+        argv.extend(("--expected-backend", paths.layout_from))
+        argv.append("--bundled-backend" if layout is None else "--split-backend")
+        for runtime in layout or ():
+            argv.extend(("--with-runtime", runtime))
     if inherited:
         maintenance_mode = "exclusive" if "backend" in components or host_plan else "shared"
         argv.extend(("--_component-lock-fd", str(INSTALLER_LOCK_FD),
@@ -3752,7 +3844,7 @@ def _xray_unit_active() -> bool:
 
 
 def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool, bool]:
-    source_manifest = lifecycle._backend_manifest(source / "backend")
+    source_manifest = _selected_backend_manifest(source, paths, lifecycle)
     backend_same = False
     try:
         installed_manifest = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
@@ -3783,10 +3875,13 @@ def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool,
     else:
         try:
             healthy = bool(lifecycle._api_health())
-            healthy = healthy and lifecycle._is_active(lifecycle.GATEWAY_UNIT)
-            healthy = healthy and lifecycle._gateway_listener_ready()
-            healthy = healthy and lifecycle._is_active(lifecycle.MIHOMO_UNIT)
-            healthy = healthy and _xray_unit_active()
+            selection = getattr(lifecycle, "_installed_components", lambda _: None)(paths.target("opt/fwrouter-api"))
+            if selection is None or "xray" in selection:
+                healthy = healthy and lifecycle._is_active(lifecycle.GATEWAY_UNIT)
+                healthy = healthy and lifecycle._gateway_listener_ready()
+                healthy = healthy and _xray_unit_active()
+            if selection is None or "mihomo" in selection:
+                healthy = healthy and lifecycle._is_active(lifecycle.MIHOMO_UNIT)
         except Exception:
             healthy = False
     return backend_same, ui_same, host_same, healthy
@@ -3812,7 +3907,7 @@ def check(paths: Paths, source: Path, commit: str, *, engine_source: Path | None
                 and backend_same and ui_same and host_same):
             return "FINALIZE_PENDING_IDENTITY"
         if checkpoint["status"] == "pending":
-            manifest = lifecycle._backend_manifest(source / "backend")
+            manifest = _selected_backend_manifest(source, paths, lifecycle)
             if checkpoint.get("maintenance_operation") is not None or checkpoint.get("runtime_quiescence") is not None:
                 raise DeploymentError("pending lifecycle checkpoint uses an unsupported maintenance operation")
             selected_digest = lifecycle._manifest_digest(manifest)
@@ -3848,7 +3943,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                                   else _source_modules(source, paths, engine_source=engine_source))
     owner_source = engine_source or source
     state_file = paths.state_dir / "pending.json"
-    selected_manifest = lifecycle._backend_manifest(source / "backend")
+    selected_manifest = _selected_backend_manifest(source, paths, lifecycle)
     selected_digest = lifecycle._manifest_digest(selected_manifest)
     installed_manifest = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
     installed_digest = lifecycle._manifest_digest(installed_manifest)
@@ -4152,6 +4247,9 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
         if json.dumps(checkpoint_under_lock, sort_keys=True, separators=(",", ":")) != checkpoint_bytes_before_lock:
             raise DeploymentError("lifecycle checkpoint changed before publication")
         installed_under_lock = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
+        if (paths.backend_layout and installed_under_lock != selected_manifest
+                and lifecycle._manifest_digest(installed_under_lock) != paths.layout_from):
+            raise DeploymentError("Backend layout source changed before publication")
         if installed_under_lock != installed_before_lock:
             raise DeploymentError("installed backend changed before publication")
         stopped_units = (*lifecycle.RESTORE_ORDER, *lifecycle.PERSISTENT_TIMERS,
@@ -4160,6 +4258,8 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                          else not any(lifecycle._is_active(unit) for unit in stopped_units))
         if not units_stopped:
             raise DeploymentError("lifecycle-owned units must remain stopped before source publication")
+        if installed_under_lock != selected_manifest and paths.backend_layout:
+            _verify_layout_ownership(paths, source, lifecycle)
         if checked_recovery is not None and installed_under_lock != selected_manifest:
             # An interrupted copy can already contain some new bytes. The owner's
             # transfer, not that partial tree, identifies the backend being replaced.
@@ -4188,7 +4288,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                 except (OSError, RuntimeError, ValueError):
                     changed_components.append("ui")
             if changed_components:
-                if "backend" in changed_components and paths.retire_paths:
+                if "backend" in changed_components and paths.retire_paths and not paths.backend_layout:
                     _retire_installed_backend_files(paths, source, lifecycle, paths.retire_paths)
                 _run_installer(source, paths, changed_components, inherited=True)
         completed_stage = "component_publication"
@@ -4385,6 +4485,32 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
     return DEPLOYMENT_LEGACY_SCHEMA27 if legacy else "canonical"
 
 
+def _verify_layout_ownership(paths: Paths, source: Path, lifecycle) -> None:
+    """Check durable demand before stopping units, then again under the exclusive lease."""
+    if paths.test_driver or not paths.backend_layout:
+        return
+    selected = BACKEND_LAYOUTS[paths.backend_layout]
+    if selected is None or len(selected) == 2:
+        return
+    # Use the same read-only projection owner as postflight. No routing changes,
+    # automatic module removal or disposal of unfinished recovery is permitted.
+    script = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "from fwrouter_api.db.connection import get_db_path; "
+        "from fwrouter_api.services import native_proof as p; "
+        "sys.exit(1) if get_db_path() != Path(sys.argv[2]) else None; "
+        "check=p._with_readonly_projection_sessions(p._check_component_ownership); "
+        "db=p._db_snapshot(get_db_path()); "
+        "sys.exit(1 if db['active_jobs'] or p._checkpoint_snapshot().get('present') is not False "
+        "or check(db,tuple(sys.argv[3:])) is not None else 0)"
+    )
+    result = _run([str(lifecycle._verified_backend_interpreter()), "-I", "-B", "-c", script,
+                   str(source / "backend"), str(paths.target("var/lib/fwrouter-v2/fwrouter.db")), *selected],
+                  timeout=90, host_environment=True)
+    if result.returncode:
+        raise DeploymentIncomplete("Backend layout conflicts with configured modules, routing or pending recovery.")
+
+
 def _verify_dependency_compatibility(paths: Paths, source: Path) -> None:
     if paths.test_driver:
         return
@@ -4396,7 +4522,10 @@ def _verify_dependency_compatibility(paths: Paths, source: Path) -> None:
     except (OSError, KeyError, ValueError) as exc:
         raise DeploymentIncomplete("The installed and selected backend dependency contracts could not be compared.") from exc
     old, new = dependency_contract
-    for key in ("requires-python", "dependencies"):
+    keys = ["requires-python", "dependencies"]
+    if paths.target("opt/fwrouter-api/fwrouter-components.json").exists():
+        keys.append("scripts")
+    for key in keys:
         if old.get(key) != new.get(key):
             raise DeploymentIncomplete("The backend dependency contract changed. Qualify the prepared runtime before deploying.")
 
@@ -4441,11 +4570,17 @@ def _strict_policy_json(payload: bytes) -> dict:
 def _validate_acceptance_policy(data: dict) -> dict:
     if not data:
         raise DeploymentError("deployment acceptance policy is empty or malformed JSON")
-    if data.get("schema") != "fwrouter-deploy-acceptance/v1" or set(data) - {"recovery"} != {
-            "schema", "xray_image", "mihomo_image", "ui_port", "ui_path"}:
+    image_fields = {"xray_image", "mihomo_image"}
+    if data.get("schema") == "fwrouter-deploy-acceptance/v2":
+        # Optional independent pins do not select runtime ownership. Even
+        # without policy pins, each installed runtime must match local Compose.
+        image_fields = image_fields.intersection(data)
+    elif data.get("schema") != "fwrouter-deploy-acceptance/v1":
+        raise DeploymentError("deployment acceptance policy is malformed")
+    if set(data) - {"recovery"} != {"schema", "ui_port", "ui_path", *image_fields}:
         raise DeploymentError("deployment acceptance policy is malformed")
     if any(not isinstance(data[key], str) or not data[key].startswith("sha256:")
-           or not _hex(data[key][7:], 64) for key in ("xray_image", "mihomo_image")):
+           or not _hex(data[key][7:], 64) for key in image_fields):
         raise DeploymentError("deployment acceptance policy requires independently approved runtime image IDs")
     if (not _positive_id(data["ui_port"]) or data["ui_port"] > 65535
             or not isinstance(data["ui_path"], str) or not data["ui_path"].startswith("/")
@@ -4553,21 +4688,26 @@ def _initialize_acceptance_policy(paths: Paths, source: Path) -> str:
 def _runtime_image_evidence(paths: Paths, policy: dict) -> tuple[str, str, dict]:
     if paths.test_driver:
         return "SKIP", "disposable target has no native runtime", policy
+    selected = _image_runtimes(paths)
+    if not selected:
+        return "PASS", "Core-only export has no managed container images.", policy
     images = _observed_runtime_image_ids(paths)
     configured = _configured_runtime_image_ids(paths)
-    mismatch = [name for name in ("xray", "mihomo")
+    mismatch = [name for name in selected
                 if images.get(name) not in (None, "UNKNOWN")
                 and any(expected not in (None, "UNKNOWN") and images[name] != expected
                         for expected in (configured.get(name), policy.get(f"{name}_image")))]
     if mismatch:
         return "FAIL", "Running runtime images differ from their configured identities: " + ", ".join(mismatch), policy
-    unavailable = [name for name in ("xray", "mihomo")
+    unavailable = [name for name in selected
                    if images.get(name) in (None, "UNKNOWN") or configured.get(name) in (None, "UNKNOWN")]
     if unavailable:
         return "INCOMPLETE", ("Cannot establish configured and running image identity for "
                               + ", ".join(unavailable) + ". Verify the installed Compose image and container."), policy
-    return ("PASS", "Running Xray and Mihomo match their installed Compose references.",
-            {**policy, "xray_image": configured["xray"], "mihomo_image": configured["mihomo"]})
+    if _image_runtimes(paths) != selected:
+        return "FAIL", "Runtime selection changed during image verification.", policy
+    return ("PASS", "Verified installed Compose images for " + ", ".join(selected),
+            {**policy, **{name + "_image": configured[name] for name in selected}})
 
 
 def _native_policy_evidence(paths: Paths, policy: dict) -> tuple[str, str]:
@@ -4623,7 +4763,7 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
     if paths.test_driver or not Path("/usr/bin/docker").is_file():
         return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
     result = {}
-    for component in ("xray", "mihomo"):
+    for component in _image_runtimes(paths):
         try:
             payload = _read_installed_runtime_config(
                 paths, f"opt/fwrouter-{component}/docker-compose.yml", limit=256 * 1024,
@@ -5253,19 +5393,45 @@ NATIVE_CHECKS = (
 )
 
 
+def _component_checks(runtimes: tuple[str, ...]) -> list[str]:
+    if len(runtimes) == 2:
+        return list(NATIVE_CHECKS)
+    checks = ["backend_manifest_sha256", "installed_component_ownership", "sqlite_schema_integrity_foreign_keys"]
+    if "xray" in runtimes:
+        checks.append("generation_owner_state")
+    checks.append("checkpoint_state")
+    if "xray" in runtimes:
+        checks.append("xray_identity_bindings_config_runtime")
+    if "mihomo" in runtimes:
+        checks.append("mihomo_config_rules_selectors_runtime")
+    checks.extend(("core_manifest_nft_ip_routing_runtime", "final_native_runtime_fence_recheck"))
+    checks.append("generation_native_receipt_exact_match" if "xray" in runtimes
+                  else "component_owner_receipts_verified")
+    return checks
+
+
 def _native_acceptance(paths: Paths, lifecycle, manifest: str, policy: dict) -> dict:
     if paths.test_driver:
         return {"status": "NOT_VERIFIED", "reason": "native proof is unavailable for a disposable target"}
     try:
+        selected = _installed_runtimes(paths)
+        if selected != _image_runtimes(paths):
+            return {"status": "NOT_VERIFIED", "reason": "installed backend layout differs from selection"}
         image_status, image_detail, policy = _runtime_image_evidence(paths, policy)
         if image_status != "PASS":
             return {"status": "FAIL" if image_status == "FAIL" else "NOT_VERIFIED", "reason": image_detail}
         _stable_service_state(paths, lifecycle)
         python = lifecycle._verified_backend_interpreter()
-        result = _run([str(python), "-I", "-B", "-m", "fwrouter_api.cli", "native-proof", "--scope", "ui",
-                       "--expected-backend-manifest-sha256", manifest,
-                       "--expected-xray-image-digest", policy["xray_image"],
-                       "--expected-mihomo-image-digest", policy["mihomo_image"]], timeout=180, host_environment=True)
+        command = [str(python), "-I", "-B", "-m", "fwrouter_api.cli", "native-proof", "--scope", "ui",
+                   "--expected-backend-manifest-sha256", manifest]
+        for name in ("xray", "mihomo"):
+            if name in selected:
+                if not policy.get(name + "_image"):
+                    return {"status": "NOT_VERIFIED", "reason": "missing runtime image pin"}
+                command.extend((f"--expected-{name}-image-digest", policy[name + "_image"]))
+        result = _run(command, timeout=180, host_environment=True)
+        if _installed_runtimes(paths) != selected:
+            return {"status": "NOT_VERIFIED", "reason": "runtime selection changed"}
     except DeploymentError as exc:
         return {"status": "NOT_VERIFIED", "reason": str(exc)}
     except (OSError, RuntimeError) as exc:
@@ -5273,12 +5439,13 @@ def _native_acceptance(paths: Paths, lifecycle, manifest: str, policy: dict) -> 
     proof = _json_object(result.stdout)
     source = {"kind": "backend_manifest_sha256", "sha256": manifest, "commit_sha": None}
     if (result.returncode == 0 and proof.get("status") == "PASS" and proof.get("scope") == "ui"
-            and type(proof.get("proof_schema_version")) is int and proof["proof_schema_version"] == 1
-            and proof.get("source_identity") == source and proof.get("checks_executed") == list(NATIVE_CHECKS)
+            and type(proof.get("proof_schema_version")) is int and proof["proof_schema_version"] == (1 if len(selected) == 2 else 2)
+            and (len(selected) == 2 or proof.get("runtimes") == list(selected))
+            and proof.get("source_identity") == source and proof.get("checks_executed") == _component_checks(selected)
             and _hex(proof.get("native_proof_sha256"), 64)
             and all(isinstance(proof.get(name), dict)
                     and proof[name].get("runtime_image_digest") == policy[f"{name}_image"]
-                    for name in ("xray", "mihomo"))):
+                    for name in selected)):
         return {"status": "PASS", "reason": None, "proof_sha256": proof["native_proof_sha256"], "scope": "ui"}
     reason = proof.get("reason")
     if not isinstance(reason, str) or len(reason) > 100 or not reason.replace("_", "").isalnum():
@@ -5344,13 +5511,16 @@ def _read_health(paths: Paths, lifecycle, policy: dict) -> dict:
     ui = (probe(lambda: _http_ui(paths, policy), "loopback HTTP matches installed index.html")
           if isinstance(policy, dict) and _positive_id(policy.get("ui_port")) and isinstance(policy.get("ui_path"), str)
           else {"status": "INCOMPLETE", "detail": "loopback UI availability probe is not configured"})
-    return {"API": probe(lifecycle._api_health, "local API and database readiness"),
-            "UI": ui,
-            "Xray": probe(_xray_unit_active, "systemd unit state"),
-            "Mihomo": probe(lambda: lifecycle._is_active(lifecycle.MIHOMO_UNIT), "systemd unit state"),
-            "DNS": probe(_dns_service_ready, "local DNS localhost A response"),
-            "Gateway": probe(lambda: lifecycle._is_active(lifecycle.GATEWAY_UNIT)
-                             and lifecycle._gateway_listener_ready(), "systemd unit and local listener")}
+    selected = _installed_runtimes(paths)
+    health = {"API": probe(lifecycle._api_health, "local API and database readiness"),
+              "UI": ui, "DNS": probe(_dns_service_ready, "local DNS localhost A response")}
+    if "xray" in selected:
+        health["Xray"] = probe(_xray_unit_active, "systemd unit state")
+        health["Gateway"] = probe(lambda: lifecycle._is_active(lifecycle.GATEWAY_UNIT)
+                                  and lifecycle._gateway_listener_ready(), "systemd unit and local listener")
+    if "mihomo" in selected:
+        health["Mihomo"] = probe(lambda: lifecycle._is_active(lifecycle.MIHOMO_UNIT), "systemd unit state")
+    return health
 
 
 def _report_lifecycle(result: dict, paths: Paths, lifecycle) -> None:
@@ -5474,8 +5644,12 @@ def _stable_rollback_retirements(paths: Paths, lifecycle, ui, identity: dict, ta
     # Both SHAs were fetched from the fixed origin. Do not infer the original
     # deletion plan from a partially retired installation or another local ref.
     origin = _materialize_old_source(source.root, last["git_sha"], source.root.parent / "rollback-origin")
-    original = lifecycle._backend_manifest(origin / "backend")
-    selected = lifecycle._backend_manifest(source.root / "backend")
+    if paths.backend_layout:
+        original_layout = lifecycle._layout_for_digest(origin / "backend", content["backend_sha256"])
+        original = lifecycle._layout_manifest(origin / "backend", original_layout)
+    else:
+        original = _selected_backend_manifest(origin, paths, lifecycle)
+    selected = _selected_backend_manifest(source.root, paths, lifecycle)
     plan = _backend_retirement_plan(original, {item["path"] for item in selected})
     if (lifecycle._manifest_digest(original) != content["backend_sha256"]
             or lifecycle._manifest_digest(selected) != target["installed_content"]["backend_sha256"]
@@ -6159,6 +6333,14 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         if rollback:
             if rollback_pin["qualification"] != source.qualification:
                 raise DeploymentIncomplete("Stable rollback source no longer matches the accepted pin.")
+            target_sha = rollback_pin["installed_content"]["backend_sha256"]
+            if (callable(getattr(lifecycle, "_layout_for_digest", None)) and
+                    lifecycle._manifest_digest(_selected_backend_manifest(source.root, selected, lifecycle)) != target_sha):
+                desired = lifecycle._layout_for_digest(source.root / "backend", target_sha)
+                name = next(key for key, value in BACKEND_LAYOUTS.items() if value == desired)
+                selected = replace(selected, backend_layout=name,
+                                   layout_from=last["installed_content"]["backend_sha256"])
+                paths = selected
             reconstructed = _source_content_identity(source.root, lifecycle, ui, selected)
             if reconstructed != rollback_pin["installed_content"]:
                 raise DeploymentIncomplete("The accepted rollback SHA no longer reconstructs the installed component content.")
@@ -6205,11 +6387,12 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                    "disposable target" if paths.test_driver else f"schema 27 verified ({schema_profile})")
             if not facts[0]:
                 _verify_dependency_compatibility(paths, source.root)
+                _verify_layout_ownership(selected, source.root, lifecycle)
                 if rollback:
                     installed_paths = {
                         item["path"] for item in lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
                     }
-                    rollback_paths = {item["path"] for item in lifecycle._backend_manifest(source.root / "backend")}
+                    rollback_paths = {item["path"] for item in _selected_backend_manifest(source.root, paths, lifecycle)}
                     obsolete = {
                         line for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
                         if line and not line.startswith("#")
@@ -6241,7 +6424,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
             raw_policy = policy
             policy = _require_acceptance_policy(paths, raw_policy)
             _stage(result, "Runtime images", "SKIP" if paths.test_driver else "PASS",
-                   "disposable target" if paths.test_driver else "running image identities match local configuration")
+                   "disposable target" if paths.test_driver else "managed image checks match installed components")
             baseline = None
             if (not paths.test_driver and not recovery and not rollback and not identity.get("stable_current")
                     and not _accepted_stable_pin(last) and not all(facts[:3])):
@@ -6519,6 +6702,8 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
     parser.add_argument("--json", action="store_true", help="emit structured JSON output")
     parser.add_argument("--verbose", action="store_true", help="include detailed diagnostics")
     parser.add_argument("--check", action="store_true", help="inspect source and current state without mutation")
+    parser.add_argument("--backend-layout", choices=sorted(BACKEND_LAYOUTS), help="explicit DEV backend migration")
+    parser.add_argument("--expected-backend", help="installed backend SHA256 before migration")
     parser.add_argument("--configure-source", metavar="PATH", help="select a root-controlled clean local Git checkout")
     parser.add_argument("--initialize-acceptance-policy", metavar="PATH",
                         help="install an independently approved owner-only acceptance policy")
@@ -6568,6 +6753,10 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
                                                    args.expected_installed_module_sha256, args.confirm_main_sha)):
         parser.error("--initialize-acceptance-policy is a standalone operation")
     paths = paths_override or Paths(config=CONFIG_PATH, owner_uid=0)
+    if args.backend_layout is not None or args.expected_backend is not None:
+        if not args.dev or args.check or not args.backend_layout or not _hex(args.expected_backend, 64):
+            parser.error("layout migration requires --dev --backend-layout and --expected-backend SHA256")
+        paths = replace(paths, backend_layout=args.backend_layout, layout_from=args.expected_backend)
     started = time.monotonic()
     mode = ("ACCEPTANCE POLICY" if args.initialize_acceptance_policy is not None else
             "DEV" if args.dev else "STABLE" if args.stable or args.rollback else "LOCAL")

@@ -566,7 +566,7 @@ def test_subscription_parse_vless_reality_xhttp_regression() -> None:
     assert server.raw["xhttp-opts"]["mode"] == "stream-one"
     capabilities = result.metadata["protocol_integrations"][0]
     assert capabilities["mihomo_native_validation_required"] is True
-    assert capabilities["native_xray_egress_projection"] == "not_implemented"
+    assert capabilities["native_xray_egress_projection"] == "per_entry"
     assert capabilities["health_latency"] == "canonical_after_apply_via_active_runtime_adapter"
 
 

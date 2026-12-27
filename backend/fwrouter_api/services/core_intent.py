@@ -162,6 +162,10 @@ def settle_core_enable_after_proof(
             for key in routing_keys
         ):
             return False
+        from fwrouter_api.services.core_native_proof import verified_owner_binding_current
+
+        if not verified_owner_binding_current(proof, apply_id, expected_revision):
+            return False
         changed = connection.execute(
             "UPDATE modules SET apply_state='clean', error_code=NULL, error_message=NULL, "
             "status_text='Core apply verified against current runtime.', updated_at=CURRENT_TIMESTAMP "

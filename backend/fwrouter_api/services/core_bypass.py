@@ -617,8 +617,8 @@ def disable_core_bypass(
             "error_message": "Core runtime context could not be fenced after bypass disable.",
             "bypass": get_core_bypass_state(), "apply": apply_result,
         }
-    from fwrouter_api.services.xray_subscription_service import _collect_legacy_admission_core_native_proof
-    proof = _collect_legacy_admission_core_native_proof()
+    from fwrouter_api.services.core_native_proof import collect_core_native_proof
+    proof = collect_core_native_proof()
     from fwrouter_api.services.core_intent import settle_core_enable_after_proof
     if not settle_core_enable_after_proof(
         expected_revision=core_revision, apply_id=apply_id, proof=proof,

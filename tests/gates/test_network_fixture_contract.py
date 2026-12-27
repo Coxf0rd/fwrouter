@@ -193,6 +193,28 @@ class NetworkFixtureContractTests(unittest.TestCase):
                     failure_record_property=lambda *_args: self.fail("non-dict error must not be projected"))
         self.assertEqual(str(malformed_error.exception), "{'status': 502, 'shape': 'list'}")
 
+    def test_negative_dns_control_failure_keeps_only_fixed_error_categories(self):
+        tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
+        role = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_role_json")
+        namespace = {"Any": object, "json": json, "urllib": urllib}
+        exec(compile(ast.Module(body=[role], type_ignores=[]), str(PACKET_TEST), "exec"), namespace)
+        url = "http://fixed-role.invalid/probe/dns-negative"
+        for error, expected in (
+            ("TimeoutError", "timeout"), ("FixtureError", "invalid_nxdomain"),
+            ("ConnectionRefusedError", "refused"), ("OSError", "socket_error"),
+            ("private detail", "unknown"), (["private detail"], "unknown"),
+        ):
+            with self.subTest(error=error):
+                raw = json.dumps({"ok": False, "error": error, "details": "private detail"}).encode()
+                failure = urllib.error.HTTPError(url, 502, "bounded", {}, io.BytesIO(raw))
+                with mock.patch.object(urllib.request, "urlopen", side_effect=failure) as opened:
+                    with self.assertRaises(AssertionError) as caught:
+                        namespace["_role_json"](url, method="POST")
+                opened.assert_called_once()
+                self.assertEqual(caught.exception.args, (
+                    {"status": 502, "probe": "dns-negative", "reason": expected},
+                ))
+
     def test_packet_capture_summary_is_compact_and_retains_all_required_packet_evidence(self):
         tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
         writer = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -2590,6 +2612,41 @@ class NetworkFixtureContractTests(unittest.TestCase):
 
         self.assertIn('self.path == "/generate_204"', _method_source("_EndpointHandler", "do_GET"))
         self.assertIn('self.path == "/generate_204"', _method_source("_EndpointHandler", "do_HEAD"))
+
+    def test_negative_dns_counts_only_fixed_queries_and_completed_writes(self):
+        fixture = _fixture_module()
+        sock = mock.Mock()
+        sock.sendto.side_effect = lambda data, peer: len(data)
+        peer = ("127.0.0.1", 12345)
+        for name in (fixture.DNS_NAME, "other.test", fixture.DNS_NEGATIVE_NAME):
+            fixture._DNSHandler((fixture._dns_query(name), sock), peer, None)
+        self.assertEqual(fixture._OBS.negative_snapshot(), {"received": 1, "sent": 1})
+        sock.sendto.side_effect = OSError()
+        with self.assertRaises(OSError):
+            fixture._DNSHandler((fixture._dns_query(fixture.DNS_NEGATIVE_NAME), sock), peer, None)
+        self.assertEqual(fixture._OBS.negative_snapshot(), {"received": 2, "sent": 1})
+        self.assertEqual(fixture._OBS.snapshot()["counts"]["dns"], 1)
+
+    def test_negative_dns_failure_preserves_cause_without_retry_or_raw_counters(self):
+        tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
+        helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ("_negative_dns_counts", "_probe_negative_dns")]
+        role = mock.Mock()
+        namespace = {"Any": object, "_role_json": role, "CLIENT_CONTROL": "client", "ENDPOINT_CONTROL": "server"}
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(PACKET_TEST), "exec"), namespace)
+        cause = {"status": 502, "probe": "dns-negative", "reason": "timeout"}
+        for after, expected in (
+            ({"received": 6, "sent": 4, "extra": "private"}, {"received": 1, "sent": 0}),
+            ({"received": True, "sent": 5}, None), (AssertionError("unavailable"), None),
+        ):
+            role.reset_mock()
+            role.side_effect = [{"received": 5, "sent": 4}, AssertionError(cause), after]
+            with self.assertRaises(AssertionError) as caught:
+                namespace["_probe_negative_dns"]("docker-vpn-repeat-apply")
+            self.assertEqual(caught.exception.args[0], {
+                "phase": "docker-vpn-repeat-apply", "negative_dns_delta": expected, "failure": cause,
+            })
+            self.assertEqual(role.call_args_list.count(mock.call("client/probe/dns-negative", method="POST")), 1)
 
     def test_negative_dns_and_leak_probe_do_not_enter_positive_service_observations(self):
         fixture = _fixture_module()

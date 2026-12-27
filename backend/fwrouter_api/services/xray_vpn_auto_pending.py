@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.db.connection import db_session
 
 
@@ -352,6 +353,8 @@ def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
         state = _load_row(connection)
         if not state or not _owns_pending_revision(state, revision):
             return False
+        if state.get("status") == "deferred" and state.get("due_at") is None and state.get("next_retry_at") is None:
+            return True
         state.update(
             {
                 "status": "deferred",
@@ -363,18 +366,24 @@ def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
         return _save_if_revision(connection, state, revision)
 
 
+def managed_generation_owners_enabled(connection: Any) -> bool:
+    """Read both runtime owners from one SQLite snapshot."""
+    if not managed_component_available("xray") or not managed_component_available("vpn"):
+        return False
+    return connection.execute(
+        "SELECT count(*) FROM modules WHERE module_name IN ('xray', 'vpn') "
+        "AND lifecycle_mode = 'managed' AND desired_state = 'enabled'"
+    ).fetchone()[0] == 2
+
+
 def _inventory_and_runtime_authoritative() -> bool:
     from fwrouter_api.services.subscription import get_subscription_state
-    from fwrouter_api.services.xray_runtime_state import _module_state
 
-    module = _module_state("xray") or {}
+    with db_session() as connection:
+        if not managed_generation_owners_enabled(connection):
+            return False
     state = get_subscription_state() or {}
-    return bool(
-        str(module.get("desired_state") or "") == "enabled"
-        and str(module.get("lifecycle_mode") or "") == "managed"
-        and str(state.get("status") or "") == "success"
-        and bool(state.get("last_success_at"))
-    )
+    return state.get("status") == "success" and bool(state.get("last_success_at"))
 
 
 def _confirmed_applied_config_drift() -> bool:
@@ -382,7 +391,17 @@ def _confirmed_applied_config_drift() -> bool:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
 
+    if not managed_component_available("xray") or not managed_component_available("vpn"):
+        return False
     with xray_writer_guard():
+        # A missing row can have recoverable evidence. An explicit handoff
+        # or disable must never trigger inspection of the former runtime.
+        with db_session() as connection:
+            if connection.execute(
+                "SELECT 1 FROM modules WHERE module_name IN ('xray', 'vpn') "
+                "AND (lifecycle_mode != 'managed' OR desired_state != 'enabled') LIMIT 1"
+            ).fetchone():
+                return False
         return _confirmed_applied_config_drift_under_guard()
 
 
@@ -399,9 +418,13 @@ def _confirmed_applied_config_drift_under_guard() -> bool:
     if (
         applied.get("error_code")
         or not applied.get("generated_at")
-        or int(applied.get("applied_count") or 0) != int(applied.get("bindings_count") or 0)
+        or type(applied.get("applied_count")) is not int
+        or type(applied.get("bindings_count")) is not int
         or not isinstance(applied.get("bindings"), list)
         or not isinstance(applied.get("client_modes"), list)
+        or applied["applied_count"] != len(applied["bindings"])
+        or applied["bindings_count"] != len(applied["bindings"])
+        or any(not isinstance(item, dict) for key in ("bindings", "client_modes") for item in applied[key])
     ):
         return False
     active, load_error = _load_active_config_payload()
@@ -424,9 +447,36 @@ def _confirmed_applied_config_drift_under_guard() -> bool:
 def clear_pending_revision_after_success(revision: int | None) -> bool:
     """Clear a bypassed/manual revision only after its full convergence path succeeds."""
 
-    if revision is None:
+    if type(revision) is not int or revision < 1:
         return False
-    return _finish_revision(int(revision), ok=True)
+    return _finish_revision(revision, ok=True)
+
+
+def _verified_promotion_counts(promotion: object) -> bool:
+    return isinstance(promotion, dict) and all(
+        type(promotion.get(key)) is int and promotion[key] >= 0
+        for key in ("profiles_count", "nodes_count")
+    )
+
+
+def _has_completed_staged_xray_publication(result: dict[str, Any]) -> bool:
+    """Accept only the staged finalizer's receipt for already completed native work."""
+
+    if result.get("ok") is not True or result.get("status") != "success":
+        return False
+    receipt = result.get("staged_publication_receipt")
+    generation_apply = result.get("generation_apply")
+    promotion = result.get("public_profile_promote")
+    if not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt.get("schema") != 1:
+        return False
+    if receipt.get("staged_native_publication_complete") is not True:
+        return False
+    if not isinstance(generation_apply, dict) or type(generation_apply.get("public_snapshots_changed")) is not bool:
+        return False
+    final_mihomo = generation_apply.get("final_mihomo")
+    if not isinstance(final_mihomo, dict) or final_mihomo.get("ok") is not True:
+        return False
+    return _verified_promotion_counts(promotion)
 
 
 def _finalize_xray_vpn_auto(*, requested_by: str) -> dict[str, Any]:
@@ -438,15 +488,25 @@ def _finalize_xray_vpn_auto(*, requested_by: str) -> dict[str, Any]:
     from fwrouter_api.services.xray_subscription_service import reconcile_xray_vpn_auto_subscription
 
     reconciled = reconcile_xray_vpn_auto_subscription(requested_by=requested_by)
-    if not reconciled.get("ok"):
+    if not isinstance(reconciled, dict) or reconciled.get("ok") is not True:
         return {"ok": False, "stage": "xray_reconcile", "result": reconciled}
-    if str(reconciled.get("status") or "") == "skipped":
+    if reconciled.get("status") == "skipped":
         return {"ok": True, "status": "skipped", "result": reconciled}
+    if reconciled.get("status") != "success":
+        return {"ok": False, "stage": "xray_reconcile", "result": reconciled}
 
-    final_mihomo = reconcile_mihomo_runtime() or {}
-    if not final_mihomo.get("ok"):
-        return {"ok": False, "stage": "final_mihomo", "result": final_mihomo}
-    promoted = promote_runtime_verified_subscription_nodes(list_desired_subscription_xray_clients())
+    if _has_completed_staged_xray_publication(reconciled):
+        # The staged owner already verified and published this generation.
+        final_mihomo = reconciled["generation_apply"]["final_mihomo"]
+        promoted = reconciled["public_profile_promote"]
+    else:
+        final_mihomo = reconcile_mihomo_runtime()
+        if not isinstance(final_mihomo, dict) or final_mihomo.get("ok") is not True:
+            return {"ok": False, "stage": "final_mihomo", "result": final_mihomo}
+        promoted = promote_runtime_verified_subscription_nodes(list_desired_subscription_xray_clients())
+        if not _verified_promotion_counts(promoted):
+            return {"ok": False, "stage": "public_profile_promote",
+                    "error_code": "XRAY_PROFILE_PUBLICATION_UNVERIFIED"}
     return {
         "ok": True,
         "status": "success",
@@ -564,14 +624,14 @@ def run_xray_vpn_auto_reconcile(
             return {"ok": True, "status": "superseded", "pending": True}
         try:
             result = _finalize_xray_vpn_auto(requested_by=requested_by)
-        except Exception as exc:  # durable marker remains for bounded retry
+        except Exception:  # durable marker remains for bounded retry
             result = {
                 "ok": False,
                 "stage": "exception",
                 "error_code": "XRAY_VPN_AUTO_RECONCILE_EXCEPTION",
-                "error_message": f"{type(exc).__name__}: {exc}",
+                "error_message": "Xray convergence could not be verified.",
             }
-        if result.get("ok") and result.get("status") == "skipped":
+        if result.get("ok") is True and result.get("status") == "skipped":
             _defer_revision(revision)
             current = get_xray_vpn_auto_pending_state()
             return {
@@ -581,7 +641,7 @@ def run_xray_vpn_auto_reconcile(
                 "pending": bool(current.get("pending")),
                 "superseded": int(current.get("revision") or 0) != revision,
             }
-        if result.get("ok"):
+        if result.get("ok") is True and result.get("status") == "success":
             cleared = _finish_revision(revision, ok=True)
             current = get_xray_vpn_auto_pending_state()
             return {

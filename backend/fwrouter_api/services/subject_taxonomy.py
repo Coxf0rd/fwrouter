@@ -28,6 +28,15 @@ LEGACY_SUBJECT_IDENTITIES = {
     "tailscale_node": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
     "xray": (EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, "xray"),
 }
+LEGACY_XRAY_SUBJECT_TYPES = tuple(
+    alias for alias, (kind, provider) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE and provider == "xray"
+)
+# Persisted aliases for this provider only. URL aliases are not stored types.
+LEGACY_TAILSCALE_SUBJECT_TYPES = tuple(
+    alias for alias, (kind, provider) in LEGACY_SUBJECT_IDENTITIES.items()
+    if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE and provider == "tailscale"
+)
 LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES = {
     alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
     if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
@@ -117,10 +126,18 @@ def transparent_ingress_contract(subject_type: str | None) -> dict[str, Any] | N
             "subject_type": normalized,
             "identity_kind": "ip_address",
         }
-    for provider in external_ingress_provider_contracts():
-        if str(provider["subject_type"]) == normalized:
-            return dict(provider)
-    return None
+    matches = [item for item in external_ingress_provider_contracts() if item["subject_type"] == normalized]
+    return dict(matches[0]) if len(matches) == 1 else None
+
+
+def _implementation_kind(subject_type: str | None, implementation_kind: str | None) -> str:
+    kind = str(implementation_kind or "").strip().lower()
+    legacy = LEGACY_SUBJECT_IDENTITIES.get(str(subject_type or "").strip().lower())
+    if legacy:
+        if kind in {"", "unknown", legacy[1], str(subject_type).strip().lower()}:
+            return legacy[1]
+        return ""
+    return kind
 
 
 def transparent_ingress_contract_for_subject(
@@ -130,13 +147,22 @@ def transparent_ingress_contract_for_subject(
     normalized = normalize_subject_type(subject_type)
     if normalized in NATIVE_INGRESS_SUBJECT_TYPES:
         return transparent_ingress_contract(normalized)
-    provider = str(implementation_kind or "").strip().lower()
-    return external_ingress_contract(provider)
+    kind = _implementation_kind(subject_type, implementation_kind)
+    for contract in external_ingress_provider_contracts():
+        if (contract["subject_type"] == normalized
+                and (contract.get("implementation_kind") or contract["provider"]) == kind):
+            return dict(contract)
+    return None
 
 
-def external_network_source_display_contract(subject_type: str | None) -> dict[str, Any] | None:
-    contract = transparent_ingress_contract(subject_type)
-    if not contract or not contract.get("module_concept"):
+def external_network_source_display_contract(
+    subject_type: str | None, implementation_kind: str | None = None,
+) -> dict[str, Any] | None:
+    contract = (
+        transparent_ingress_contract_for_subject(subject_type, implementation_kind)
+        if implementation_kind is not None else transparent_ingress_contract(subject_type)
+    )
+    if not contract or contract.get("provider") == "native_lan":
         return None
     provider = str(contract.get("provider") or "").strip().lower()
     module_concept = str(contract.get("module_concept") or provider).strip().lower()
@@ -201,10 +227,8 @@ def subject_follows_global_mode(subject_type: str | None) -> bool:
 
 def explicit_external_client_contract(subject_type: str | None) -> dict[str, Any] | None:
     normalized = normalize_subject_type(subject_type)
-    for provider in explicit_external_client_provider_contracts():
-        if str(provider["subject_type"]) == normalized:
-            return dict(provider)
-    return None
+    matches = [item for item in explicit_external_client_provider_contracts() if item["subject_type"] == normalized]
+    return dict(matches[0]) if len(matches) == 1 else None
 
 
 def explicit_external_client_contract_for_subject(
@@ -212,14 +236,14 @@ def explicit_external_client_contract_for_subject(
     implementation_kind: str | None,
 ) -> dict[str, Any] | None:
     normalized = normalize_subject_type(subject_type)
-    provider = str(implementation_kind or "").strip().lower()
+    provider = _implementation_kind(subject_type, implementation_kind)
     for contract in explicit_external_client_provider_contracts():
         if (
             str(contract["subject_type"]) == normalized
             and str(contract.get("implementation_kind") or contract.get("provider") or "").strip().lower() == provider
         ):
             return dict(contract)
-    return explicit_external_client_contract(normalized)
+    return None
 
 
 def explicit_external_client_runtime_binding(subject_type: str | None) -> str | None:

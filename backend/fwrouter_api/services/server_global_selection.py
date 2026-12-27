@@ -1049,9 +1049,9 @@ def _fixed_xray_readback() -> dict[str, Any]:
 
 
 def _fixed_core_readback() -> dict[str, Any]:
-    from fwrouter_api.services.xray_subscription_service import _collect_legacy_admission_core_native_proof
+    from fwrouter_api.services.core_native_proof import collect_core_native_proof
 
-    return _collect_legacy_admission_core_native_proof()
+    return collect_core_native_proof()
 
 
 def _fixed_xray_generation_callback(

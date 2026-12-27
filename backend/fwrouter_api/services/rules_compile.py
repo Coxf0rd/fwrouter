@@ -5,7 +5,10 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import urlparse
+
+from fwrouter_api.adapters.rule_sources import SOURCES
+from fwrouter_api.adapters.rule_sources.base import RulesSourceFetchError
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.dataplane_status import build_runtime_enforcement_state
@@ -102,17 +105,12 @@ def _extract_explicit_source_paths(url: str) -> list[str]:
     if not stripped:
         return []
 
-    if stripped.startswith("git+"):
-        parsed = urlparse(stripped[4:])
-        query = parse_qs(parsed.query, keep_blank_values=False)
-        paths = [value.strip() for value in query.get("path", []) if value.strip()]
-        for item in query.get("paths", []):
-            paths.extend([value.strip() for value in item.split(",") if value.strip()])
-        fragment = unquote(parsed.fragment or "").strip()
-        if fragment:
-            paths.extend([value.strip() for value in fragment.split(",") if value.strip()])
-        return paths
-
+    try:
+        source = SOURCES.select(stripped)
+    except RulesSourceFetchError:
+        source = None
+    if source and source.explicit_paths:
+        return source.explicit_paths(stripped)
     parsed = urlparse(stripped)
     return [parsed.path.lstrip("/")] if parsed.path else []
 
@@ -122,18 +120,22 @@ def _classify_big_vpn_source(
     configured_url: str,
     fetch_item: dict[str, Any],
 ) -> dict[str, Any]:
+    try:
+        source = SOURCES.select(configured_url)
+    except RulesSourceFetchError:
+        source = None
     source_kind = str(
-        fetch_item.get("source_kind")
-        or ("git_repo" if str(configured_url).startswith("git+") else urlparse(configured_url).scheme or "unknown")
+        (source.source_kind if source else None) or fetch_item.get("source_kind")
+        or urlparse(configured_url).scheme or "unknown"
     )
     explicit_paths = _extract_explicit_source_paths(configured_url)
     used_path = str(fetch_item.get("path") or "").strip()
     candidate_paths = [path for path in [used_path, *explicit_paths] if path]
     basenames = {Path(path).name.lower() for path in candidate_paths if Path(path).name}
 
-    if source_kind == "git_repo" and not explicit_paths:
+    if source and source.explicit_paths and not explicit_paths:
         classification = "invalid"
-        reason = "git_path_required"
+        reason = source.missing_paths_reason
     elif not candidate_paths:
         classification = "invalid"
         reason = "path_unresolved"
@@ -186,7 +188,7 @@ def _validate_big_vpn_source_policy(info: dict[str, Any]) -> dict[str, Any]:
         {
             "code": "RULES_SOURCE_POLICY_VIOLATION",
             "message": (
-                "big_vpn source must use explicit path=... entries; "
+                "big_vpn source must declare explicit rule paths; "
                 f"got {entry['policy_classification']} source {entry['configured_url']}"
                 + (f" path={entry['used_path']}" if entry.get("used_path") else "")
             ),

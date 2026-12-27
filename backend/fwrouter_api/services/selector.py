@@ -3,12 +3,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 import sqlite3
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_MIHOMO, SelectorEvidence
+from fwrouter_api.adapters.runtimes.vpn import MIHOMO_EVIDENCE
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.logs import write_operational_log
 from fwrouter_api.services.events import safe_human_label
@@ -22,7 +23,9 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_CAPABILITY_LIST_SERVERS,
     RUNTIME_ROLE_VPN_DATAPLANE,
-    active_runtime_with_operations,
+    active_runtime_adapter_selection,
+    runtime_adapter_operations,
+    runtime_adapter_selection_is_current,
     runtime_capabilities as _runtime_capabilities,
 )
 from fwrouter_api.services.server_ping import check_server_delay, check_server_delays
@@ -124,29 +127,25 @@ def _candidate_fence(candidates: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _selector_evidence(adapter: dict[str, Any]) -> SelectorEvidence | None:
+    if isinstance(adapter, _BoundSelectorAdapter):
+        return adapter.registration.selector_evidence if adapter.registration else None
+    # Descriptor-only callers predate registration binding.
+    return MIHOMO_EVIDENCE if adapter.get("adapter_id") == RUNTIME_ID_MIHOMO else None
+
+
 def _runtime_generation_identity(
     health: Any,
     operations: Any | None = None,
     *,
-    require_incarnation: bool = False,
+    adapter: dict[str, Any],
     expected_vpn_auto_target: str | None = None,
 ) -> str:
     details = health.details if isinstance(getattr(health, "details", None), dict) else {}
     selectors = details.get("selectors") if isinstance(details.get("selectors"), dict) else {}
     version = details.get("version") if isinstance(details.get("version"), dict) else {}
-    config_hash = None
-    try:
-        from fwrouter_api.services.mihomo_config_paths import _resolved_base_config_path
-
-        path = _resolved_base_config_path()
-        if os.path.isfile(path):
-            digest = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            config_hash = digest.hexdigest()
-    except OSError:
-        config_hash = None
+    evidence = _selector_evidence(adapter)
+    config_hash = evidence.config_digest() if evidence and evidence.config_digest else None
     incarnation = None
     identity_reader = getattr(operations, "runtime_incarnation", None)
     if callable(identity_reader):
@@ -154,12 +153,13 @@ def _runtime_generation_identity(
             incarnation = identity_reader()
         except Exception as exc:
             raise RuntimeError("Unable to read vpn runtime incarnation.") from exc
-    if require_incarnation and not incarnation:
+    if evidence and evidence.require_incarnation and not incarnation:
         from fwrouter_api.core.config import get_settings
 
         if get_settings().environment.strip().lower() != "test":
             raise RuntimeError("VPN runtime incarnation is unavailable; refusing stale-plan apply.")
     identity = {
+        "runtime_adapter_id": adapter.get("adapter_id"),
         "config_sha256": config_hash,
         "runtime_version": version.get("version"),
         "runtime_commit": version.get("commit"),
@@ -209,7 +209,7 @@ def _selection_fence_error(
         fresh_generation = _runtime_generation_identity(
             health,
             runtime_operations,
-            require_incarnation=str(runtime_adapter.get("adapter_id") or "") == "mihomo",
+            adapter=runtime_adapter,
         ) if health is not None else None
     except RuntimeError:
         fresh_generation = None
@@ -242,7 +242,7 @@ def _reconcile_observed_selection_after_cas_miss(
             return {"ok": False, "error_code": str((health_error or {}).get("error_code") or "VPN_RUNTIME_UNREACHABLE")}
         runtime_generation = _runtime_generation_identity(
             health, runtime_operations,
-            require_incarnation=str(runtime_adapter.get("adapter_id") or "") == "mihomo",
+            adapter=runtime_adapter,
         )
         health_details = health.details if isinstance(getattr(health, "details", None), dict) else {}
         selectors = health_details.get("selectors") if isinstance(health_details.get("selectors"), dict) else {}
@@ -302,12 +302,13 @@ def _reconcile_observed_selection_after_cas_miss(
                 return {"ok": False, "error_code": str((current_error or {}).get("error_code") or "VPN_RUNTIME_UNREACHABLE")}
             current_generation = _runtime_generation_identity(
                 current_health, runtime_operations,
-                require_incarnation=str(runtime_adapter.get("adapter_id") or "") == "mihomo",
+                adapter=runtime_adapter,
             )
             current_details = current_health.details if isinstance(getattr(current_health, "details", None), dict) else {}
             current_selectors = current_details.get("selectors") if isinstance(current_details.get("selectors"), dict) else {}
             current_target = str(current_selectors.get("vpn_auto_now") or "").strip() or None
-            if current_generation != runtime_generation or current_target != observed_target:
+            if (current_generation != runtime_generation or current_target != observed_target
+                    or not _selector_runtime_is_current(runtime_adapter, runtime_operations)):
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_RECONCILIATION_RUNTIME_CHANGED"}
             with db_session() as connection:
                 next_revision = commit_active_selection(
@@ -395,7 +396,7 @@ def restore_auto_selection_snapshot(
             return {"ok": False, "error_code": str((health_error or {}).get("error_code") or "VPN_RUNTIME_UNREACHABLE")}
         runtime_generation = _runtime_generation_identity(
             health, runtime_operations,
-            require_incarnation=str(runtime_adapter.get("adapter_id") or "") == "mihomo",
+            adapter=runtime_adapter,
         )
         candidates = _load_selector_candidates()
         candidate_fingerprint = _candidate_fence(candidates)
@@ -428,12 +429,14 @@ def restore_auto_selection_snapshot(
             current_health, current_error = _runtime_health_or_error(runtime_adapter, runtime_operations)
             if current_health is None or _runtime_generation_identity(
                 current_health, runtime_operations,
-                require_incarnation=str(runtime_adapter.get("adapter_id") or "") == "mihomo",
+                adapter=runtime_adapter,
             ) != runtime_generation:
                 return {"ok": False, "error_code": "VPN_AUTO_ROLLBACK_RUNTIME_CHANGED", "retryable": True}
             details = current_health.details if isinstance(getattr(current_health, "details", None), dict) else {}
             selectors = details.get("selectors") if isinstance(details.get("selectors"), dict) else {}
             observed_before = str(selectors.get("vpn_auto_now") or "").strip() or None
+            if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                return {"ok": False, "error_code": "VPN_AUTO_ROLLBACK_RUNTIME_CHANGED", "retryable": True}
             if target_id == expected_id:
                 if observed_before != target:
                     return {"ok": False, "error_code": "VPN_AUTO_ROLLBACK_READBACK_UNCONFIRMED",
@@ -446,7 +449,8 @@ def restore_auto_selection_snapshot(
             applied = apply_server(target)
             details = getattr(applied, "details", None)
             observed = str((details or {}).get("selector_after") or "").strip() or None if isinstance(details, dict) else None
-            if not bool(getattr(applied, "ok", False)) or observed != target:
+            if (not bool(getattr(applied, "ok", False)) or observed != target
+                    or not _selector_runtime_is_current(runtime_adapter, runtime_operations)):
                 return {"ok": False, "error_code": "VPN_AUTO_ROLLBACK_READBACK_UNCONFIRMED", "runtime_observed": observed}
             decision_id = str(uuid4())
             restored_provenance = {
@@ -610,8 +614,33 @@ def _runtime_apply_selector_available(adapter: dict[str, Any], operations: Any |
     )
 
 
+class _BoundSelectorAdapter(dict):
+    """Keep the exact registration out of the public adapter projection."""
+
+    def __init__(self, adapter, registration):
+        super().__init__(adapter)
+        self.registration = registration
+
+
 def _active_selector_runtime() -> tuple[dict[str, Any], Any | None]:
-    return active_runtime_with_operations(RUNTIME_ROLE_VPN_DATAPLANE)
+    adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    operations = runtime_adapter_operations(adapter, registration=registration) if registration else None
+    return _BoundSelectorAdapter(adapter, registration), operations
+
+
+def _selector_runtime_is_current(adapter: dict[str, Any], operations: Any) -> bool:
+    if isinstance(adapter, _BoundSelectorAdapter):
+        if adapter.registration is None:
+            return False
+        return runtime_adapter_selection_is_current(
+            RUNTIME_ROLE_VPN_DATAPLANE, adapter, adapter.registration, operations,
+        )
+    # Compatibility for callers supplying an unbound selector runtime.
+    try:
+        current, current_operations = _active_selector_runtime()
+        return current == adapter and current_operations is operations
+    except Exception:
+        return False
 
 
 def _runtime_health_or_error(
@@ -627,7 +656,10 @@ def _runtime_health_or_error(
             "error_message": f"Active VPN runtime adapter does not expose health: {adapter_id}.",
         }
     try:
-        health = get_readonly_mihomo_health(operations) if read_only else operations.health()
+        health = (
+            get_readonly_mihomo_health(operations)
+            if read_only and _selector_evidence(adapter) is MIHOMO_EVIDENCE else operations.health()
+        )
         return health, None
     except Exception as exc:
         return None, {
@@ -761,12 +793,12 @@ def get_vpn_auto_state(*, read_only: bool = False, cache_runtime: bool = False) 
     if runtime_state != "running":
         problem_code = (
             "mihomo_controller_unreachable"
-            if runtime_adapter.get("adapter_id") == "mihomo"
+            if _selector_evidence(runtime_adapter) is MIHOMO_EVIDENCE
             else "vpn_runtime_controller_unreachable"
         )
         recommended_action = (
             "restore_mihomo_runtime"
-            if runtime_adapter.get("adapter_id") == "mihomo"
+            if _selector_evidence(runtime_adapter) is MIHOMO_EVIDENCE
             else "restore_vpn_runtime"
         )
     elif RUNTIME_CAPABILITY_LIST_SERVERS not in runtime_capabilities:
@@ -781,7 +813,7 @@ def get_vpn_auto_state(*, read_only: bool = False, cache_runtime: bool = False) 
     elif not config_consistent:
         problem_code = (
             "vpn_auto_candidates_not_in_mihomo_config"
-            if runtime_adapter.get("adapter_id") == "mihomo"
+            if _selector_evidence(runtime_adapter) is MIHOMO_EVIDENCE
             else "vpn_auto_candidates_not_in_runtime_inventory"
         )
         recommended_action = "rebuild_config_and_run_selector"
@@ -917,13 +949,22 @@ def restore_mihomo_selector_state(
     fixed_core_context = None
     fixed_runtime_incarnation = None
     if server_mode == "fixed":
-        from fwrouter_api.services.mihomo_config_status import mihomo_runtime_fixed_target_materialized
         from fwrouter_api.services.core_intent import read_core_intent_revision, read_core_runtime_context
-        from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
         fixed_core_context = read_core_runtime_context()
-        fixed_runtime_incarnation = get_mihomo_runtime_incarnation(timeout_seconds=5.0)
+        evidence = _selector_evidence(runtime_adapter)
+        if fixed_core_context is not None and (not evidence or not evidence.fixed_incarnation or not evidence.fixed_target):
+            result.update({
+                "ok": False, "blocked": True,
+                "skip_reason": "fixed_runtime_proof_unsupported",
+                "vpn_global_restore": {"ok": False, "blocked": True,
+                                        "error_code": "FIXED_RUNTIME_PROOF_UNSUPPORTED"},
+            })
+            return result
+        fixed_runtime_incarnation = (
+            evidence.fixed_incarnation() if fixed_core_context is not None and evidence and evidence.fixed_incarnation else None
+        )
         if fixed_core_context is None or not fixed_runtime_incarnation:
             result.update({
                 "ok": False, "blocked": True,
@@ -977,19 +1018,11 @@ def restore_mihomo_selector_state(
             })
             result["mihomo_runtime_state"] = runtime_state
             return result
-        if str(runtime_adapter.get("adapter_id") or "") != "mihomo":
-            result.update({
-                "ok": False, "blocked": True,
-                "skip_reason": "fixed_runtime_proof_unsupported",
-                "vpn_global_restore": {"ok": False, "blocked": True,
-                                        "error_code": "FIXED_RUNTIME_PROOF_UNSUPPORTED"},
-            })
-            return result
         if fixed_targetless_direct_compat:
             result["fixed_targetless_direct_compat"] = True
             result["requested_vpn_global_target"] = "vpn-auto"
         else:
-            fixed_materialization = mihomo_runtime_fixed_target_materialized(resolved_routing)
+            fixed_materialization = evidence.fixed_target(resolved_routing)
             if not fixed_materialization.get("ok"):
                 result.update({
                     "ok": False, "blocked": True,
@@ -1069,6 +1102,11 @@ def restore_mihomo_selector_state(
             "requested_server_id": active_auto_server_id or None,
         }
 
+    def global_selection_changed() -> dict[str, Any]:
+        result["vpn_global_restore"] = {"ok": False, "error_code": "VPN_RUNTIME_SELECTION_CHANGED"}
+        result["ok"] = False
+        return result
+
     if fixed_targetless_direct_compat:
         # Direct-only compatibility restores no fixed VPN target. Recheck durable
         # intent and context under the same writer fence as the selector effect.
@@ -1085,7 +1123,7 @@ def restore_mihomo_selector_state(
                         and row["apply_state"] == "clean"
                         and row["error_code"] is None and row["error_message"] is None
                         and read_core_runtime_context() == fixed_core_context
-                        and get_mihomo_runtime_incarnation(timeout_seconds=5.0) == fixed_runtime_incarnation
+                        and evidence.fixed_incarnation() == fixed_runtime_incarnation
                     )
 
             before, _error = _runtime_health_or_error(runtime_adapter, runtime_operations)
@@ -1094,8 +1132,12 @@ def restore_mihomo_selector_state(
             if not compatibility_current() or "vpn-auto" not in (selectors.get("vpn_global_targets") or []):
                 restored = {"ok": False, "error_code": "FIXED_ROUTING_FENCE_CHANGED"}
             else:
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    return global_selection_changed()
                 applied = runtime_operations.apply_server_to_selector("vpn-global", "vpn-auto")
                 after, _error = _runtime_health_or_error(runtime_adapter, runtime_operations)
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    return global_selection_changed()
                 details = getattr(after, "details", None)
                 observed = details.get("selectors", {}) if isinstance(details, dict) else {}
                 restored = {
@@ -1112,9 +1154,7 @@ def restore_mihomo_selector_state(
 
     vpn_global_target = fixed_server_id if server_mode == "fixed" else "vpn-auto"
     if server_mode == "fixed":
-        from fwrouter_api.services.mihomo_config_status import mihomo_runtime_fixed_target_materialized
         from fwrouter_api.services.core_intent import read_core_intent_revision, read_core_runtime_context
-        from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
         with xray_writer_guard(timeout_seconds=30.0):
@@ -1132,7 +1172,7 @@ def restore_mihomo_selector_state(
                 current_revision == fixed_revision
                 and current_core_revision == fixed_core_revision
                 and read_core_runtime_context() == fixed_core_context
-                and get_mihomo_runtime_incarnation(timeout_seconds=5.0) == fixed_runtime_incarnation
+                and evidence.fixed_incarnation() == fixed_runtime_incarnation
                 and current is not None
                 and str(current["server_mode"] or "auto") == "fixed"
                 and str(current["desired_fixed_server_id"] or "") == str(current["applied_fixed_server_id"] or "") == str(resolved_routing.get("desired_fixed_server_id") or "")
@@ -1141,7 +1181,7 @@ def restore_mihomo_selector_state(
                 and current["error_code"] is None and current["error_message"] is None
                 and bool(current["ttl_live"])
             )
-            fresh_proof = mihomo_runtime_fixed_target_materialized(resolved_routing)
+            fresh_proof = evidence.fixed_target(resolved_routing)
             if not same_intent or not fresh_proof.get("ok") or fresh_proof.get("fixed_runtime_target") != vpn_global_target:
                 apply_global = None
                 result["vpn_global_restore"] = {
@@ -1154,8 +1194,12 @@ def restore_mihomo_selector_state(
                     "ok": True, "changed": False, "active_server_id": vpn_global_target,
                 }
             else:
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    return global_selection_changed()
                 apply_global = runtime_operations.apply_server_to_selector("vpn-global", vpn_global_target)
-                readback = mihomo_runtime_fixed_target_materialized(
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    return global_selection_changed()
+                readback = evidence.fixed_target(
                     resolved_routing, require_selected=True,
                 ) if apply_global.ok else {"ok": False}
                 with db_session() as connection:
@@ -1166,7 +1210,7 @@ def restore_mihomo_selector_state(
                     or post_revision != fixed_revision
                     or post_core_revision != fixed_core_revision
                     or read_core_runtime_context() != fixed_core_context
-                    or get_mihomo_runtime_incarnation(timeout_seconds=5.0) != fixed_runtime_incarnation
+                    or evidence.fixed_incarnation() != fixed_runtime_incarnation
                 ):
                     result["vpn_global_restore"] = {
                         **apply_global.to_dict(), "ok": False,
@@ -1175,8 +1219,12 @@ def restore_mihomo_selector_state(
                 else:
                     result["vpn_global_restore"] = apply_global.to_dict()
     else:
+        if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+            return global_selection_changed()
         apply_global = runtime_operations.apply_server_to_selector("vpn-global", str(vpn_global_target))
         result["vpn_global_restore"] = apply_global.to_dict()
+    if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+        return global_selection_changed()
     global_ok = bool(result["vpn_global_restore"].get("ok"))
     result["ok"] = bool(result["vpn_auto_restore"]["ok"]) and global_ok
     return result
@@ -1211,11 +1259,13 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             if target not in targets:
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_TARGET_INELIGIBLE"}
             generation = _runtime_generation_identity(
-                before_health, operations, require_incarnation=str(adapter.get("adapter_id")) == "mihomo",
+                before_health, operations, adapter=adapter,
                 expected_vpn_auto_target=target,
             )
             selectors = (before_health.details or {}).get("selectors") if isinstance(before_health.details, dict) else {}
             active = str((selectors or {}).get("vpn_auto_now") or "").strip()
+            if not _selector_runtime_is_current(adapter, operations):
+                return {"ok": False, "deferred": True, "error_code": "VPN_RUNTIME_SELECTION_CHANGED"}
             if active == target:
                 return {"ok": True, "changed": False, "server_id": wanted, "runtime_target": target}
             with db_session() as connection:
@@ -1225,6 +1275,9 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             if next_revision is None:
                 return {"ok": False, "deferred": True, "error_code": "VPN_AUTO_SELECTION_STALE_STATE"}
             fence = {**fence, "revision": next_revision}
+            if not _selector_runtime_is_current(adapter, operations):
+                return {"ok": False, "deferred": True, "error_code": "VPN_RUNTIME_SELECTION_CHANGED",
+                        "selection_revision": next_revision}
             apply_result = operations.apply_server_to_selector("vpn-auto", target)
             if not apply_result.ok:
                 return {**apply_result.to_dict(), "selection_revision": next_revision}
@@ -1235,12 +1288,13 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             after_selectors = (after_health.details or {}).get("selectors") if isinstance(after_health.details, dict) else {}
             after_target = str((after_selectors or {}).get("vpn_auto_now") or "").strip()
             after_generation = _runtime_generation_identity(
-                after_health, operations, require_incarnation=str(adapter.get("adapter_id")) == "mihomo",
+                after_health, operations, adapter=adapter,
                 expected_vpn_auto_target=target,
             )
             with db_session() as connection:
                 after_fence = read_selection_fence(connection)
-            if after_fence != fence or after_target != target or after_generation != generation:
+            if (not _selector_runtime_is_current(adapter, operations)
+                    or after_fence != fence or after_target != target or after_generation != generation):
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_READBACK_UNCONFIRMED",
                         "runtime_target": after_target or None, "selection_revision": next_revision}
             return {"ok": True, "changed": True, "server_id": wanted,
@@ -1712,7 +1766,7 @@ def select_vpn_auto_server(
     health, health_error = _runtime_health_or_error(runtime_adapter, runtime_operations)
     if health is None:
         error_code = str((health_error or {}).get("error_code") or "VPN_RUNTIME_UNREACHABLE")
-        if runtime_adapter_id == "mihomo":
+        if _selector_evidence(runtime_adapter) is MIHOMO_EVIDENCE:
             error_code = "MIHOMO_CONTROLLER_UNREACHABLE"
         return {
             "ok": False,
@@ -1855,7 +1909,7 @@ def select_vpn_auto_server(
         runtime_servers = runtime_operations.list_servers()
     except Exception as exc:
         error_code = "VPN_RUNTIME_INVENTORY_UNAVAILABLE"
-        if runtime_adapter_id == "mihomo":
+        if _selector_evidence(runtime_adapter) is MIHOMO_EVIDENCE:
             error_code = "MIHOMO_INVENTORY_UNAVAILABLE"
         return {
             "ok": False,
@@ -1921,7 +1975,7 @@ def select_vpn_auto_server(
         runtime_generation = _runtime_generation_identity(
             health,
             runtime_operations,
-            require_incarnation=runtime_adapter_id == "mihomo",
+            adapter=runtime_adapter,
         ) if apply else ""
     except RuntimeError as exc:
         return {
@@ -2271,6 +2325,8 @@ def select_vpn_auto_server(
                         selected_server_id=str(selected["server_id"]),
                         expected_runtime_target=(expected_runtime_target if expected_runtime_target_valid is True else active_runtime_target),
                     )
+                    if not stale_reason and not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                        stale_reason = "VPN_RUNTIME_SELECTION_CHANGED"
                     if not stale_reason and (
                         selection_fence.get("active_server_id") != str(selected["server_id"])
                         or selection_fence.get("provenance_server_id") != str(selected["server_id"])
@@ -2379,6 +2435,8 @@ def select_vpn_auto_server(
                     selected_server_id=str(selected["server_id"]),
                     expected_runtime_target=(expected_runtime_target if expected_runtime_target_valid is True else active_runtime_target),
                 )
+                if not stale_reason and not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    stale_reason = "VPN_RUNTIME_SELECTION_CHANGED"
                 if stale_reason:
                     result.update({
                         "ok": False,
@@ -2409,6 +2467,14 @@ def select_vpn_auto_server(
                     })
                     return result
                 apply_result = apply_server(selected_runtime_target)
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                    result.update({
+                        "ok": False, "applied": False, "selection_outcome": "unconfirmed",
+                        "error_code": "VPN_RUNTIME_SELECTION_CHANGED", "selection_readback_current": False,
+                        "auto_transition": {**result["auto_transition"], "outcome": "unconfirmed",
+                                            "selector_readback": "unconfirmed"},
+                    })
+                    return result
                 result["applied"] = apply_result.ok
                 result["apply_result"] = apply_result.to_dict()
                 apply_details = getattr(apply_result, "details", None)

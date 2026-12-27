@@ -27,7 +27,9 @@ from fwrouter_api.services.state_projection import (
     subject_projection_covers,
 )
 from fwrouter_api.services.state_snapshot import StateSnapshot
-from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state, xray_runtime_not_configured
+from fwrouter_api.services.xray_runtime_state import (
+    _load_xray_bindings_state, xray_ownership_released, xray_runtime_not_configured,
+)
 from fwrouter_api.services.runtime_adapters import (
     vpn_policy_requires_runtime,
     vpn_runtime_not_configured,
@@ -470,6 +472,9 @@ class XrayReconciler(Reconciler):
         elif runtime_state == "failed":
             state = "failed"
             reason = "runtime_unavailable"
+        elif xray_ownership_released(module):
+            state = "unknown"
+            reason = "xray_not_managed"
         elif missing_subject_ids:
             state = "drift"
             reason = "binding_missing"

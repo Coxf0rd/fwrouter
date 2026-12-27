@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptResult, ScriptRunnerError
+from fwrouter_api.services.artifacts import decode_artifact_json
+from fwrouter_api.services.external_source_observations import external_peer_collection
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 from fwrouter_api.services.subject_taxonomy import external_ingress_contract
 
@@ -44,21 +48,16 @@ def _truthy_any(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> bo
 
 def _payload_dict(result: ScriptResult) -> dict[str, Any]:
     try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else {}
-    except json.JSONDecodeError:
+        payload = decode_artifact_json(result.stdout)
+    except ValueError:
         return {}
     return payload if isinstance(payload, dict) else {}
 
 
 def _peer_items(payload: dict[str, Any], mapping: dict[str, Any]) -> list[dict[str, Any]]:
-    fields = mapping.get("peer_collection_fields") or ()
-    for field in fields:
-        peers_value = payload.get(str(field))
-        if isinstance(peers_value, dict):
-            return [item for item in peers_value.values() if isinstance(item, dict)]
-        if isinstance(peers_value, list):
-            return [item for item in peers_value if isinstance(item, dict)]
-    return []
+    peers, _ = external_peer_collection(payload, mapping)
+    rows = peers.values() if isinstance(peers, dict) else peers
+    return [item for item in rows if isinstance(item, dict)]
 
 
 def external_ingress_clients_from_payload(
@@ -176,11 +175,12 @@ def probe_external_ingress_runtime(
         }
     contract = _provider_contract(provider)
     probe_config = dict(contract.get("runtime_probe") or {})
-    if collector_config:
-        probe_config.update(
-            {key: value for key, value in collector_config.items() if value not in (None, "")}
-        )
+    configured = collector_config or {}
     script_id = str(probe_config.get("script_id") or "").strip()
+    if configured.get("script_id") and configured["script_id"] != script_id:
+        script_id = ""
+    extra_args = configured.get("extra_args", probe_config.get("extra_args", []))
+    arguments = [str(value) for value in extra_args] if isinstance(extra_args, list) else []
     if not script_id:
         return {
             "ok": False,
@@ -199,20 +199,14 @@ def probe_external_ingress_runtime(
             },
         }
 
-    base_cache_key = str(probe_config.get("cache_key") or f"external_ingress.runtime.{provider}")
-    cache_key = f"{base_cache_key}.{connection_id}" if connection_id else base_cache_key
+    # Connection names can be reused after a provider or instance change.
+    # Cache only identical probes and retain the invalidation suffix.
+    scope = hashlib.sha256(json.dumps([provider, script_id, arguments]).encode()).hexdigest()
     return get_live_probe_cache(
-        cache_key,
+        f"external_ingress.runtime.{scope}.{connection_id}",
         ttl_seconds=float(probe_config.get("ttl_seconds") or 5.0),
         loader=lambda: _probe_external_ingress_runtime_uncached(
-            provider,
-            script_id,
-            connection_id=connection_id,
-            extra_args=(
-                probe_config.get("extra_args")
-                if isinstance(probe_config.get("extra_args"), list)
-                else []
-            ),
+            provider, script_id, connection_id=connection_id, extra_args=arguments,
         ),
     )
 
@@ -232,76 +226,27 @@ def _probe_external_ingress_runtime_uncached(
             script_id,
             extra_args=[str(item) for item in (extra_args or [])],
         )
-    except ScriptRunnerError as exc:
-        return {
-            "ok": False,
-            "adapter": "external_ingress",
-            "provider": provider,
-            "connection_id": connection_id,
-            "script_id": script_id,
-            "runtime_state": "not_configured",
-            "message": str(exc),
-            "error_code": f"{provider.upper()}_SCRIPT_ERROR",
-            "error_message": str(exc),
-            "details": {
-                "script_available": False,
-                "script_error": str(exc),
-                "peers_visible_count": 0,
-                "importable_peers_count": 0,
-            },
-        }
-
+    except (ScriptRunnerError, OSError, subprocess.SubprocessError, UnicodeError):
+        return _probe_failure(provider, connection_id, script_id, "SCRIPT_ERROR", available=False)
     if not result.ok:
-        message = result.stderr.strip() or f"{script_id} failed."
-        return {
-            "ok": False,
-            "adapter": "external_ingress",
-            "provider": provider,
-            "connection_id": connection_id,
-            "script_id": result.script_id,
-            "runtime_state": "degraded",
-            "message": message,
-            "error_code": f"{provider.upper()}_STATUS_FAILED",
-            "error_message": message,
-            "details": {
-                "script_available": True,
-                "script_result": result.to_dict(),
-                "peers_visible_count": 0,
-                "importable_peers_count": 0,
-            },
-        }
-
+        return _probe_failure(provider, connection_id, script_id, "STATUS_FAILED")
     try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else {}
-    except json.JSONDecodeError as exc:
-        message = f"{script_id} returned invalid JSON: {exc}"
-        return {
-            "ok": False,
-            "adapter": "external_ingress",
-            "provider": provider,
-            "connection_id": connection_id,
-            "script_id": result.script_id,
-            "runtime_state": "degraded",
-            "message": message,
-            "error_code": f"{provider.upper()}_STATUS_INVALID_JSON",
-            "error_message": message,
-            "details": {
-                "script_available": True,
-                "script_result": result.to_dict(),
-                "json_error": str(exc),
-                "peers_visible_count": 0,
-                "importable_peers_count": 0,
-            },
-        }
+        payload = decode_artifact_json(result.stdout)
+    except ValueError:
+        return _probe_failure(provider, connection_id, script_id, "STATUS_INVALID_JSON")
 
-    payload = payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict) or payload.get("ok", True) is not True:
+        return _probe_failure(provider, connection_id, script_id, "STATUS_INVALID")
     self_info = payload.get(str(mapping.get("self_field") or "Self"))
-    self_info = self_info if isinstance(self_info, dict) else {}
+    online_field = str(mapping.get("self_online_field") or "Online")
+    raw_peers, complete = external_peer_collection(payload, mapping)
     peers = _peer_items(payload, mapping)
+    if (not isinstance(self_info, dict) or self_info.get(online_field) is not True
+            or not complete or len(raw_peers) != len(peers)):
+        return _probe_failure(provider, connection_id, script_id, "STATUS_UNVERIFIED")
     clients = external_ingress_clients_from_payload(provider, payload, connection_id=connection_id)
     hostname = _first_string(self_info, tuple(mapping.get("self_hostname_fields") or ()))
     addresses = _first_list(self_info, tuple(mapping.get("self_address_fields") or ()))
-    online_field = str(mapping.get("self_online_field") or "Online")
     state_field = str(mapping.get("self_state_field") or "BackendState")
 
     return {
@@ -319,12 +264,25 @@ def _probe_external_ingress_runtime_uncached(
         "error_message": None,
         "details": {
             "script_available": True,
-            "script_result": result.to_dict(),
+            "script_result": {"script_id": script_id, "ok": True, "returncode": result.returncode},
             "hostname": hostname or None,
-            "online": bool(self_info.get(online_field, True)),
-            "backend_state": self_info.get(state_field),
+            "online": True,
+            "backend_state": payload.get(state_field, self_info.get(state_field)),
             "provider_ips": addresses,
             "peers_visible_count": len(peers),
             "importable_peers_count": len(clients),
         },
+    }
+
+
+def _probe_failure(
+    provider: str, connection_id: str | None, script_id: str, reason: str, *, available: bool = True,
+) -> dict[str, Any]:
+    message = "External ingress status could not be verified."
+    return {
+        "ok": False, "adapter": "external_ingress", "provider": provider,
+        "connection_id": connection_id, "script_id": script_id,
+        "runtime_state": "degraded" if available else "not_configured",
+        "message": message, "error_message": message, "error_code": f"{provider.upper()}_{reason}",
+        "details": {"script_available": available},
     }

@@ -9,7 +9,9 @@ from fwrouter_api.adapters.protocol_integration import (
     parse_xray_protocol_outbound,
 )
 from fwrouter_api.adapters.subscription import (
+    SubscriptionFetchResult,
     SubscriptionRefreshStatus,
+    choose_preferred_fetch_result,
     detect_subscription_payload,
     parse_subscription_payload,
 )
@@ -117,6 +119,12 @@ PersistentKeepalive = 25
 """
     detection = detect_subscription_payload(text)
     assert detection.detected_format == "wireguard_ini"
+    candidate = SubscriptionFetchResult(ok=True, body=text, detection=detection)
+    unsupported = '{"outbounds":[{"protocol":"freedom"}]}'
+    assert choose_preferred_fetch_result([
+        SubscriptionFetchResult(ok=True, body=unsupported, detection=detect_subscription_payload(unsupported)),
+        candidate,
+    ]) is candidate
     result = parse_subscription_payload(text)
     assert result.status == SubscriptionRefreshStatus.SUCCESS
     assert len(result.servers) == 1
@@ -345,3 +353,78 @@ def test_malformed_uri_authority_has_sanitized_protocol_failure():
         parsed=parse_uri_protocol_proxy(f'{protocol}://fixture-secret@[broken:443')
         assert parsed.issues[0].code=='invalid_protocol_payload'
         assert 'fixture-secret' not in repr(parsed.issues)
+
+
+@pytest.mark.parametrize("query", [
+    "private-option=hidden", "type=grpc&network=ws", "type=grpc&serviceName=a&grpc-service-name=b",
+    "type=tcp&path=hidden", "type=ws&mode=hidden",
+])
+def test_vless_refuses_unrepresentable_parameters_in_ordinary_subscriptions(query):
+    response = parse_subscription_payload(f"vless://id@edge.example:443?security=tls&{query}#node")
+    assert response.error_code == "SUBSCRIPTION_PROTOCOL_ENTRY_INVALID"
+    assert response.servers == []
+    assert "hidden" not in repr(response)
+
+
+def test_protocol_registry_rejects_bad_contract_before_any_hook():
+    from dataclasses import replace
+    from fwrouter_api.adapters.protocol_integration import VLESS_REALITY, protocol_registry
+    from fwrouter_api.adapters.registry import AdapterContractError
+
+    def unexpected(value):
+        pytest.fail("must validate registrations before dispatch")
+
+    safe = replace(VLESS_REALITY, parse_uri=unexpected)
+    assert protocol_registry().select("protocol", "wireguard").optional == {"parse_ini", "project_mihomo", "project_xray"}
+    with pytest.raises(AdapterContractError, match="UNAVAILABLE"):
+        protocol_registry().select("protocol", "wireguard", requires=("parse_uri",))
+    for other, code in [(safe, "ADAPTER_ID_DUPLICATE"), (replace(safe, contract_version=True), "ADAPTER_VERSION_UNSUPPORTED"),
+                        (replace(safe, validator=None), "ADAPTER_HOOK_INVALID")]:
+        result = parse_uri_protocol_proxy("custom://example", integrations=(safe, other))
+        assert result.handled and result.proxy == {} and result.issues[0].code == code
+
+
+@pytest.mark.parametrize("payload", [
+    "vless://id@edge.example:443#node", "proxies: []", '{"outbounds":[]}',
+    "[Interface]\\n[Peer]\\n", "dmxlc3M6Ly91dWlkQG9uZS5leGFtcGxlOjQ0Mz9zZWN1cml0eT1yZWFsaXR5I2FscGhhCg==",
+])
+def test_format_selection_rejects_unsupported_versions(payload):
+    response = parse_subscription_payload(payload, contract_version=2)
+    assert response.error_code == "SUBSCRIPTION_FORMAT_UNSUPPORTED"
+    assert response.metadata["adapter_error_code"] == "ADAPTER_VERSION_UNSUPPORTED"
+
+
+@pytest.mark.parametrize("payload,code", [
+    ('{"outbounds":[{"protocol":"private-value","protocol":"vless"}]}', "SUBSCRIPTION_JSON_INVALID"),
+    ("proxies: [{name: node, type: vless, uuid: private-value, uuid: replacement}]", "SUBSCRIPTION_YAML_INVALID"),
+])
+def test_subscription_duplicate_keys_are_not_overwritten(payload, code):
+    result = parse_subscription_payload(payload)
+    assert result.error_code == code and not result.servers
+    assert "private-value" not in repr(result)
+
+
+@pytest.mark.parametrize("query", ["type=grpc&path=ignored", "type=ws&serviceName=ignored",
+                                   "security=tls&sid=aa", "security=reality&sid=aa"])
+def test_trojan_rejects_unrepresentable_security_or_transport_options(query):
+    response = parse_uri_protocol_proxy(f"trojan://fixture@edge.example:443?{query}")
+    assert response.handled and response.issues and not response.proxy
+
+
+def test_trojan_preserves_tls_fingerprint():
+    result = parse_uri_protocol_proxy("trojan://fixture@edge.example:443?security=tls&fp=chrome")
+    assert result.proxy["client-fingerprint"] == "chrome"
+
+
+def test_invalid_parser_result_cannot_fall_through_to_next_implementation():
+    from dataclasses import replace
+    from fwrouter_api.adapters.protocol_integration import VLESS_REALITY, TROJAN, ProtocolHookResult
+
+    def unexpected(uri):
+        pytest.fail("malformed response must not reach another adapter")
+
+    for bad in (None, ProtocolHookResult(False, {"type": "vless"}), ProtocolHookResult(True, {"type": "trojan"})):
+        result = parse_uri_protocol_proxy("custom://example", integrations=(
+            replace(VLESS_REALITY, parse_uri=lambda uri: bad), replace(TROJAN, parse_uri=unexpected),
+        ))
+        assert result.handled and result.issues and result.proxy == {}

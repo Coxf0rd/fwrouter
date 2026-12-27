@@ -3,6 +3,10 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from fwrouter_api.adapters.runtimes.base import (
+    RUNTIME_ID_EXTERNAL_VPN, RUNTIME_ID_MIHOMO, RUNTIME_ROLE_EXPLICIT_CLIENT,
+    RUNTIME_ROLE_VPN_DATAPLANE, external_selection_cache_key,
+)
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_vpn import normalize_external_runtime_id
 from fwrouter_api.services.live_probe_cache import (
@@ -65,6 +69,30 @@ def list_external_connections(*, enabled_only: bool = False) -> list[dict[str, A
         return _list_external_connections(connection, enabled_only=enabled_only)
 
 
+def list_external_connections_for_target(
+    target: str, *, enabled_only: bool = True, connection_type: str = RUNTIME_ID_EXTERNAL_VPN,
+) -> list[dict[str, Any]]:
+    """Return enabled external instances scoped to one registered replacement target.
+
+    The registry keeps ownership per target. Callers must never scan all instances and
+    then accidentally apply one instance to another runtime role. Legacy blank targets
+    retain their Mihomo meaning for backwards-compatible records.
+    """
+    normalized_target = str(target or "").strip().lower()
+    normalized_type = str(connection_type or "").strip().lower()
+    if not normalized_target:
+        return []
+    return [
+        item for item in list_external_connections(enabled_only=enabled_only)
+        if isinstance(item, dict)
+        and str(item.get("connection_type") or "").strip().lower() == normalized_type
+        and (
+            str(item.get("replacement_target") or "").strip().lower()
+            or (RUNTIME_ID_MIHOMO if normalized_type == RUNTIME_ID_EXTERNAL_VPN else "")
+        ) == normalized_target
+    ]
+
+
 def _get_external_connection(connection: Any, connection_id: str) -> dict[str, Any] | None:
     row = connection.execute(
         "SELECT * FROM external_connections WHERE connection_id = ?",
@@ -81,24 +109,25 @@ def get_external_connection(connection_id: str) -> dict[str, Any] | None:
         return _get_external_connection(connection, normalized)
 
 
-_MIHOMO_SELECTION_CACHE_KEY = "external_vpn.active_module.mihomo"
-_XRAY_SELECTION_CACHE_KEY = "runtime_adapters.external_explicit_client_runtime"
+def _selection_cache_binding(item: dict[str, Any] | None) -> tuple[str, str] | None:
+    from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
 
-
-def _selection_cache_key(item: dict[str, Any] | None) -> str | None:
     if (
         item is None
         or not item.get("enabled")
-        or str(item.get("connection_type") or "").strip().lower() != "external_vpn_module"
+        or str(item.get("connection_type") or "").strip().lower() != RUNTIME_ID_EXTERNAL_VPN
     ):
         return None
-    target = str(item.get("replacement_target") or "").strip().lower()
-    if target in {"", "mihomo"}:
-        # Resolver compatibility: blank targets belong only to Mihomo.
-        return _MIHOMO_SELECTION_CACHE_KEY
-    if target == "xray":
-        return _XRAY_SELECTION_CACHE_KEY
-    return None
+    target = str(item.get("replacement_target") or "").strip().lower() or RUNTIME_ID_MIHOMO
+    role = runtime_role_for_replacement_target(target)
+    if role not in {RUNTIME_ROLE_VPN_DATAPLANE, RUNTIME_ROLE_EXPLICIT_CLIENT}:
+        return None
+    return external_selection_cache_key(target, role), role
+
+
+def _selection_cache_key(item: dict[str, Any] | None) -> str | None:
+    binding = _selection_cache_binding(item)
+    return binding[0] if binding else None
 
 
 def _selection_cache_keys_for_visibility(
@@ -107,13 +136,13 @@ def _selection_cache_keys_for_visibility(
     before = previous if isinstance(previous, dict) else {}
     after = current if isinstance(current, dict) else {}
     identities = before.keys() | after.keys()
-    # Do not compare mappings for equality: in legacy data, 0 == False,
-    # but Mihomo skips only explicit False. Xray uses truthiness.
+    # Legacy data may contain 0. Transparent modules skip only explicit
+    # False, while explicit-client runtimes use truthiness.
     changed = {
-        _MIHOMO_SELECTION_CACHE_KEY: {
+        RUNTIME_ROLE_VPN_DATAPLANE: {
             key for key in identities if (before.get(key) is False) != (after.get(key) is False)
         },
-        _XRAY_SELECTION_CACHE_KEY: {
+        RUNTIME_ROLE_EXPLICIT_CLIENT: {
             key for key in identities if bool(before.get(key, True)) != bool(after.get(key, True))
         },
     }
@@ -121,10 +150,10 @@ def _selection_cache_keys_for_visibility(
         return set()
     affected = set()
     for item in _list_external_connections(connection, enabled_only=True):
-        key = _selection_cache_key(item)
+        binding = _selection_cache_binding(item)
         connection_id = normalize_external_runtime_id(item.get("connection_id"))
-        if key is not None and connection_id and connection_id in changed[key]:
-            affected.add(key)
+        if binding and connection_id and connection_id in changed[binding[1]]:
+            affected.add(binding[0])
     return affected
 
 
@@ -141,7 +170,7 @@ def _connection_conflict_target(item: dict[str, Any]) -> str:
         return target
     endpoints = item.get("endpoints") if isinstance(item.get("endpoints"), dict) else {}
     if endpoints.get("tcp_redir_port") or endpoints.get("udp_tproxy_port"):
-        return "mihomo"
+        return RUNTIME_ID_MIHOMO
     return ""
 
 
@@ -175,6 +204,18 @@ _AUDITED_CONFIG_FIELDS = (
     "refresh_mode", "collector_config", "description", "enabled",
 )
 _REGISTRY_AUDIT_CODE = "external_connection.registry_changed"
+
+
+def collection_identity(item: dict[str, Any] | None) -> str | None:
+    """Bind a response to its source, independent of labels and heartbeat timestamps."""
+    if item is None:
+        return None
+    data = {field: item.get(field) for field in (
+        "connection_id", "created_at", "connection_type", "enabled", "runtime_type",
+        "replacement_target", "location", "address", "endpoints", "capabilities",
+        "collector_config", "integration_mode", "refresh_mode",
+    )}
+    return hashlib.sha256(_json_dumps(data).encode()).hexdigest()
 
 
 def _audit_registry_change(
@@ -259,6 +300,21 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
         connection.execute("BEGIN IMMEDIATE")
         _validate_external_vpn_conflict(stored, connection=connection)
         previous = _get_external_connection(connection, connection_id)
+        target = stored.get("replacement_target")
+        if (stored.get("connection_type") == RUNTIME_ID_EXTERNAL_VPN and target
+                and (not previous or previous.get("replacement_target") != target
+                     or previous.get("connection_type") != RUNTIME_ID_EXTERNAL_VPN)):
+            from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
+            from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+            if runtime_role_for_replacement_target(target) not in {
+                RUNTIME_ROLE_VPN_DATAPLANE, RUNTIME_ROLE_EXPLICIT_CLIENT,
+            }:
+                raise ExternalConnectionValidationError(
+                    "INVALID_EXTERNAL_CONNECTION",
+                    "External runtime target is not registered.",
+                    {"replacement_target": "unsupported"},
+                )
         if isinstance(accounting_config, dict) and accounting_config.get("accounting_source") is True:
             candidates = connection.execute(
                 "SELECT value_json FROM external_connections WHERE enabled = 1 AND connection_id != ?",
@@ -350,6 +406,10 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                     connection, connection_id, action="external_connection_updated",
                     changed_fields=changed_fields,
                 )
+    if collection_identity(previous) != collection_identity(current):
+        from fwrouter_api.services.external_collectors import clear_external_connection_collector_state
+
+        clear_external_connection_collector_state(connection_id)
     if previous is None or changed_fields:
         _clear_changed_selection_cache({
             key for item in (previous, current) if (key := _selection_cache_key(item)) is not None
@@ -389,21 +449,25 @@ def mark_external_connection_seen(
     connection_id: str,
     *,
     details: dict[str, Any] | None = None,
-) -> None:
+    expected_identity: str | None = None,
+) -> bool | None:
     normalized = _slugify_system_id(connection_id)
+    failure = False if expected_identity is not None else None
     if not normalized:
-        return
+        return failure
     with db_session() as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT value_json FROM external_connections WHERE connection_id = ?",
+            "SELECT * FROM external_connections WHERE connection_id = ?",
             (normalized,),
         ).fetchone()
         if row is None:
-            return
+            return failure
+        if expected_identity is not None and collection_identity(_row_to_connection(row)) != expected_identity:
+            return False
         payload = _json_loads(row["value_json"])
         if payload is None:
-            return
+            return failure
         if details:
             payload["last_event"] = dict(details)
             updated = connection.execute(
@@ -426,6 +490,10 @@ def mark_external_connection_seen(
         changed = updated.rowcount > 0
     if changed:
         clear_live_probe_cache_for_connection(normalized)
+    # Preserve the historical heartbeat API. A successful heartbeat returns None.
+    # False is reserved for a missing or identity-mismatched record so callers
+    # that opt into the identity fence can fail closed.
+    return None if changed else False
 
 
 def get_external_connection_generated_state(connection_id: str) -> dict[str, Any] | None:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from fwrouter_api.services.provider_managed import _ProviderAppliedReceipt
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.mihomo_config import (
     MIHOMO_CANDIDATE_CONFIG_PATH,
@@ -56,15 +57,13 @@ def resolve_mihomo_validator_image_id() -> str | None:
     subscription generation. Callers may use the ID to memoize validation
     only for the lifetime of one operation.
     """
+    if not managed_component_available("vpn"):
+        return None
+    from fwrouter_api.adapters.mihomo_http import inspect_validator_image
+
     try:
-        result = subprocess.run(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", MIHOMO_IMAGE],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        result = inspect_validator_image(MIHOMO_IMAGE)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return None
     image_id = (result.stdout or "").strip()
     if result.returncode != 0 or not _DOCKER_IMAGE_ID_RE.fullmatch(image_id):
@@ -518,33 +517,22 @@ def validate_mihomo_candidate_config(
     """Validate current Mihomo candidate config with Mihomo docker image."""
     resolved_candidate_path = str(candidate_path or MIHOMO_CANDIDATE_CONFIG_PATH)
 
+    if not managed_component_available("vpn"):
+        return {
+            "ok": False, "returncode": 1, "stdout_tail": "",
+            "stderr_tail": "Mihomo adapter is absent.",
+            "error_code": "MIHOMO_ADAPTER_UNAVAILABLE",
+        }
+    from fwrouter_api.adapters.mihomo_http import validate_candidate_in_container
+
     try:
-        validation = subprocess.run(
-            [
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--read-only",
-            "-v",
-            f"{resolved_candidate_path}:/config/config.yaml:ro",
-            image_reference or MIHOMO_IMAGE,
-            "-t",
-            "-f",
-            "/config/config.yaml",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        validation = validate_candidate_in_container(resolved_candidate_path, image_reference or MIHOMO_IMAGE)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return {
             "ok": False,
             "returncode": 1,
             "stdout_tail": "",
-            "stderr_tail": str(exc)[-1000:],
+            "stderr_tail": "Mihomo validator failed to run.",
             "error_code": "MIHOMO_NATIVE_VALIDATOR_UNAVAILABLE",
         }
 
@@ -1259,7 +1247,9 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     from fwrouter_api.services.xray_vpn_auto_pending import (
+        _has_completed_staged_xray_publication,
         _pending_fixed_owner,
+        _verified_promotion_counts,
         clear_pending_revision_after_success,
         get_xray_vpn_auto_pending_state,
     )
@@ -1301,7 +1291,7 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
     revision = (
         pending.get("revision")
         if pending.get("pending") and not _pending_fixed_owner(pending)
-        and type(pending.get("revision")) is int else None
+        and type(pending.get("revision")) is int and pending["revision"] > 0 else None
     )
     from fwrouter_api.services.provider_managed import collect_provider_applied_receipts, record_verified_provider_material
 
@@ -1352,10 +1342,20 @@ def apply_prepared_subscription_refresh(prepared: dict[str, Any]) -> dict[str, A
                 "last_good_retained": True,
             })
             publication_complete = False
+    auto = result.get("xray_vpn_auto_reconcile")
+    final_mihomo = result.get("final_mihomo_reconcile")
+    promoted = result.get("public_profile_promote")
     pending_lane_complete = bool(
         revision is not None and publication_complete
-        and result.get("xray_vpn_auto_reconcile", {}).get("status") == "success"
-        and result.get("final_mihomo_reconcile") is not None
+        and result.get("ok") is True and result.get("runtime_verified") is True
+        and isinstance(auto, dict) and auto.get("ok") is True and auto.get("status") == "success"
+        and isinstance(xray_profile_result, dict) and xray_profile_result.get("ok") is True
+        and xray_profile_result.get("status") == "success" and _verified_promotion_counts(promoted)
+        and (
+            (isinstance(final_mihomo, dict) and final_mihomo.get("ok") is True)
+            or (final_mihomo is None and _has_completed_staged_xray_publication(xray_profile_result)
+                and promoted == xray_profile_result["public_profile_promote"])
+        )
     )
     if pending_lane_complete:
         with xray_writer_guard(timeout_seconds=5.0):
@@ -1473,7 +1473,7 @@ def _reconcile_xray_after_authoritative_inventory_refresh(
                 "nodes_count": int(auto_reconcile.get("nodes_count") or 0),
             }
         auto_summary = {
-            "ok": bool(auto_reconcile.get("ok")),
+            "ok": auto_reconcile.get("ok") is True,
             "status": str(auto_reconcile.get("status") or "unknown"),
             "created_count": int(auto_reconcile.get("created_count") or 0),
             "deleted_count": int(auto_reconcile.get("deleted_count") or 0),

@@ -57,6 +57,7 @@ CORE_EVENT_CODE_CATALOG: dict[str, EventCategory] = {
     "core.bypass_disabled": "audit",
     "rules.manual_draft_changed": "audit",
     "rules.manual_set_activated": "audit",
+    "rules.external_sources_applied": "audit",
     "routing.global_mode_changed": "audit",
     "routing.selective_default_changed": "audit",
     "routing.server_mode_changed": "audit",

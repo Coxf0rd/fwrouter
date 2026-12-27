@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 from datetime import UTC, datetime
 from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
+from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 from fwrouter_api.services.subject_taxonomy import external_ingress_contract
 
@@ -15,7 +18,13 @@ def _utc_timestamp() -> str:
 
 def external_source_observation_cache_key(provider: str, connection_id: str | None = None) -> str:
     normalized_provider = str(provider or "").strip().lower()
-    normalized_connection_id = str(connection_id or "").strip() or "default"
+    normalized_connection_id = str(connection_id or "").strip()
+    if normalized_connection_id:
+        # Keep the trailing ID for per-connection invalidation, including
+        # a real connection literally named "default".
+        normalized_connection_id = "connection:" + normalized_connection_id
+    else:
+        normalized_connection_id = "default"
     return f"state_snapshot.external_source_observations:{normalized_provider}:{normalized_connection_id}"
 
 
@@ -59,11 +68,25 @@ def external_peer_collection(
     payload: dict[str, Any], mapping: dict[str, Any],
 ) -> tuple[dict[str, Any] | list[Any], bool]:
     """Keep raw row counts and distinguish missing collections from valid empty ones."""
-    for field in mapping.get("peer_collection_fields") or ():
-        peers = payload.get(str(field))
-        if isinstance(peers, (dict, list)):
-            return peers, _peer_payload_reports_complete(payload)
-    return [], False
+    fields = [key for key in mapping.get("peer_collection_fields") or () if key in payload]
+    if len(fields) != 1 or not isinstance(payload[fields[0]], (dict, list)):
+        return [], False
+
+    # Legacy peer-only snapshots are supported. Explicit evidence of a
+    # disconnected or ambiguous source cannot authorize inventory changes.
+    self_key = mapping.get("self_field")
+    local = payload.get(self_key, {})
+    if not isinstance(local, dict):
+        return [], False
+    online = mapping.get("self_online_field")
+    if online and online in local and local[online] is not True:
+        return [], False
+    state_key, running = mapping.get("self_state_field"), mapping.get("running_state")
+    if state_key and running and any(
+        item[state_key] != running for item in (payload, local) if state_key in item
+    ):
+        return [], False
+    return payload[fields[0]], _peer_payload_reports_complete(payload)
 
 
 def _subject_id_from_template(template: str, *, provider: str, external_id: str) -> str | None:
@@ -259,11 +282,12 @@ def read_external_source_observations(
     except ValueError as exc:
         return _error_payload(provider, connection_id, observed_at, "EXTERNAL_SOURCE_PROVIDER_UNKNOWN", str(exc))
     probe_config = dict(contract.get("runtime_probe") or {})
-    if collector_config:
-        probe_config.update(
-            {key: value for key, value in collector_config.items() if value not in (None, "")}
-        )
     script_id = str(probe_config.get("script_id") or "").strip()
+    if collector_config:
+        if collector_config.get("script_id") and collector_config["script_id"] != script_id:
+            script_id = ""
+        if "extra_args" in collector_config:
+            probe_config["extra_args"] = collector_config["extra_args"]
     if not script_id:
         return _error_payload(
             provider,
@@ -284,20 +308,24 @@ def read_external_source_observations(
                 )
             ],
         )
-    except ScriptRunnerError as exc:
-        return _error_payload(provider, connection_id, observed_at, "EXTERNAL_SOURCE_PROBE_UNAVAILABLE", str(exc))
+    except (ScriptRunnerError, OSError, UnicodeError, subprocess.SubprocessError):
+        return _error_payload(provider, connection_id, observed_at, "EXTERNAL_SOURCE_PROBE_UNAVAILABLE",
+                              "External source probe unavailable.")
     if not result.ok:
         return _error_payload(
             provider,
             connection_id,
             observed_at,
             "EXTERNAL_SOURCE_PROBE_FAILED",
-            result.stderr.strip() or f"{script_id} failed.",
+            "External source probe failed.",
         )
     try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else {}
-    except json.JSONDecodeError as exc:
-        return _error_payload(provider, connection_id, observed_at, "EXTERNAL_SOURCE_PROBE_INVALID_JSON", str(exc))
+        payload = decode_artifact_json(result.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid observation")
+    except ValueError:
+        return _error_payload(provider, connection_id, observed_at, "EXTERNAL_SOURCE_PROBE_INVALID_JSON",
+                              "Invalid external source response.")
     return external_source_observations_from_payload(
         provider,
         payload if isinstance(payload, dict) else {},
@@ -337,6 +365,9 @@ def cached_external_source_observations(
     probe_config = dict(contract.get("runtime_probe") or {})
     ttl_seconds = float(probe_config.get("ttl_seconds") or 5.0)
     cache_key = external_source_observation_cache_key(provider, connection_id)
+    if collector_config:
+        scope = hashlib.sha256(json.dumps(collector_config, sort_keys=True).encode()).hexdigest()
+        cache_key = external_source_observation_cache_key(f"{provider}:{scope}", connection_id)
     return get_live_probe_cache(
         cache_key,
         ttl_seconds=ttl_seconds,

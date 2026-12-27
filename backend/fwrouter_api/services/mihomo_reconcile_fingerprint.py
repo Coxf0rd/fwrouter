@@ -267,14 +267,21 @@ def _source_fingerprint() -> dict[str, Any]:
         "xray_generation_fingerprint.py",
         "xray_profile_planning.py",
         "xray_generation_observation.py",
+        "core_native_proof.py",
         "xray_generation_views.py",
         "xray_generation_staging.py",
         "module_attribute_aliases.py",
         "artifacts.py",
     ]
     fingerprints = {name: _file_hash(service_dir / name) for name in files}
-    adapter_path = service_dir.parent / "adapters" / "mihomo.py"
-    fingerprints["adapters/mihomo.py"] = _file_hash(adapter_path)
+    # The facades can remain unchanged when an optional implementation is
+    # updated or removed. Bind receipts to the actual adapter source as well.
+    for name in (
+        "managed_components.py", "container_identity.py",
+        "mihomo.py", "mihomo_common.py", "mihomo_http.py",
+        "xray.py", "xray_common.py", "xray_real.py",
+    ):
+        fingerprints[f"adapters/{name}"] = _file_hash(service_dir.parent / "adapters" / name)
     return fingerprints
 
 

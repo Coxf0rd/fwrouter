@@ -16,6 +16,7 @@ from fwrouter_api.services.apply_orchestrator_server_handlers import (
 from fwrouter_api.services.apply_orchestrator_subject_handlers import (
     _execute_clear_subject_user_mode,
     _execute_set_subject_admin_mode,
+    _restore_scoped_rules,
     _execute_set_subject_user_mode,
 )
 
@@ -25,6 +26,7 @@ from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_CLEAR_SUBJECT_USER_MODE as INTENT_CLEAR_SUBJECT_USER_MODE,
     INTENT_REPAIR_GLOBAL_DIRECT_RUNTIME as INTENT_REPAIR_GLOBAL_DIRECT_RUNTIME,
     INTENT_SET_GLOBAL_MODE as INTENT_SET_GLOBAL_MODE,
+    INTENT_RESTORE_SCOPED_RULES,
     INTENT_SET_GLOBAL_SERVER_MODE as INTENT_SET_GLOBAL_SERVER_MODE,
     INTENT_SET_SELECTIVE_DEFAULT as INTENT_SET_SELECTIVE_DEFAULT,
     INTENT_SET_SUBJECT_ADMIN_MODE as INTENT_SET_SUBJECT_ADMIN_MODE,
@@ -50,6 +52,8 @@ def execute_apply_mutation(job: dict[str, Any]) -> dict[str, Any]:
         result = _execute_set_global_server_mode(job, payload)
     elif intent == INTENT_SET_SELECTIVE_DEFAULT:
         result = _execute_set_selective_default(job, payload)
+    elif intent == INTENT_RESTORE_SCOPED_RULES:
+        result = _restore_scoped_rules(job, payload)
     elif intent == INTENT_SET_SUBJECT_ADMIN_MODE:
         result = _execute_set_subject_admin_mode(job, payload)
     elif intent == INTENT_SET_SUBJECT_USER_MODE:

@@ -21,6 +21,7 @@ from fwrouter_api.services.traffic import (
 def _connection(*, refresh_mode: str = "interval") -> dict[str, object]:
     return {
         "connection_id": "tailscale-test",
+        "connection_type": "external_network_source",
         "system_id": "tailscale-test",
         "enabled": True,
         "integration_mode": "command_probe",
@@ -36,7 +37,7 @@ def test_successful_non_dry_interval_collector_records_success_only(monkeypatch)
     monkeypatch.setattr(external_collectors, "_run_command_json", lambda *_args, **_kwargs: {"status": "ok", "secret": "must-not-persist"})
     monkeypatch.setattr(
         "fwrouter_api.services.external_connections_registry.mark_external_connection_seen",
-        lambda connection_id, *, details=None: marked.append((connection_id, details)),
+        lambda connection_id, *, details=None, expected_identity=None: marked.append((connection_id, details)) or True,
     )
 
     result = external_collectors.run_external_connection_collector("tailscale-test", dry_run=False)
@@ -467,7 +468,7 @@ def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> No
         "inventory_revision": 7,
         "bindings": [{"counter_key": "cnt_lan_1_direct_rx", "subject_id": "lan-1", "path": "direct", "direction": "rx"}],
     })
-    monkeypatch.setattr(native_traffic_export, "active_xray_subject_ids", set)
+    monkeypatch.setattr(native_traffic_export, "active_client_counters", dict)
     system = {"runtime_type": "minis_metrics",
               "collector_config": {"url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic", "interval_seconds": 30}}
     payload = {
@@ -544,7 +545,7 @@ def test_native_export_routes_serialize_flat_data(monkeypatch, tmp_path):
         "subject_id": "lan:fixture", "subject_type": "lan", "is_active": True,
         "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": "192.0.2.10", "family": "ipv4"}},
     }])
-    monkeypatch.setattr(routes, "list_subjects", lambda **kwargs: [])
+    monkeypatch.setattr(native_traffic_export, "list_subjects", lambda **kwargs: [])
     app = FastAPI()
     app.include_router(routes.router, prefix="/api/v2")
     with TestClient(app) as client:
@@ -1196,7 +1197,7 @@ def test_metrics_http_enforces_total_time_and_stream_size_without_network(monkey
         assert not kwargs["trust_env"] and not kwargs["follow_redirects"]
         return Response()
 
-    monkeypatch.setattr(metrics.httpx, "AsyncClient", fake_client)
+    monkeypatch.setattr("fwrouter_api.adapters.http_transport.httpx.AsyncClient", fake_client)
     with pytest.raises(ValueError, match="too large"):
         metrics.read_metrics_response("http://127.0.0.1/", timeout=1, limit=3)
     with pytest.raises(ValueError, match="time budget"):
@@ -1252,3 +1253,160 @@ def test_new_owner_cadence_fits_watchdog_without_overriding_explicit_values():
     assert interval(accounting_source=True) == 60
     assert interval(accounting_source=True, interval_seconds=90) == 90
     assert interval() == 300
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", 2])
+def test_metrics_version_is_an_exact_integer_at_all_boundaries(monkeypatch, tmp_path, version):
+    from fwrouter_api.adapters import metrics
+    from fwrouter_api.services import traffic, native_traffic_export
+
+    descriptor = select_metrics_adapter("standard_http_v1")
+    owner = {"runtime_type": descriptor["runtime_type"], "collector_config": {"url": "http://127.0.0.1"}}
+    payload = {**_healthy_monthly(source=descriptor["source"]), "schema_version": version}
+    monkeypatch.setattr(traffic, "read_metrics_response", lambda *a, **k: json.dumps(payload).encode())
+    with pytest.raises(ValueError):
+        traffic._load_external_traffic_monthly(owner)
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: pytest.fail("late validation"))
+    with pytest.raises(ValueError):
+        external_collectors._validate_accounting_snapshot(owner, {**payload, "inventory_revision": 1})
+    monkeypatch.setattr(metrics, "DESCRIPTOR_DIR", tmp_path)
+    (tmp_path / "example.json").write_text(json.dumps({**descriptor, "schema_version": version}))
+    with pytest.raises(MetricsAdapterError):
+        discover_metrics_adapters()
+
+
+@pytest.mark.parametrize("extra", [
+    '"source":"shadow"', '"entrypoint":"private-value"', '"sqlite_path":"private-value"',
+    '"url":"private-value"', '"capabilities":["write"]', '"schema_version":1',
+])
+def test_metrics_manifest_rejects_duplicate_and_unrecognized_fields(monkeypatch, tmp_path, extra):
+    descriptor = select_metrics_adapter("standard_http_v1")
+    monkeypatch.setattr("fwrouter_api.adapters.metrics.DESCRIPTOR_DIR", tmp_path)
+    (tmp_path / "external.json").write_text("{" + extra + "," + json.dumps(descriptor)[1:])
+    with pytest.raises(MetricsAdapterError) as error:
+        discover_metrics_adapters()
+    assert "private-value" not in str(error.value)
+
+
+@pytest.mark.parametrize("raw", [b'{"source":"x","source":"y"}', b'{"a":[{"n":1,"n":2}]}',
+                                 b'{"counter":NaN}', b'{"counter":Infinity}', b'{"counter":1e999}'])
+def test_accounting_rejects_ambiguous_json_before_interpretation(monkeypatch, raw):
+    monkeypatch.setattr(external_collectors, "read_metrics_response", lambda *a, **k: raw)
+    with pytest.raises(ValueError):
+        external_collectors._read_local_accounting_json("http://127.0.0.1/test", 5)
+
+
+def test_external_producer_works_with_only_standalone_contract(monkeypatch, tmp_path):
+    from urllib.parse import urlsplit
+    from fixtures.independent_metrics import produce
+    from fwrouter_api.adapters import metrics, metrics_contract
+    from fwrouter_api.services import traffic, native_traffic_export
+
+    bundle = produce(metrics_contract.parse_metrics_descriptor)
+    (tmp_path / "meter.json").write_text(json.dumps(bundle["descriptor"]))
+    monkeypatch.setattr(metrics, "DESCRIPTOR_DIR", tmp_path)
+    owner = {"runtime_type": "meter_v1", "collector_config": {"url": "http://127.0.0.1:8080"}}
+    calls = []
+
+    def transport(url, *, timeout, limit):
+        parsed = urlsplit(url)
+        assert parsed.netloc == "127.0.0.1:8080"
+        calls.append(parsed.path)
+        raw = json.dumps(bundle[parsed.path]).encode()
+        assert len(raw) <= limit and 0 < timeout <= 5
+        return raw
+
+    monkeypatch.setattr(traffic, "read_metrics_response", transport)
+    monkeypatch.setattr(external_collectors, "read_metrics_response", transport)
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+        "complete": True, "inventory_revision": 7, "bindings": [
+            {"counter_key": "rx1", "subject_id": "sample-lan", "path": "direct", "direction": "rx"},
+        ],
+    })
+    monkeypatch.setattr(native_traffic_export, "active_client_counters", dict)
+    descriptor, origin, timeout = metrics.accounting_endpoint(owner["runtime_type"], owner["collector_config"])
+    url = origin._replace(path=descriptor["snapshot_path"]).geturl()
+    snapshot = external_collectors._read_local_accounting_json(url, timeout)
+    samples = external_collectors._validate_accounting_snapshot(owner, snapshot)
+    monthly = traffic._load_external_traffic_monthly(owner)
+    assert calls == ["/meter/current", "/meter/months"]
+    assert samples[0]["rx_bytes"] == monthly["traffic_monthly"][0]["direct_rx_bytes"] == 17
+    assert monthly["traffic_monthly"][0]["vpn_rx_bytes"] is None
+    for invalid in ("7", True, 7.5):
+        with pytest.raises(ValueError, match="revision"):
+            external_collectors._validate_accounting_snapshot(owner, {**snapshot, "inventory_revision": invalid})
+    with pytest.raises(ValueError):
+        external_collectors._validate_accounting_snapshot(owner, {**snapshot, "source": "other"})
+    bundle["/meter/months"]["source"] = "other"
+    with pytest.raises(ValueError):
+        traffic._load_external_traffic_monthly(owner)
+
+
+@pytest.mark.parametrize("change", ["disabled", "removed", "different_connection", "malformed_flag"])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unselected_accounting_adapter_is_not_contacted(monkeypatch, dry_run, change):
+    record = {**_connection(), "integration_mode": "http_poll", "runtime_type": "standard_http_v1",
+              "collector_config": {"url": "http://127.0.0.1", "accounting_source": True}}
+    owner = dict(record)
+    if change == "disabled":
+        record["enabled"] = False
+    elif change == "removed":
+        owner = None
+    elif change == "different_connection":
+        owner["connection_id"] = "other"
+    else:
+        record["collector_config"]["accounting_source"] = "true"
+    monkeypatch.setattr(external_collectors, "get_external_connection", lambda _: record)
+    monkeypatch.setattr(external_collectors, "get_external_traffic_accounting_owner", lambda: owner)
+    monkeypatch.setattr(external_collectors, "read_metrics_response", lambda *a, **k: pytest.fail("unexpected fetch"))
+    result = external_collectors.run_external_connection_collector(record["connection_id"], dry_run=dry_run)
+    assert result["error_code"] == "TRAFFIC_ACCOUNTING_SOURCE_CHANGED"
+
+
+def test_invalid_adapter_response_preserves_public_error_and_typed_reason(monkeypatch):
+    record = {**_connection(), "integration_mode": "http_poll", "runtime_type": "standard_http_v1",
+              "collector_config": {"url": "http://127.0.0.1", "accounting_source": True}}
+    monkeypatch.setattr(external_collectors, "get_external_connection", lambda _: record)
+    monkeypatch.setattr(external_collectors, "get_external_traffic_accounting_owner", lambda: record)
+    monkeypatch.setattr(external_collectors, "write_technical_log", lambda **k: None)
+    for raw, public, reason in [
+        (b'{"id":1,"id":"private-value"}', "EXTERNAL_COLLECTOR_FAILED", "METRICS_DUPLICATE_FIELD"),
+        (b'{"schema_version":true}', "EXTERNAL_ACCOUNTING_SNAPSHOT_INVALID", "METRICS_VERSION_UNSUPPORTED"),
+    ]:
+        monkeypatch.setattr(external_collectors, "read_metrics_response", lambda *a, **k: raw)
+        result = external_collectors.run_external_connection_collector(record["connection_id"], dry_run=False)
+        assert result["error_code"] == public and result["adapter_error_code"] == reason
+        assert "private-value" not in str(result)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_accounting_owner_conflict_aborts_only_affected_collection(monkeypatch, when):
+    from fwrouter_api.services.traffic import ExternalTrafficOwnerConflict
+
+    record = {**_connection(), "integration_mode": "http_poll", "runtime_type": "standard_http_v1",
+              "collector_config": {"url": "http://127.0.0.1", "accounting_source": True}}
+    reads = []
+
+    def owner():
+        if reads or when == "before":
+            raise ExternalTrafficOwnerConflict("multiple owners")
+        return record
+
+    monkeypatch.setattr(external_collectors, "get_external_connection", lambda _: record)
+    monkeypatch.setattr(external_collectors, "get_external_traffic_accounting_owner", owner)
+    monkeypatch.setattr(external_collectors, "read_metrics_response", lambda url, **k: reads.append(url) or b"{}")
+    monkeypatch.setattr(external_collectors, "record_traffic_samples", lambda *a, **k: pytest.fail("unexpected write"))
+    result = external_collectors.run_external_connection_collector(record["connection_id"], dry_run=False)
+    assert result["error_code"] == "TRAFFIC_ACCOUNTING_OWNER_CONFLICT"
+    assert len(reads) == (0 if when == "before" else 1)
+
+
+@pytest.mark.parametrize("kwargs,code", [
+    ({"version": True}, "ADAPTER_VERSION_UNSUPPORTED"),
+    ({"version": 2}, "ADAPTER_VERSION_UNSUPPORTED"),
+    ({"requires": ("write",)}, "ADAPTER_CAPABILITY_UNAVAILABLE"),
+])
+def test_metrics_selection_rejects_incompatible_consumers(kwargs, code):
+    with pytest.raises(MetricsAdapterError) as error:
+        select_metrics_adapter("standard_http_v1", **kwargs)
+    assert error.value.code == code

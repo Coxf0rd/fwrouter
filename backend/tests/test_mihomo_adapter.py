@@ -19,7 +19,7 @@ from fwrouter_api.adapters.mihomo import (
     MihomoHttpAdapter,
     MihomoRuntimeState,
 )
-from fwrouter_api.adapters import mihomo as mihomo_module
+from fwrouter_api.adapters import mihomo_http as mihomo_module
 
 _REAL_HTTPX_CLIENT = httpx.Client
 
@@ -504,7 +504,7 @@ def test_mihomo_health_reuses_only_config_analysis_and_rereads_native_policy_eac
 
 
 def test_config_analysis_cache_preserves_streaming_fallback_above_rule_budget(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.adapters import mihomo as adapter_module
+    from fwrouter_api.adapters import mihomo_http as adapter_module
     monkeypatch.setattr(adapter_module, "MAX_CACHED_POLICY_RULE_COUNT", 2)
     adapter = MihomoHttpAdapter(config_path=tmp_path / "config.yaml")
     text = yaml.safe_dump({"rules": ["DOMAIN,a.test,DIRECT", "DOMAIN,b.test,DIRECT", "MATCH,DIRECT"]})
@@ -517,7 +517,7 @@ def test_config_analysis_cache_preserves_streaming_fallback_above_rule_budget(mo
 
 
 def test_config_analysis_cache_bounds_expanded_yaml_scalar_aliases(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.adapters import mihomo as adapter_module
+    from fwrouter_api.adapters import mihomo_http as adapter_module
     rule = "DOMAIN," + "a" * 100 + ".test,DIRECT"
     text = "rules:\n  - &owned " + rule + "\n  - *owned\n  - *owned\n"
     monkeypatch.setattr(adapter_module, "MAX_CACHED_POLICY_CONFIG_BYTES", len(text.encode("utf-8")))

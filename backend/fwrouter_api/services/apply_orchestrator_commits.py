@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+import subprocess
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -110,11 +112,33 @@ def _commit_global_mode(
     *, mode: str, requested_by: str = "api", job_id: str = "", apply_id: str | None = None,
     expected_core_revision: int | None = None, expected_apply_id: str | None = None,
     expected_core_snapshot: tuple[str, str, str] | None = None,
+    expected_selection_revision: int | None = None,
+    expected_recovery_routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ensure_routing_global_state()
+    # Never seed a missing row or expire fixed mode on behalf of a fenced job.
+    fenced = expected_selection_revision is not None or expected_recovery_routing is not None
+    if not fenced:
+        ensure_routing_global_state()
     with db_session() as connection:
-        if expected_core_revision is not None:
+        if expected_core_revision is not None or fenced:
             connection.execute("BEGIN IMMEDIATE")
+        if fenced:
+            from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+            try:
+                selection = read_selection_revision(connection)
+            except ValueError as exc:
+                raise RuntimeError("SELECTION_INTENT_STALE") from exc
+            if type(expected_selection_revision) is not int or selection != expected_selection_revision:
+                raise RuntimeError("SELECTION_INTENT_STALE")
+            current = connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()
+            if current is None:
+                raise RuntimeError("ROUTING_INTENT_STALE")
+            if expected_recovery_routing is not None:
+                if (expected_core_revision is None or
+                        {key: current[key] for key in current.keys() if key != "id"} != expected_recovery_routing):
+                    raise RuntimeError("ROUTING_INTENT_STALE")
+        if expected_core_revision is not None:
             from fwrouter_api.services.core_intent import assert_core_intent_snapshot_current
             if not assert_core_intent_snapshot_current(
                 connection, expected_core_revision, expected_core_snapshot,
@@ -238,21 +262,78 @@ def _commit_selective_default(
     return get_routing_global_state() or ensure_routing_global_state()
 
 
-def _commit_repaired_global_runtime() -> dict[str, Any]:
-    ensure_routing_global_state()
+def _recovery_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
+    from fwrouter_api.services.core_intent import (
+        assert_core_intent_current, assert_core_intent_snapshot_current, read_core_intent_revision,
+    )
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row, _pending_fixed_owner
+
+    revision = read_core_intent_revision(connection)
+    if (not assert_core_intent_current(connection, revision, require_pending=False)
+            or not assert_core_intent_snapshot_current(connection, revision, ("enabled", "managed", "clean"))
+            or _pending_fixed_owner(_load_row(connection))):
+        raise ValueError("CORE_RECOVERY_OWNER_UNAVAILABLE")
+    row = connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()
+    if (row is None or row["desired_mode"] != row["applied_mode"]
+            or row["apply_state"] not in {"clean", "failed"}):
+        raise ValueError("ROUTING_INTENT_STALE")
+    routing = dict(row)
+    routing.pop("id")
+    latest = connection.execute(
+        "SELECT apply_id, status, core_intent_revision FROM apply_versions "
+        "ORDER BY created_at DESC, apply_id DESC LIMIT 1",
+    ).fetchone()
+    return {
+        "routing": routing, "core_revision": revision,
+        "selection": {"revision": read_selection_revision(connection)},
+        "latest_apply": dict(latest) if latest is not None else None,
+    }
+
+
+def _commit_repaired_global_runtime(
+    *, expected_routing: dict[str, Any], proof_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()
+        if row is None or {k: row[k] for k in row.keys() if k != "id"} != expected_routing:
+            return None
+        if proof_snapshot is not None and _recovery_snapshot(connection) != proof_snapshot:
+            return None
         connection.execute(
-            """
-            UPDATE routing_global_state
-            SET
-                apply_state = 'clean',
-                error_code = NULL,
-                error_message = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = 1
-            """
+            "UPDATE routing_global_state SET apply_state='clean', error_code=NULL, "
+            "error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=1",
         )
-    return get_routing_global_state() or ensure_routing_global_state()
+        current = connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()
+        return {k: current[k] for k in current.keys() if k != "id"}
+
+
+def repair_failed_startup_routing(routing: dict[str, Any]) -> dict[str, Any] | None:
+    """Only retire a failure if the same apply still owns both native reads and the DB."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.services.native_proof import _core_readback
+    from fwrouter_api.services.provider_recovery import emergency_override
+
+    if routing.get("apply_state") != "failed":
+        return None
+    try:
+        with xray_writer_guard(timeout_seconds=5):
+            if emergency_override():
+                return None
+            with db_session() as connection:
+                connection.execute("BEGIN")
+                snapshot = _recovery_snapshot(connection)
+            if snapshot["routing"] != routing:
+                return None
+            proof = _core_readback(snapshot, _verify_failed_routing=True)
+            if (proof.get("applied_manifest_mode_status") != "MATCH"
+                    or proof.get("native_rule_semantics_match_owner_receipt") is not True
+                    or proof.get("live_mode") != routing["desired_mode"] or emergency_override()):
+                return None
+            return _commit_repaired_global_runtime(expected_routing=routing, proof_snapshot=snapshot)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+        return None
 
 
 def _commit_subject_admin_mode(*, subject_id: str, mode: str) -> None:

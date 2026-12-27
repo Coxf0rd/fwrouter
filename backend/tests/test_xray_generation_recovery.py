@@ -923,6 +923,11 @@ def test_stale_checkpoint_uses_current_intent_recovery_before_normal_generation(
     monkeypatch, tmp_path: Path, phase, restore_declines,
 ):
     adapter, checkpoint = _setup(monkeypatch, tmp_path)
+    # A checkpoint may only be recovered by a previously registered owner.
+    # An empty subscription inventory does not imply a missing Xray module.
+    from fwrouter_api.services.modules import _ensure_optional_module_for_explicit_operation
+
+    _ensure_optional_module_for_explicit_operation("xray")
     checkpoint.write_text(json.dumps({
         "generation_id": "old-gen",
         "phase": phase,

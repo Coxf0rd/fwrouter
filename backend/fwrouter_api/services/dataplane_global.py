@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import ipaddress
 import sqlite3
 import subprocess
@@ -33,7 +34,6 @@ ENFORCEMENT_LEVEL_GLOBAL_VPN_FAIL_CLOSED = "global_vpn_fail_closed"
 
 PROTECTED_IPV4_NETWORKS = DEFAULT_PROTECTED_IPV4_NETWORKS
 PROTECTED_IPV6_NETWORKS = DEFAULT_PROTECTED_IPV6_NETWORKS
-PROTECTED_SERVICE_DOMAINS = tuple(get_settings().protected_service_domains)
 ANDROID_CONNECTIVITY_DIRECT_DOMAINS = (
     "connectivitycheck.gstatic.com",
     "connectivitycheck.android.com",
@@ -50,7 +50,7 @@ def _is_protected_service_domain(value: str) -> bool:
         return False
     return any(
         normalized == protected or normalized.endswith(f".{protected}")
-        for protected in PROTECTED_SERVICE_DOMAINS
+        for protected in get_settings().protected_service_domains
     )
 
 
@@ -209,6 +209,13 @@ def build_dataplane_profile(
     }
 
 
+def _read_policy_artifact(path: Path) -> dict[str, Any] | None:
+    from fwrouter_api.services.artifacts import MAX_CORE_MANIFEST_BYTES, decode_artifact_json, read_regular_artifact
+
+    loaded = decode_artifact_json(read_regular_artifact(path, maximum_bytes=MAX_CORE_MANIFEST_BYTES))
+    return loaded if isinstance(loaded, dict) else None
+
+
 def _read_effective_rules_artifact_uncached() -> dict[str, Any] | None:
     paths = get_settings().paths
     candidates = (
@@ -216,14 +223,13 @@ def _read_effective_rules_artifact_uncached() -> dict[str, Any] | None:
         paths.state_dir / "last-good" / "rules" / "effective-rules.json",
     )
     for path in candidates:
-        if not path.exists():
-            continue
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            return _read_policy_artifact(path)
+        except FileNotFoundError:
             continue
-        if isinstance(loaded, dict):
-            return loaded
+        except (OSError, ValueError):
+            # A present but invalid current policy cannot authorize a rollback.
+            return None
     return None
 
 
@@ -240,13 +246,10 @@ def read_effective_rules_artifact(*, fresh: bool = False) -> dict[str, Any] | No
 
 def _read_applied_manifest_uncached() -> dict[str, Any] | None:
     path = get_settings().paths.generated_dir / "dataplane" / "applied-manifest.json"
-    if not path.exists():
-        return None
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        return _read_policy_artifact(path)
+    except (OSError, ValueError):
         return None
-    return loaded if isinstance(loaded, dict) else None
 
 
 def read_applied_manifest() -> dict[str, Any] | None:
@@ -258,8 +261,9 @@ def read_applied_manifest() -> dict[str, Any] | None:
 
 
 def _bool_chain_map(required_chains: dict[str, Any] | None) -> dict[str, bool]:
-    chain_map = required_chains or {}
-    return {str(key): bool(value) for key, value in chain_map.items()}
+    if not isinstance(required_chains, dict):
+        return {}
+    return {str(key): value is True for key, value in required_chains.items()}
 
 
 def _mihomo_health() -> MihomoHealth:
@@ -423,7 +427,16 @@ def build_global_preflight(
     normalized_routing = routing or {}
     mode = _routing_mode_from_manifest(normalized_routing)
     rules_artifact = effective_rules_artifact if effective_rules_artifact is not None else read_effective_rules_artifact()
-    resolved_mihomo_health = mihomo_health or _mihomo_health()
+    vpn_module = _module_state("vpn")
+    if vpn_module and vpn_module.get("lifecycle_mode") in {"none", "external"}:
+        # A previous managed controller may still be reachable after handoff.
+        # Only the selected external contour can establish readiness now.
+        resolved_mihomo_health = MihomoHealth(
+            runtime_state=MihomoRuntimeState.NOT_CONFIGURED,
+            message="Managed Mihomo does not own this VPN lifecycle.",
+        )
+    else:
+        resolved_mihomo_health = mihomo_health or _mihomo_health()
     required_chains = _bool_chain_map((check_details or {}).get("required_chains"))
     mihomo_details = _details_dict(resolved_mihomo_health.details)
     vpn_udp_policy = _details_dict(mihomo_details.get("vpn_udp_policy"))
@@ -526,11 +539,12 @@ def build_global_preflight(
     vpn_contract = _details_dict(profile.get("vpn_routing_contract"))
 
     direct_missing: list[str] = []
-    if required_chains and not all(required_chains.values()):
+    if check_details is not None and "required_chains" in check_details and (
+        not required_chains or not all(required_chains.values())
+    ):
         direct_missing.append(MISSING_OWNED_TABLE)
 
     vpn_missing: list[str] = []
-    vpn_module = _module_state("vpn")
     if vpn_module and str(vpn_module.get("desired_state") or "") != "enabled":
         vpn_missing.append(MISSING_VPN_MODULE_ENABLED)
 
@@ -833,23 +847,17 @@ def build_applied_runtime_enforcement(
         "selective": bool(resolved_preflight["can_enforce_global_selective"]),
         "vpn": bool(resolved_preflight["can_enforce_global_vpn"]),
     }
-    active_mode_matches_intent = True
+    from fwrouter_api.services.dataplane_live import live_mode_matches_intent
+
+    active_mode_matches_intent = live_mode_matches_intent(
+        expected_mode=mode, expected_selective_default=selective_default, probe=live_mode_probe,
+    )
     live_mode = None
     live_selective_default = None
-
     if isinstance(live_mode_probe, dict):
         live_mode = str(live_mode_probe.get("mode") or "unknown").lower()
-        live_selective_default = str(
-            live_mode_probe.get("selective_default") or "direct"
-        ).lower()
-        active_mode_matches_intent = (
-            bool(live_mode_probe.get("ok"))
-            and live_mode == mode
-            and (
-                mode != "selective"
-                or live_selective_default == selective_default
-            )
-        )
+        if live_mode_probe.get("selective_default") in ("direct", "vpn"):
+            live_selective_default = live_mode_probe["selective_default"]
 
     if not active_mode_matches_intent:
         return {

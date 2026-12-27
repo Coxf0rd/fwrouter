@@ -737,3 +737,61 @@ def test_registry_rate_limit_default_and_invalid_config(monkeypatch, tmp_path, c
         assert response.status_code == 503
         assert "EVENTS_AUTH_CONFIG_UNAVAILABLE" in response.text
     assert registry._RATE_COUNTS == before
+
+
+def test_registered_client_keeps_budget_across_credential_rotation(monkeypatch, tmp_path, capsys):
+    host, _, tokens = _clients(monkeypatch, tmp_path, capsys)
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    now = [59.0]
+    monkeypatch.setattr(registry, "_rate_clock", lambda: now[0])
+    monkeypatch.setenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", "1")
+    client = _client()
+    path = "/api/v2/events/secure/recent"
+    owner = tokens["record:events.read:integration"]["client_id"]
+    assert client.get(path, headers=_headers(tokens["events.read:integration"])).status_code == 200
+    rotated = host / "rotated.token"
+    _admin(capsys, ["rotate", owner, "--expected-revision", "6", "--secret-file", str(rotated)])
+    headers = _headers(rotated.read_text(encoding="ascii").strip())
+    assert client.get(path, headers=headers).status_code == 429
+    now[0] = 60.0
+    assert client.get(path, headers=headers).status_code == 200
+
+
+def test_parallel_admissions_share_one_bounded_client_budget(monkeypatch):
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    monkeypatch.setattr(registry, "_rate_clock", lambda: 10.0)
+    monkeypatch.delenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", raising=False)
+
+    def admit(owner):
+        try:
+            registry.admit_client_request(owner)
+        except registry.RegistryError as error:
+            return error.code
+        return "accepted"
+
+    owners = ["a" * 32, "b" * 32] * 130
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(admit, owners))
+    for group in (results[::2], results[1::2]):
+        assert group.count("accepted") == 120
+        assert group.count("API_CLIENT_RATE_LIMITED") == 10
+
+
+def test_client_churn_does_not_evict_an_exhausted_budget(monkeypatch):
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    now = [59.0]
+    monkeypatch.setattr(registry, "_rate_clock", lambda: now[0])
+    monkeypatch.setenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", "1")
+    for index in range(registry.MAX_CLIENTS):
+        registry.admit_client_request(f"{index:032x}")
+    extra = f"{registry.MAX_CLIENTS:032x}"
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_RATE_CONFIG_UNAVAILABLE"):
+        registry.admit_client_request(extra)
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_RATE_LIMITED"):
+        registry.admit_client_request("0" * 32)
+    now[0] = 60.0
+    registry.admit_client_request(extra)
+    assert registry._RATE_COUNTS == {extra: 1}

@@ -128,3 +128,23 @@ def test_unscoped_absence_requires_a_complete_peer_collection(monkeypatch) -> No
         "synthetic", "synthetic:available", None, mixed,
     )
     assert resolution == "matched" and neighbor["presence"] == "online"
+
+
+def test_split_observation_cache_separates_default_named_instance_and_probe_settings(monkeypatch):
+    from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
+
+    clear_live_probe_cache()
+    calls = []
+
+    def observe(provider, *, connection_id, collector_config):
+        calls.append((connection_id, collector_config))
+        return {"source": calls[-1]}
+
+    monkeypatch.setattr(source_observations, "read_external_source_observations", observe)
+    read = source_observations.cached_external_source_observations
+    assert read("tailscale")["source"] == (None, None)
+    assert read("tailscale", connection_id="default")["source"] == ("default", None)
+    for value in ("home", "lab", "home"):
+        config = {"extra_args": [value]}
+        assert read("tailscale", connection_id="default", collector_config=config)["source"] == ("default", config)
+    assert len(calls) == 4

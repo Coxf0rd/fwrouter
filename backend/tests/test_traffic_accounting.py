@@ -987,7 +987,7 @@ def test_external_connection_traffic_rejects_duplicate_system_id_identity(
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_subject("lan-external")
-    for connection_id in ("connection-a", "connection-b"):
+    for connection_id, target in (("connection-a", "mihomo"), ("connection-b", "xray")):
         upsert_external_connection_record(
             {
                 "connection_id": connection_id,
@@ -996,7 +996,7 @@ def test_external_connection_traffic_rejects_duplicate_system_id_identity(
                 "connection_type": "external_vpn_module",
                 "runtime_type": "provider-a",
                 "location": "host",
-                "replacement_target": connection_id,
+                "replacement_target": target,
             }
         )
 

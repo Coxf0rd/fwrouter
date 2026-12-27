@@ -90,6 +90,13 @@ def test_watchdog_counter_prefixes_are_taxonomy_derived() -> None:
     assert "xray_" not in prefixes
 
 
+def test_legacy_tailscale_types_exclude_url_aliases_and_other_providers() -> None:
+    assert taxonomy.LEGACY_TAILSCALE_SUBJECT_TYPES == ("tailscale", "tailscale_node")
+    assert set(taxonomy.LEGACY_TAILSCALE_SUBJECT_TYPES).isdisjoint(
+        {*taxonomy.SUBJECT_TYPE_URL_ALIASES, "xray"}
+    )
+
+
 def test_stored_subject_types_for_filter_uses_canonical_legacy_registry() -> None:
     assert taxonomy.stored_subject_types_for_filter("external_network_client") == (
         "external_network_client", "tailscale", "tailscale_node")
