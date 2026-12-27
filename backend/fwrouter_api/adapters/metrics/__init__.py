@@ -4,7 +4,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from ..http_transport import read_json_bytes as read_metrics_response  # noqa: F401
+from ..http_transport import read_json_bytes
+
+read_metrics_response = read_json_bytes
 
 from ..registry import CONTRACT_VERSION, AdapterContractError, AdapterManifest, AdapterRegistry
 from ..metrics_contract import (
