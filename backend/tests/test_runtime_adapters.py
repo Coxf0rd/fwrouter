@@ -1894,3 +1894,27 @@ def test_invalid_resolver_cannot_claim_another_adapter_or_fall_back(monkeypatch,
         ))
     adapter, selected = registry.active_runtime_adapter_selection("probe")
     assert selected is None and adapter["reason"] == "runtime_adapter_descriptor_invalid"
+
+def test_runtime_adapter_resolver_failure_fails_closed_at_registry_boundary(monkeypatch):
+    from fwrouter_api.services import runtime_adapters
+
+    monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
+
+    def broken_resolver():
+        raise RuntimeError("optional runtime unavailable")
+
+    register_runtime_adapter(RuntimeAdapterRegistration(
+        role=RUNTIME_ROLE_VPN_DATAPLANE,
+        adapter_id="broken-optional-runtime",
+        capabilities=frozenset(),
+        priority=1,
+        replacement_targets=frozenset(),
+        resolver=broken_resolver,
+    ))
+
+    adapter, selected = runtime_adapters.active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+
+    assert selected is None
+    assert adapter["adapter_id"] == "none"
+    assert adapter["ready"] is False
+    assert adapter["reason"] == "runtime_adapter_resolution_failed"

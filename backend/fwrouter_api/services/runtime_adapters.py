@@ -477,7 +477,14 @@ def active_runtime_adapter_selection(
     registrations = registered_runtime_adapters(normalized_role)
     reason = "runtime_adapter_not_registered"
     for registration in registrations:
-        adapter = registration.resolver()
+        try:
+            adapter = registration.resolver()
+        except Exception:
+            # Optional runtimes and third-party resolvers must not make Core
+            # unavailable. Fail closed at the registry boundary and expose
+            # only a typed reason, without propagating adapter details.
+            reason = "runtime_adapter_resolution_failed"
+            continue
         current = registered_runtime_adapters(normalized_role)
         # A resolver can replace its own registration or introduce a new owner.
         # Do not publish or fall through using the obsolete selection snapshot.
