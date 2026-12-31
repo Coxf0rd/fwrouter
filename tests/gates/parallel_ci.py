@@ -850,7 +850,16 @@ def combine_native_profiles(
     root.mkdir(mode=0o700)
     manifests = []
     for index, profile in enumerate(profiles):
+        # Aggregate normalizes the selected producer directory to
+        # native-<profile> before this call. Contract fixtures and direct
+        # callers may still provide the original attempt-qualified directory,
+        # so resolve that form when the normalized path is absent.
         source = Path(artifact_root) / f"native-{profile}"
+        if not source.is_dir():
+            source = _latest_attempt_artifact(artifact_root, f"native-{profile}",
+                                              os.environ["GITHUB_RUN_ID"])
+        if source is None:
+            raise gate.GateError(f"missing native producer artifact for {profile}")
         verify_producer(source, "native", plan, allow_prior_attempt=allow_prior_attempt)
         if (source / 'measurements.json').is_file():
             validate_measurement_receipt(
