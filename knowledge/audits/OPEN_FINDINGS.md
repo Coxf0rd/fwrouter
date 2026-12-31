@@ -17,3 +17,11 @@ This file records weak or questionable logic found during development audits. En
 - Area: CI gate cleanup
 - Evidence: local-integration reported failed_owned_gate_temp_remains while all 1605 tests passed. The root contained owned FIFO artifacts created by routine tests.
 - Resolution: 595f0110 allows owned FIFO and UNIX socket leaves to be removed without following them. Other special files remain rejected. 4bdcbb6a added a regression test for both leaf types.
+
+## VPN-auto removal to fixed-target transition lacks one end-to-end contract
+
+- Status: open evidence gap
+- Area: Stage 9 recovery and selection transitions
+- Evidence: active-member removal and re-selection are covered separately in selector/subscription tests. A single test that removes the active VPN-auto member and immediately applies a fixed target was not found during the audit.
+- Assessment: no runtime defect is established. Existing preflight and orphan guards cover the individual transitions.
+- Decision: keep this as a bounded acceptance gap. Do not redesign selection or add fallback behavior without a reproducer.
