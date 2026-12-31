@@ -1,0 +1,19 @@
+# Open findings
+
+This file records weak or questionable logic found during development audits. Entries describe the evidence and current decision. It does not authorize deployment or runtime changes.
+
+## Hosted startup recovery is coupled to managed-runtime admission
+
+- Status: open
+- Area: hosted acceptance, Xray subscription recovery, provider and packet profiles
+- Evidence: affected CI run 52939728308 on 4bdcbb6a
+- Symptoms: ordinary, provider and packet hosted profiles fail during recover_startup_xray_subscription_profiles. The API worker exits with startup_recovery_failed and responses include XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME. Some Xray generation cases also report XRAY_GENERATION_CHECKPOINT_FAILED because the runner has no identifiable running Xray container.
+- Assessment: the lifecycle guard is intentionally fail-closed and existing unit tests require unmanaged recovery to remain blocked. The weak point is the acceptance/runtime sequencing, where recovery is attempted before the managed runtime is admitted and ready. This creates a cascade across hosted profiles.
+- Decision: no product guard was weakened and no speculative startup reorder was added in dev. Resolve with a qualified runtime-sequencing design and host reproduction.
+
+## Gate-root cleanup rejected owned FIFO and UNIX socket leaves
+
+- Status: resolved
+- Area: CI gate cleanup
+- Evidence: local-integration reported failed_owned_gate_temp_remains while all 1605 tests passed. The root contained owned FIFO artifacts created by routine tests.
+- Resolution: 595f0110 allows owned FIFO and UNIX socket leaves to be removed without following them. Other special files remain rejected. 4bdcbb6a added a regression test for both leaf types.
