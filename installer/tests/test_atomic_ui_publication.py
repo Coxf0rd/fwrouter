@@ -1479,5 +1479,55 @@ class SeparateUIContainerTests(unittest.TestCase):
         self.assertNotRegex(config, r"(?:proxy|fastcgi|uwsgi|scgi)_pass|[.]sock|/var/lib/fwrouter")
 
 
+class RuntimePublicationTests(unittest.TestCase):
+    def _runtime_source(self, root: Path, name: str, compose: str, readme: str) -> Path:
+        source = root / name
+        source.mkdir(parents=True)
+        (source / "docker-compose.yml").write_text(compose, encoding="utf-8")
+        (source / "README.md").write_text(readme, encoding="utf-8")
+        return source
+
+    def test_runtime_update_atomically_replaces_compose_and_readme(self) -> None:
+        import hashlib
+        import runtime_publication
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source_root = root / "runtimes"
+            self._runtime_source(source_root, "xray", "image: v2\n", "runtime docs v2\n")
+            parent = root / "opt"
+            parent.mkdir()
+            with mock.patch.object(runtime_publication, "RUNTIME_ROOT", source_root), mock.patch.object(
+                runtime_publication.component_install_lock, "verify_inherited_lock"):
+                first = runtime_publication.publish(parent, 9, "xray", None)
+                self.assertEqual(first, hashlib.sha256(b"image: v2\n").hexdigest())
+                target = parent / "fwrouter-xray"
+                self.assertEqual((target / "README.md").read_text(), "runtime docs v2\n")
+                (source_root / "xray/docker-compose.yml").write_text("image: v3\n", encoding="utf-8")
+                (source_root / "xray/README.md").write_text("runtime docs v3\n", encoding="utf-8")
+                second = runtime_publication.publish(parent, 9, "xray", first)
+
+            self.assertEqual(second, hashlib.sha256(b"image: v3\n").hexdigest())
+            self.assertEqual((target / "docker-compose.yml").read_text(), "image: v3\n")
+            self.assertEqual((target / "README.md").read_text(), "runtime docs v3\n")
+
+    def test_runtime_update_rejects_unmanaged_bundle_entries(self) -> None:
+        import runtime_publication
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source_root = root / "runtimes"
+            self._runtime_source(source_root, "mihomo", "image: v1\n", "runtime docs v1\n")
+            parent = root / "opt"
+            parent.mkdir()
+            with mock.patch.object(runtime_publication, "RUNTIME_ROOT", source_root), mock.patch.object(
+                runtime_publication.component_install_lock, "verify_inherited_lock"):
+                digest = runtime_publication.publish(parent, 9, "mihomo", None)
+                (parent / "fwrouter-mihomo/operator-note").write_text("keep me\n", encoding="utf-8")
+                (source_root / "mihomo/docker-compose.yml").write_text("image: v2\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unmanaged"):
+                    runtime_publication.publish(parent, 9, "mihomo", digest)
+
+
 if __name__ == "__main__":
     unittest.main()
