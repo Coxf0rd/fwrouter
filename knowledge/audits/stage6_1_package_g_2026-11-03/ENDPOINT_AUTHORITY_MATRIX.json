@@ -1767,7 +1767,7 @@
         },
         {
           "path": "backend/fwrouter_api/services/xray_subscription_service.py",
-          "sha256": "660be2495a19277fd5f4532dd847759bd77cdf89cc73e9bdc3e096fe42a0f7c8"
+          "sha256": "2170071a5ce1ea2edca92e5d11109f3a3b5972d94ded86b15f111d48812f11bf"
         }
       ]
     },
