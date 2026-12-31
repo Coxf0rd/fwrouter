@@ -628,7 +628,12 @@ def _active_selector_runtime() -> tuple[dict[str, Any], Any | None]:
     return _BoundSelectorAdapter(adapter, registration), operations
 
 
-def _selector_runtime_is_current(adapter: dict[str, Any], operations: Any) -> bool:
+def _selector_runtime_is_current(
+    adapter: dict[str, Any],
+    operations: Any,
+    *,
+    allow_unbound_descriptor: bool = False,
+) -> bool:
     if isinstance(adapter, _BoundSelectorAdapter):
         if adapter.registration is None:
             return False
@@ -637,11 +642,12 @@ def _selector_runtime_is_current(adapter: dict[str, Any], operations: Any) -> bo
         )
     # Compatibility for callers supplying an unbound selector runtime.
     try:
-        current, _current_operations = _active_selector_runtime()
-        # Descriptor-only callers predate bound registrations. Their runtime
-        # factory may return a fresh operations object for each readback, while
-        # the descriptor remains the ownership fence available to this path.
-        return current == adapter
+        current, current_operations = _active_selector_runtime()
+        if current != adapter:
+            return False
+        # Descriptor-only restore callers can lack a stable operations object.
+        # Selection and mutation paths retain the strict identity fence.
+        return allow_unbound_descriptor or current_operations is operations
     except Exception:
         return False
 
@@ -1189,11 +1195,11 @@ def restore_mihomo_selector_state(
             if not compatibility_current() or "vpn-auto" not in (selectors.get("vpn_global_targets") or []):
                 restored = {"ok": False, "error_code": "FIXED_ROUTING_FENCE_CHANGED"}
             else:
-                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
                     return global_selection_changed()
                 applied = runtime_operations.apply_server_to_selector("vpn-global", "vpn-auto")
                 after, _error = _runtime_health_or_error(runtime_adapter, runtime_operations)
-                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
                     return global_selection_changed()
                 details = getattr(after, "details", None)
                 observed = details.get("selectors", {}) if isinstance(details, dict) else {}
@@ -1251,10 +1257,10 @@ def restore_mihomo_selector_state(
                     "ok": True, "changed": False, "active_server_id": vpn_global_target,
                 }
             else:
-                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
                     return global_selection_changed()
                 apply_global = runtime_operations.apply_server_to_selector("vpn-global", vpn_global_target)
-                if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+                if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
                     return global_selection_changed()
                 readback = evidence.fixed_target(
                     resolved_routing, require_selected=True,
@@ -1276,11 +1282,11 @@ def restore_mihomo_selector_state(
                 else:
                     result["vpn_global_restore"] = apply_global.to_dict()
     else:
-        if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+        if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
             return global_selection_changed()
         apply_global = runtime_operations.apply_server_to_selector("vpn-global", str(vpn_global_target))
         result["vpn_global_restore"] = apply_global.to_dict()
-    if not _selector_runtime_is_current(runtime_adapter, runtime_operations):
+    if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
         return global_selection_changed()
     global_ok = bool(result["vpn_global_restore"].get("ok"))
     result["ok"] = bool(result["vpn_auto_restore"]["ok"]) and global_ok

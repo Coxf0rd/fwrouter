@@ -181,6 +181,7 @@ def subject_inventory_sync_handler(job: dict[str, object]) -> dict[str, object]:
             lan_clients=input_data.get("lan_clients") if isinstance(input_data.get("lan_clients"), list) else [],
             tailscale_nodes=input_data.get("tailscale_nodes") if isinstance(input_data.get("tailscale_nodes"), list) else [],
             host_services=input_data.get("host_services") if isinstance(input_data.get("host_services"), list) else [],
+            allow_empty_host_inventory=bool(input_data.get("allow_empty_host_inventory", False)),
         ),
     }
     if result["subjects"].get("ok") is False:

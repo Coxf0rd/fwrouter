@@ -2050,6 +2050,7 @@
         if (emailInput) emailInput.value = "";
         toggleSettingsExternalClientCreate(false);
         settingsClientsTab = "external_client";
+        invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
         invalidateSettingsCaches(["workspace", "inventory", "rules", "health"]);
         await loadSettingsWorkspace();
         await loadSettingsInventory({ force: true, live_observations: true });

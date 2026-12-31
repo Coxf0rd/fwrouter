@@ -405,10 +405,16 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
     return records
 
 
-def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    # An empty successful host listing is a complete observation with no
-    # services. Treat it as an empty inventory so stale rows can be retired.
-    payload = [] if not str(result.stdout or "").strip() else decode_artifact_json(result.stdout)
+def _extract_host_records(
+    result: ScriptResult,
+    *,
+    allow_empty_inventory: bool = False,
+) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
+    payload = (
+        []
+        if allow_empty_inventory and not str(result.stdout or "").strip()
+        else decode_artifact_json(result.stdout)
+    )
     items = [payload] if isinstance(payload, dict) else payload
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError("Invalid host inventory")
@@ -766,6 +772,7 @@ def sync_subject_inventory(
     lan_clients: list[dict[str, Any]] | None = None,
     tailscale_nodes: list[dict[str, Any]] | None = None,
     host_services: list[dict[str, Any]] | None = None,
+    allow_empty_host_inventory: bool = False,
 ) -> dict[str, Any]:
     records_by_type: dict[str, list[SubjectInventoryRecord]] = {
         "lan": _structured_lan_records(lan_clients or []),
@@ -835,7 +842,7 @@ def sync_subject_inventory(
         try:
             host_result = _run_script("host_services")
             if host_result.ok:
-                host_records, host_source = _extract_host_records(host_result)
+                host_records, host_source = _extract_host_records(host_result, allow_empty_inventory=allow_empty_host_inventory)
                 records_by_type["host"].extend(host_records)
                 sources["host"] = host_source
                 refreshed_subject_types.add("host")

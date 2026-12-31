@@ -376,6 +376,7 @@ def request_system_subject_sync(
             "lan_clients": [],
             "tailscale_nodes": [],
             "host_services": [],
+            "allow_empty_host_inventory": True,
         },
     )
     if run_now:
