@@ -25,3 +25,11 @@ This file records weak or questionable logic found during development audits. En
 - Evidence: active-member removal and re-selection are covered separately in selector/subscription tests. A single test that removes the active VPN-auto member and immediately applies a fixed target was not found during the audit.
 - Assessment: no runtime defect is established. Existing preflight and orphan guards cover the individual transitions.
 - Decision: keep this as a bounded acceptance gap. Do not redesign selection or add fallback behavior without a reproducer.
+
+## SSH clean-address readiness and Gateway/API lifecycle coupling are unimplemented
+
+- Status: open host-acceptance gap
+- Area: Stage 9 host acceptance
+- Evidence: the repository has no SSH clean-address readiness timer path. The available wait helper is a generic bounded port poll for API and Mihomo. Gateway/API systemd coupling is separate from SSH readiness.
+- Assessment: this cannot be validated or fixed safely from source alone. It requires a qualified Debian host with real systemd, network interfaces and independent recovery access.
+- Decision: record as a host gate. No speculative SSH service dependency or timer was added to dev.
