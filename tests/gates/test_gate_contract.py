@@ -87,10 +87,10 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(222, len(plan["selected_files"]))
+            self.assertEqual(223, len(plan["selected_files"]))
             self.assertIn("backend/tests/test_fixed_mode_source_contracts.py", plan["selected_files"])
             self.assertIn("backend/tests/test_fixed_mode_recovery.py", plan["selected_files"])
-            self.assertEqual(223, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(224, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -167,7 +167,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(223, len(self.manifest["test_files"]))
+        self.assertEqual(224, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
