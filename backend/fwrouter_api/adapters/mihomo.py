@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+
+_DEFAULT_THREAD_POOL_EXECUTOR = ThreadPoolExecutor
 from typing import Any
 
 import httpx as httpx
