@@ -17,6 +17,16 @@ RUNTIME_ROOT = Path(__file__).resolve().parents[1] / "runtimes"
 BUNDLE_FILES = frozenset({"docker-compose.yml", "README.md"})
 
 
+def _validate_bundle_directory(path: Path, label: str) -> None:
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+            or info.st_mode & 0o022):
+        raise ValueError(f"Unsafe {label} runtime directory")
+    entries = {item.name for item in path.iterdir()}
+    if entries != BUNDLE_FILES or any(item.is_symlink() or not item.is_file() for item in path.iterdir()):
+        raise ValueError(f"{label.capitalize()} runtime bundle contains unmanaged files")
+
+
 def _read(path: Path) -> bytes:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in {0, os.geteuid()}
@@ -36,6 +46,7 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
     if name not in {"mihomo", "xray"}:
         raise ValueError("Unknown managed runtime")
     source = RUNTIME_ROOT / name
+    _validate_bundle_directory(source, "source")
     target = parent / f"fwrouter-{name}"
     compose = target / "docker-compose.yml"
     data = _read(source / compose.name)
@@ -52,12 +63,8 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
             component_bundle.sync_tree(fresh)
             component_bundle.finish_bundle(fresh, target)
         return digest
+    _validate_bundle_directory(target, "installed")
     info = target.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise ValueError("Unsafe runtime directory")
-    entries = {item.name for item in target.iterdir()}
-    if entries != BUNDLE_FILES or any(item.is_symlink() or not item.is_file() for item in target.iterdir()):
-        raise ValueError("Runtime bundle contains unmanaged files")
     previous = _read(compose)
     previous_readme = _read(target / "README.md")
     if expected is not None and hashlib.sha256(previous).hexdigest() != expected:
