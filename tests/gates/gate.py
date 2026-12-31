@@ -2511,6 +2511,10 @@ def cleanup_owned_temp(root: Path, *, max_entries: int = 128) -> dict[str, Any]:
                         kind = "directory"
                     elif stat.S_ISREG(child_info.st_mode):
                         kind = "file"
+                    elif stat.S_ISFIFO(child_info.st_mode):
+                        kind = "fifo"
+                    elif stat.S_ISSOCK(child_info.st_mode):
+                        kind = "socket"
                     else:
                         kind = "other"
                     child_relative = name if relative == "." else f"{relative}/{name}"
@@ -2534,7 +2538,7 @@ def cleanup_owned_temp(root: Path, *, max_entries: int = 128) -> dict[str, Any]:
                             safe = False
                             break
                         stack.append((child_fd, child_relative))
-                    elif kind not in {"symlink", "file"}:
+                    elif kind not in {"symlink", "file", "fifo", "socket"}:
                         errors.append("special_file_in_owned_temp_root")
                         safe = False
                         break

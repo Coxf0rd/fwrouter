@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -775,6 +776,23 @@ class GateContractTests(unittest.TestCase):
             self.assertGreaterEqual(result["readonly_directories_restored"], 1)
             self.assertFalse(root.exists())
             self.assertEqual("outside the owned root", sentinel.read_text(encoding="utf-8"))
+
+    def test_gate_owned_temp_cleanup_removes_owned_fifo_and_socket_leaves(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fwrouter-gate-cleanup-leaves-") as temp:
+            root = Path(temp) / "fwrouter-gate-owned"
+            root.mkdir()
+            fifo = root / "probe.fifo"
+            os.mkfifo(fifo, 0o600)
+            unix_socket = root / "probe.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                listener.bind(str(unix_socket))
+                result = gate.cleanup_owned_temp(root)
+            finally:
+                listener.close()
+
+            self.assertEqual("removed", result["status"])
+            self.assertFalse(root.exists())
 
     def test_gate_owned_temp_cleanup_reports_bounded_metadata_without_file_contents(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fwrouter-gate-cleanup-report-") as temp:
