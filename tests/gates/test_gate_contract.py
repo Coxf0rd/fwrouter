@@ -778,8 +778,8 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual("outside the owned root", sentinel.read_text(encoding="utf-8"))
 
     def test_gate_owned_temp_cleanup_removes_owned_fifo_and_socket_leaves(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="fwrouter-gate-cleanup-leaves-") as temp:
-            root = Path(temp) / "fwrouter-gate-owned"
+        with tempfile.TemporaryDirectory(prefix="f-") as temp:
+            root = Path(temp) / "g"
             root.mkdir()
             fifo = root / "probe.fifo"
             os.mkfifo(fifo, 0o600)
