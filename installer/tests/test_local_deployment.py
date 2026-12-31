@@ -1809,11 +1809,15 @@ def test_production_check_observes_xray_read_only_and_fails_closed(
     status = deploy.check(paths, source, "unused-by-check")
 
     assert status == expected_status
-    assert invocations == [
+    expected_invocations = [
         ["/usr/bin/systemctl", "is-active", lifecycle.GATEWAY_UNIT],
-        ["/usr/bin/systemctl", "is-active", lifecycle.MIHOMO_UNIT],
         ["/usr/bin/systemctl", "is-active", "fwrouter-xray.service"],
     ]
+    if isinstance(xray_result, subprocess.CompletedProcess) and (
+            xray_result.returncode == 0 and xray_result.stdout.strip() == "active"):
+        expected_invocations.append(
+            ["/usr/bin/systemctl", "is-active", lifecycle.MIHOMO_UNIT])
+    assert invocations == expected_invocations
     assert all(argv[:2] == ["/usr/bin/systemctl", "is-active"] for argv in invocations)
 
 
@@ -3896,8 +3900,16 @@ def test_runtime_policy_requires_running_images_and_reports_known_mismatch_first
     paths = deploy.replace(paths, test_driver=False)
     real_is_file = Path.is_file
     monkeypatch.setattr(Path, "is_file", lambda path: True if path == Path("/usr/bin/docker") else real_is_file(path))
-    answers = iter(("false sha256:" + "a" * 64, "true sha256:" + "b" * 64))
-    monkeypatch.setattr(deploy, "_run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, next(answers), ""))
+    def inspect_runtime(argv, **_kwargs):
+        component = str(argv[-1]).removeprefix("fwrouter-")
+        payload = {
+            "xray": "false sha256:" + "a" * 64,
+            "mihomo": "true sha256:" + "b" * 64,
+        }.get(component)
+        assert payload is not None, argv
+        return subprocess.CompletedProcess(argv, 0, payload, "")
+
+    monkeypatch.setattr(deploy, "_run", inspect_runtime)
     images = deploy._observed_runtime_image_ids(paths)
     assert images == {"xray": "UNKNOWN", "mihomo": "sha256:" + "b" * 64}
     monkeypatch.setattr(deploy, "_observed_runtime_image_ids", lambda _paths: images)
