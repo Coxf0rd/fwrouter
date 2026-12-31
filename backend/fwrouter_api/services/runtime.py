@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import subprocess
-import sqlite3
-import httpx
 from typing import Any
 
 from fwrouter_api.adapters.dataplane import (
@@ -280,14 +277,18 @@ def _build_runtime_summary() -> dict[str, Any]:
         # A failed optional observation must not suppress the Core read model.
         try:
             mihomo_health = future_mihomo_health.result()
-        except (OSError, ValueError, sqlite3.Error, httpx.HTTPError, subprocess.SubprocessError):
+        except Exception:
+            # Optional runtime adapters must never take down the Core read model.
+            # Keep the error bounded and omit adapter-provided diagnostics.
             mihomo_health = MihomoHealth(
                 MihomoRuntimeState.UNKNOWN, message="Mihomo health is unavailable.",
                 details={"adapter": "mihomo", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
             )
         try:
             xray_health = future_xray_health.result()
-        except (OSError, ValueError, sqlite3.Error, httpx.HTTPError, subprocess.SubprocessError):
+        except Exception:
+            # Optional runtime adapters must never take down the Core read model.
+            # Keep the error bounded and omit adapter-provided diagnostics.
             xray_health = XrayHealth(
                 XrayRuntimeState.FAILED, message="Xray health is unavailable.",
                 details={"adapter": "xray", "error_code": "XRAY_HEALTH_PROBE_FAILED"},
@@ -301,7 +302,9 @@ def _build_runtime_summary() -> dict[str, Any]:
                 observation = future_external_ingress[connection_id].result()
                 if not isinstance(observation, dict) or observation.get("connection_id") != connection_id:
                     raise ValueError("Invalid ingress observation")
-            except (OSError, ValueError, sqlite3.Error, httpx.HTTPError, subprocess.SubprocessError):
+            except Exception:
+                # A third-party ingress adapter is outside Core authority. A
+                # broken probe is a degraded observation, never an API outage.
                 observation = {
                     "ok": False, "connection_id": connection_id, "adapter": "external_ingress",
                     "provider": str(connection["runtime_type"]).strip().lower(),

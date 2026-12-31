@@ -34,6 +34,75 @@ def test_runtime_summary_contains_layout_and_modules(
     assert summary["traffic_accounting"]["retention_months"] == 12
 
 
+def test_runtime_summary_survives_optional_adapter_failures(
+    monkeypatch,
+    tmp_path: Path,
+    isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+
+    def _adapter_failure():
+        raise RuntimeError("private adapter diagnostic")
+
+    monkeypatch.setattr("fwrouter_api.services.runtime._cached_mihomo_health", _adapter_failure)
+    monkeypatch.setattr("fwrouter_api.services.runtime._cached_xray_health", _adapter_failure)
+
+    summary = get_runtime_summary()
+
+    assert summary["backend"]["database"]["ok"] is True
+    assert summary["mihomo"]["runtime_state"] == "unknown"
+    assert summary["mihomo"]["details"] == {
+        "adapter": "mihomo",
+        "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
+    }
+    assert summary["xray"]["runtime_state"] == "failed"
+    assert summary["xray"]["details"] == {
+        "adapter": "xray",
+        "error_code": "XRAY_HEALTH_PROBE_FAILED",
+    }
+
+
+def test_runtime_summary_contains_bounded_external_probe_failure(
+    monkeypatch,
+    tmp_path: Path,
+    isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+
+    upsert_external_connection_record({
+        "connection_id": "tailscale-a",
+        "system_id": "tailscale-a",
+        "label": "Tailscale A",
+        "connection_type": "external_network_source",
+        "runtime_type": "tailscale",
+        "integration_mode": "command_probe",
+        "refresh_mode": "manual",
+        "collector_config": {"script_id": "tailscale_status"},
+    })
+
+    def _adapter_failure(*_args, **_kwargs):
+        raise RuntimeError("private adapter diagnostic")
+
+    monkeypatch.setattr("fwrouter_api.services.runtime.probe_external_ingress_runtime", _adapter_failure)
+
+    summary = get_runtime_summary()
+
+    assert summary["backend"]["database"]["ok"] is True
+    assert summary["external_ingress"]["tailscale-a"] == {
+        "ok": False,
+        "connection_id": "tailscale-a",
+        "adapter": "external_ingress",
+        "provider": "tailscale",
+        "runtime_state": "degraded",
+        "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
+        "message": "External ingress status is unavailable.",
+        "details": {},
+    }
+
+
 def test_runtime_summary_does_not_probe_external_ingress_without_connection(
     monkeypatch,
     tmp_path: Path,

@@ -444,6 +444,51 @@ def set_module_lifecycle_mode(
     return module
 
 
+def _probe_external_ingress_connections(
+    provider: str,
+    connections: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Probe every active ingress instance before declaring the module healthy.
+
+    A provider may have multiple independently scoped connections. Health must
+    represent the aggregate, and one failed instance must remain visible.
+    """
+    probes: list[dict[str, Any]] = []
+    for connection in connections:
+        connection_id = str(connection.get("connection_id") or "").strip()
+        try:
+            probe = probe_external_ingress_runtime(
+                provider,
+                connection_id=connection_id,
+                collector_config=(
+                    connection.get("collector_config")
+                    if isinstance(connection.get("collector_config"), dict)
+                    else {}
+                ),
+            )
+        except Exception:
+            probe = {
+                "ok": False,
+                "connection_id": connection_id,
+                "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
+                "error_message": "External ingress status is unavailable.",
+            }
+        if not isinstance(probe, dict):
+            probe = {
+                "ok": False,
+                "connection_id": connection_id,
+                "error_code": "EXTERNAL_INGRESS_PROBE_INVALID",
+                "error_message": "External ingress probe returned an invalid result.",
+            }
+        probes.append(probe)
+    failed = next((probe for probe in probes if probe.get("ok") is not True), None)
+    return {
+        "ok": bool(probes) and failed is None,
+        "probes": probes,
+        "failure": failed,
+    }
+
+
 def set_module_desired_state(
     module_name: str,
     desired_state: str,
@@ -649,18 +694,12 @@ def set_module_desired_state(
                         (sync_result.get("synced_counts") or {}).get(subject_type, 0) or 0
                     )
 
-                probe_connection = ingress_connections[0]
-                provider_probe = probe_external_ingress_runtime(
-                    provider,
-                    connection_id=str(probe_connection.get("connection_id") or ""),
-                    collector_config=(
-                        probe_connection.get("collector_config")
-                        if isinstance(probe_connection.get("collector_config"), dict)
-                        else {}
-                    ),
+                provider_probes = _probe_external_ingress_connections(provider, ingress_connections)
+                provider_probe = provider_probes["failure"] or (
+                    provider_probes["probes"][0] if provider_probes["probes"] else {}
                 )
 
-                if job.get("status") == "success" and provider_probe["ok"] and not warnings:
+                if job.get("status") == "success" and provider_probes["ok"] and not warnings:
                     module = _update_module_state(
                         module_name,
                         desired_state=desired_state,

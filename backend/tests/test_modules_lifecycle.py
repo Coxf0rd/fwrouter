@@ -127,6 +127,32 @@ def test_lifecycle_endpoint_rejects_external_mode_for_core(monkeypatch, tmp_path
     assert get_module_state("core")["lifecycle_mode"] == "managed"
 
 
+def test_external_ingress_module_probe_requires_every_active_connection(monkeypatch) -> None:
+    from fwrouter_api.services import modules
+
+    calls = []
+
+    def fake_probe(provider, *, connection_id, collector_config):
+        calls.append((provider, connection_id, collector_config))
+        if connection_id == "connection-b":
+            raise RuntimeError("private adapter diagnostic")
+        return {"ok": True, "connection_id": connection_id, "error_code": None}
+
+    monkeypatch.setattr(modules, "probe_external_ingress_runtime", fake_probe)
+    result = modules._probe_external_ingress_connections(
+        "tailscale",
+        [
+            {"connection_id": "connection-a", "collector_config": {"extra_args": ["a"]}},
+            {"connection_id": "connection-b", "collector_config": {"extra_args": ["b"]}},
+        ],
+    )
+
+    assert result["ok"] is False
+    assert result["failure"]["connection_id"] == "connection-b"
+    assert result["failure"]["error_code"] == "EXTERNAL_INGRESS_PROBE_UNAVAILABLE"
+    assert [item[1] for item in calls] == ["connection-a", "connection-b"]
+
+
 def test_external_xray_rejects_managed_runtime_mutation(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
