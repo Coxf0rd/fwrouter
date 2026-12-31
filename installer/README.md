@@ -26,6 +26,8 @@ Source-tree installer and validation tools.
 
 `homeassistant` copies only the FWRouter package and action script into `/app/config/homeassistant`. It is opt-in and excluded from `all`, because Home Assistant is an external service. It does not restart or reload Home Assistant; validate configuration and restart HA separately after deployment.
 
+Each managed runtime is a separate bundle containing its Compose definition and matching README. Updating `mihomo` or `xray` requires the expected digest of the installed Compose file. The installer verifies that the current bundle contains only those two managed files, prepares both new files, and atomically exchanges the complete directory. It does not start, recreate, or reconfigure containers. Unmanaged files block the update and remain untouched.
+
 `deploy` installs the updater at `/usr/local/sbin/fwrouter-deploy` and its Python module under `/usr/local/libexec/fwrouter`. The deploy-only installer uses the common component lock and atomically publishes the module. It preserves the existing wrapper when its type, ownership, mode and bytes match the selected source.
 
 ## Choose a deployment mode

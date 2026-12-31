@@ -13,6 +13,10 @@ import component_bundle
 import component_install_lock
 
 
+RUNTIME_ROOT = Path(__file__).resolve().parents[1] / "runtimes"
+BUNDLE_FILES = frozenset({"docker-compose.yml", "README.md"})
+
+
 def _read(path: Path) -> bytes:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in {0, os.geteuid()}
@@ -31,10 +35,11 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
     component_install_lock.verify_inherited_lock(parent, fd, maintenance_mode="shared")
     if name not in {"mihomo", "xray"}:
         raise ValueError("Unknown managed runtime")
-    source = Path(__file__).resolve().parents[1] / "runtimes" / name
+    source = RUNTIME_ROOT / name
     target = parent / f"fwrouter-{name}"
     compose = target / "docker-compose.yml"
     data = _read(source / compose.name)
+    readme = _read(source / "README.md")
     digest = hashlib.sha256(data).hexdigest()
     if not target.exists():
         if expected is not None:
@@ -43,30 +48,36 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
             fresh = Path(work) / name
             fresh.mkdir(mode=0o755)
             (fresh / compose.name).write_bytes(data)
-            (fresh / "README.md").write_bytes(_read(source / "README.md"))
+            (fresh / "README.md").write_bytes(readme)
+            component_bundle.sync_tree(fresh)
             component_bundle.finish_bundle(fresh, target)
         return digest
     info = target.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError("Unsafe runtime directory")
+    entries = {item.name for item in target.iterdir()}
+    if entries != BUNDLE_FILES or any(item.is_symlink() or not item.is_file() for item in target.iterdir()):
+        raise ValueError("Runtime bundle contains unmanaged files")
     previous = _read(compose)
+    previous_readme = _read(target / "README.md")
     if expected is not None and hashlib.sha256(previous).hexdigest() != expected:
         raise ValueError("Installed Compose definition does not match the expected digest")
-    if previous == data:
+    if previous == data and previous_readme == readme:
         return digest
     if expected is None:
         raise ValueError("Changing an installed Compose definition requires --expected-compose")
-    with tempfile.TemporaryDirectory(dir=target, prefix=".compose-") as work:
-        staged = Path(work) / compose.name
-        with staged.open("xb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(stream.fileno(), 0o644)
-            os.fsync(stream.fileno())
-        if _read(compose) != previous:
-            raise ValueError("Installed Compose definition changed before publication")
-        os.replace(staged, compose)
-        component_bundle.sync_directory(target)
+    with tempfile.TemporaryDirectory(dir=parent, prefix=f".{name}-") as work:
+        staged = Path(work) / name
+        staged.mkdir(mode=stat.S_IMODE(info.st_mode))
+        (staged / compose.name).write_bytes(data)
+        (staged / "README.md").write_bytes(readme)
+        for child in staged.iterdir():
+            child.chmod(0o644)
+        component_bundle.sync_tree(staged)
+        if _read(compose) != previous or _read(target / "README.md") != previous_readme:
+            raise ValueError("Installed runtime bundle changed before publication")
+        component_bundle.exchange(staged, target)
+        component_bundle.sync_directory(parent)
     return digest
 
 

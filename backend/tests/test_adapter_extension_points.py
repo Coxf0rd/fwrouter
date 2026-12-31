@@ -39,3 +39,14 @@ def test_metrics_sink_is_loopback_and_path_bounded() -> None:
 def test_sink_rejects_incompatible_registration_before_transport(adapter, version, error):
     with pytest.raises(AdapterContractError, match=error):
         send_to_metrics_sink(adapter, {}, {}, version=version)
+
+
+def test_registry_snapshot_is_metadata_only_and_has_no_execution_handles() -> None:
+    registry = discover_adapter_registry()
+    entries = registry.discover()
+    assert entries
+    for manifest in entries:
+        payload = manifest.to_dict()
+        assert set(payload) == {"family", "adapter_id", "contract_version", "required", "optional"}
+        assert all(not callable(value) for value in payload.values())
+        assert not any(key in payload for key in {"factory", "endpoint", "credentials", "resolver"})
