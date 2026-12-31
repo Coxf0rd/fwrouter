@@ -226,7 +226,7 @@ def _probe_external_ingress_runtime_uncached(
             script_id,
             extra_args=[str(item) for item in (extra_args or [])],
         )
-    except (ScriptRunnerError, OSError, subprocess.SubprocessError, UnicodeError):
+    except (ScriptRunnerError, OSError, subprocess.SubprocessError, UnicodeError, RuntimeError):
         return _probe_failure(provider, connection_id, script_id, "SCRIPT_ERROR", available=False)
     if not result.ok:
         return _probe_failure(provider, connection_id, script_id, "STATUS_FAILED")

@@ -24,10 +24,21 @@ def verified_owner_binding_current(proof: dict[str, Any], apply_id: str, revisio
             if binding.get(key) != receipt[key]:
                 return False
         root = dataplane_global.get_settings().paths.generated_dir / "dataplane"
-        return (
-            native_proof._hash_core_applied_manifest(root / "applied-manifest.json") == receipt["applied_manifest_sha256"]
-            and native_proof._hash_regular_file(root / "applied.nft") == receipt["candidate_nft_sha256"]
-        )
+        if (
+            native_proof._hash_core_applied_manifest(root / "applied-manifest.json") != receipt["applied_manifest_sha256"]
+            or native_proof._hash_regular_file(root / "applied.nft") != receipt["candidate_nft_sha256"]
+        ):
+            return False
+        # The settlement lock protects the database fence, while this final
+        # readback protects the native owner boundary. Re-check live nft and IP
+        # semantics so a host-side drift between proof collection and settlement
+        # cannot be accepted as the apply that was just verified.
+        if (
+            native_proof.read_live_nft_semantic_sha256() != receipt["native_semantics_sha256"]
+            or native_proof._core_ip_facts()["semantic_sha256"] != receipt["native_ip_semantics_sha256"]
+        ):
+            return False
+        return True
     except (OSError, ValueError, RuntimeError, RecursionError):
         return False
 

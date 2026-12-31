@@ -322,6 +322,48 @@ def test_core_settlement_holds_write_fence_across_check_and_update(monkeypatch, 
     assert get_module_state("core")["apply_state"] == "clean"
 
 
+def test_core_settlement_rejects_native_semantic_drift_after_proof(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    set_module_desired_state("core", "enabled", requested_by="pytest", run_now=False)
+    manifest = _proof_manifest("native-drift-generation")
+    binding = seed_native_binding(monkeypatch, tmp_path, manifest)
+    from fwrouter_api.services import core_native_proof, native_proof
+    with db_session() as connection:
+        revision = connection.execute(
+            "SELECT CAST(value_json AS INTEGER) FROM settings WHERE key='core.intent_revision'"
+        ).fetchone()[0]
+    assert core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
+    monkeypatch.setattr(native_proof, "read_live_nft_semantic_sha256", lambda: "c" * 64)
+    assert not core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
+
+
+def test_core_settlement_rejects_native_semantic_drift_after_proof(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    set_module_desired_state("core", "enabled", requested_by="pytest", run_now=False)
+    manifest = _proof_manifest("native-drift-generation")
+    binding = seed_native_binding(monkeypatch, tmp_path, manifest)
+    from fwrouter_api.services import core_native_proof, native_proof
+    with db_session() as connection:
+        revision = connection.execute(
+            "SELECT CAST(value_json AS INTEGER) FROM settings WHERE key='core.intent_revision'"
+        ).fetchone()[0]
+    assert core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
+    monkeypatch.setattr(native_proof, "read_live_nft_semantic_sha256", lambda: "c" * 64)
+    assert not core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
+
+
 def test_core_enable_apply_rejects_disable_reenable_aba_before_route_commit(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()

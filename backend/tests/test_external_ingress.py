@@ -144,6 +144,25 @@ def test_external_ingress_probe_requires_connection_id(monkeypatch) -> None:
     assert result["error_code"] == "EXTERNAL_INGRESS_CONNECTION_REQUIRED"
 
 
+def test_external_ingress_probe_normalizes_runtime_adapter_failure(monkeypatch) -> None:
+    clear_live_probe_cache()
+
+    def _runtime_failure(*_args, **_kwargs):
+        raise RuntimeError("private adapter diagnostic")
+
+    monkeypatch.setattr(
+        "fwrouter_api.services.external_ingress.DEFAULT_SCRIPT_RUNNER.run",
+        _runtime_failure,
+    )
+
+    result = probe_external_ingress_runtime("tailscale", connection_id="connection-a")
+
+    assert result["ok"] is False
+    assert result["runtime_state"] == "not_configured"
+    assert result["error_code"] == "TAILSCALE_SCRIPT_ERROR"
+    assert "private adapter diagnostic" not in repr(result)
+
+
 def test_external_ingress_probe_uses_generic_runtime(monkeypatch) -> None:
     clear_live_probe_cache()
     payload = {
