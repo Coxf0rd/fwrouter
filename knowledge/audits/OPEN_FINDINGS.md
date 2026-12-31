@@ -33,3 +33,19 @@ This file records weak or questionable logic found during development audits. En
 - Evidence: the repository has no SSH clean-address readiness timer path. The available wait helper is a generic bounded port poll for API and Mihomo. Gateway/API systemd coupling is separate from SSH readiness.
 - Assessment: this cannot be validated or fixed safely from source alone. It requires a qualified Debian host with real systemd, network interfaces and independent recovery access.
 - Decision: record as a host gate. No speculative SSH service dependency or timer was added to dev.
+
+## Headless Core administration without Docker or UI
+
+- Status: code contract verified; host acceptance remains open
+- Area: Stage 9 optional-component outage handling
+- Evidence: backend/tests/test_config_cli.py::test_split_headless_external_module_api_and_cli_preserve_ownership exercises the module API and normal CLI with Mihomo/Xray unavailable. backend/tests/test_maintenance.py::test_run_api_preflight_receives_held_shared_lease_fd and test_run_api_preflight_rejection_closes_lease_without_exec exercise the headless API launcher and lease/preflight boundary.
+- Assessment: Core module intent, API reads/writes and normal CLI remain available without optional runtime adapters. The maintenance launcher does not require Docker, UI, Mihomo or Xray for admission. This is source-level and disposable-test evidence.
+- Decision: no product change is justified. Debian/systemd host acceptance with Docker/UI absent and independent console access remains NOT VERIFIED.
+
+## Projection commit and postimage fsync crash consistency
+
+- Status: code contract verified; host crash injection remains open
+- Area: Stage 9 persistence and recovery
+- Evidence: backend/fwrouter_api/services/database_admin.py checkpoints WAL, enforces DELETE journal mode, validates integrity and foreign keys, rejects sidecars, fsyncs the candidate and parent directory before publication, and fsyncs the published database and directory after os.replace. Xray generation publication records a durable postimage before closing its checkpoint. Failure-injection coverage includes backend/tests/test_xray.py::test_staged_generation_finalizer_does_not_return_completion_when_checkpoint_closure_fails and backend/tests/test_xray_generation_recovery.py::test_recovery_rechecks_durable_receipt_after_crash_before_checkpoint_unlink.
+- Assessment: current code preserves the last-good/checkpoint path when unlink or directory-fsync barriers fail. Local and CI contract evidence covers the ordering and retry behavior. A real power-loss or host crash test is outside the current disposable runner.
+- Decision: no production code change is justified. Keep the physical-host crash window as a Stage 9 acceptance item.
