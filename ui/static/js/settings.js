@@ -849,11 +849,15 @@
   }
 
   function connectionLocationLabel(value) {
-    const raw = String(value || "").toLowerCase();
-    if (raw === "docker") return t("settings.connections.location.docker");
-    if (raw === "host") return t("settings.connections.location.host");
-    if (raw === "ip") return t("settings.connections.location.ip");
-    return t("settings.connections.location.manual");
+    const raw = String(value || "").trim().toLowerCase();
+    const key = raw === "docker"
+      ? "settings.connections.location.docker"
+      : raw === "host"
+        ? "settings.connections.location.host"
+        : raw === "ip"
+          ? "settings.connections.location.ip"
+          : "settings.connections.location.manual";
+    return t(key);
   }
 
   function renderExternalConnectionGuide(system) {
@@ -2046,7 +2050,7 @@
         if (emailInput) emailInput.value = "";
         toggleSettingsExternalClientCreate(false);
         settingsClientsTab = "external_client";
-        invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
+        invalidateSettingsCaches(["workspace", "inventory", "rules", "health"]);
         await loadSettingsWorkspace();
         await loadSettingsInventory({ force: true, live_observations: true });
       },
@@ -3994,7 +3998,7 @@
       integration_mode: integrationMode,
       refresh_mode: refreshMode,
       collector_config: collectorConfig,
-      description: externalConnectionDescription(connectionType, replacement?.role),
+      description: externalConnectionRoleDescription(connectionType, replacement?.role),
     };
   }
 
@@ -4216,17 +4220,22 @@
     throw new Error(t("settings.connections.invalid_collector_json"));
   }
 
-  function externalConnectionDescription(connectionType, role) {
-    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+  function externalConnectionDescription(connectionType) {
+    const raw = String(connectionType || "").trim().toLowerCase();
+    const key = raw === "external_vpn_module"
+      ? "settings.connections.description.external_vpn_module"
+      : raw === "external_network_source"
+        ? "settings.connections.description.external_network_source"
+        : "settings.connections.description.external_management";
+    return t(key);
+  }
+
+  function externalConnectionRoleDescription(connectionType, role) {
+    if (String(connectionType || "").trim().toLowerCase() === "external_vpn_module"
+        && role === "explicit_client_runtime") {
       return t("settings.connections.description.explicit_client_runtime");
     }
-    if (connectionType === "external_vpn_module") {
-      return t("settings.connections.description.external_vpn_module");
-    }
-    if (connectionType === "external_network_source") {
-      return t("settings.connections.description.external_network_source");
-    }
-    return t("settings.connections.description.external_management");
+    return externalConnectionDescription(connectionType);
   }
 
   function parseKeyValueList(value) {

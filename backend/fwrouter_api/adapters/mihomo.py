@@ -1,6 +1,7 @@
 """Stable Mihomo API for full and headless backend packages."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx as httpx

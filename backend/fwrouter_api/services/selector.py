@@ -637,8 +637,11 @@ def _selector_runtime_is_current(adapter: dict[str, Any], operations: Any) -> bo
         )
     # Compatibility for callers supplying an unbound selector runtime.
     try:
-        current, current_operations = _active_selector_runtime()
-        return current == adapter and current_operations is operations
+        current, _current_operations = _active_selector_runtime()
+        # Descriptor-only callers predate bound registrations. Their runtime
+        # factory may return a fresh operations object for each readback, while
+        # the descriptor remains the ownership fence available to this path.
+        return current == adapter
     except Exception:
         return False
 
@@ -952,6 +955,16 @@ def restore_mihomo_selector_state(
         from fwrouter_api.services.core_intent import read_core_intent_revision, read_core_runtime_context
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
+        fixed_core_context = read_core_runtime_context()
+        if fixed_core_context is None:
+            result.update({
+                "ok": False, "blocked": True,
+                "skip_reason": "fixed_runtime_context_unavailable",
+                "vpn_global_restore": {"ok": False, "blocked": True,
+                                        "error_code": "FIXED_RUNTIME_CONTEXT_UNAVAILABLE"},
+            })
+            result["mihomo_runtime_state"] = runtime_state
+            return result
         persisted = None
         with db_session() as connection:
             persisted = connection.execute(

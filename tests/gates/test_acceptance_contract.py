@@ -7367,6 +7367,15 @@ class AcceptanceContractTests(unittest.TestCase):
             "test_live_global_mode_does_not_infer_default_from_selective_marker_alone",
             "test_applied_nft_markers_detect_stale_reserved_lan_ingress_rules",
             "test_applied_nft_markers_ignore_current_lan_and_unrelated_rescue_comments",
+            "_selective_scoped_rules",
+            "test_split_conflicting_live_modes_do_not_authorize_recovery",
+            "test_split_nft_timeout_is_unknown_not_table_absence",
+            "test_split_marker_and_probe_evidence_cannot_be_inferred_from_prefixes",
+            "test_split_global_verdict_must_match_comment_and_degraded_policy",
+            "test_split_scoped_selective_identity_requires_complete_same_family_and_mode_set",
+            "test_split_scoped_rule_verdict_mismatch_and_conflicting_duplicates_are_not_evidence",
+            "test_split_global_default_must_be_unconditional_and_last",
+            "test_split_selective_source_and_destination_sets_must_match_manifest",
         }, test_functions)
         source = ast.get_source_segment(test_source, next(
             node for node in tree.body if isinstance(node, ast.FunctionDef)

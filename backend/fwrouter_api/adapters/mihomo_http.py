@@ -1657,7 +1657,11 @@ class MihomoHttpAdapter(MihomoAdapter):
                     ),
                     "error_message": str(exc),
                 }, None
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mihomo-group-probe") as executor:
+        # Keep the facade-level executor hook usable for headless tests and
+        # downstream adapters that replace the scheduling primitive.
+        from . import mihomo as facade
+        executor_factory = getattr(facade, "ThreadPoolExecutor", ThreadPoolExecutor)
+        with executor_factory(max_workers=4, thread_name_prefix="mihomo-group-probe") as executor:
             probe_results = list(executor.map(probe_one, logical_runtime_targets))
         delays_by_target = {
             target: delays

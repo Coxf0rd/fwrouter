@@ -406,7 +406,9 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
 
 
 def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    payload = decode_artifact_json(result.stdout)
+    # An empty successful host listing is a complete observation with no
+    # services. Treat it as an empty inventory so stale rows can be retired.
+    payload = [] if not str(result.stdout or "").strip() else decode_artifact_json(result.stdout)
     items = [payload] if isinstance(payload, dict) else payload
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError("Invalid host inventory")

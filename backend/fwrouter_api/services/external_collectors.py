@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import sqlite3
 import threading
 import time
@@ -380,8 +381,23 @@ def run_external_connection_collector(
 
         # This timestamp records a successful collector execution only. Provider
         # payloads may contain sensitive or bulky data and are intentionally not persisted.
-        marked = mark_external_connection_seen(
-            resolved_connection_id, expected_identity=captured_connection,
+        # Keep older registry hooks usable for downstream integrations that
+        # still expose the one-argument heartbeat callback. The built-in
+        # registry receives the identity fence whenever its signature supports it.
+        try:
+            parameters = inspect.signature(mark_external_connection_seen).parameters
+            supports_identity = (
+                "expected_identity" in parameters
+                or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_identity = True
+        marked = (
+            mark_external_connection_seen(
+                resolved_connection_id, expected_identity=captured_connection,
+            )
+            if supports_identity
+            else mark_external_connection_seen(resolved_connection_id)
         )
         if marked is False:
             return {"ok": False, "error_code": "EXTERNAL_CONNECTION_CHANGED", "connection_id": resolved_connection_id}
