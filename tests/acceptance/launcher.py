@@ -2754,11 +2754,19 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
                  "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready"):
         if f"startup={name}" in text:
             categories.add(f"startup={name}")
-    for label in ("direct", "vpn", "blocked", "profile", "launch", "dns", "https_rr", "plain",
-                  "hidden", "negotiation", "response", "unexpected", "tcp", "udp", "handoff",
-                  "timeout", "capabilities", "certificate", "resolver", "quic", "connection", "tls"):
-        if f"ech={label}" in text:
-            categories.add(f"ech={label}")
+    browser_errors = {
+        "profile", "launch", "dns", "name_not_resolved", "no_a", "no_https", "address_unreachable",
+        "negotiation", "response", "unexpected", "timeout", "timed_out", "certificate", "resolver",
+        "quic_response", "connection", "empty_response", "tls", "cert", "ssl", "ech", "http",
+        "blocked", "aborted", "network", "tcp_missing", "udp_missing", "tcp_wrong_peer",
+        "udp_wrong_peer", "redir", "tproxy", "no_tcp", "no_udp", "no_reply",
+    }
+    for prop in case.findall("./properties/property[@name='browser_path_failures']"):
+        text += "\n" + prop.get("value", "")
+    for mode, origin, codes in re.findall(r"ech=(direct|vpn|blocked)\.(hidden|plain)\.([a-z_,]{1,180})", text):
+        safe = sorted(browser_errors.intersection(codes.split(",")))
+        if safe:
+            categories.add(f"ech={mode}.{origin}." + ",".join(safe))
     if modes:
         categories.update(f"{key}={value}" for key, value in modes)
     if "'live_global_mode': None" in text:

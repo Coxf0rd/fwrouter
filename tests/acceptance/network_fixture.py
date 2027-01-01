@@ -750,7 +750,7 @@ def _expected_xray_config() -> dict[str, Any]:
             "listen": SERVICE_VIP, "port": 443, "protocol": "dokodemo-door", "tag": "fixture-tls",
             "settings": {"address": SERVICE_VIP, "port": HTTP_PORT, "network": "tcp"},
             "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
-                "alpn": ["http/1.1"], "echServerKeys": _ECH_KEYS,
+                "minVersion": "1.3", "alpn": ["http/1.1"], "echServerKeys": _ECH_KEYS,
                 "certificates": [{"certificateFile": str(OWNED_ROOT / "reality-decoy-cert.pem"),
                                   "keyFile": str(OWNED_ROOT / "reality-decoy-key.pem")}],
             }},
@@ -1128,12 +1128,17 @@ class _EndpointHandler(_QuietHandler):
             self._send_json(200, {"available": current is not None and current.running})
 
 
+_BROWSER_RELAY = {"tcp": 0, "udp": 0, "reply": 0}
+
+
 class _ClientHandler(_QuietHandler):
     def do_GET(self) -> None:
         if self.path == "/ready":
             self._send_json(200, {"ready": _server_socket_ready(self.server, CLIENT_IP,
                                                                     CLIENT_CONTROL_PORT, tcp=True),
                                   "role": "client", "sockets": {"control_tcp_8081": True}})
+        elif self.path == "/secure":
+            self._send_json(200, _BROWSER_RELAY.copy())
         elif self.path == "/observations":
             self._send_json(200, _OBS.snapshot())
         else:
@@ -1278,6 +1283,7 @@ class _TLSStream(socketserver.BaseRequestHandler):
                         chunk = event.fileobj.recv(8192)
                         if not chunk:
                             return
+                        _BROWSER_RELAY["tcp" if event.fileobj is self.request else "reply"] += 1
                         event.data.sendall(chunk)
         except OSError:
             return
@@ -1293,6 +1299,7 @@ class _QuicInitial(socketserver.BaseRequestHandler):
         if self.server.server_address[0] == CLIENT_IP and peer == ROUTER_LAN_IP:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                 sender.sendto(packet, (SERVICE_VIP, 8443))
+                _BROWSER_RELAY["udp"] += 1
         elif self.server.server_address[0] == SERVICE_VIP and peer in _QUIC_PEERS:
             _QUIC_PEERS[peer] += 1
 

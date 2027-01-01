@@ -72,6 +72,14 @@ def _answer(query: bytes, config: bytes, seen: set[tuple[str, int]]) -> bytes:
 
 
 class _DoH(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        # A speculative browser socket cannot hold up the resolver accept loop.
+        self.request.settimeout(4)
+        self.request = self.server.context.wrap_socket(self.request, server_side=True)
+        super().setup()
+
     def log_message(self, *args):
         pass
 
@@ -134,36 +142,39 @@ def _probe(root: Path, endpoint: dict, server: http.server.ThreadingHTTPServer, 
 
             session.on("Network.responseReceived", capture)
             url = f"https://{host}/secure"
-            label = "ech=hidden" if host == NAMES[1] else "ech=plain"
+            failures = []
             try:
-                response = page.goto(url, wait_until="commit", timeout=5000)
+                response = page.goto(url, wait_until="commit", timeout=8000)
             except Error as exc:
-                if (host, 1) not in server.seen:
-                    return label + " ech=dns"
-                if host == NAMES[1] and (host, 65) not in server.seen:
-                    return label + " ech=https_rr"
-                if any(code in str(exc) for code in ("ERR_CONNECTION_", "ERR_EMPTY_RESPONSE", "ERR_TIMED_OUT")):
-                    if not endpoint["blocked"]:
-                        return label + " ech=connection"
-                else:
-                    return label + " ech=tls"
+                reason = "tls"
+                for code in ("NAME_NOT_RESOLVED", "DNS", "ADDRESS_UNREACHABLE", "CONNECTION", "EMPTY_RESPONSE",
+                             "TIMED_OUT", "CERT", "SSL", "ECH", "HTTP", "BLOCKED", "ABORTED", "NETWORK"):
+                    if "ERR_" + code in str(exc):
+                        reason = code.lower()
+                        break
+                if "Timeout" in str(exc):
+                    reason = "timeout"
+                if not endpoint["blocked"] or reason not in ("connection", "empty_response", "timed_out"):
+                    failures.append(reason)
             else:
                 if endpoint["blocked"]:
-                    return label + " ech=unexpected"
+                    failures.append("unexpected")
                 if not response or response.status != 200 or response.json() != {"origin": "owned-tls"}:
-                    return label + " ech=response"
-                if host == NAMES[1] and (host, 65) not in server.seen:
-                    return label + " ech=https_rr"
+                    failures.append("response")
                 if replies.get(url) is not (host == NAMES[1]):
-                    return label + " ech=negotiation"
-            # The UDP sink intentionally never answers. Only Initial delivery is tested.
+                    failures.append("negotiation")
+            if (host, 1) not in server.seen:
+                failures.append("no_a")
+            if host == NAMES[1] and (host, 65) not in server.seen:
+                failures.append("no_https")
+            # Exercise the UDP path independently even if the TLS assertion failed.
             try:
-                page.goto(f"https://{host}:8443/", wait_until="commit", timeout=1700)
+                page.goto(f"https://{host}:8443/", wait_until="commit", timeout=2200)
             except Error:
-                pass
+                pass  # The sink never replies. The parent verifies delivery and attribution.
             else:
-                return "ech=quic ech=unexpected"
-            return "ok"
+                failures.append("quic_response")
+            return ",".join(failures) or "ok"
         finally:
             browser.close()
 
@@ -175,7 +186,7 @@ def main() -> str:
         endpoint = json.loads(sys.stdin.buffer.read(4096))
         config = base64.b64decode(endpoint["config"], validate=True)
         if len(base64.b64decode(endpoint["pin"], validate=True)) != 32 or not 16 < len(config) < 1024:
-            return "ech=certificate"
+            return "certificate"
         with tempfile.TemporaryDirectory(dir="/tmp") as temp:
             root = Path(temp)
             os.environ.update(HOME=temp, TMPDIR=temp)
@@ -185,7 +196,7 @@ def main() -> str:
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DoH) as server:
                 server.config = config
                 server.seen = set()
-                server.socket = context.wrap_socket(server.socket, server_side=True)
+                server.context = context
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 try:
@@ -195,7 +206,7 @@ def main() -> str:
                     server.shutdown()
                     worker.join(timeout=2)
     except Exception:
-        return "ech=" + stage
+        return stage
 
 
 if __name__ == "__main__":
