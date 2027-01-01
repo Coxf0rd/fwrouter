@@ -10,6 +10,7 @@ from fwrouter_api.adapters.dataplane import (
     DataplanePlan,
     DataplaneResult,
 )
+from fwrouter_api.services.artifacts import read_regular_artifact
 from fwrouter_api.services.dataplane_live import (
     _probe_live_global_mode_uncached,
     mismatched_rule_markers,
@@ -122,27 +123,28 @@ def _extract_classify_rules(candidate_path: str | None) -> list[str]:
     if not candidate_path:
         return []
     path = Path(candidate_path)
-    if not path.exists():
+    # Only the classify chain is replaced by this operation. Publishing the
+    # whole candidate is safe only when every other chain, set and counter
+    # already matches the last applied artifact, including policy markers.
+    def split_chain(source: Path) -> tuple[str, str, str]:
+        text = read_regular_artifact(source, maximum_bytes=64 * 1024 * 1024).decode("utf-8")
+        header = "\n    chain fwrouter_classify {\n"
+        if text.count(header) != 1:
+            raise ValueError("ambiguous classify chain")
+        before, _, rest = text.partition(header)
+        body, end, after = rest.partition("\n    }\n")
+        if not end or not body or any(not line.startswith("        ") for line in body.splitlines() if line):
+            raise ValueError("invalid classify chain")
+        return before, body, after
+
+    try:
+        before, body, after = split_chain(path)
+        old_before, _, old_after = split_chain(path.with_name("applied.nft"))
+    except (OSError, ValueError):
         return []
-
-    rules: list[str] = []
-    in_chain = False
-    depth = 0
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        stripped = raw_line.strip()
-        if not in_chain:
-            if stripped == "chain fwrouter_classify {":
-                in_chain = True
-                depth = 1
-            continue
-
-        depth += stripped.count("{")
-        depth -= stripped.count("}")
-        if depth <= 0:
-            break
-        if stripped:
-            rules.append(stripped)
-    return rules
+    if (before, after) != (old_before, old_after):
+        return []
+    return [line.strip() for line in body.splitlines() if line.strip()]
 
 
 def _global_mode_hot_swap_context(

@@ -802,6 +802,8 @@ def test_scoped_startup_preserves_external_override(monkeypatch, tmp_path: Path,
         before = dict(connection.execute(query).fetchone())
     monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: pytest.fail("no eligible client"))
     result = recover_startup_scoped_subject_routing()
+    assert result["classify_probe_skipped"] is True
+    assert result["classify_probe_ok"] is False
     assert result["reapply_required"] is False
     with db_session() as connection:
         assert dict(connection.execute(query).fetchone()) == before

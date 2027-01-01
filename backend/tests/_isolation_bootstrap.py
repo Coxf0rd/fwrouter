@@ -305,12 +305,11 @@ def _qualified_docker_xray_process_allowed(args: tuple[object, ...]) -> bool:
     return False
 
 
-# Positive hosted-runner naming policy. Environment labels alone never qualify a host.
-HOSTED_NODE = re.compile(r"(?:fv-az[0-9]+-[0-9]+|runner(?:vm)?-?(?=[a-z0-9]*[0-9])[a-z0-9]{1,48})", re.ASCII)
-
-
 def hosted_node_name(value: object) -> bool:
-    return isinstance(value, str) and HOSTED_NODE.fullmatch(value.lower()) is not None
+    # Each entrypoint also runs standalone, before the project is importable.
+    import runpy
+    policy = Path(__file__).resolve().parents[2] / "tests/acceptance/host_identity.py"
+    return runpy.run_path(str(policy))["hosted_node_name"](value)
 
 
 def _load_qualified_docker_xray_profile() -> tuple[dict[str, object] | None, str | None]:

@@ -937,7 +937,25 @@ def test_apply_pipeline_writes_candidate_artifacts(
     ]
 
 
+def _seed_matching_applied_table(monkeypatch):
+    """Model the existing table outside the chain owned by a hot swap."""
+    write_manifest = apply_service.write_dataplane_manifest
+
+    def write_with_baseline(*args, **kwargs):
+        paths = write_manifest(*args, **kwargs)
+        candidate = Path(paths["candidate_nft_path"]).read_text()
+        header = "\n    chain fwrouter_classify {\n"
+        before, _, rest = candidate.partition(header)
+        _, end, after = rest.partition("\n    }\n")
+        assert end
+        Path(paths["applied_nft_path"]).write_text(before + header + "        return" + end + after)
+        return paths
+
+    monkeypatch.setattr(apply_service, "write_dataplane_manifest", write_with_baseline)
+
+
 def _capture_classify_hot_swap(monkeypatch, tmp_path):
+    _seed_matching_applied_table(monkeypatch)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     observed_nft_payloads: list[str] = []
 
@@ -3503,6 +3521,7 @@ def test_apply_pipeline_subject_only_fast_apply_hot_swaps_classify_chain(
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    _seed_matching_applied_table(monkeypatch)
     initialize_database()
     _configure_optional_vpn_for_apply()
     job = _create_apply_job()
@@ -4413,10 +4432,18 @@ def test_global_mode_hot_swap_rejects_owned_table_repair_before_chain_optimizati
     from fwrouter_api.services.apply_hot_swap import _global_mode_hot_swap_context
 
     candidate = tmp_path / "candidate.nft"
-    candidate.write_text('chain fwrouter_classify {\nreturn comment "global direct v1"\n}\n')
+    table = ('table inet fwrouter_v2 {\n    chain fwrouter_classify {\n'
+             '        goto fwrouter_direct comment "global direct v1"\n    }\n'
+             '    chain output {\n        return\n    }\n}\n')
+    candidate.write_text(table)
+    applied = tmp_path / "applied.nft"
     arguments = dict(manifest={"routing_global_state": {"desired_mode": "direct"}},
                      check_details={"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)},
                      preflight={"can_enforce_global_direct": True}, candidate_path=str(candidate))
+    assert _global_mode_hot_swap_context(input_data={"intent": "set_global_mode"}, **arguments) is None
+    applied.write_text(table.replace("        return", "        drop"))
+    assert _global_mode_hot_swap_context(input_data={"intent": "set_global_mode"}, **arguments) is None
+    applied.write_text(table.replace("goto fwrouter_direct", "goto fwrouter_vpn_full"))
     assert _global_mode_hot_swap_context(input_data={"intent": "set_global_mode"}, **arguments) is not None
     assert _global_mode_hot_swap_context(
         input_data={"intent": "set_global_mode", "repair_owned_table": True}, **arguments,

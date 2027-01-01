@@ -104,6 +104,18 @@ def test_qualified_source_digest_uses_shared_complete_allowlisted_inventory(tmp_
         assert isolation_bootstrap.hosted_node_name(name) and launcher.hosted_node_name(name)
     for name in ("", "gateway", "gateway.example", None, "runner-123.example", "runner-prod"):
         assert not isolation_bootstrap.hosted_node_name(name) and not launcher.hosted_node_name(name)
+    from io import StringIO
+    from unittest.mock import patch
+
+    routes = "    |-- 10.1.123.45\n       /32 host LOCAL\n    |-- 10.1.123.255\n       /32 link BROADCAST\n"
+    for check in (isolation_bootstrap.hosted_node_name, launcher.hosted_node_name):
+        with patch.object(Path, "open", side_effect=lambda **kwargs: StringIO(routes)):
+            assert check("ip-10-1-123-45")
+            for name in ("ip-10-1-123-46", "ip-10-1-123-255", "ip-10-1-123-045",
+                         "ip-10-1-256-45", "ip-10-1-123-45.example", "ip-192-168-0-1", "10.1.123.45"):
+                assert not check(name)
+        with patch.object(Path, "open", side_effect=PermissionError):
+            assert not check("ip-10-1-123-45")
     assert set(isolation_bootstrap.QUALIFIED_SOURCE_FILES) == expected_host_surface
     source_paths = list(isolation_bootstrap.QUALIFIED_SOURCE_FILES)
     for root in isolation_bootstrap.QUALIFIED_SOURCE_ROOTS:

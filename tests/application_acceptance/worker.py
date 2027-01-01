@@ -4507,7 +4507,14 @@ def build_app(socket_path: Path):
         summary = {key: value[key] for key in (
             "ok", "restored", "changed", "skipped", "recovered", "recovery_required", "recovery_skipped",
             "mode_matches", "reapply_required", "reapplied", "runtime_state_repaired", "classify_probe_ok",
+            "classify_probe_skipped",
         ) if type(value.get(key)) is bool}
+        if "mode_matches" in value:
+            probe = value.get("live_probe")
+            summary["global_chain_read"] = (
+                isinstance(probe, dict) and probe.get("ok") is True
+                and isinstance(probe.get("raw_chain"), str) and bool(probe["raw_chain"].strip())
+            )
         for key in ("persisted_scoped_subjects_count", "missing_scoped_subjects_count"):
             if type(value.get(key)) is int and value[key] >= 0:
                 summary[key] = value[key]

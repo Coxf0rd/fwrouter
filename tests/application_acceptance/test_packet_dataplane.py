@@ -1915,8 +1915,11 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert selector.get("changed") is False and selector.get("skipped") is False, selector
         assert (intended.get("mode_matches") is True and intended.get("reapply_required") is False
                 and intended.get("reapplied") is False), intended
-        assert (scoped.get("classify_probe_ok") is True and scoped.get("reapply_required") is False
-                and scoped.get("reapplied") is False and scoped.get("persisted_scoped_subjects_count") == 0), scoped
+        assert intended.get("global_chain_read") is True, intended
+        assert (scoped.get("classify_probe_skipped") is True and scoped.get("classify_probe_ok") is False
+                and scoped.get("reapply_required") is False and scoped.get("reapplied") is False
+                and scoped.get("persisted_scoped_subjects_count") == 0
+                and scoped.get("missing_scoped_subjects_count") == 0), scoped
         assert (xray_recovery.get("ok") is True
                 and xray_recovery.get("status") in {"success", "noop", "skipped"}
                 and xray_recovery.get("error_code") is None), xray_recovery
@@ -1987,9 +1990,11 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert second_selector.get("changed") is False and second_selector.get("skipped") is False
         assert (second_intended.get("mode_matches") is True and second_intended.get("reapply_required") is False
                 and second_intended.get("reapplied") is False), second_intended
-        assert (second_scoped.get("classify_probe_ok") is True and second_scoped.get("reapply_required") is False
-                and second_scoped.get("reapplied") is False
-                and second_scoped.get("persisted_scoped_subjects_count") == 0), second_scoped
+        assert second_intended.get("global_chain_read") is True, second_intended
+        assert (second_scoped.get("classify_probe_skipped") is True and second_scoped.get("classify_probe_ok") is False
+                and second_scoped.get("reapply_required") is False and second_scoped.get("reapplied") is False
+                and second_scoped.get("persisted_scoped_subjects_count") == 0
+                and second_scoped.get("missing_scoped_subjects_count") == 0), second_scoped
         assert (second_xray.get("ok") is True
                 and second_xray.get("status") in {"success", "noop", "skipped"}
                 and second_xray.get("error_code") is None), second_xray

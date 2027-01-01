@@ -664,6 +664,7 @@ def recover_startup_scoped_subject_routing() -> dict[str, Any]:
         "persisted_scoped_subjects_count": len(subjects),
         "missing_scoped_subjects_count": len(missing_subjects),
         "missing_subject_ids": [str(subject.get("subject_id")) for subject in missing_subjects],
+        "classify_probe_skipped": not subjects,
         "classify_probe_ok": readable,
         "classify_error_code": classify.get("error_code"),
         "reapply_required": bool(missing_subjects),

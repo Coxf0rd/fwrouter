@@ -475,12 +475,11 @@ def _under(child: Path, parent: Path) -> bool:
         return False
 
 
-# Positive hosted-runner naming policy. Environment labels alone never qualify a host.
-HOSTED_NODE = re.compile(r"(?:fv-az[0-9]+-[0-9]+|runner(?:vm)?-?(?=[a-z0-9]*[0-9])[a-z0-9]{1,48})", re.ASCII)
-
-
 def hosted_node_name(value: object) -> bool:
-    return isinstance(value, str) and HOSTED_NODE.fullmatch(value.lower()) is not None
+    # Each entrypoint also runs standalone, before the project is importable.
+    import runpy
+    policy = Path(__file__).resolve().parents[2] / "tests/acceptance/host_identity.py"
+    return runpy.run_path(str(policy))["hosted_node_name"](value)
 
 
 def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path, ...] = PRODUCTION_MARKERS) -> list[str]:
@@ -531,7 +530,7 @@ def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path
     name = facts.get("hostname")
     if (reasons == ["unrecognized hosted runner identity"] and isinstance(name, str)
             and re.fullmatch(r"[a-zA-Z0-9-]{1,63}", name)):
-        prefix = next((p for p in ("runnervm", "runner", "fv-az") if name.lower().startswith(p)), "")
+        prefix = next((p for p in ("runnervm", "runner", "fv-az", "ip-10-") if name.lower().startswith(p)), "")
         shape = re.sub("[a-z]", "a", re.sub("[0-9]", "0", name[len(prefix):].lower()))
         reasons[0] += f" (shape={prefix}{shape})"
     return reasons
@@ -2712,6 +2711,18 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     """Publish only known test locations and fixed categories, never assertion values."""
     text = "\n".join(child.text or "" for child in case if child.tag in {"failure", "error"})
     matches = re.findall(r"(?m)^(?:/workspace/)?tests/application_acceptance/([a-zA-Z0-9_]+\.py):([1-9][0-9]{0,4}):", text)
+    # Pytest embeds whole test functions in the traceback. Those include
+    # every expected error code, even when none of them actually occurred.
+    failures = [child for child in case if child.tag in {"failure", "error"}]
+    details = []
+    for failure in failures:
+        trace = failure.text or ""
+        errors = re.findall(r"(?m)^E +(.+)$", trace)
+        details.append(failure.get("message", ""))
+        details.extend(errors or [trace])
+    for prop in case.findall("./properties/property[@name='fixed_generation_failure']"):
+        details.append(prop.get("value", ""))
+    text = "\n".join(details)
     known = {p.name for p in (ROOT / "tests/application_acceptance").glob("*.py")}
     categories = {
         "AssertionError", "AttributeError", "KeyError", "TypeError", "ValueError", "TimeoutError",
@@ -2725,6 +2736,8 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     modes = re.findall(r"'(mode|applied_mode|live_global_mode)': '(direct|vpn|selective|unknown)'", text)
     if modes:
         categories.update(f"{key}={value}" for key, value in modes)
+    if "'live_global_mode': None" in text:
+        categories.add("live_global_mode=None")
     return {
         "frames": [f"{file}:{line}" for file, line in matches if file in known][-5:],
         "categories": sorted(item for item in categories if item in text or "=" in item)[:16],
