@@ -2734,6 +2734,18 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     if candidates:
         categories.update(candidates & _backend_error_literals())
     modes = re.findall(r"'(mode|applied_mode|live_global_mode)': '(direct|vpn|selective|unknown)'", text)
+    categories.update({
+        "startup_recovery_failed", "startup_recovery_not_completed", "readiness_deadline_exceeded",
+        "worker_exited_before_readiness", "invalid_readiness_timing",
+    })
+    for name in ("live_routing", "selector", "intended_routing", "scoped_subject_routing",
+                 "xray_subscription_profiles", "dnsmasq_reconcile", "fixed_owner_pending",
+                 "fixed_routing_state_unverified", "fixed_server_ttl_unverified",
+                 "fixed_generation_context_changed_during_proof", "core_apply_state_unverified",
+                 "core_applied_generation_unowned", "core_native_readback_unavailable",
+                 "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready"):
+        if f"startup={name}" in text:
+            categories.add(f"startup={name}")
     if modes:
         categories.update(f"{key}={value}" for key, value in modes)
     if "'live_global_mode': None" in text:

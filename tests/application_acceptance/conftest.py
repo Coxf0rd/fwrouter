@@ -761,7 +761,31 @@ def acceptance_stack(request):
             }
             failure["phase_diagnostics_after_stop"] = _startup_phase_diagnostics(log_path)
             startup_failures.append(failure)
-            pytest.fail("owned API worker did not become ready within the qualified startup deadline")
+            # A completed but rejected recovery is different from a timeout.
+            # Only fixed phase names and machine codes cross the JUnit boundary.
+            labels = [str(failure["failure"])]
+            observation = last_bootstrap_observation or {}
+            for section in ("live_recovery", "apply_reconcile"):
+                phases = observation.get(section)
+                if not isinstance(phases, dict):
+                    continue
+                for name in ("live_routing", "selector", "intended_routing", "scoped_subject_routing",
+                             "xray_subscription_profiles", "dnsmasq_reconcile"):
+                    phase = phases.get(name)
+                    if not isinstance(phase, dict):
+                        continue
+                    for part in (phase, *phase.values()):
+                        if not isinstance(part, dict):
+                            continue
+                        code = part.get("error_code")
+                        if part.get("ok") is False or code or part.get("status") in ("failed", "blocked", "error"):
+                            labels.append("startup=" + name)
+                            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
+                                labels.append(code)
+                            reason = part.get("reason")
+                            if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,63}", reason):
+                                labels.append("startup=" + reason)
+            pytest.fail("owned API worker startup failed " + " ".join(dict.fromkeys(labels)))
 
         worker, api = start_worker()
         stack = {

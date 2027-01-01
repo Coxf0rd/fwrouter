@@ -4526,13 +4526,20 @@ def build_app(socket_path: Path):
         error_code = value.get("error_code")
         if isinstance(error_code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", error_code):
             summary["error_code"] = error_code
-        for key in ("recovery", "apply_result"):
+        for key in ("recovery", "apply_result", "vpn_global_restore", "vpn_auto_restore"):
             nested = value.get(key)
             if isinstance(nested, dict):
                 summary[key] = {field: nested[field] for field in ("ok", "error_code")
                                 if type(nested.get(field)) is bool or (
                                     field == "error_code" and isinstance(nested.get(field), str)
                                     and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", nested[field]))}
+        if value.get("reason") in (
+            "fixed_owner_pending", "fixed_routing_state_unverified", "fixed_server_ttl_unverified",
+            "fixed_generation_context_changed_during_proof", "core_apply_state_unverified",
+            "core_applied_generation_unowned", "core_native_readback_unavailable",
+            "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready",
+        ):
+            summary["reason"] = value["reason"]
         receipt = value.get("staged_publication_receipt")
         if (isinstance(receipt, dict) and type(receipt.get("schema")) is int
                 and receipt.get("schema") == 1
