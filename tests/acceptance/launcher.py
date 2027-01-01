@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from functools import lru_cache
 import hashlib
 import ipaddress
 import json
@@ -2696,6 +2697,17 @@ def _admin_autolist_sample(case: ET.Element) -> dict[str, int] | None:
     return dict(zip(("click_to_candidate_visible_ms", "api_gets", "dom_rows"), values, strict=True))
 
 
+@lru_cache(maxsize=1)
+def _backend_error_literals() -> frozenset[str]:
+    literals = set()
+    for directory in ("services", "adapters", "jobs", "routes"):
+        for path in (ROOT / "backend/fwrouter_api" / directory).glob("*.py"):
+            if path.is_file() and not path.is_symlink():
+                literals.update(re.findall(r"""["']([A-Z][A-Z0-9]{1,24}_[A-Z0-9_]{2,80})["']""",
+                                           path.read_text(encoding="utf-8")))
+    return frozenset(literals)
+
+
 def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     """Publish only known test locations and fixed categories, never assertion values."""
     text = "\n".join(child.text or "" for child in case if child.tag in {"failure", "error"})
@@ -2704,14 +2716,18 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     categories = {
         "AssertionError", "AttributeError", "KeyError", "TypeError", "ValueError", "TimeoutError",
         "PermissionError", "RuntimeError", "FileNotFoundError", "ConnectionRefusedError", "OperationalError",
-        "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME", "XRAY_GENERATION_CHECKPOINT_FAILED",
-        "XRAY_GENERATION_RECOVERY_FAILED", "XRAY_GENERATION_APPLY_FAILED", "XRAY_GENERATION_FINAL_APPLY_FAILED",
-        "XRAY_GENERATION_STALE_BEFORE_PUBLICATION", "XRAY_GENERATION_RUNTIME_READBACK_FAILED",
-        "XRAY_GENERATION_TRANSITION_APPLY_FAILED", "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED",
     }
+    # Match only error literals shipped in the reviewed backend. Never
+    # propagate arbitrary values from an HTTP response or assertion message.
+    candidates = set(re.findall(r"\b[A-Z][A-Z0-9]{1,24}_[A-Z0-9_]{2,80}\b", text))
+    if candidates:
+        categories.update(candidates & _backend_error_literals())
+    modes = re.findall(r"'(mode|applied_mode|live_global_mode)': '(direct|vpn|selective|unknown)'", text)
+    if modes:
+        categories.update(f"{key}={value}" for key, value in modes)
     return {
         "frames": [f"{file}:{line}" for file, line in matches if file in known][-5:],
-        "categories": sorted(categories.intersection(re.findall(r"\b[A-Za-z_]+\b", text))),
+        "categories": sorted(item for item in categories if item in text or "=" in item)[:16],
     }
 
 

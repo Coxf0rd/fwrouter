@@ -218,20 +218,36 @@ def test_application_database_transaction_rollback_is_visible_after_restart(acce
         assert connection.execute("SELECT source_ref FROM provider_bindings WHERE source_ref=?", (source,)).fetchone() is None
 
 
-def _presentation_policy(stack, token, *, origin="https://presentation.test"):
-    """Install only an owned synthetic verifier; never touch a host trust file."""
-    import json
-    path = stack["state"] / "presentation-verifier.json"
-    assert path.parent.resolve().is_relative_to(stack["root"].resolve())
-    document = {"schema_version": 1, "principal": "presentation-operator",
-                "scopes": ["ui.client-list.write"],
-                "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
-                "canonical_origin": origin}
-    temporary = path.with_suffix(".pending")
-    temporary.write_text(json.dumps(document), encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(path)
-    return path
+def _presentation_policy(stack, monkeypatch, *, origin="https://presentation.test"):
+    """Provision distinct browser and loopback clients with real scope and revocation checks."""
+    from fwrouter_api.services import api_client_registry as registry, api_client_registry_admin as admin
+    from .http_support import registry_bindings
+
+    state = stack["state"]
+    assert state.resolve(strict=True).is_relative_to(stack["root"].resolve(strict=True))
+    for name, binding in registry_bindings(state).items():
+        monkeypatch.setattr(registry, name, binding)
+
+    parser = admin._parser()
+
+    def run(*args):
+        return admin._run(parser.parse_args(list(args)))
+
+    run("init", "--canonical-origin", origin)
+    credentials = {}
+    clients = {}
+    for revision, kind in enumerate(("cli", "web_ui"), 1):
+        path = state / f"presentation-{kind}.token"
+        result = run("create", "--kind", kind, "--tag", kind, "--scope", "ui.client-list.write",
+                     "--expected-revision", str(revision), "--secret-file", str(path))
+        clients[kind] = result["client_id"]
+        credentials[kind] = path
+    run("cutover", "--expected-revision", "3")
+
+    def revoke(kind):
+        run("revoke", clients[kind], "--expected-revision", "3")
+
+    return credentials, revoke
 
 
 def _presentation_http(stack, *, method="GET", token=None, etag=None, value=None, origin=None):
@@ -259,15 +275,15 @@ def _presentation_http(stack, *, method="GET", token=None, etag=None, value=None
         return response.status if hasattr(response, "status") else response.code, json.loads(data)
 
 
-def test_presentation_http_cli_cas_restart_and_native_unchanged(acceptance_stack):
+def test_presentation_http_cli_cas_restart_and_native_unchanged(acceptance_stack, monkeypatch):
     """Real isolated HTTP/CLI/persistence; native routing must remain untouched."""
-    import secrets
     import subprocess
     import sys
 
     stack = acceptance_stack
-    token = secrets.token_hex(32)
-    _presentation_policy(stack, token)
+    credentials, revoke = _presentation_policy(stack, monkeypatch)
+    credential = credentials["cli"]
+    token = credential.read_text(encoding="ascii")
     native_before = loaded_identities(stack["native"])
 
     # Warm read models before taking the mutation baseline. Workspace reads Xray
@@ -338,9 +354,6 @@ def test_presentation_http_cli_cas_restart_and_native_unchanged(acceptance_stack
     assert code == 412
     assert_no_presentation_routing_side_effect(routing_before, generation_before)
 
-    credential = stack["state"] / "presentation-token"
-    credential.write_text(token, encoding="ascii")
-    credential.chmod(0o600)
     # Only this owned child client receives the dynamic test API address. The
     # production CLI has no endpoint/env override, SQL path or fallback writer.
     client_script = (
@@ -370,8 +383,8 @@ def test_presentation_http_cli_cas_restart_and_native_unchanged(acceptance_stack
     stack["worker"], stack["api"] = stack["start_worker"]()
     code, restarted = _presentation_http(stack)
     assert code == 200 and restarted["data"]["client_list"]["etag"] == final_etag
-    # Revocation is observed from the actual verifier file on the next request.
-    _presentation_policy(stack, secrets.token_hex(32))
+    # The restarted API must observe the registry revocation on the next request.
+    revoke("cli")
     code, _ = _presentation_http(stack, method="PATCH", token=token,
                                  etag=final_etag, value=not initial)
     assert code in {401, 403}

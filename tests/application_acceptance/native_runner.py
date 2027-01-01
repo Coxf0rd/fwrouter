@@ -775,7 +775,10 @@ class NativeXrayProcess:
                 return {"ok": False, "message": "pinned Xray process did not become ready", "error_code": "XRAY_RELOAD_FAILED", "details": {"reason": str(exc)[:512]}}
         if action == "compose_ps":
             running = self.process is not None and self.process.poll() is None
-            return {"ok": True, "message": "process status", "details": {"stdout": "xray running" if running else "xray stopped"}}
+            from fwrouter_api.adapters.xray_common import XRAY_CONTAINER_NAME
+
+            row = {"Service": XRAY_CONTAINER_NAME, "State": "running" if running else "exited"}
+            return {"ok": True, "message": "process status", "details": {"stdout": json.dumps(row)}}
         if action == "api_inbound_users":
             if payload != {"tag": "vless-ws"}:
                 raise ValueError("unsupported inbound query")

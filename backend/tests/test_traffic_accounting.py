@@ -4,7 +4,6 @@ from fwrouter_api.db.connection import initialize_database
 
 
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -1048,12 +1047,11 @@ def test_diagnostic_requires_optional_metrics_and_never_uses_legacy_collectors(t
     # The qualified child image has no installed metrics release. No PATH
     # fallback, controller access or native counter read is allowed here.
     source = Path(__file__).resolve().parents[2] / "host/libexec/fwrouter/traffic-collect.sh"
-    reader = tmp_path / "diagnostic.sh"
-    script = source.read_text()
-    assert "publisher=/opt/fw-metrics/" in script
-    reader.write_text(script.replace("publisher=/opt/fw-metrics/", 'publisher="$0.uninstalled"/'))
-    completed = subprocess.run(["/bin/sh", str(reader)], check=False, capture_output=True, text=True,
-                               env={**os.environ, "PATH": str(tmp_path)})
+    assert source == Path("/workspace/host/libexec/fwrouter/traffic-collect.sh")
+    assert not Path("/opt/fw-metrics").exists()
+    assert "publisher=/opt/fw-metrics/" in source.read_text()
+    completed = subprocess.run([str(source)], check=False, capture_output=True, text=True,
+                               env={"PATH": str(tmp_path)}, timeout=5)
     assert completed.returncode == 1
     assert json.loads(completed.stdout) == {"source_complete": False, "status": "unavailable"}
     assert not completed.stderr

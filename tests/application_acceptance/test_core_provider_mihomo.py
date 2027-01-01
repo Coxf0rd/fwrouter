@@ -717,8 +717,11 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
                      "limit": 20, "timeout_ms": 1000, "reason": "acceptance_provider_fence"},
             timeout=90,
         )
-        assert code == 200 and switched.get("ok") is True, switched
-        selector = switched.get("data", {}).get("selector", {})
+        selector = (switched.get("data") or {}).get("selector") or {}
+        assert code == 200 and switched.get("ok") is True, {
+            "http_status": code, "error_code": (switched.get("error") or {}).get("code"),
+            "selector_error": selector.get("error_code"), "outcome": selector.get("selection_outcome"),
+        }
         assert selector.get("ok") is True and selector.get("applied") is True, selector
         assert selector.get("selected_server_id") == ordinary.server_id, selector
         assert selector.get("active_after") == ordinary.server_id, selector

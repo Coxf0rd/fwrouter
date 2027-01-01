@@ -1558,7 +1558,9 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
             payload={"mode": "direct", "requested_by": "hosted-acceptance", "run_now": True},
             timeout=30,
         )
-        assert core_apply_code == 200 and core_apply.get("ok") is True, core_apply
+        assert core_apply_code == 200 and core_apply.get("ok") is True, {
+            "http_status": core_apply_code, "error_code": (core_apply.get("error") or {}).get("code"),
+        }
         core_apply_job = await_job(stack["api"], core_apply)
         assert core_apply_job.get("status") == "success", core_apply_job
         core_apply_receipt = sqlite3.connect(state / "fwrouter.db")

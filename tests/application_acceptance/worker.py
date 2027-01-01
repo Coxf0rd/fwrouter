@@ -4185,12 +4185,10 @@ def build_app(socket_path: Path):
     from fwrouter_api.services import maintenance_lifecycle_admission
     maintenance_lifecycle_admission.DEFAULT_STATE_ROOT = maintenance_root
     maintenance_lifecycle_admission._trusted_uid = os.getuid
-    # Presentation authorization remains a real verifier/file operation. Only
-    # its fixed host location and owner are retargeted in this already-qualified
-    # disposable worker, never via a production environment setting.
-    from fwrouter_api.services import presentation_client_list_admission
-    presentation_client_list_admission.VERIFIER_PATH = state / "presentation-verifier.json"
-    presentation_client_list_admission._trusted_uid = os.getuid
+    from fwrouter_api.services import api_client_registry
+    from tests.application_acceptance.http_support import registry_bindings
+    for name, binding in registry_bindings(state).items():
+        setattr(api_client_registry, name, binding)
     # If a facade was imported by an earlier qualified helper, its entrypoint
     # constant is already bound; retarget only those loaded modules.
     for module_name in ("fwrouter_api.main", "fwrouter_api.cli", "fwrouter_api_maintenance"):

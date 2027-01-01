@@ -1005,16 +1005,14 @@ def test_real_chromium_xray_client_editor_uses_api_jobs_and_native_readback(
 
 
 @pytest.mark.browser
-def test_real_chromium_client_list_unlock_conditional_edit_and_conflict(acceptance_stack):
+def test_real_chromium_client_list_unlock_conditional_edit_and_conflict(acceptance_stack, monkeypatch):
     """Real browser→owned TLS bridge→API; not deployed TLS/custody proof."""
-    import secrets
     import ssl
     import subprocess
     from playwright.sync_api import sync_playwright
     from .test_database_application import _presentation_http, _presentation_policy
 
     stack = acceptance_stack
-    token = secrets.token_hex(32)
     server_type = type("PresentationUiApiBridge", (_UiAndApiBridge,), {
         "api_base": stack["api"].removesuffix("/api/v2"), "ui_root": Path("/workspace/ui"),
     })
@@ -1035,7 +1033,9 @@ def test_real_chromium_client_list_unlock_conditional_edit_and_conflict(acceptan
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        _presentation_policy(stack, token, origin=origin)
+        credentials, revoke = _presentation_policy(stack, monkeypatch, origin=origin)
+        token = credentials["web_ui"].read_text(encoding="ascii")
+        cli_token = credentials["cli"].read_text(encoding="ascii")
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
         thread.start()
         try:
@@ -1069,7 +1069,7 @@ def test_real_chromium_client_list_unlock_conditional_edit_and_conflict(acceptan
                     # Another real API client performs A→B→A. The old UI token
                     # must conflict even though the displayed value is unchanged.
                     for value in (initial, not initial):
-                        code, changed = _presentation_http(stack, method="PATCH", token=token,
+                        code, changed = _presentation_http(stack, method="PATCH", token=cli_token,
                                                            etag=current["etag"], value=value)
                         assert code == 200
                         current = changed["data"]["client_list"]
@@ -1083,7 +1083,7 @@ def test_real_chromium_client_list_unlock_conditional_edit_and_conflict(acceptan
                     assert page.evaluate("token => !JSON.stringify([Object.assign({}, localStorage), Object.assign({}, sessionStorage)]).includes(token)", token)
                     credential_leaked = token in page.url
                     assert credential_leaked is False
-                    _presentation_policy(stack, secrets.token_hex(32), origin=origin)
+                    revoke("web_ui")
                     with page.expect_response(lambda r: r.url.endswith("/api/v2/ui/settings/client-list") and r.request.method == "PATCH" and r.status in (401, 403)):
                         page.locator("#settingsClientListSave").click()
                     page.wait_for_function("document.querySelector('#settingsClientListSetting').dataset.authorization === 'locked'")

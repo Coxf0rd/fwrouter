@@ -970,7 +970,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
             payload={"urls": [source.url], "requested_by": "hosted-acceptance-synthetic"}, timeout=90,
         )
         assert code == 200 and imported.get("ok") is True, imported
-        assert source.snapshot_requests() == 2, {
+        assert source.snapshot_requests() == 1, {
             "import_owner_synthetic_source_requests": source.snapshot_requests(),
         }
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
@@ -1021,7 +1021,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
             )
             assert preference_code == 200 and preference.get("ok") is True, preference
         enable_vpn_from_synthetic_subscription(api, state, source.url)
-        assert source.snapshot_requests() == 4, {
+        assert source.snapshot_requests() == 2, {
             "managed_vpn_owner_additional_synthetic_source_requests": source.snapshot_requests(),
         }
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
@@ -1399,9 +1399,9 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
             "provider_bridge_calls_changed_during_fixture_setup": True,
         }
-        # The adapter uses two bounded request profiles for each owner refresh;
-        # the import and managed-VPN enable account for all four loopback GETs.
-        assert source.snapshot_requests() == 4, {
+        # The single client-compatible profile issues one loopback GET on
+        # import and one on managed VPN enable. No other refresh is permitted.
+        assert source.snapshot_requests() == 2, {
             "synthetic_source_requests_during_fixture_setup": source.snapshot_requests(),
         }
 
