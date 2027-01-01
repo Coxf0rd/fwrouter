@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,9 @@ from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.external_ingress import external_ingress_clients_from_script_result
+from fwrouter_api.services.external_source_observations import (
+    enabled_ingress_connections, external_subject_id, ingress_probe_enabled,
+)
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.subject_taxonomy import (
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
@@ -21,6 +25,7 @@ from fwrouter_api.services.subject_taxonomy import (
     external_ingress_contract,
     normalize_subject_type,
     SUBJECT_ROLE_BY_TYPE,
+    subject_slug,
     stored_subject_types_for_filter,
 )
 
@@ -86,28 +91,6 @@ def _subject_role(subject_type: str) -> str:
     return SUBJECT_ROLE_BY_TYPE.get(normalize_subject_type(subject_type), "unknown")
 
 
-def _safe_slug(value: str) -> str:
-    return "".join(character.lower() if character.isalnum() else "-" for character in value).strip("-")
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        parsed: dict[str, Any] = {}
-        for chunk in value.split(","):
-            item = chunk.strip()
-            if not item or "=" not in item:
-                continue
-            try:
-                key, raw_value = item.split("=", 1)
-                parsed[key.strip()] = raw_value.strip()
-            except ValueError:
-                continue
-        return parsed
-    return {"value": value}
-
-
 def _docker_snapshot(stdout: str) -> list[dict[str, Any]]:
     """Only a complete, unambiguous snapshot can retire a saved Docker subject."""
     items: list[dict[str, Any]] = []
@@ -119,13 +102,12 @@ def _docker_snapshot(stdout: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("Invalid Docker record")
         container_id = item.get("ID") or item.get("Id")
-        if not isinstance(container_id, str) or not container_id.strip():
-            raise ValueError("Missing Docker identity")
-        if "Inspect" in item:
-            inspect = item["Inspect"]
-            full_id = inspect.get("Id") if isinstance(inspect, dict) else None
-            if not isinstance(full_id, str) or not full_id.startswith(container_id):
-                raise ValueError("Incomplete Docker inspect")
+        inspect = item.get("Inspect")
+        full_id = inspect.get("Id") if isinstance(inspect, dict) else None
+        if (not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{12,64}", container_id)
+                or not isinstance(full_id, str) or not re.fullmatch(r"[a-f0-9]{64}", full_id)
+                or not full_id.startswith(container_id)):
+            raise ValueError("Incomplete Docker inspect")
         identity = _docker_subject_id(item)
         if identity in identities:
             raise ValueError("Ambiguous Docker identity")
@@ -134,25 +116,29 @@ def _docker_snapshot(stdout: str) -> list[dict[str, Any]]:
     return items
 
 
+def _compose_identity(item: dict[str, Any]) -> tuple[str, str]:
+    labels = item.get("Labels")
+    if not isinstance(labels, dict):
+        raise ValueError("Missing inspected Docker labels")
+    project = labels.get("com.docker.compose.project", "")
+    service = labels.get("com.docker.compose.service", "")
+    if not isinstance(project, str) or not isinstance(service, str):
+        raise ValueError("Invalid Docker Compose labels")
+    project, service = project.strip(), service.strip()
+    if (project or service) and not (subject_slug(project) and subject_slug(service)):
+        raise ValueError("Incomplete Docker Compose identity")
+    return project, service
+
+
 def _docker_subject_id(item: dict[str, Any]) -> str:
-    labels = _as_dict(item.get("Labels") or item.get("Label") or {})
-    project = str(
-        labels.get("com.docker.compose.project")
-        or item.get("Project")
-        or item.get("ComposeProject")
-        or ""
-    ).strip()
-    service = str(
-        labels.get("com.docker.compose.service")
-        or item.get("Service")
-        or item.get("ComposeService")
-        or ""
-    ).strip()
+    project, service = _compose_identity(item)
     container_name = str(item.get("Names") or item.get("Name") or item.get("container_name") or "").strip()
     if project and service:
-        return f"docker:{_safe_slug(project)}:{_safe_slug(service)}"
-    stable = container_name or str(item.get("ID") or item.get("Id") or "container")
-    return f"docker:{_safe_slug(stable)}"
+        return f"docker:{subject_slug(project)}:{subject_slug(service)}"
+    stable = subject_slug(container_name) if container_name else item["Inspect"]["Id"]
+    if not stable:
+        raise ValueError("Invalid Docker container name")
+    return f"docker:{stable}"
 
 
 def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
@@ -162,11 +148,9 @@ def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventory
     for item in rows:
         if not isinstance(item, dict):
             continue
-        labels = _as_dict(item.get("Labels") or item.get("Label") or {})
-        project = str(labels.get("com.docker.compose.project") or item.get("Project") or "").strip()
-        service = str(labels.get("com.docker.compose.service") or item.get("Service") or "").strip()
-        container_name = str(item.get("Names") or item.get("Name") or "").strip()
-        container_id = str(item.get("ID") or item.get("Id") or "").strip()
+        project, service = _compose_identity(item)
+        container_name = str(item.get("Names") or item.get("Name") or item.get("container_name") or "").strip()
+        container_id = item["Inspect"]["Id"]
         image_name = str(item.get("Image") or item.get("ImageName") or "").strip()
         display_name = service or container_name or image_name or container_id or "docker-service"
         stable_key = _docker_subject_id(item)
@@ -247,7 +231,7 @@ def _discover_lan_records() -> tuple[list[SubjectInventoryRecord], bool]:
             if hostname == "*":
                 hostname = ""
 
-            subject_id = f"lan:{_safe_slug(mac)}"
+            subject_id = f"lan:{subject_slug(mac)}"
             records.append(
                 SubjectInventoryRecord(
                     subject_id=subject_id,
@@ -284,7 +268,7 @@ def _structured_lan_records(items: list[dict[str, Any]]) -> list[SubjectInventor
         stable = mac or ip or hostname
         if not stable:
             continue
-        subject_id = f"lan:{_safe_slug(stable)}"
+        subject_id = f"lan:{subject_slug(stable)}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -327,15 +311,18 @@ def _external_ingress_records(
         item_connection_id = str(item.get("connection_id") or connection_id or "").strip()
         if not item_connection_id:
             continue
-        subject_id_prefix = str(item.get("subject_id_prefix") or f"{item_connection_id}:")
         node_id = str(item.get("provider_node_id") or item.get("node_id") or item.get("id") or "").strip()
         provider_ip = str(item.get("ip_address") or item.get(str(contract["identity_kind"])) or item.get("ip") or "").strip()
         hostname = str(item.get("hostname") or item.get("display_name") or item.get("name") or "").strip()
         stable = str(item.get("stable_key") or node_id or provider_ip or hostname).strip()
         if not stable:
             continue
-        subject_id = f"{subject_id_prefix}{_safe_slug(stable)}"
-        online = bool(item.get("online", True))
+        subject_id = external_subject_id(item_connection_id, stable)
+        if not subject_id:
+            continue
+        online = item.get("online", True)
+        if not isinstance(online, bool):
+            continue
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -380,7 +367,11 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
         stable = unit or process_name
         if not stable:
             continue
-        subject_id = "host:ssh" if unit == "ssh.service" else f"host:{_safe_slug(stable)}"
+        slug = subject_slug(stable)
+        if not slug or (slug == "ssh" and unit != "ssh.service"):
+            # Process labels must not overwrite the built-in management service.
+            continue
+        subject_id = "host:ssh" if unit == "ssh.service" else f"host:{slug}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -433,9 +424,10 @@ def _xray_records() -> list[SubjectInventoryRecord]:
     clients = DEFAULT_XRAY_ADAPTER.list_clients()
     identities: set[str] = set()
     for client in clients:
-        stable_identity = client.client_uuid or client.client_id
-        slug = _safe_slug(stable_identity) if isinstance(stable_identity, str) else ""
-        if not slug or slug in identities or type(client.enabled) is not bool:
+        stable_identity = client.client_uuid
+        slug = subject_slug(stable_identity) if isinstance(stable_identity, str) else ""
+        if (not slug or slug in identities or type(client.enabled) is not bool
+                or not isinstance(client.client_id, str) or not client.client_id.strip()):
             raise ValueError("Ambiguous Xray inventory")
         identities.add(slug)
         subject_id = f"xray:{slug}"
@@ -610,64 +602,6 @@ def _mark_missing_subjects(
         return connection.execute(query, tuple(params)).rowcount
 
 
-def _tombstone_legacy_docker_subjects(records: list[SubjectInventoryRecord]) -> int:
-    legacy_ids: set[str] = set()
-    current_ids: set[str] = {record.subject_id for record in records}
-    for record in records:
-        project = str(record.detail.get("compose_project") or "").strip()
-        service = str(record.detail.get("compose_service") or "").strip()
-        if not project or not service:
-            continue
-        legacy_id = f"docker:{_safe_slug(project)}-{_safe_slug(service)}"
-        if legacy_id != record.subject_id and legacy_id not in current_ids:
-            legacy_ids.add(legacy_id)
-
-    if not legacy_ids:
-        return 0
-
-    with db_session() as connection:
-        placeholders = ", ".join("?" for _ in legacy_ids)
-        return connection.execute(
-            f"""
-            UPDATE subjects
-            SET
-                is_deleted = 1,
-                is_active = 0,
-                runtime_state = 'missing',
-                deleted_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE subject_type = 'docker'
-              AND is_deleted = 0
-              AND is_active = 0
-              AND subject_id IN ({placeholders})
-            """,
-            tuple(legacy_ids),
-        ).rowcount
-
-
-def _tombstone_legacy_host_subjects(records: list[SubjectInventoryRecord]) -> int:
-    subject_ids = {record.subject_id for record in records}
-    if "host:ssh" not in subject_ids:
-        return 0
-
-    with db_session() as connection:
-        return connection.execute(
-            """
-            UPDATE subjects
-            SET
-                is_deleted = 1,
-                is_active = 0,
-                runtime_state = 'missing',
-                deleted_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE subject_type = 'host'
-              AND subject_id = 'host:ssh-service'
-              AND is_deleted = 0
-              AND is_active = 0
-            """
-        ).rowcount
-
-
 def _tombstone_missing_system_subjects(subject_type: str, grace_seconds: int) -> int:
     if subject_type not in {"docker", "host"}:
         return 0
@@ -694,28 +628,6 @@ def _tombstone_missing_system_subjects(subject_type: str, grace_seconds: int) ->
 
 def _run_script(script_id: str, extra_args: list[str] | None = None) -> ScriptResult:
     return DEFAULT_SCRIPT_RUNNER.run(script_id, extra_args=extra_args)
-
-
-def _external_ingress_connections_for_requested_providers(
-    providers: set[str],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    if not providers:
-        return [], set()
-
-    from fwrouter_api.services.external_connections_registry import list_external_connections
-
-    connections: list[dict[str, Any]] = []
-    covered: set[str] = set()
-    for item in list_external_connections(enabled_only=True):
-        if str(item.get("connection_type") or "") != "external_network_source":
-            continue
-        provider = str(item.get("runtime_type") or "").strip().lower()
-        if provider not in providers:
-            continue
-        connections.append(item)
-        covered.add(provider)
-    connections.sort(key=lambda item: str(item.get("connection_id") or ""))
-    return connections, providers - covered
 
 
 def _verified_external_inventory_records(
@@ -764,13 +676,12 @@ def sync_subject_inventory(
     requested_by: str = "api",
     discover_docker: bool = True,
     discover_host: bool = False,
-    discover_tailscale: bool = False,
+    discover_external_ingress: bool = False,
     discover_external_ingress_providers: list[str] | None = None,
     discover_xray: bool = False,
     include_all_external_ingress_peers: bool = False,
-    include_all_tailscale_peers: bool = False,
     lan_clients: list[dict[str, Any]] | None = None,
-    tailscale_nodes: list[dict[str, Any]] | None = None,
+    external_ingress_nodes: list[dict[str, Any]] | None = None,
     host_services: list[dict[str, Any]] | None = None,
     allow_empty_host_inventory: bool = False,
 ) -> dict[str, Any]:
@@ -784,24 +695,48 @@ def sync_subject_inventory(
         records_by_type.setdefault(subject_type, [])
     sources: dict[str, Any] = {}
     warnings: list[dict[str, Any]] = []
-    if tailscale_nodes:
-        scoped_tailscale_nodes = [
-            item
-            for item in tailscale_nodes
-            if isinstance(item, dict) and str(item.get("connection_id") or "").strip()
-        ]
-        if scoped_tailscale_nodes:
-            records_by_type[EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE].extend(
-                _external_ingress_records("tailscale", scoped_tailscale_nodes)
-            )
-        if len(scoped_tailscale_nodes) != len(tailscale_nodes):
-            warnings.append(
-                {
-                    "source": "tailscale_nodes",
-                    "error_code": "EXTERNAL_INGRESS_CONNECTION_REQUIRED",
-                    "message": "External ingress subjects require a registered connection_id.",
-                }
-            )
+    requested_external_ingress_providers = {
+        str(provider).strip().lower()
+        for provider in (discover_external_ingress_providers or [])
+        if str(provider).strip()
+    }
+    # Bind both direct observations and probes to one snapshot of enabled connections.
+    connections = (
+        enabled_ingress_connections()
+        if external_ingress_nodes or discover_external_ingress or requested_external_ingress_providers
+        else {}
+    )
+    providers_by_connection = {
+        key: str(item["runtime_type"]).strip().lower() for key, item in connections.items()
+    }
+    probes = {key: provider for key, provider in providers_by_connection.items()
+              if ingress_probe_enabled(connections[key])}
+    if discover_external_ingress and not requested_external_ingress_providers:
+        requested_external_ingress_providers.update(probes.values())
+    external_ingress_connections = [
+        connections[key] for key in sorted(probes) if probes[key] in requested_external_ingress_providers
+    ]
+    missing_provider_connections = requested_external_ingress_providers.difference(probes.values())
+
+    nodes_by_provider: dict[str, list[dict[str, Any]]] = {}
+    rejected_external_nodes = False
+    for item in external_ingress_nodes or ():
+        key = str(item.get("connection_id") or "").strip() if isinstance(item, dict) else ""
+        provider = providers_by_connection.get(key)
+        if not provider or external_ingress_contract(provider) is None:
+            rejected_external_nodes = True
+            continue
+        nodes_by_provider.setdefault(provider, []).append(item)
+    if rejected_external_nodes:
+        warnings.append({
+            "source": "external_ingress_nodes",
+            "error_code": "EXTERNAL_INGRESS_CONNECTION_REQUIRED",
+            "message": "External nodes require an enabled connection with a registered ingress provider.",
+        })
+    for provider, items in nodes_by_provider.items():
+        records_by_type.setdefault(EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, []).extend(
+            _external_ingress_records(provider, items)
+        )
 
     # Explicit rows are positive observations, not permission to retire other rows.
     leases, leases_complete = _discover_lan_records()
@@ -824,15 +759,15 @@ def sync_subject_inventory(
             else:
                 warnings.append(
                     {
-                        "source": "docker_ps",
-                        "error_code": "DOCKER_PS_FAILED",
+                        "source": "docker_inventory",
+                        "error_code": "DOCKER_INVENTORY_FAILED",
                         "message": "Docker inventory unavailable. Previous observations retained.",
                     }
                 )
         except (ScriptRunnerError, OSError, ValueError, RecursionError, subprocess.SubprocessError):
             warnings.append(
                 {
-                    "source": "docker_ps",
+                    "source": "docker_inventory",
                     "error_code": "DOCKER_DISCOVERY_ERROR",
                     "message": "Docker inventory could not be verified.",
                 }
@@ -863,18 +798,7 @@ def sync_subject_inventory(
                 }
             )
 
-    requested_external_ingress_providers = {
-        str(provider).strip().lower()
-        for provider in (discover_external_ingress_providers or [])
-        if str(provider).strip()
-    }
-    if discover_tailscale:
-        requested_external_ingress_providers.add("tailscale")
-    include_all_provider_peers = include_all_external_ingress_peers or include_all_tailscale_peers
-    external_ingress_connections, missing_provider_connections = (
-        _external_ingress_connections_for_requested_providers(requested_external_ingress_providers)
-    )
-
+    include_all_provider_peers = include_all_external_ingress_peers
     for provider in sorted(missing_provider_connections):
         warnings.append(
             {
@@ -1009,14 +933,6 @@ def sync_subject_inventory(
                 )
             else:
                 stale_counts[subject_type] = _mark_missing_subjects(subject_type, seen_subject_ids)
-            if subject_type == "docker":
-                legacy_tombstoned = _tombstone_legacy_docker_subjects(records)
-                if legacy_tombstoned:
-                    tombstoned_counts["docker_legacy"] = legacy_tombstoned
-            if subject_type == "host":
-                legacy_tombstoned = _tombstone_legacy_host_subjects(records)
-                if legacy_tombstoned:
-                    tombstoned_counts["host_legacy"] = legacy_tombstoned
             if settings.subject_inventory_tombstone_missing_system_subjects:
                 tombstoned = _tombstone_missing_system_subjects(
                     subject_type,

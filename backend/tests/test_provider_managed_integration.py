@@ -5,17 +5,21 @@ import sqlite3
 from types import SimpleNamespace
 from contextlib import nullcontext
 import pytest
+from _example_provider import provider_catalog as provider_catalog
+
 
 from fwrouter_api.db import provider_managed as store
 from fwrouter_api.services import provider_managed
 from fwrouter_api.adapters.provider_base import ProviderError
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
 
 
 CONNECTION_URL = "hysteria2://test-password@vpn.example.test:443?sni=example.test#fixture-node"
 
 
 class FakeAdapter:
-    provider_id = "stealthsurf"
+    provider_id = "example"
     supported_protocols = ("hysteria2",)
 
     def __init__(self) -> None:
@@ -80,7 +84,7 @@ def _db(monkeypatch):
 
 
 def _binding(conn, *, source_ref="source-a", enabled=True):
-    store.save_binding(conn, source_ref, "stealthsurf", 1234, "logical-provider-vpn",
+    store.save_binding(conn, source_ref, "example", 1234, "logical-provider-vpn",
                                  "hysteria2", enabled)
     conn.execute("UPDATE provider_bindings SET allow_automatic_member_switch=1 WHERE source_ref=?", (source_ref,))
     return store.get_binding(conn, source_ref)
@@ -618,8 +622,8 @@ def test_projection_is_backend_safe_and_does_not_expose_resource_or_material(mon
     monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", lambda: {})
     monkeypatch.setattr("fwrouter_api.services.provider_recovery.emergency_override", lambda: None)
     monkeypatch.setattr("fwrouter_api.core.config.get_settings", lambda: SimpleNamespace(
-        stealthsurf_api_key=SimpleNamespace(get_secret_value=lambda: "never-project-this-key"),
-        stealthsurf_config_id=1234,
+        example_api_key=SimpleNamespace(get_secret_value=lambda: "never-project-this-key"),
+        example_config_id=1234,
     ))
 
     projection = provider_managed.provider_projection()
@@ -635,21 +639,21 @@ def test_projection_offers_intent_toggle_for_every_saved_source(monkeypatch) -> 
     from fwrouter_api.services.subscription import _source_id
     conn = _db(monkeypatch)
     ordinary = "https://ordinary.example.test/private-token"
-    managed = "https://connect.stealthsurf.net/private-token"
+    managed = "https://connect.provider.example/private-token"
     monkeypatch.setattr(provider_managed, "configured_provider_binding", lambda: {
-        "provider_id": "stealthsurf", "resource_id": 1234,
+        "provider_id": "example", "resource_id": 1234,
         "default_protocol": "hysteria2", "supported_protocols": ("hysteria2",),
     })
     monkeypatch.setattr("fwrouter_api.services.subscription.get_subscription_state", lambda: {
         "url": ordinary, "metadata": {"subscriptions": {"items": [
             {"url": ordinary}, {"url": managed},
-            {"url": "https://connect.stealthsurf.net.evil.test/private-token"},
+            {"url": "https://connect.provider.example.evil.test/private-token"},
         ]}},
     })
     monkeypatch.setattr("fwrouter_api.services.provider_recovery.emergency_override", lambda: None)
     monkeypatch.setattr(provider_managed, "provider_adapter", lambda *_, **_kwargs: (_ for _ in ()).throw(AssertionError("No provider I/O")))
     projection = provider_managed.provider_projection()
-    assert {item["source_ref"] for item in projection["bindings"]} == {_source_id(managed), _source_id(ordinary), _source_id("https://connect.stealthsurf.net.evil.test/private-token")}
+    assert {item["source_ref"] for item in projection["bindings"]} == {_source_id(managed), _source_id(ordinary), _source_id("https://connect.provider.example.evil.test/private-token")}
     assert projection["bindings"][0]["enabled"] is False
     assert "private-token" not in repr(projection)
     assert store.list_bindings(conn) == []
@@ -660,7 +664,7 @@ def test_enable_requires_explicit_binding_before_any_provider_call(monkeypatch) 
     monkeypatch.setattr("fwrouter_api.adapters.xray_common.xray_writer_guard", lambda: nullcontext())
     monkeypatch.setattr("fwrouter_api.services.subscription._subscription_url_for_source_ref", lambda _: "https://ordinary.example.test/sub")
     monkeypatch.setattr(provider_managed, "configured_provider_binding", lambda: {
-        "provider_id": "stealthsurf", "resource_id": 1234,
+        "provider_id": "example", "resource_id": 1234,
     })
     fake = FakeAdapter()
     result = provider_managed.execute_provider_operation("ordinary", "enable", _adapter=fake)
@@ -669,18 +673,17 @@ def test_enable_requires_explicit_binding_before_any_provider_call(monkeypatch) 
     assert store.list_bindings(conn) == []
 
 
-def test_provider_factory_can_be_injected_and_never_returns_key_in_errors() -> None:
-    from pydantic import SecretStr
+def test_provider_factory_can_be_injected_and_never_returns_key_in_errors(monkeypatch) -> None:
     from fwrouter_api.services.provider_adapters import provider_adapter
 
-    settings = SimpleNamespace(stealthsurf_api_key=SecretStr("factory-test-secret"))
+    settings = SimpleNamespace(fixture_key="factory-test-secret")
     created = {}
 
     def factory(key, **kwargs):
         created.update(key=key, kwargs=kwargs)
         return object()
 
-    result = provider_adapter("stealthsurf", 7, settings_getter=lambda: settings,
+    result = provider_adapter("example", 7, settings_getter=lambda: settings,
                               client_factory=factory)
 
     assert result is not None
@@ -752,7 +755,7 @@ def test_provider_material_is_only_used_by_canonical_verification_callback(monke
     conn.execute("UPDATE provider_bindings SET current_member_id='901', current_location_id='6', observed_protocol='hysteria2' WHERE source_ref='source-a'")
     binding.update(current_member_id="901", current_location_id="6", observed_protocol="hysteria2")
     member_id = "sub:" + __import__("hashlib").sha256(
-        b"provider:stealthsurf:source-a:901:hysteria2"
+        b"provider:example:source-a:901:hysteria2"
     ).hexdigest()
     conn.execute("CREATE TABLE IF NOT EXISTS logical_server_members (logical_server_id TEXT, member_id TEXT, member_runtime_name TEXT, is_active INTEGER)")
     conn.execute("INSERT INTO logical_server_members VALUES (?, ?, ?, 1)",
@@ -1073,7 +1076,7 @@ def _selected_unhealthy_handoff(monkeypatch, *, enabled=True, selected_id="logic
         "INSERT INTO routing_global_state (id, server_mode, active_auto_server_id) VALUES (1, 'auto', ?)",
         (selected_id,),
     )
-    conn.execute("INSERT INTO servers VALUES (?, 'selected', '{}', 'active', 'stealthsurf')", (selected_id,))
+    conn.execute("INSERT INTO servers VALUES (?, 'selected', '{}', 'active', 'example')", (selected_id,))
     material = {"server_id": 902, "location_id": 6, "protocol": "hysteria2"}
     store.record_config(conn, "source-a", binding["binding_revision"], material, observed_at=100.0)
     captured = store.get_binding(conn, "source-a")
@@ -1161,7 +1164,7 @@ def test_prepared_subscription_handoff_includes_current_location(monkeypatch) ->
     material = {"server_id": 901, "location_id": 6, "protocol": "hysteria2"}
     store.record_config(conn, "source-a", binding["binding_revision"], material, observed_at=100.0)
     member_id = "sub:" + __import__("hashlib").sha256(
-        b"provider:stealthsurf:source-a:901:hysteria2"
+        b"provider:example:source-a:901:hysteria2"
     ).hexdigest()
     conn.execute("CREATE TABLE IF NOT EXISTS logical_server_members (logical_server_id TEXT, member_id TEXT, member_runtime_name TEXT, is_active INTEGER)")
     conn.execute("INSERT INTO logical_server_members VALUES (?, ?, ?, 1)",

@@ -75,9 +75,8 @@ def test_worker_sigkill_at_generated_checkpoint_phase_recovers_profile_and_nativ
     checkpoint = stack["state"] / "xray" / ".generation" / "generation-checkpoint.json"
     active = stack["state"] / "xray" / "config.json"
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(stack["api"], source_ref)
     code, response = http_json(
@@ -162,9 +161,8 @@ def test_generation_recovery_declines_checkpoint_after_newer_core_routing_intent
     """A newer public Core routing intent changes the generation source fence."""
     stack = acceptance_stack
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(stack["api"], source_ref)
     token = "phase-c-stale-checkpoint@acceptance.invalid"
@@ -245,9 +243,8 @@ def test_recovery_does_not_resurrect_profile_deleted_after_generation_checkpoint
     """A canonical Xray delete after crash changes source rows and remains authoritative."""
     stack = acceptance_stack
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(stack["api"], source_ref)
     token = "phase-c-delete-newer-intent@acceptance.invalid"

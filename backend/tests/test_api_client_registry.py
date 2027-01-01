@@ -11,37 +11,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from _test_support import registry_test_paths as _paths
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from fwrouter_api.services import api_client_registry as registry
 from fwrouter_api.services import presentation_client_list_admission as admission
-
-
-def _paths(monkeypatch: pytest.MonkeyPatch, root: Path) -> tuple[Path, Path, Path, Path]:
-    host = root / "etc" / "fwrouter"
-    host.mkdir(parents=True, mode=0o700)
-    verifier = host / "presentation-client-list-verifier.json"
-    monkeypatch.setattr(registry, "REGISTRY_PATH", host / "api-clients.json")
-    monkeypatch.setattr(registry, "SELECTOR_PATH", verifier)
-    monkeypatch.setattr(registry, "FENCE_PATH", host / "api-clients.required")
-    monkeypatch.setattr(registry, "PENDING_PATH", host / "api-clients.pending")
-    monkeypatch.setattr(registry, "LOCK_PATH", host / "api-clients.lock")
-    monkeypatch.setattr(registry, "_trusted_uid", os.getuid)
-    monkeypatch.setattr(admission, "VERIFIER_PATH", verifier)
-    monkeypatch.setattr(admission, "_trusted_uid", os.getuid)
-    return host, verifier, registry.REGISTRY_PATH, registry.FENCE_PATH
-
-
-def _legacy(path: Path, token: str) -> None:
-    path.write_text(json.dumps({
-        "schema_version": 1, "principal": "presentation-operator",
-        "scopes": ["ui.client-list.write"],
-        "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
-        "canonical_origin": "https://router.example.test",
-    }), encoding="utf-8")
-    path.chmod(0o600)
 
 
 def _admin(monkeypatch, command: list[str], capsys) -> dict:
@@ -55,7 +31,6 @@ def _admin(monkeypatch, command: list[str], capsys) -> dict:
 
 def _cut_over(monkeypatch, tmp_path: Path, capsys):
     host, verifier, _, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     assert _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)["policy_revision"] == 1
     created = {}
     for kind in ("web_ui", "cli"):
@@ -346,7 +321,6 @@ def test_admin_cas_rotation_redaction_and_revoke_credential(monkeypatch, tmp_pat
 
 def test_rotate_does_not_resurrect_scope_after_all_credentials_revoked(monkeypatch, tmp_path, capsys):
     host, verifier, _, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     secret = host / "cli.token"
     created = _admin(monkeypatch, ["create", "--expected-revision", "1", "--kind", "cli",
@@ -363,7 +337,6 @@ def test_rotate_does_not_resurrect_scope_after_all_credentials_revoked(monkeypat
 
 def test_cutover_fence_failure_fails_closed_and_resumes_only_exact_prepared_policy(monkeypatch, tmp_path, capsys):
     host, verifier, _, fence = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     for index, kind in enumerate(("web_ui", "cli"), start=1):
         _admin(monkeypatch, ["create", "--expected-revision", str(index), "--kind", kind,
@@ -380,7 +353,7 @@ def test_cutover_fence_failure_fails_closed_and_resumes_only_exact_prepared_poli
     from fwrouter_api.cli import main
     assert main(["api-clients", "cutover", "--expected-revision", "3"]) == 2
     assert "API_CLIENT_POLICY_PUBLICATION_INCOMPLETE" in capsys.readouterr().err
-    assert fence.is_file() and verifier.read_text(encoding="utf-8").find('"schema_version": 1') >= 0
+    assert fence.is_file() and not verifier.exists()
     with pytest.raises(registry.RegistryError, match="API_CLIENT_POLICY_RECOVERY_REQUIRED"):
         registry.selector_mode()
     # Mutations cannot silently invalidate the prepared state while fenced.
@@ -394,7 +367,6 @@ def test_cutover_fence_failure_fails_closed_and_resumes_only_exact_prepared_poli
 
 def test_selector_postreplace_fsync_uncertainty_stops_api_until_recovery(monkeypatch, tmp_path, capsys):
     host, verifier, _, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     created = []
     for revision, kind in enumerate(("web_ui", "cli"), start=1):
@@ -490,7 +462,6 @@ def test_repeated_policy_lock_release_does_not_leak_directory_descriptors(monkey
 
 def test_secret_delivery_failure_never_publishes_credential(monkeypatch, tmp_path, capsys):
     host, verifier, path, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     secret = host / "already-exists.token"
     secret.write_text("do-not-clobber", encoding="ascii")
@@ -506,7 +477,6 @@ def test_secret_delivery_failure_never_publishes_credential(monkeypatch, tmp_pat
 
 def test_prepublication_failure_cleans_delivered_but_unregistered_secret(monkeypatch, tmp_path, capsys):
     host, verifier, _, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     secret = host / "temporary.token"
     original_replace = registry.os.replace
@@ -532,7 +502,6 @@ def test_prepublication_failure_cleans_delivered_but_unregistered_secret(monkeyp
 
 def test_pending_creation_failure_cleans_secret_before_any_target_intent(monkeypatch, tmp_path, capsys):
     host, verifier, _, _ = _paths(monkeypatch, tmp_path)
-    _legacy(verifier, secrets.token_hex(32))
     _admin(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys)
     secret = host / "not-registered.token"
     original = registry._atomic_publish
@@ -567,7 +536,11 @@ def test_durable_cutover_fence_stops_legacy_and_registry_corruption_has_no_fallb
     registry.FENCE_PATH.write_bytes(fence_bytes)
     registry.FENCE_PATH.chmod(0o600)
     legacy_token = secrets.token_hex(32)
-    _legacy(verifier, legacy_token)
+    registry._atomic_publish(verifier, registry._json_bytes({
+        "schema_version": 1, "principal": "presentation-operator",
+        "scopes": ["ui.client-list.write"], "canonical_origin": "https://router.example.test",
+        "token_sha256": hashlib.sha256(legacy_token.encode("ascii")).hexdigest(),
+    }))
     client = TestClient(_app(), client=("127.0.0.1", 45678), headers={"Host": admission.LOCAL_AUTHORITY})
     stopped = client.post("/presentation", headers={"Authorization": f"Bearer {legacy_token}"})
     assert stopped.status_code == 503
@@ -697,19 +670,18 @@ def test_init_and_origin_change_refuse_selector_fence_pending_and_corrupt_states
         "--canonical-origin", "https://pending.example.test"], capsys) == 2
     assert "API_CLIENT_POLICY_RECOVERY_REQUIRED" in capsys.readouterr().err
     registry.PENDING_PATH.unlink()
-    _legacy(selector, secrets.token_hex(32))
     assert main_status(monkeypatch, ["set-origin", "--expected-revision", "1",
-        "--canonical-origin", "https://new.example.test"], capsys) == 2
-    assert "API_CLIENT_ORIGIN_CHANGE_FORBIDDEN" in capsys.readouterr().err
+        "--canonical-origin", "https://new.example.test"], capsys) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] is True
     assert main_status(monkeypatch, ["init", "--canonical-origin", "https://new.example.test"], capsys) == 2
     capsys.readouterr()
-    selector.unlink()
+    selector.unlink(missing_ok=True)
     fence.write_text(json.dumps({"schema_version": 1, "registry_required": True,
         "prepared_sha256": "a" * 64}), encoding="ascii")
     fence.chmod(0o600)
     assert main_status(monkeypatch, ["init", "--canonical-origin", "https://router.example.test"], capsys) == 2
     assert "API_CLIENT_CUTOVER_REQUIRED" in capsys.readouterr().err
-    assert registry.load_policy()["policy_revision"] == 1
+    assert registry.load_policy()["policy_revision"] == 2
     registry.REGISTRY_PATH.unlink()
     with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
         registry.selector_mode()
@@ -830,9 +802,10 @@ def test_selector_version_is_exact_at_admission_admin_publication_and_recovery(m
     malformed = b'{"schema_version":2.0,"provider":"client_registry_v1"}'
     valid = registry.SELECTOR_PATH.read_bytes()
     registry.SELECTOR_PATH.write_bytes(malformed)
-    for reader in (registry.selector_mode, admin._read_selector):
-        with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
-            reader()
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
+        registry.selector_mode()
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_SELECTOR_INVALID"):
+        admin._read_selector()
     registry.SELECTOR_PATH.write_bytes(valid)
     with pytest.raises(registry.RegistryError, match="API_CLIENT_CUTOVER_STATE_INVALID"):
         registry.publish_target("selector", malformed, 3)

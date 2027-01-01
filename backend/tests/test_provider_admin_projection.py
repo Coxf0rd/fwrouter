@@ -3,6 +3,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 
+import pytest
+from _example_provider import provider_catalog as provider_catalog
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
+
 
 def test_provider_admin_member_projection_keeps_current_applied_and_preferences_separate(monkeypatch) -> None:
     from fwrouter_api.db import provider_managed as store
@@ -11,7 +16,7 @@ def test_provider_admin_member_projection_keeps_current_applied_and_preferences_
 
     binding = {
         "source_ref": "src:" + "a" * 64,
-        "provider_id": "stealthsurf",
+        "provider_id": "example",
         "logical_server_id": "logical-provider",
         "protocol": "hysteria2",
         "observed_protocol": "hysteria2",
@@ -286,13 +291,13 @@ def test_servers_and_logical_members_endpoints_project_provider_intent_locally(m
     source_ref = "src:" + "d" * 64
     binding = {
         "source_ref": source_ref,
-        "provider_id": "stealthsurf",
+        "provider_id": "example",
         "logical_server_id": "logical-provider-api",
         "protocol": "hysteria2",
     }
     with db_session() as connection:
         binding = store.save_binding(
-            connection, source_ref, "stealthsurf", "123", "logical-provider-api", "hysteria2", True,
+            connection, source_ref, "example", "123", "logical-provider-api", "hysteria2", True,
         )
         store.save_locations(connection, source_ref, [{"id": "us", "name": "United States"}])
         store.save_members(connection, source_ref, [{
@@ -356,7 +361,7 @@ def test_members_get_readvertises_previous_provider_member_without_reactivating_
     previous, current, alternative = "901", "902", "903"
     with db_session() as connection:
         connection.execute("INSERT INTO servers (server_id, server_name) VALUES (?, 'Provider vpn')", (logical_id,))
-        binding = store.save_binding(connection, ref, "stealthsurf", "123", logical_id, protocol, True)
+        binding = store.save_binding(connection, ref, "example", "123", logical_id, protocol, True)
         revision = binding["binding_revision"]
         identities = {
             member: provider_runtime_member_id(binding, member, protocol)

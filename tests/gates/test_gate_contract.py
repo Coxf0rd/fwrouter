@@ -88,10 +88,10 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(223, len(plan["selected_files"]))
+            self.assertEqual(226, len(plan["selected_files"]))
             self.assertIn("backend/tests/test_fixed_mode_source_contracts.py", plan["selected_files"])
             self.assertIn("backend/tests/test_fixed_mode_recovery.py", plan["selected_files"])
-            self.assertEqual(224, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(227, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -168,7 +168,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(224, len(self.manifest["test_files"]))
+        self.assertEqual(227, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
@@ -419,6 +419,11 @@ class GateContractTests(unittest.TestCase):
         new_rows = {row["path"]: row for row in self.manifest["test_files"]}
         expected_additions = {
             host_path,
+            "backend/tests/test_dns_events_contract.py",
+            "integrations/fw-metrics/tests/test_client_metrics.py",
+            "integrations/fw-metrics/tests/test_host_counters.py",
+            "integrations/fw-metrics/tests/test_inputs.py",
+            "integrations/fw-metrics/tests/test_publisher.py",
             "backend/tests/test_adapter_extension_points.py",
             "backend/tests/test_external_service_roles.py",
             "backend/tests/test_xray_docker_unavailable.py",
@@ -1729,7 +1734,7 @@ class GateContractTests(unittest.TestCase):
             gate.validate_manifest(invalid)
 
     def test_fixed_unit_fixture_cohort_is_exact_catalogued_and_non_native(self) -> None:
-        self.assertEqual(24, len(gate.UNIT_FIXTURE_PATHS))
+        self.assertEqual(23, len(gate.UNIT_FIXTURE_PATHS))
         self.assertEqual(len(gate.UNIT_FIXTURE_PATHS), len(set(gate.UNIT_FIXTURE_PATHS)))
         self.assertEqual(
             {
@@ -1893,6 +1898,10 @@ class GateContractTests(unittest.TestCase):
             core = destination / "core"
             adapters = core / "fwrouter_api/adapters"
             binding = adapters / "managed_components.py"
+            for family in ("metrics", "dns_events"):
+                descriptor = Path("fwrouter_api/adapters") / family / "fw_metrics.json"
+                self.assertEqual((core / descriptor).read_bytes(),
+                                 (gate.ROOT / "backend" / descriptor).read_bytes())
             self.assertEqual(tomllib.loads((core / "pyproject.toml").read_text())["project"]["version"], version)
             self.assertTrue((core / "fwrouter_api/db/schema.sql").is_file())
             self.assertFalse((core / "tests").exists())
@@ -1982,6 +1991,22 @@ class GateContractTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             module["_verify_wheel"](path, project, version)
 
+    def test_fw_metrics_readers_run_with_only_standalone_contracts(self) -> None:
+        project = gate.ROOT / "integrations/fw-metrics"
+        with tempfile.TemporaryDirectory() as temp:
+            sandbox = Path(temp)
+            sdk = sandbox / "fwrouter_api/adapters"
+            sdk.mkdir(parents=True)
+            for name in ("metrics_contract.py", "dns_events_contract.py"):
+                shutil.copyfile(gate.ROOT / "backend/fwrouter_api/adapters" / name, sdk / name)
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", "-m", "unittest", "discover", "-s", "tests"],
+                cwd=project, env={"PYTHONPATH": str(sandbox)}, stdin=subprocess.DEVNULL,
+                text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Ran 0 tests", result.stderr)
+
     def test_independent_metrics_example_runs_with_only_the_two_sdk_modules(self) -> None:
         # Backend tests deliberately prohibit subprocesses. This packaging check
         # runs the example without site-packages, credentials or Core imports.
@@ -2012,7 +2037,9 @@ class GateContractTests(unittest.TestCase):
 
     def test_wheel_verifier_checks_identity_exact_payload_and_single_wheel(self) -> None:
         descriptor = "fwrouter_api/adapters/metrics/test.json"
+        dns = "fwrouter_api/adapters/dns_events/test.json"
         source_payload = {
+            dns: b'{"events_format":"dns_events_v1"}',
             descriptor: b'{"schema_version":1}',
             "fwrouter_api/__init__.py": b"\"\"\"Synthetic package.\"\"\"\n",
             "fwrouter_api/module.py": b"VALUE = 'source'\n",
@@ -2054,6 +2081,8 @@ class GateContractTests(unittest.TestCase):
         self.assertTrue(summary["wheels"][0]["matches_current_source"])
 
         negative_cases = (
+            ("missing DNS adapter", lambda d: write_wheel(
+                d, "missing-dns.whl", payload={k: v for k, v in source_payload.items() if k != dns})),
             ("missing adapter", lambda d: write_wheel(
                 d, "missing.whl", payload={k: v for k, v in source_payload.items() if k != descriptor})),
             ("stale adapter", lambda d: write_wheel(
@@ -2887,13 +2916,13 @@ class GateContractTests(unittest.TestCase):
         import os
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch.dict(os.environ, {
-                "FWROUTER_STEALTHSURF_API_KEY": "do-not-forward",
+                "FWROUTER_EXAMPLE_API_KEY": "do-not-forward",
                 "HTTP_PROXY": "http://user:pass@example.invalid",
                 "AWS_SECRET_ACCESS_KEY": "do-not-forward",
                 "PYTHONPATH": "/opt/fwrouter-api",
             }):
                 env = gate.clean_test_environment(Path(temp))
-        self.assertNotIn("FWROUTER_STEALTHSURF_API_KEY", env)
+        self.assertNotIn("FWROUTER_EXAMPLE_API_KEY", env)
         self.assertNotIn("HTTP_PROXY", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("PYTHONPATH", env)

@@ -314,7 +314,7 @@ def _fixed_publication_owner(connection: Any, refs: frozenset[str]) -> _FixedPub
     from fwrouter_api.services.provider_managed import ProviderError, validate_provider_material_handoff
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
     from fwrouter_api.services.xray_generation_observation import (
-        fixed_routing_projection, legacy_core_runtime_fingerprint, legacy_core_unavailable_reason,
+        fixed_routing_projection, generation_core_runtime_fingerprint, generation_core_unavailable_reason,
     )
     from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
 
@@ -335,7 +335,7 @@ def _fixed_publication_owner(connection: Any, refs: frozenset[str]) -> _FixedPub
                 "SELECT 1 FROM servers WHERE server_id=? AND inventory_state='active'", (target,),
             ).fetchone()
             or handoff.get("select_logical") or _admission_fixed_workflow_pending(connection)
-            or legacy_core_unavailable_reason(connection) is not None):
+            or generation_core_unavailable_reason(connection) is not None):
         raise SubscriptionInventoryGenerationBlocked({"reason": "fixed_publication_owner_unverified"})
     try:
         fence = read_selection_fence(connection)
@@ -354,7 +354,7 @@ def _fixed_publication_owner(connection: Any, refs: frozenset[str]) -> _FixedPub
     bindings = tuple(tuple(binding[key] for key in keys) for binding in bound)
     return _FixedPublication(
         tuple(fixed_routing_projection(dict(row)).items()), fence["revision"],
-        (fence["decision_id"], latest["apply_id"], legacy_core_runtime_fingerprint(connection),
+        (fence["decision_id"], latest["apply_id"], generation_core_runtime_fingerprint(connection),
          handoff.get("source_ref"), handoff.get("operation_id"), handoff.get("revision"), bindings),
     )
 
@@ -499,7 +499,7 @@ def _claim_subscription_inventory_admission(
     """Issue a pending capability or an explicitly selected verified capability.
 
     The strict verified proof-refresh form is reserved for the explicit
-    proof-only legacy admission owner. The ordinary verified publication form
+    inventory admission operation. The ordinary verified publication form
     is used after a real inventory refresh advances the revision while the
     inventory digest remains equal to its previously verified digest. Promotion
     may attach fresh proof, but does not require full native proof for the
@@ -672,10 +672,10 @@ def _promote_subscription_inventory_generation(admission: Any) -> dict[str, Any]
         return {"ok": False, "reason": "native_receipt_unverified"}
     if admission.proof_only_source_fingerprint is not None:
         from fwrouter_api.services.xray_subscription_service import (
-            _legacy_admission_runtime_fences_match,
+            _generation_admission_runtime_fences_match,
         )
-        if not _legacy_admission_runtime_fences_match(admission):
-            return {"ok": False, "reason": "legacy_admission_fence_changed"}
+        if not _generation_admission_runtime_fences_match(admission):
+            return {"ok": False, "reason": "generation_admission_fence_changed"}
     # The receipt is an additional read-only verification capability, not a new
     # prerequisite for the established inventory promotion path. Legacy source
     # or Core state may lack enough durable proof to qualify; retain the existing
@@ -720,9 +720,9 @@ def _commit_inventory_promotion(admission: _SubscriptionInventoryAdmission, nati
             # across the SQLite commit boundary.
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
             from fwrouter_api.services.xray_subscription_service import (
-                _legacy_admission_core_runtime_fingerprint,
-                _legacy_admission_core_unavailable_reason,
-                _legacy_admission_source_fingerprint,
+                _generation_admission_core_runtime_fingerprint,
+                _generation_admission_core_unavailable_reason,
+                _generation_admission_source_fingerprint,
             )
             latest_apply = connection.execute(
                 "SELECT apply_id, status FROM apply_versions ORDER BY created_at DESC, apply_id DESC LIMIT 1",
@@ -737,22 +737,22 @@ def _commit_inventory_promotion(admission: _SubscriptionInventoryAdmission, nati
                 "active_auto_server_id, desired_mode, applied_mode, selective_default, apply_state, updated_at "
                 "FROM routing_global_state WHERE id=1",
             ).fetchone()
-            core_unavailable = _legacy_admission_core_unavailable_reason(connection)
+            core_unavailable = _generation_admission_core_unavailable_reason(connection)
             if core_unavailable is not None:
                 return {"ok": False, "reason": core_unavailable}
             if (
-                _legacy_admission_source_fingerprint(connection) != admission.proof_only_source_fingerprint
+                _generation_admission_source_fingerprint(connection) != admission.proof_only_source_fingerprint
                 or durable_fence.get("revision") != admission.proof_only_selection_revision
                 or durable_fence.get("decision_id") != admission.proof_only_selection_decision_id
                 or durable_routing is None
                 or dict(durable_routing) != admission.proof_only_routing_snapshot
-                or _legacy_admission_core_runtime_fingerprint(connection)
+                or _generation_admission_core_runtime_fingerprint(connection)
                 != admission.proof_only_core_runtime_fingerprint
                 or latest_apply is None or latest_apply["status"] != "applied"
                 or str(latest_apply["apply_id"]) != admission.proof_only_core_apply_id
                 or owned_apply is None or owned_apply["status"] != "applied"
             ):
-                return {"ok": False, "reason": "legacy_admission_fence_changed"}
+                return {"ok": False, "reason": "generation_admission_fence_changed"}
         current = _read_subscription_native_generation(connection)
         if not _delete_publication_matches(connection, current, admission):
             return {"ok": False, "reason": "inventory_generation_stale"}
@@ -918,36 +918,6 @@ def _server_to_metadata(server: Any) -> dict[str, Any]:
     }
 
 
-def _server_from_metadata(payload: dict[str, Any]) -> Any | None:
-    if not isinstance(payload, dict):
-        return None
-
-    server_id = str(payload.get("server_id") or "").strip()
-    server_name = str(payload.get("server_name") or server_id).strip()
-    if not server_id or not server_name:
-        return None
-
-    from fwrouter_api.adapters.subscription import SubscriptionServer
-
-    raw = payload.get("raw")
-    return SubscriptionServer(
-        server_id=server_id,
-        server_name=server_name,
-        provider_name=payload.get("provider_name"),
-        country_code=payload.get("country_code"),
-        region=payload.get("region"),
-        raw=raw if isinstance(raw, dict) else {},
-        protocol=payload.get("protocol"),
-        host=payload.get("host"),
-        port=payload.get("port"),
-        transport=payload.get("transport"),
-        raw_identity=payload.get("raw_identity"),
-        parser_format=payload.get("parser_format"),
-        source_format=payload.get("source_format"),
-        runtime_name=payload.get("runtime_name"),
-    )
-
-
 def _subscription_sources(metadata: dict[str, Any] | None) -> list[dict[str, Any]]:
     subscription = metadata.get("subscriptions") if isinstance(metadata, dict) else None
     items = subscription.get("items") if isinstance(subscription, dict) else None
@@ -1053,19 +1023,13 @@ def _subscription_url_for_source_ref(source_ref: str, state: dict[str, Any] | No
         url = str(source.get("url") or "").strip()
         if url and _source_id(url) == normalized_ref and bool(source.get("enabled", True)):
             return url
-    legacy_url = str((state or {}).get("url") or "").strip()
-    if legacy_url and _source_id(legacy_url) == normalized_ref:
-        return legacy_url
     return None
 
 
 def _saved_subscription_urls(state: dict[str, Any] | None = None) -> list[str]:
     state = state or get_subscription_state()
     metadata = state.get("metadata") if isinstance(state, dict) else None
-    urls: list[Any] = _subscription_registry_urls_from_metadata(metadata)
-    if isinstance(state, dict) and state.get("url"):
-        urls.append(state.get("url"))
-    return normalize_subscription_urls(urls)["urls"]
+    return _subscription_registry_urls_from_metadata(metadata)
 
 
 def _merge_source_metadata(
@@ -1137,6 +1101,12 @@ def _merge_source_metadata(
             }
         )
 
+    # Saving or refreshing a peer must not silently delete disabled sources.
+    submitted = set(urls)
+    source_items.extend(
+        source for url, source in existing_by_url.items()
+        if not source["enabled"] and url not in submitted
+    )
     metadata["batch"] = batch
     metadata["subscriptions"] = {
         "version": 1,
@@ -1144,18 +1114,6 @@ def _merge_source_metadata(
         "items": source_items,
     }
     return metadata
-
-
-def _last_good_union_from_sources(sources: list[dict[str, Any]]) -> list[Any]:
-    merged: dict[str, Any] = {}
-    for source in sources:
-        if not bool(source.get("enabled", True)):
-            continue
-        for server_payload in source.get("servers") or []:
-            server = _server_from_metadata(server_payload)
-            if server is not None:
-                merged.setdefault(server.server_id, server)
-    return list(merged.values())
 
 
 def compact_subscription_metadata(
@@ -1214,6 +1172,18 @@ def compact_subscription_metadata(
         }
         public["subscriptions"]["items"] = public_items
     return public
+
+
+def public_subscription_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Expose registry availability and safe source references, never the primary URL."""
+    if state is None:
+        return None
+    public = dict(state)
+    public.pop("url", None)
+    public["url_saved"] = bool(_subscription_registry_urls_from_metadata(state.get("metadata")))
+    if "metadata" in state:
+        public["metadata"] = compact_subscription_metadata(state["metadata"], redact_urls=True)
+    return redact_subscription_public_value(public)
 
 
 def validate_subscription_url(url: str | None) -> dict[str, Any]:
@@ -1394,19 +1364,97 @@ def _subscription_snapshot_commit(*, expected_revision: int, expected_state_fing
         yield expected_revision
 
 
-def subscription_registry_import_plan(state: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Describe whether legacy subscription URL state still needs explicit import."""
-
-    state = state or get_subscription_state()
-    metadata = state.get("metadata") if isinstance(state, dict) else None
-    registry_urls = _subscription_registry_urls_from_metadata(metadata if isinstance(metadata, dict) else None)
-    legacy_url = str((state or {}).get("url") or "").strip()
-    return {
-        "needed": bool(legacy_url and legacy_url not in registry_urls),
-        "legacy_url_saved": bool(legacy_url),
-        "registry_urls_count": len(registry_urls),
-        "action": "post_subscription_with_legacy_url" if legacy_url and legacy_url not in registry_urls else "none",
+def normalize_subscription_registry(state: dict[str, Any]) -> dict[str, Any]:
+    """Convert URL-only storage at upgrade/import boundaries. An existing registry wins."""
+    if state.get("url_redacted"):
+        return {**state, "url": None, "metadata": None, "error_message": None}
+    if state.get("url") is not None and not isinstance(state["url"], str):
+        raise ValueError("SUBSCRIPTION_URL_INVALID")
+    url = str(state.get("url") or "").strip()
+    metadata = state.get("metadata")
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        raise ValueError("SUBSCRIPTION_METADATA_INVALID")
+    if "subscriptions" in metadata:
+        registry = metadata["subscriptions"]
+        if not isinstance(registry, dict) or not isinstance(registry.get("items"), list):
+            raise ValueError("SUBSCRIPTION_REGISTRY_INVALID")
+        version = registry.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError("SUBSCRIPTION_REGISTRY_VERSION_UNSUPPORTED")
+        # A string such as "false" must never enable a saved source on import.
+        items = registry["items"]
+        if any(not isinstance(item, dict) or not isinstance(item.get("url"), str)
+               or type(item.get("enabled", True)) is not bool for item in items):
+            raise ValueError("SUBSCRIPTION_REGISTRY_INVALID")
+        sources = _subscription_sources(metadata)
+        if len(sources) != len(items):
+            raise ValueError("SUBSCRIPTION_REGISTRY_DUPLICATE_OR_EMPTY_SOURCE")
+        enabled = [source["url"] for source in sources if source["enabled"]]
+        primary = url if url in enabled else next(iter(enabled), None)
+        registry = {**registry, "version": version, "items": sources}
+        return {**state, "url": primary, "metadata": {**metadata, "subscriptions": registry}}
+    if not url:
+        return state
+    source = {
+        "url": url,
+        "enabled": True,
+        "status": state.get("status") or "idle",
+        "last_refresh_at": state.get("last_refresh_at"),
+        "last_success_at": state.get("last_success_at"),
+        "last_error_code": state.get("error_code"),
+        "last_error_message": state.get("error_message"),
+        "servers_count": 0,
+        "servers": [],
     }
+    registry = {"version": 1, "items": [source]}
+    return {**state, "url": url, "metadata": {**metadata, "subscriptions": registry}}
+
+
+@xray_writer_guarded
+def upgrade_subscription_registry() -> dict[str, Any]:
+    """Upgrade saved sources without fetching data or assigning unproven ownership."""
+    with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT url, status, last_refresh_at, last_success_at, error_code,
+                      error_message, metadata_json FROM subscription_state WHERE id = 1"""
+        ).fetchone()
+        state = dict(row) if row is not None else {}
+        raw = state.pop("metadata_json", None)
+        state["metadata"] = json.loads(raw) if raw else None
+        normalized = normalize_subscription_registry(state)
+        result = {
+            "changed": normalized != state,
+            "sources_count": len(_subscription_sources(normalized["metadata"])),
+        }
+        if normalized != state:
+            connection.execute(
+                "UPDATE subscription_state SET url = ?, metadata_json = ? WHERE id = 1",
+                (normalized["url"], _json_dumps(normalized["metadata"])),
+            )
+        # A synthetic owner can keep a server selected forever after all real
+        # memberships expire. Never infer ownership or delete the server itself.
+        placeholder = "legacy:unknown"
+        if connection.execute(
+            "SELECT 1 FROM subscription_server_memberships WHERE source_id=? AND source_url=? LIMIT 1",
+            (placeholder, placeholder),
+        ).fetchone():
+            if (not _subscription_inventory_checkpoint_write_gate().get("ok")
+                    or connection.execute(
+                        """SELECT 1 FROM settings WHERE key=? AND CASE WHEN json_valid(value_json)
+                              THEN json_type(value_json, '$.delete_owner') IS NOT NULL ELSE 1 END""",
+                        (SUBSCRIPTION_NATIVE_GENERATION_KEY,),
+                    ).fetchone()):
+                return {**result, "membership_upgrade_deferred": True}
+            retired = connection.execute(
+                "DELETE FROM subscription_server_memberships WHERE source_id=? AND source_url=?",
+                (placeholder, placeholder),
+            ).rowcount
+            _write_subscription_inventory_candidate(connection, force_pending=True)
+            result.update(changed=True, retired_placeholders=retired)
+        return result
 
 
 @xray_writer_guarded
@@ -1660,9 +1708,7 @@ def delete_subscription_source_intent(
     metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
     sources = _subscription_sources(metadata)
     match = next((item for item in sources if _source_id(str(item.get("url") or "")) == normalized_ref), None)
-    legacy_primary_url = str(state.get("url") or "").strip()
-    if match is None and legacy_primary_url and _source_id(legacy_primary_url) == normalized_ref:
-        match = {"url": legacy_primary_url, "enabled": True}
+    primary_url = str(state.get("url") or "").strip()
     if match is None:
         return {"ok": False, "error_code": "SUBSCRIPTION_SOURCE_NOT_FOUND", "message": "Saved subscription source was not found."}
 
@@ -1719,8 +1765,6 @@ def delete_subscription_source_intent(
         }
 
     remaining = [item for item in sources if _source_id(item["url"]) != normalized_ref]
-    if not sources and legacy_primary_url:
-        remaining = []
     next_primary = next((str(item.get("url") or "").strip() for item in remaining if item.get("enabled", True)), None)
     next_primary = next_primary or None
     next_metadata = dict(metadata)
@@ -1728,16 +1772,6 @@ def delete_subscription_source_intent(
     next_registry = dict(registry)
     next_registry["items"] = remaining
     next_metadata["subscriptions"] = next_registry
-    remaining_servers_by_url: dict[str, list[Any]] = {}
-    remaining_servers: dict[str, Any] = {}
-    for source in remaining:
-        parsed_servers = [
-            server for payload in source.get("servers") or []
-            if (server := _server_from_metadata(payload)) is not None
-        ]
-        remaining_servers_by_url[source["url"]] = parsed_servers
-        for server in parsed_servers:
-            remaining_servers.setdefault(server.server_id, server)
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
     with xray_writer_guard(timeout_seconds=5.0):
@@ -1763,8 +1797,7 @@ def delete_subscription_source_intent(
             current_state = get_subscription_state()
             current_metadata = current_state.get("metadata") if isinstance(current_state.get("metadata"), dict) else {}
             if not any(_source_id(str(item.get("url") or "")) == normalized_ref for item in _subscription_sources(current_metadata)):
-                if _source_id(str(current_state.get("url") or "")) != normalized_ref:
-                    return {"ok": False, "error_code": "VPN_AUTO_SELECTION_SNAPSHOT_STALE", "message": "Subscription sources changed during deletion preflight."}
+                return {"ok": False, "error_code": "VPN_AUTO_SELECTION_SNAPSHOT_STALE", "message": "Subscription sources changed during deletion preflight."}
             active_xray_overrides = _active_xray_server_override_count(connection, orphaned)
             if active_xray_overrides:
                 return {
@@ -1834,7 +1867,7 @@ def delete_subscription_source_intent(
                 "needs_auto_verification": needs_auto_verification, "orphaned_servers_count": len(orphaned),
             }
             inventory = _upsert_subscription_servers(
-                list(remaining_servers.values()), servers_by_url=remaining_servers_by_url,
+                [], servers_by_url={},
                 expected_selection_revision=expected_fence["revision"],
                 delete_transaction=(connection, pool_before), delete_owner=owner if job_id is not None else None,
             )
@@ -1846,7 +1879,7 @@ def delete_subscription_source_intent(
         "ok": True,
         "source_ref": source_ref,
         "deleted": True,
-        "previous_primary_source_ref": _source_id(legacy_primary_url) if legacy_primary_url else None,
+        "previous_primary_source_ref": _source_id(primary_url) if primary_url else None,
         "primary_source_ref": _source_id(next_primary) if next_primary else None,
         "orphaned_server_ids": sorted(orphaned),
         "orphaned_servers_count": len(orphaned),
@@ -1969,7 +2002,7 @@ def _entry_identity_hash(server: Any) -> str:
 def _upsert_subscription_servers(
     servers: list[Any],
     *,
-    servers_by_url: dict[str, list[Any]] | None = None,
+    servers_by_url: dict[str, list[Any]],
     expected_selection_revision: int | None = None,
     expected_subscription_state_fingerprint: str | None = None,
     provider_handoffs: list[dict[str, Any]] | None = None,
@@ -1979,7 +2012,11 @@ def _upsert_subscription_servers(
     """Store parsed subscription servers and source memberships."""
 
     seen_ids = {server.server_id for server in servers}
-    source_map = servers_by_url or {}
+    source_map = servers_by_url
+    if not source_map and delete_transaction is None:
+        raise ValueError("SUBSCRIPTION_SOURCE_REQUIRED")
+    if seen_ids != {server.server_id for batch in source_map.values() for server in batch}:
+        raise ValueError("SUBSCRIPTION_MEMBERSHIP_MISMATCH")
 
     checkpoint_gate = _subscription_inventory_checkpoint_write_gate()
     if not checkpoint_gate.get("ok"):
@@ -2090,7 +2127,6 @@ def _upsert_subscription_servers(
         sync_logical_topology(connection, servers)
 
         removed_membership_count = 0
-        legacy_membership_deactivated_count = 0
         removed_membership_ids_by_source: dict[str, set[str]] = {}
         if source_map:
             for source_url, source_servers in source_map.items():
@@ -2171,83 +2207,28 @@ def _upsert_subscription_servers(
                         server_id=server.server_id,
                         display_name=server.server_name,
                     )
-            legacy_membership_deactivated_count = connection.execute(
-                """
-                UPDATE subscription_server_memberships
-                SET is_active = 0,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE source_url LIKE 'legacy:%'
-                  AND is_active = 1
-                """
-            ).rowcount
+            # Only a successfully refreshed source can withdraw its memberships.
+            # Unrelated and failed sources keep their committed last-good inventory.
+            source_ids = tuple(removed_membership_ids_by_source)
+            placeholders = ", ".join("?" for _ in source_ids)
             connection.execute(
-                """
+                f"""
                 UPDATE servers
-                SET
-                    inventory_state = 'missing',
+                SET inventory_state = 'missing',
                     missing_since = COALESCE(missing_since, CURRENT_TIMESTAMP),
                     updated_at = CURRENT_TIMESTAMP
                 WHERE COALESCE(provider_name, '') = 'subscription'
                   AND inventory_state = 'active'
-                  AND server_id NOT IN (
-                      SELECT server_id
-                      FROM subscription_server_memberships
-                      WHERE is_active = 1
+                  AND server_id IN (
+                      SELECT server_id FROM subscription_server_memberships
+                      WHERE source_id IN ({placeholders}) AND is_active = 0
                   )
                   AND server_id NOT IN (
-                      SELECT server_id FROM server_custom_https_proxy
+                      SELECT server_id FROM subscription_server_memberships WHERE is_active = 1
                   )
-                """
-            )
-        else:
-            # Compatibility path for last-good metadata fallback. Keep old union
-            # semantics when no concrete source refresh is available.
-            if seen_ids:
-                placeholders = ", ".join("?" for _ in seen_ids)
-                connection.execute(
-                    f"""
-                    UPDATE servers
-                    SET
-                        inventory_state = 'missing',
-                        missing_since = COALESCE(missing_since, CURRENT_TIMESTAMP),
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE COALESCE(provider_name, '') = 'subscription'
-                      AND inventory_state = 'active'
-                      AND server_id NOT IN ({placeholders})
-                      AND server_id NOT IN (
-                          SELECT server_id FROM server_custom_https_proxy
-                      )
-                    """,
-                    tuple(sorted(seen_ids)),
-                )
-            else:
-                connection.execute(
-                    """
-                    UPDATE servers
-                    SET
-                        inventory_state = 'missing',
-                        missing_since = COALESCE(missing_since, CURRENT_TIMESTAMP),
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE COALESCE(provider_name, '') = 'subscription'
-                      AND inventory_state = 'active'
-                      AND server_id NOT IN (
-                          SELECT server_id FROM server_custom_https_proxy
-                      )
-                    """
-                )
-
-        if source_map and seen_ids:
-            placeholders = ", ".join("?" for _ in seen_ids)
-            connection.execute(
-                f"""
-                UPDATE servers
-                SET
-                    inventory_state = 'active',
-                    missing_since = NULL,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE server_id IN ({placeholders})
+                  AND server_id NOT IN (SELECT server_id FROM server_custom_https_proxy)
                 """,
-                tuple(sorted(seen_ids)),
+                source_ids,
             )
 
         # active_auto_server_id is persistent selection intent. Runtime-safe
@@ -2305,13 +2286,12 @@ def _upsert_subscription_servers(
     return {
         "seen_count": len(seen_ids),
         "active_count": active_count,
-            "missing_count": missing_count,
-            "vpn_auto_seeded_count": vpn_auto_seeded_count,
-            "removed_membership_count": removed_membership_count,
-            "legacy_membership_deactivated_count": legacy_membership_deactivated_count,
-            "stale_active_auto_cleared_count": stale_active_auto_cleared_count,
-            "preference_transfer_count": preference_transfer_count,
-        }
+        "missing_count": missing_count,
+        "vpn_auto_seeded_count": vpn_auto_seeded_count,
+        "removed_membership_count": removed_membership_count,
+        "stale_active_auto_cleared_count": stale_active_auto_cleared_count,
+        "preference_transfer_count": preference_transfer_count,
+    }
 
 
 def _carry_forward_subscription_server_preferences(
@@ -2597,32 +2577,7 @@ def refresh_subscription_inventory_batch(
         next_metadata.update({key: value for key, value in metadata.items() if key != "subscriptions"})
         next_metadata["batch"] = batch_summary
 
-    merged_servers = list(merged_servers_by_id.values())
-    targeted_servers = list(merged_servers)
-    if only_source_ref is not None:
-        # A targeted fetch replaces only its own normalized inventory. Retain
-        # the peers' last-good nodes in the effective union without refreshing
-        # their memberships or pretending they were fetched.
-        targeted_url = _subscription_url_for_source_ref(only_source_ref, state_before)
-        for source in _subscription_sources(next_metadata):
-            source_url = str(source.get("url") or "").strip()
-            if not source_url or source_url == targeted_url:
-                continue
-            for server in [
-                _server_from_metadata(payload)
-                for payload in source.get("servers") or []
-                if isinstance(payload, dict)
-            ]:
-                if server is not None:
-                    merged_servers_by_id.setdefault(server.server_id, server)
-        merged_servers = list(merged_servers_by_id.values())
-    if errors:
-        for server in _last_good_union_from_sources(_subscription_sources(next_metadata)):
-            merged_servers_by_id.setdefault(server.server_id, server)
-        merged_servers = list(merged_servers_by_id.values())
-
     existing_server_ids = _existing_server_ids(set(merged_servers_by_id.keys()))
-    inventory_servers = targeted_servers if only_source_ref is not None else merged_servers
     inventory = None
     imported_servers = max(0, len(merged_servers_by_id) - len(existing_server_ids))
     added_subscriptions = sum(1 for item in items if item.get("ok"))
@@ -2639,14 +2594,13 @@ def refresh_subscription_inventory_batch(
             expected_state_fingerprint=expected_subscription_fingerprint,
             provider_handoffs=provider_handoffs,
         ):
-            if merged_servers or servers_by_url:
-                inventory = _upsert_subscription_servers(
-                    inventory_servers,
-                    servers_by_url=servers_by_url,
-                    expected_selection_revision=expected_selection_revision,
-                    expected_subscription_state_fingerprint=expected_subscription_fingerprint,
-                    provider_handoffs=provider_handoffs,
-                )
+            inventory = _upsert_subscription_servers(
+                list(merged_servers_by_id.values()),
+                servers_by_url=servers_by_url,
+                expected_selection_revision=expected_selection_revision,
+                expected_subscription_state_fingerprint=expected_subscription_fingerprint,
+                provider_handoffs=provider_handoffs,
+            )
             with db_session() as connection:
                 connection.execute(
                 """
@@ -2703,13 +2657,8 @@ def refresh_subscription_inventory_batch(
             expected_state_fingerprint=expected_subscription_fingerprint,
             provider_handoffs=provider_handoffs,
         ):
-            last_good_servers = _last_good_union_from_sources(_subscription_sources(next_metadata))
-            inventory = (_upsert_subscription_servers(
-                last_good_servers,
-                expected_selection_revision=expected_selection_revision,
-                expected_subscription_state_fingerprint=expected_subscription_fingerprint,
-                provider_handoffs=provider_handoffs,
-            ) if last_good_servers else None)
+            # A failed observation updates diagnostics only. No inventory generation
+            # or last-seen timestamp is published from a cached server snapshot.
             with db_session() as connection:
                 connection.execute(
                 """
@@ -2791,11 +2740,14 @@ def refresh_subscription_inventory(
 
     state = get_subscription_state()
     expected_subscription_fingerprint = subscription_state_fingerprint(state)
-    requested_urls = normalize_subscription_urls([*_saved_subscription_urls(state), url] if url else _saved_subscription_urls(state))["urls"]
+    saved_urls = _saved_subscription_urls(state)
+    requested_urls = normalize_subscription_urls([*saved_urls, url])["urls"] if url else saved_urls
     if len(requested_urls) > 1:
         return refresh_subscription_inventory_batch([url] if url else requested_urls)
 
-    refresh_url = (url or state.get("url") or "").strip()
+    if not requested_urls:
+        return refresh_subscription_inventory_batch([])
+    refresh_url = (url or requested_urls[0]).strip()
     existing_metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else None
 
     validation = validate_subscription_url(refresh_url)

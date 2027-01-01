@@ -13,8 +13,6 @@ const inventory = read("static/js/fwrouter-settings-inventory.js");
 const common = read("static/js/fwrouter-common.js");
 const events = read("static/js/fwrouter-settings-events.js");
 const adminCss = read("static/css/admin-view.css");
-const ha = read("../integrations/homeassistant/packages/fwrouter_control.yaml");
-const action = read("../integrations/homeassistant/scripts/fwrouter_action.py");
 
 assert.match(settings, /const display = String\(item\?\.display_label \|\| ""\)/);
 assert.match(settings, /safeOriginLabel/);
@@ -69,18 +67,9 @@ assert.match(inventory, /data-settings-delete-kind="\$\{escapeHtml\(deleteAction
 assert.match(common, /error\.result = job\?\.result \|\| null/);
 assert.match(events, /if \(result === "partial"\) return "warning"/);
 
-assert.match(ha, /enabled_candidate_names/);
-assert.match(ha, /not lower\.startswith\(\('sub:', 'server:', 'member:'/);
-assert.match(ha, /trigger\.to_state\.context\.user_id is not none/);
-assert.match(ha, /trigger\.to_state\.context\.parent_id is none/);
-assert.match(ha, /enabled_candidate_ids'\) is not string[\s\S]*enabled_candidate_ids'\) is not mapping/);
-assert.match(ha, /ns\.server_id if ns\.matches == 1 else ''/);
-assert.match(action, /effective_route_change=\{effective_status\}/);
-assert.doesNotMatch(action, /effective_name\s*=/);
-
 for (const code of ["eu", "ae", "ar"]) {
   const asset = read(`static/flags/${code}.svg`);
   assert.match(asset, /^<svg\b/);
 }
 
-console.log("subscription refresh, state projection, HA and flag presentation contract ok");
+console.log("subscription refresh, state projection and flag presentation contract ok");

@@ -10,7 +10,7 @@ from fwrouter_api.services.auto_eligibility import (
     auto_eligible_sql,
     exclusive_pool_sql,
     provider_internal_member_sql,
-    provider_managed_legacy_sql,
+    provider_managed_sql,
     server_is_in_exclusive_pool,
 )
 from fwrouter_api.services.subject_taxonomy import explicit_external_client_allows_virtual_vpn_auto as explicit_external_client_allows_virtual_vpn_auto
@@ -112,7 +112,7 @@ def _normalize_vpn_auto_priority(value: Any) -> tuple[bool, int | None, str | No
 def _preference_target_error(connection: Any, server_id: str) -> dict[str, Any] | None:
     row = connection.execute(
         f"""SELECT s.inventory_state, COALESCE(p.manually_deleted_at, '') AS manually_deleted_at,
-                   ({provider_managed_legacy_sql()}) AS provider_managed_legacy,
+                   ({provider_managed_sql()}) AS provider_managed,
                    ({provider_internal_member_sql()}) AS provider_internal_member
             FROM servers s LEFT JOIN server_preferences p ON p.server_id=s.server_id
             WHERE s.server_id=?""",
@@ -120,8 +120,8 @@ def _preference_target_error(connection: Any, server_id: str) -> dict[str, Any] 
     ).fetchone()
     if row is None or str(row["inventory_state"] or "") != "active":
         return {"error_code": "SERVER_NOT_FOUND_OR_INACTIVE", "error_message": f"Server is not active in full inventory: {server_id}"}
-    if row["provider_managed_legacy"] or row["provider_internal_member"]:
-        return {"error_code": "SERVER_PROVIDER_MANAGED" if row["provider_managed_legacy"] else "SERVER_INTERNAL_MEMBER",
+    if row["provider_managed"] or row["provider_internal_member"]:
+        return {"error_code": "SERVER_PROVIDER_MANAGED" if row["provider_managed"] else "SERVER_INTERNAL_MEMBER",
                 "error_message": "Server is not an independent selectable target."}
     if row["manually_deleted_at"]:
         return {"error_code": "SERVER_MANUALLY_DELETED", "error_message": f"Server is manually deleted: {server_id}"}

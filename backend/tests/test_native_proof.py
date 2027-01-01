@@ -74,14 +74,19 @@ def test_adapter_sdk_and_descriptors_are_covered_by_both_backend_manifests(tmp_p
     backend = REPO_ROOT / "backend"
     root = tmp_path / "candidate"
     metrics = Path("fwrouter_api/adapters/metrics")
+    dns = metrics.with_name("dns_events")
     entries = {
         Path("fwrouter_api/adapters/registry.py"),
         Path("fwrouter_api/adapters/metrics_contract.py"),
         Path("fwrouter_api/services/adapter_catalog.py"),
         metrics / "__init__.py",
+        dns / "__init__.py",
+        dns.with_name("dns_events_contract.py"),
+        *(p.relative_to(backend) for p in (backend / dns).glob("*.json")),
         *(p.relative_to(backend) for p in (backend / metrics).glob("*.json")),
     }
-    assert {metrics / "standard_http_v1.json", metrics / "minis_metrics.json"} <= entries
+    assert {metrics / "standard_http_v1.json",
+            metrics / "fw_metrics.json", dns / "fw_metrics.json"} <= entries
     for relative in entries:
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -672,7 +677,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
     source_fingerprint = "5" * 64
     digest = "6" * 64
     checkpoint = {
-        "operation_mode": "proof_only_legacy_admission", "operation_id": "4" * 32,
+        "operation_mode": "proof_only_generation_admission", "operation_id": "4" * 32,
         "phase": "proof_complete", "require_native_proof": True,
         "candidate_digest": digest, "candidate_revision": 61,
         "source_fingerprint": source_fingerprint, "selection_revision": 9,
@@ -683,7 +688,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
         lambda _adapter: checkpoint_path,
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.xray_subscription_service._legacy_admission_checkpoint_payload",
+        "fwrouter_api.services.xray_subscription_service._generation_admission_checkpoint_payload",
         lambda _path: checkpoint.copy(),
     )
     db = {
@@ -743,7 +748,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
         {**checkpoint, "selection_revision": 8},
     ):
         monkeypatch.setattr(
-            "fwrouter_api.services.xray_subscription_service._legacy_admission_checkpoint_payload",
+            "fwrouter_api.services.xray_subscription_service._generation_admission_checkpoint_payload",
             lambda _path, value=invalid_checkpoint: value,
         )
         with pytest.raises(ValueError):
@@ -1124,7 +1129,7 @@ def test_existing_receipt_writer_output_is_consumable_for_each_supported_owner_p
 
     assert fingerprint.write_mihomo_reconcile_fingerprint_state(
         fingerprint=profiles[profile_name],
-        result={"reconcile_reason": "proof_only_legacy_admission" if profile_name == "proof_only_generation" else "normal"},
+        result={"reconcile_reason": "proof_only_generation_admission" if profile_name == "proof_only_generation" else "normal"},
         native_proof={"native_top_level_rules_match": True, "selector_membership_matches": True,
                       "guarded_rules_match": True},
         expected_active_hash="c" * 64,

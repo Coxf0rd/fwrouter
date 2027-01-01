@@ -20,6 +20,7 @@ from fwrouter_api.services.scoped_egress import (
     summarize_scoped_subjects,
 )
 from fwrouter_api.services.subject_policy import enrich_subject_with_effective_state
+from fwrouter_api.services.subscription import normalize_subscription_registry
 
 
 def _snapshot_bypass_state(settings_rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -153,7 +154,9 @@ def _plan_control_plane_import(
     subject_server_overrides = [
         dict(row) for row in (state.get("subject_server_overrides") or []) if isinstance(row, dict)
     ]
-    subscription_state = dict(state.get("subscription_state") or {})
+    subscription_state = (
+        normalize_subscription_registry(state.get("subscription_state") or {}) if validation["ok"] else {}
+    )
     rules_snapshot = state.get("rules") if isinstance(state.get("rules"), dict) else {}
     rules_content = rules_snapshot.get("content") if isinstance(rules_snapshot.get("content"), dict) else {}
     current_rules_paths = get_manual_rules_texts()

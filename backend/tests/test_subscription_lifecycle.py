@@ -15,6 +15,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+from _example_provider import provider_catalog as provider_catalog
 
 import fwrouter_api.adapters.subscription as subscription_adapter_module
 import fwrouter_api.adapters.protocol_integration as protocol_integration_module
@@ -22,7 +23,7 @@ import fwrouter_api.routes.subscription as subscription_route
 import fwrouter_api.services.subscription_refresh_job as subscription_refresh_job
 from fwrouter_api.adapters.subscription import (
     CLIENT_COMPATIBLE_PROFILE,
-    LEGACY_FLCLASH_PROFILE,
+    SubscriptionRequestProfile,
     HttpMihomoSubscriptionAdapter,
     SubscriptionRefreshResult,
     SubscriptionRefreshStatus,
@@ -46,7 +47,7 @@ from fwrouter_api.services.subscription import (
     refresh_subscription_inventory_batch,
     refresh_subscription_inventory,
     save_subscription_url,
-    subscription_registry_import_plan,
+    upgrade_subscription_registry,
     validate_subscription_url,
 )
 from fwrouter_api.services.server_state import ensure_routing_global_state
@@ -200,7 +201,8 @@ def test_subscription_detection_identifies_base64_uri_subscription() -> None:
 
     assert detection.detected_format == "base64_subscription"
     assert detection.raw_entry_count == 1
-    assert detection.parseable_by_current_parser is False
+    assert detection.parseable_by_current_parser is True
+    assert detection.unsupported_reason is None
 
 
 def test_subscription_detection_identifies_plain_uri_lines() -> None:
@@ -211,7 +213,8 @@ def test_subscription_detection_identifies_plain_uri_lines() -> None:
 
     assert detection.detected_format == "plain_uri_lines"
     assert detection.raw_entry_count == 2
-    assert detection.parseable_by_current_parser is False
+    assert detection.parseable_by_current_parser is True
+    assert detection.unsupported_reason is None
 
 
 def test_subscription_detection_identifies_json_profile() -> None:
@@ -221,7 +224,8 @@ def test_subscription_detection_identifies_json_profile() -> None:
 
     assert detection.detected_format == "json_profile"
     assert detection.raw_entry_count == 2
-    assert detection.parseable_by_current_parser is False
+    assert detection.parseable_by_current_parser is True
+    assert detection.unsupported_reason is None
 
 
 def test_subscription_detection_marks_provider_placeholder() -> None:
@@ -238,41 +242,37 @@ def test_subscription_detection_marks_provider_placeholder() -> None:
 
 
 def test_subscription_fetch_profiles_preserve_device_headers(monkeypatch) -> None:
-    _install_fake_http(
-        monkeypatch,
-        _fake_response("proxies:\n  - name: alpha\n    type: vless\n"),
+    _install_fake_http(monkeypatch, _fake_response("proxies: []"))
+    monkeypatch.setattr(subscription_adapter_module, "private_setting", lambda name, default: {
+        "x-device-model": "example-device", "x-hwid": "fixture-id", "invalid": 123,
+    })
+    profile = SubscriptionRequestProfile(
+        name="custom", user_agent="fixture/1", headers=subscription_adapter_module._private_device_headers(),
     )
-    adapter = HttpMihomoSubscriptionAdapter()
-
-    result = adapter.fetch_with_profile(
-        "https://example.test/sub",
-        request_profile=LEGACY_FLCLASH_PROFILE,
-    )
-
-    headers = _FakeHttpClient.calls[0]["headers"]
+    result = HttpMihomoSubscriptionAdapter().fetch_with_profile("https://example.test/sub", request_profile=profile)
     assert result.ok is True
-    assert headers["User-Agent"] == "FlClashX/1.0.0"
-    assert headers["x-hwid"] == "fwrouter-v2-minis"
-    assert headers["x-device-model"] == "FWRouter v2 minis"
+    assert _FakeHttpClient.calls[0]["headers"] == {
+        "User-Agent": "fixture/1", "x-device-model": "example-device", "x-hwid": "fixture-id",
+    }
 
 
-def test_subscription_request_profiles_have_independent_headers(monkeypatch) -> None:
-    _install_fake_http(
-        monkeypatch,
-        _fake_response("proxies:\n  - name: alpha\n    type: vless\n"),
-        _fake_response("vless://uuid@one.example:443#alpha"),
-    )
-    adapter = HttpMihomoSubscriptionAdapter()
+@pytest.fixture
+def request_profiles(monkeypatch):
+    first = SubscriptionRequestProfile(name="example", user_agent="fixture/1", accept="text/yaml")
+    monkeypatch.setattr(subscription_adapter_module, "SUBSCRIPTION_REQUEST_PROFILES", {
+        first.name: first, CLIENT_COMPATIBLE_PROFILE.name: CLIENT_COMPATIBLE_PROFILE,
+    })
+    return first, CLIENT_COMPATIBLE_PROFILE
 
-    adapter.fetch_with_profile("https://example.test/legacy", request_profile=LEGACY_FLCLASH_PROFILE)
-    adapter.fetch_with_profile("https://example.test/full", request_profile=CLIENT_COMPATIBLE_PROFILE)
 
-    first = _FakeHttpClient.calls[0]["headers"]
-    second = _FakeHttpClient.calls[1]["headers"]
-    assert first["User-Agent"] == "FlClashX/1.0.0"
-    assert second["User-Agent"] == "Happ/3.19.1/Android"
+def test_subscription_request_profiles_have_independent_headers(monkeypatch, request_profiles) -> None:
+    _install_fake_http(monkeypatch, _fake_response("proxies: []"), _fake_response("proxies: []"))
+    HttpMihomoSubscriptionAdapter().inspect_request_profiles("https://example.test/full")
+    first, second = [call["headers"] for call in _FakeHttpClient.calls]
+    assert first == request_profiles[0].request_headers()
+    assert second == request_profiles[1].request_headers()
     assert first["Accept"] != second["Accept"]
-    assert first["x-hwid"] == second["x-hwid"] == "fwrouter-v2-minis"
+    assert first["User-Agent"] != second["User-Agent"]
 
 
 def test_subscription_full_payload_detected_and_refresh_parses_uri(monkeypatch) -> None:
@@ -292,12 +292,12 @@ def test_subscription_full_payload_detected_and_refresh_parses_uri(monkeypatch) 
 
     assert fetched.ok is True
     assert fetched.metadata["detected_format"] == "plain_uri_lines"
-    assert fetched.metadata["parseable_by_current_parser"] is False
+    assert fetched.metadata["parseable_by_current_parser"] is True
     assert refreshed.ok is True
     assert refreshed.servers[0].server_name == "alpha"
 
 
-def test_subscription_refresh_prefers_parseable_profile_over_higher_ranked_json(monkeypatch) -> None:
+def test_subscription_refresh_prefers_parseable_profile_over_higher_ranked_json(monkeypatch, request_profiles) -> None:
     json_profile = json.dumps({
         "remarks": "profile",
         "outbounds": [{"protocol": "hysteria2", "settings": {}}],
@@ -320,11 +320,11 @@ def test_subscription_refresh_prefers_parseable_profile_over_higher_ranked_json(
 
     assert result.ok is True
     assert result.servers[0].server_name == "alpha"
-    assert result.metadata["request_profile"] == "legacy_flclash"
+    assert result.metadata["request_profile"] == "example"
     assert result.metadata["detected_format"] == "clash_yaml"
 
 
-def test_subscription_refresh_preserves_parseable_uri_preference(monkeypatch) -> None:
+def test_subscription_refresh_preserves_parseable_uri_preference(monkeypatch, request_profiles) -> None:
     yaml_profile = "proxies:\n  - name: alpha\n    type: vless\n    server: one.example\n    port: 443\n    uuid: fixture-id\n"
     uri_profile = "hysteria2://fixture-secret@hy2.example:443/?sni=edge.example#beta"
     _install_fake_http(
@@ -341,7 +341,7 @@ def test_subscription_refresh_preserves_parseable_uri_preference(monkeypatch) ->
     assert result.metadata["detected_format"] == "plain_uri_lines"
 
 
-def test_subscription_refresh_keeps_best_failed_candidate_diagnostics(monkeypatch) -> None:
+def test_subscription_refresh_keeps_best_failed_candidate_diagnostics(monkeypatch, request_profiles) -> None:
     yaml_profile = "proxies:\n  - name: unusable\n    type: hysteria2\n    server: one.example\n    port: 443\n"
     json_profile = json.dumps({
         "remarks": "unsupported profile",
@@ -1551,7 +1551,7 @@ def test_legacy_orphan_subscription_client_is_ignored_by_profiles(monkeypatch, t
     finally:
         raw.close()
 
-    resolved = resolve_subscription_client("sveta", None, "auto", auto_create_legacy=False)
+    resolved = resolve_subscription_client("sveta", None, "auto")
     desired_clients = list_desired_subscription_xray_clients("sveta")
 
     assert resolved["ok"] is False
@@ -1584,6 +1584,7 @@ def test_refresh_subscription_inventory_reports_saved_placeholder_url(monkeypatc
             """
         )
 
+    upgrade_subscription_registry()
     result = refresh_subscription_inventory()
     assert result["ok"] is False
     assert result["diagnostics"]["saved_url_invalid"] is True
@@ -1780,6 +1781,7 @@ def test_refresh_holds_snapshot_guard_from_inventory_commit_through_metadata_pub
         assert connection.execute("SELECT 1 FROM servers WHERE server_id='snapshot-server'").fetchone()
 
 
+@pytest.mark.usefixtures("provider_catalog")
 def test_provider_get_handoff_is_persisted_with_inventory_without_secret_handoff_payload(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.db import provider_managed as provider_store
     from fwrouter_api.services import provider_managed
@@ -1797,10 +1799,10 @@ def test_provider_get_handoff_is_persisted_with_inventory_without_secret_handoff
         "connection_url": "hysteria2://fixture-password@vpn.example.test:443?sni=example.test#fixture",
     }
     with subscription_service.db_session() as connection:
-        provider_store.save_binding(connection, source_ref, "stealthsurf", 1234, "logical-provider-vpn", "hysteria2", True)
+        provider_store.save_binding(connection, source_ref, "example", 1234, "logical-provider-vpn", "hysteria2", True)
 
     class FixtureProviderAdapter:
-        provider_id = "stealthsurf"
+        provider_id = "example"
         supported_protocols = ("hysteria2",)
         def get_configs(self, *_args, **_kwargs):
             return [config]
@@ -1823,6 +1825,7 @@ def test_provider_get_handoff_is_persisted_with_inventory_without_secret_handoff
     assert "_fwrouter_provider_handoff" not in serialized_refresh_metadata
 
 
+@pytest.mark.usefixtures("provider_catalog")
 def test_provider_get_handoff_rejects_superseded_receipt_before_inventory(monkeypatch, tmp_path: Path) -> None:
     from fwrouter_api.db import provider_managed as provider_store
     from fwrouter_api.services import provider_managed
@@ -1841,10 +1844,10 @@ def test_provider_get_handoff_rejects_superseded_receipt_before_inventory(monkey
         "connection_url": "hysteria2://fixture-password@vpn.example.test:443?sni=example.test#fixture",
     }
     with subscription_service.db_session() as connection:
-        provider_store.save_binding(connection, source_ref, "stealthsurf", 1234, "logical-provider-vpn", "hysteria2", True)
+        provider_store.save_binding(connection, source_ref, "example", 1234, "logical-provider-vpn", "hysteria2", True)
 
     class RacingProviderAdapter:
-        provider_id = "stealthsurf"
+        provider_id = "example"
         supported_protocols = ("hysteria2",)
         def get_configs(self, *_args, **_kwargs):
             # OP2 wins after OP1's GET snapshot but before its local inventory A-phase.
@@ -1893,7 +1896,7 @@ def test_refresh_subscription_inventory_batch_persists_authoritative_sources(mon
     assert [source["servers_count"] for source in sources] == [1, 1]
 
 
-def test_authoritative_refresh_deactivates_legacy_memberships(monkeypatch, tmp_path: Path) -> None:
+def test_registry_upgrade_retires_placeholder_before_authoritative_refresh(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     result = parse_subscription_payload("vless://uuid-a@one.example:443?type=tcp#alpha")
@@ -1922,7 +1925,14 @@ def test_authoritative_refresh_deactivates_legacy_memberships(monkeypatch, tmp_p
         _FakeSubscriptionAdapterByUrl({"https://one.example/sub": result}),
     )
 
+    with monkeypatch.context() as blocked:
+        blocked.setattr(subscription_service, "_subscription_inventory_checkpoint_write_gate", lambda: {"ok": False})
+        assert upgrade_subscription_registry()["membership_upgrade_deferred"] is True
+    assert upgrade_subscription_registry()["retired_placeholders"] == 1
+    assert upgrade_subscription_registry()["changed"] is False
+    assert subscription_service.get_subscription_native_generation_state()["status"] == "pending"
     refreshed = refresh_subscription_inventory_batch(["https://one.example/sub"])
+    assert refreshed["ok"] is True
 
     with subscription_service.db_session() as connection:
         memberships = connection.execute(
@@ -1935,10 +1945,8 @@ def test_authoritative_refresh_deactivates_legacy_memberships(monkeypatch, tmp_p
             (server_id,),
         ).fetchall()
 
-    assert refreshed["inventory"]["legacy_membership_deactivated_count"] == 1
     assert [(row["source_url"], row["is_active"]) for row in memberships] == [
         ("https://one.example/sub", 1),
-        ("legacy:unknown", 0),
     ]
 
 
@@ -2003,77 +2011,66 @@ def test_refresh_subscription_inventory_uses_all_persistent_sources(monkeypatch,
     assert states == {"alpha": "active", "beta": "active"}
 
 
-def test_refresh_subscription_inventory_imports_legacy_url_into_backend_registry(monkeypatch, tmp_path: Path) -> None:
+def test_subscription_registry_upgrade_is_explicit_and_idempotent(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    url = "https://one.example/sub"
+    metadata = {"batch": {"submitted_count": 1}}
     with subscription_service.db_session() as connection:
         connection.execute(
-            """
-            INSERT INTO subscription_state (
-                id,
-                url,
-                status,
-                metadata_json
-            )
-            VALUES (1, ?, 'success', ?)
-            """,
-            (
-                "https://legacy.example/sub",
-                json.dumps({"batch": {"submitted_count": 1}}, sort_keys=True),
-            ),
+            """INSERT INTO subscription_state (id, url, status, last_success_at, metadata_json)
+               VALUES (1, ?, 'success', '2026-01-02 03:04:05', ?)""",
+            (url, json.dumps(metadata)),
         )
-    adapter = _FakeSubscriptionAdapterByUrl({
-        "https://legacy.example/sub": _success_refresh_result("legacy-alpha"),
-    })
+    adapter = _FakeSubscriptionAdapterByUrl({url: _success_refresh_result("alpha")})
     monkeypatch.setattr(subscription_adapter_module, "DEFAULT_SUBSCRIPTION_ADAPTER", adapter)
 
-    plan_before = subscription_registry_import_plan()
-    result = refresh_subscription_inventory()
-    plan_after = subscription_registry_import_plan()
-
-    assert plan_before["needed"] is True
-    assert result["ok"] is True
-    assert adapter.calls == ["https://legacy.example/sub"]
-    assert plan_after["needed"] is False
     state = get_subscription_state()
-    sources = state["metadata"]["subscriptions"]["items"]
-    assert [source["url"] for source in sources] == ["https://legacy.example/sub"]
-    assert sources[0]["status"] == "success"
-    assert sources[0]["servers_count"] == 1
+    assert subscription_service._saved_subscription_urls(state) == []
+    assert subscription_service._subscription_url_for_source_ref(subscription_service._source_id(url), state) is None
+    assert get_subscription_state()["metadata"] == metadata
+    assert upgrade_subscription_registry() == {"changed": True, "sources_count": 1}
+    migrated = get_subscription_state()
+    assert migrated["metadata"]["batch"] == metadata["batch"]
+    source = migrated["metadata"]["subscriptions"]["items"][0]
+    assert source["url"] == url
+    assert source["status"] == "success"
+    assert source["last_success_at"] == "2026-01-02 03:04:05"
+    assert upgrade_subscription_registry() == {"changed": False, "sources_count": 1}
+    assert get_subscription_state() == migrated
+    assert adapter.calls == []
+
+    assert refresh_subscription_inventory()["ok"] is True
+    assert adapter.calls == [url]
+    assert get_subscription_state()["metadata"]["subscriptions"]["items"][0]["servers_count"] == 1
 
 
-def test_refresh_subscription_inventory_empty_registry_falls_back_to_legacy_url(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("disabled", [False, True])
+def test_subscription_registry_never_revives_stale_primary(monkeypatch, tmp_path: Path, disabled: bool) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    url = "https://one.example/sub"
+    items = [{"url": url, "enabled": False}] if disabled else []
+    metadata = {"subscriptions": {"version": 1, "items": items}}
     with subscription_service.db_session() as connection:
         connection.execute(
-            """
-            INSERT INTO subscription_state (
-                id,
-                url,
-                status,
-                metadata_json
-            )
-            VALUES (1, ?, 'idle', ?)
-            """,
-            (
-                "https://legacy.example/sub",
-                json.dumps({"subscriptions": {"version": 1, "items": []}}, sort_keys=True),
-            ),
+            "INSERT INTO subscription_state (id, url, status, metadata_json) VALUES (1, ?, 'idle', ?)",
+            (url, json.dumps(metadata)),
         )
-    adapter = _FakeSubscriptionAdapterByUrl({
-        "https://legacy.example/sub": _success_refresh_result("legacy-alpha"),
-    })
+    adapter = _FakeSubscriptionAdapterByUrl({url: _success_refresh_result("alpha")})
     monkeypatch.setattr(subscription_adapter_module, "DEFAULT_SUBSCRIPTION_ADAPTER", adapter)
 
-    result = refresh_subscription_inventory()
-
-    assert result["ok"] is True
-    assert adapter.calls == ["https://legacy.example/sub"]
-    state = get_subscription_state()
-    assert [source["url"] for source in state["metadata"]["subscriptions"]["items"]] == [
-        "https://legacy.example/sub"
-    ]
+    assert refresh_subscription_inventory()["ok"] is False
+    assert subscription_service._subscription_url_for_source_ref(subscription_service._source_id(url)) is None
+    assert upgrade_subscription_registry() == {"changed": True, "sources_count": len(items)}
+    assert upgrade_subscription_registry()["changed"] is False
+    assert get_subscription_state()["url"] is None
+    assert subscription_service.refresh_all_subscriptions()["ok"] is False
+    assert get_subscription_state()["metadata"] == metadata
+    assert adapter.calls == []
+    if disabled:
+        save_subscription_url("https://two.example/sub")
+        assert items[0] in get_subscription_state()["metadata"]["subscriptions"]["items"]
 
 
 def test_refresh_subscription_inventory_preserves_other_source_servers(monkeypatch, tmp_path: Path) -> None:
@@ -2089,6 +2086,9 @@ def test_refresh_subscription_inventory_preserves_other_source_servers(monkeypat
         "https://two.example/sub",
     ])
 
+    with subscription_service.db_session() as connection:
+        connection.execute("UPDATE servers SET last_seen_at = '2026-01-02 03:04:05' WHERE server_id = 'beta'")
+
     adapter.results = {
         "https://one.example/sub": _success_refresh_result("alpha"),
         "https://two.example/sub": _failed_refresh_result(),
@@ -2097,6 +2097,9 @@ def test_refresh_subscription_inventory_preserves_other_source_servers(monkeypat
 
     assert result["ok"] is True
     with subscription_service.db_session() as connection:
+        assert connection.execute(
+            "SELECT last_seen_at FROM servers WHERE server_id = 'beta'"
+        ).fetchone()[0] == "2026-01-02 03:04:05"
         states = {
             row["server_id"]: row["inventory_state"]
             for row in connection.execute("SELECT server_id, inventory_state FROM servers")
@@ -2197,6 +2200,9 @@ def test_refresh_subscription_inventory_all_failures_keep_last_good_inventory(mo
         "https://two.example/sub",
     ])
 
+    with subscription_service.db_session() as connection:
+        connection.execute("UPDATE servers SET last_seen_at = '2026-01-02 03:04:05' WHERE server_id = 'beta'")
+
     adapter.results = {
         "https://one.example/sub": _failed_refresh_result(),
         "https://two.example/sub": _failed_refresh_result(),
@@ -2204,7 +2210,11 @@ def test_refresh_subscription_inventory_all_failures_keep_last_good_inventory(mo
     result = refresh_subscription_inventory()
 
     assert result["ok"] is False
+    assert result["inventory"] is None
     with subscription_service.db_session() as connection:
+        assert connection.execute(
+            "SELECT last_seen_at FROM servers WHERE server_id = 'beta'"
+        ).fetchone()[0] == "2026-01-02 03:04:05"
         states = {
             row["server_id"]: row["inventory_state"]
             for row in connection.execute("SELECT server_id, inventory_state FROM servers")

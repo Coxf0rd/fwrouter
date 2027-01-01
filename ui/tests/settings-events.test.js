@@ -658,7 +658,7 @@ for (const locale of ["ru", "en"]) {
     const label = events.eventTypeLabel(eventType);
     assert.notStrictEqual(label, eventType, `${locale} missing label for ${eventType}`);
     assert.doesNotMatch(label, /^events\./);
-    assert.doesNotMatch(label, /^(mihomo|xray|tailscale|docker)_/i);
+    assert.doesNotMatch(label, /^(mihomo|xray|mesh|docker)_/i);
     const rendered = events.toTypedEvent({
       event_id: `${locale}-${eventType}`,
       timestamp: "2026-09-05T00:00:00Z",
@@ -669,7 +669,7 @@ for (const locale of ["ru", "en"]) {
     }, "operational");
     assert.notStrictEqual(rendered.message, eventType, `${locale} raw event rendered for ${eventType}`);
     assert.doesNotMatch(rendered.message, /^events\./);
-    assert.doesNotMatch(rendered.message, /Mihomo|Xray|Tailscale|Docker/);
+    assert.doesNotMatch(rendered.message, /Mihomo|Xray|Mesh|Docker/);
   });
 }
 i18n.setLocale("ru");

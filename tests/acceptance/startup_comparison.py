@@ -9,7 +9,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import signal
 import statistics
 import subprocess
@@ -402,7 +401,7 @@ def _workload_projection(metrics: dict[str, Any]) -> dict[str, Any] | None:
             "config_bytes", "config_sha256", "top_level_rule_count",
             "transparent_subrule_bytes", "transparent_subrule_count",
             "full_vpn_fallback", "selector_targets")},
-        "subscription_source": source,
+        "subscription_source": expected_source,
         "subscription_profile_accounts": metrics.get("subscription_profile_accounts"),
         "subscription_profile_nodes": metrics.get("subscription_profile_nodes"),
         "runtime_verified_profile_snapshots": metrics.get("runtime_verified_profile_snapshots"),
@@ -411,7 +410,7 @@ def _workload_projection(metrics: dict[str, Any]) -> dict[str, Any] | None:
         "applied_profile_bindings": metrics.get("applied_profile_bindings"),
         "synthetic_xray_loaded_clients": metrics.get("synthetic_xray_loaded_clients"),
         "synthetic_xray_identities_preserved": metrics.get("synthetic_xray_identities_preserved"),
-        "startup_limits_seconds": limits,
+        "startup_limits_seconds": {key: limits[key] for key in ("hard_deadline", "engineering_target")},
         "wave_resource_observation_status": "observed" if wave_ceilings else "unavailable_readiness_failed",
         "wave_resource_ceilings": wave_ceilings,
     }
@@ -560,12 +559,42 @@ def _arm_summary(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _public_startup_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    # The comparison also reads historical launchers which retained log tails.
+    keys = ("startup_ready", "startup_wall_seconds", "startup_deadline_seconds",
+            "api_process_cpu_seconds_at_readiness", "api_process_cpu_seconds_at_readiness_deadline",
+            "rss_hwm_kib_at_readiness", "rss_kib_at_readiness", "rss_hwm_kib_at_readiness_deadline",
+            "rss_hwm_kib_process_lifetime", "api_process_cpu_seconds_sampled")
+    return {key: metrics[key] for key in keys if type(metrics.get(key)) in (bool, int, float)}
+
+
 def _copy_attempt_artifacts(artifact_dir: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=False)
-    for source in sorted(artifact_dir.iterdir()):
+    # Raw profiles, logs, packet captures and engine configurations may
+    # contain credentials. Retain only the structured comparison receipts.
+    for name in ("hosted-acceptance-report.json", "runtime-scale-metrics.json",
+                 "application-acceptance-receipt.json"):
+        source = artifact_dir / name
+        if not source.exists() and not source.is_symlink():
+            continue
         if source.is_symlink() or not source.is_file() or source.stat().st_size > 4 * 1024 * 1024:
             raise ComparisonError("hosted attempt artifact is unsafe or exceeds its fixed size bound")
-        shutil.copyfile(source, destination / source.name)
+        try:
+            value = json.loads(source.read_text(encoding="utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ComparisonError("invalid hosted attempt artifact") from exc
+        if not isinstance(value, dict):
+            raise ComparisonError("invalid hosted attempt artifact")
+        if name == "runtime-scale-metrics.json":
+            public = _public_startup_metrics(value)
+        else:
+            public = {key: value[key] for key in ("source_revision", "plan_digest", "profile_sha256",
+                      "suite_nonce", "xray_sha256", "mihomo_sha256", "chromium_sha256")
+                      if isinstance(value.get(key), str) and re.fullmatch(r"[a-f0-9]{16,64}", value[key])}
+            if value.get("status") in ("passed", "failed", "not_run"):
+                public["status"] = value["status"]
+            public["test_count"] = len(value["tests"]) if isinstance(value.get("tests"), list) else None
+        (destination / name).write_text(json.dumps(public, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _redact_launcher_output(checkout: Path, value: bytes) -> bytes:
@@ -741,7 +770,7 @@ def run_comparison(repo: Path, runner_temp: Path, candidate_sha: str, plan_diges
                        "startup_limits_binding_valid": limit_binding_valid,
                        "workload_binding_valid": workload_binding_valid,
                        "workload_projection": workload_projection,
-                       "runtime_metrics": metrics, "report_cleanup": {
+                       "runtime_metrics": _public_startup_metrics(metrics), "report_cleanup": {
                            "state": report.get("cleanup"),
                            "temporary_artifacts_removed": report.get("temporary_artifacts_removed"),
                            "cleanup_unconfirmed": report.get("cleanup_unconfirmed", [])},

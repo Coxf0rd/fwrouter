@@ -395,23 +395,15 @@ jobs:
           name: phase-d-identity-l1-l3-${{ github.sha }}
           path: |
             ${{ runner.temp }}/phase-d-identities/subscription-l1-plan.json
-            ${{ runner.temp }}/phase-d-identities/subscription-l1-plan.log
             ${{ runner.temp }}/phase-d-identities/subscription-l1-report.json
-            ${{ runner.temp }}/phase-d-identities/subscription-l1-run.log
             ${{ runner.temp }}/phase-d-identities/migration-l3.xml
             ${{ runner.temp }}/phase-d-identities/migration-l3-report.json
-            ${{ runner.temp }}/phase-d-identities/migration-l3.log
             ${{ runner.temp }}/phase-d-identities/startup-publication.xml
             ${{ runner.temp }}/phase-d-identities/startup-publication-report.json
-            ${{ runner.temp }}/phase-d-identities/startup-publication.log
             ${{ runner.temp }}/phase-d-identities/xray-l3-plan.json
-            ${{ runner.temp }}/phase-d-identities/xray-l3-plan.log
             ${{ runner.temp }}/phase-d-identities/xray-l3-report.json
-            ${{ runner.temp }}/phase-d-identities/xray-l3-run.log
             ${{ runner.temp }}/phase-d-identities/mihomo-l3-plan.json
-            ${{ runner.temp }}/phase-d-identities/mihomo-l3-plan.log
             ${{ runner.temp }}/phase-d-identities/mihomo-l3-report.json
-            ${{ runner.temp }}/phase-d-identities/mihomo-l3-run.log
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -490,7 +482,7 @@ jobs:
             --log "$RUNNER_TEMP/phase-d-preflight/metadata-nodeids.log" \
             tests/test_provider_configuration.py::test_automatic_member_switch_policy_is_local_persistent_and_revision_neutral \
             tests/test_provider_configuration.py::test_new_provider_binding_defaults_automatic_member_switch_to_disabled \
-            tests/test_provider_configuration.py::test_schema_23_provider_policy_migration_preserves_identity_credentials_and_is_idempotent \
+            tests/test_provider_configuration.py::test_current_provider_configuration_persists_without_schema_migration \
             tests/test_provider_recovery.py::test_disabled_automatic_member_switch_gates_phase_two_before_provider_io \
             tests/test_provider_recovery.py::test_policy_disabled_phase_two_advances_to_existing_emergency_direct_phase \
             tests/test_provider_managed_integration.py::test_disabled_automatic_member_switch_removes_provider_from_auto_candidates \
@@ -601,7 +593,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: phase-d-preflight-${{ github.sha }}
-          path: ${{ runner.temp }}/phase-d-preflight/**
+          path: |
+            ${{ runner.temp }}/phase-d-preflight/*.json
+            ${{ runner.temp }}/phase-d-preflight/*.xml
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -637,7 +631,7 @@ jobs:
             tests/test_xray.py::test_legacy_subscription_get_is_read_only \
             tests/test_performance_optimizations.py::test_runtime_topology_batch_matches_single_and_uses_one_observation \
             tests/test_xray_vpn_auto_lifecycle.py::test_vpn_auto_reconcile_removes_stale_identity_and_recreates_one_stable_identity
-      - name: Retain historical exact-node results and logs
+      - name: Retain historical exact-node results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -645,7 +639,6 @@ jobs:
           path: |
             ${{ runner.temp }}/phase-b-seven.xml
             ${{ runner.temp }}/phase-b-seven.json
-            ${{ runner.temp }}/phase-b-seven.log
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -967,19 +960,32 @@ jobs:
           if errors:
               raise SystemExit(1)
           PY
+      - name: Retain projected startup comparison evidence
+        if: always() && needs.select-stage.outputs.stage == 'startup-comparison'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phase-d-startup-comparison-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/phase-d-startup-comparison/comparison-summary.json
+            ${{ runner.temp }}/phase-d-startup-comparison/source-provenance.json
+            ${{ runner.temp }}/phase-d-startup-comparison/attempt-*/attempt.json
+            ${{ runner.temp }}/phase-d-startup-comparison/attempt-*/artifacts/hosted-acceptance-report.json
+            ${{ runner.temp }}/phase-d-startup-comparison/attempt-*/artifacts/runtime-scale-metrics.json
+            ${{ runner.temp }}/phase-d-startup-comparison/attempt-*/artifacts/application-acceptance-receipt.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Retain bounded Xray diagnostic evidence
-        if: always()
+        if: always() && needs.select-stage.outputs.stage != 'startup-comparison'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: phase-d-xray-diagnostic-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/phase-d-identities/**
-            ${{ runner.temp }}/phase-d-startup-comparison/**
             ${{ runner.temp }}/phase-d-diagnostic-plan-copy.json
-            ${{ runner.temp }}/phase-diagnostic-*.log
             ${{ runner.temp }}/phase-diagnostic-runtime-inputs.json
             ${{ runner.temp }}/phase-d-main-smoke-validation.json
-            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/**
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/hosted-acceptance-report.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/runtime-scale-metrics.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/application-acceptance-receipt.json
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -1039,12 +1045,14 @@ jobs:
             tests/test_subscription_group_alias.py::test_subscription_group_alias_rejects_unknown_ambiguous_and_multiclient_groups \
             tests/test_subscription_group_alias.py::test_subscription_group_alias_audit_failure_rolls_back_and_preserves_cache \
             tests/test_subscription_group_alias.py::test_ordinary_subject_alias_still_updates_subject_alias_only
-      - name: Retain read-model fixture receipt and bounded logs
+      - name: Retain read-model fixture receipt and JUnit
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: phase-d-target-readmodel-fixtures-${{ github.sha }}
-          path: ${{ runner.temp }}/phase-d-target-fixtures/**
+          path: |
+            ${{ runner.temp }}/phase-d-target-fixtures/*.json
+            ${{ runner.temp }}/phase-d-target-fixtures/*.xml
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -1123,9 +1131,10 @@ jobs:
         with:
           name: phase-d-qualified-native-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/phase-d-qualified-*
-            ${{ runner.temp }}/fwrouter-qcp-*-artifacts/**
-            ${{ runner.temp }}/fwrouter-xray-native-*-artifacts/**
+            ${{ runner.temp }}/phase-d-qualified-plan.json
+            ${{ runner.temp }}/phase-d-qualified-inputs.json
+            ${{ runner.temp }}/fwrouter-qcp-*-artifacts/qualified-child-receipt.json
+            ${{ runner.temp }}/fwrouter-xray-native-*-artifacts/qualified-xray-docker-receipt.json
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3
@@ -1284,9 +1293,11 @@ jobs:
         with:
           name: phase-d-full-affected-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/phase-d-full/**
-            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/**
-            ${{ runner.temp }}/phase-d-qualified-evidence/**
+            ${{ runner.temp }}/phase-d-full/*.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/hosted-acceptance-report.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/runtime-scale-metrics.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/application-acceptance-receipt.json
+            ${{ runner.temp }}/phase-d-qualified-evidence/**/*.json
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3

@@ -43,6 +43,12 @@
     }
   }
 
+  function clientPath(id) {
+    if (typeof id !== "string" || !id.trim() || id === "." || id === "..")
+      throw new Error("FWRouter client ID was invalid.");
+    return `client/${encodeURIComponent(id)}`;
+  }
+
   window.FWRouterBackend = Object.freeze({
     readOnly: true,
     getServerInventory: () => read("servers"),
@@ -53,10 +59,14 @@
     getEvents: (options) => read("events", options?.window === "audit" ? "?window=audit" : ""),
     getHealth: () => read("health"),
     getRules: () => read("rules"),
-    getClientDetails: async (id) => {
-      if (typeof id !== "string" || !id.trim() || id === "." || id === "..")
-        throw new Error("FWRouter client ID was invalid.");
-      return read(`client/${encodeURIComponent(id)}`);
+    getClientDetails: async (id) => read(clientPath(id)),
+    getClientTraffic: async (id, { weeks = 1, sort = "queries", direction = "desc" } = {}) => {
+      if (!Number.isInteger(weeks) || weeks < 1 || weeks > 12 ||
+          !["queries", "domain", "traffic_bytes", "last_seen_at"].includes(sort) ||
+          !["asc", "desc"].includes(direction))
+        throw new Error("FWRouter DNS options were invalid.");
+      const query = new URLSearchParams({ weeks, limit: 500, sort, direction });
+      return read(clientPath(id) + "/traffic", "?" + query);
     },
     getMonthlyTraffic: () => read("traffic-monthly"),
   });

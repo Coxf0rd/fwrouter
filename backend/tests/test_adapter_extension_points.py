@@ -11,9 +11,9 @@ from fwrouter_api.adapters.metrics.transport import (
 from fwrouter_api.services.adapter_catalog import discover_adapter_registry
 
 
-def test_external_and_metrics_extension_points_are_registered() -> None:
+def test_external_and_metrics_extension_points_are_registered(mesh_ingress) -> None:
     registry = discover_adapter_registry()
-    assert registry.select("external.ingress", "tailscale", requires=("observe",)).adapter_id == "tailscale"
+    assert registry.select("external.ingress", "mesh", requires=("observe",)).adapter_id == "mesh"
     assert registry.select("external.management", "api_v2", requires=("jobs",)).adapter_id == "api_v2"
     assert registry.select(
         "metrics.sink", "standard_http_push_v1", requires=("push",)

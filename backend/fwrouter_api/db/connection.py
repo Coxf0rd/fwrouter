@@ -333,7 +333,7 @@ def _create_fresh_database(db_path: Path) -> dict[str, Any]:
             except Exception:
                 connection.rollback()
                 raise
-            state = inspect_database_schema(connection, allow_legacy_schema27_profiles=False)
+            state = inspect_database_schema(connection)
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
             foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
             if not state["ok"] or integrity is None or integrity[0] != "ok" or foreign_keys:

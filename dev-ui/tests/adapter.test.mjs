@@ -52,6 +52,7 @@ test("adapter exposes only same-origin GET projections", async () => {
   assert.equal(api.readOnly, true);
   assert.deepEqual(Object.keys(api).sort(), [
     "getClientDetails",
+    "getClientTraffic",
     "getEvents",
     "getHealth",
     "getInventory",
@@ -71,6 +72,10 @@ test("adapter exposes only same-origin GET projections", async () => {
   await api.getHealth();
   await api.getRules();
   await api.getClientDetails("id/with space");
+  await api.getClientTraffic("client:abc", { weeks: 2, sort: "traffic_bytes", direction: "asc" });
+  await assert.rejects(api.getClientTraffic(".."), /invalid/);
+  await assert.rejects(api.getClientTraffic("client:abc", { weeks: 13 }), /invalid/);
+  await assert.rejects(api.getClientTraffic("client:abc", { sort: "domain&x" }), /invalid/);
   await api.getMonthlyTraffic();
 
   assert.deepEqual(
@@ -84,6 +89,7 @@ test("adapter exposes only same-origin GET projections", async () => {
       "/api/v2/ui-next/api/health",
       "/api/v2/ui-next/api/rules",
       "/api/v2/ui-next/api/client/id%2Fwith%20space",
+      "/api/v2/ui-next/api/client/client%3Aabc/traffic?weeks=2&limit=500&sort=traffic_bytes&direction=asc",
       "/api/v2/ui-next/api/traffic-monthly",
     ],
   );
@@ -200,7 +206,7 @@ test("malformed envelopes and transport errors fail closed", async () => {
   }));
   for (const [name, get] of Object.entries(forbidden)) {
     if (typeof get !== "function") continue;
-    await assert.rejects(get(name === "getClientDetails" ? "example" : undefined), (error) => {
+    await assert.rejects(get(name.startsWith("getClient") ? "example" : undefined), (error) => {
       const withStatus = name !== "getMonthlyTraffic";
       assert.equal(error.status, withStatus ? 403 : undefined);
       assert.deepEqual(Object.keys(error), withStatus ? ["status"] : []);
@@ -359,7 +365,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       };
       const full = json({ ok: true, data: snapshot });
       const cached = json({ ok: true, data: {
-        ...snapshot, source: "minis_metrics", accountingEpoch: "private-epoch", freshness: "stale",
+        ...snapshot, source: "fw_metrics", accountingEpoch: "private-epoch", freshness: "stale",
         complete: false, items: [
           { subject_id: "a", subjectName: "earlier", period_month: "2026-06" },
           ...snapshot.items,
@@ -375,7 +381,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.match(table.innerHTML, /<strong>Нет данных<\/strong><small>Вход: [^<]+ TiB · Выход: 1 B/);
       assert.equal(elements.monthlyTrafficFilter.hidden, false);
       assert.match(month.innerHTML, /Все месяцы.*2026-07.*2026-06/);
-      assert.match(status.textContent, /minis_metrics.*Кэш, данные могут быть устаревшими.*2 из 2/);
+      assert.match(status.textContent, /fw_metrics.*Кэш, данные могут быть устаревшими.*2 из 2/);
       assert.doesNotMatch(status.textContent + table.innerHTML + month.innerHTML, /private-epoch/);
       month.value = "2026-07";
       month.onchange();
@@ -395,7 +401,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(month.value, "");
       assert.equal(month.innerHTML, "");
       assert.equal(elements.monthlyTrafficFilter.hidden, true);
-      assert.doesNotMatch(status.textContent, /minis_metrics|1 из 2/);
+      assert.doesNotMatch(status.textContent, /fw_metrics|1 из 2/);
       assert.equal(await refresh, false);
       assert.equal(table.innerHTML, "");
       assert.match(status.textContent, /Не удалось загрузить/);
@@ -427,10 +433,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(table.innerHTML, "");
       assert.equal(month.innerHTML, "");
       assert.equal(elements.monthlyTrafficFilter.hidden, true);
-      assert.doesNotMatch(status.textContent, /minis_metrics|из 2/);
+      assert.doesNotMatch(status.textContent, /fw_metrics|из 2/);
       assert.equal(await elements.monthlyTrafficRefresh.onclick(), true);
       assert.match(status.textContent, /Источник: FWRouter.*0 из 0/);
-      assert.doesNotMatch(status.textContent, /minis_metrics/);
+      assert.doesNotMatch(status.textContent, /fw_metrics/);
       assert.doesNotMatch(table.innerHTML, /old-owner/);
       assert.match(table.innerHTML, /нет строк/);
       assert.equal(reads.length, 6);
@@ -1197,6 +1203,42 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(contains("clientDetailName", "clientOverview", "clientExtras"), false);
       assert.equal(elements.moduleDetail.innerHTML, "");
 
+      // The confirmed profile opts into DNS. A bounded page must be sorted at source.
+      const period = { weeks: 1, startAt: "2026-04-01T00:00:00Z", endAt: "2026-04-08T00:00:00Z" };
+      const domain = { domain: "zero.example", queries: 3, lastSeenAt: period.startAt,
+        trafficBytes: 0, trafficAttribution: "measured" };
+      const report = { clientId: "b", period, complete: true, dns: { trafficAttribution: "unavailable",
+        items: [domain, { ...domain, domain: "unknown.example", trafficAttribution: undefined, trafficBytes: 42 }] } };
+      replies.push(ok({ id: "b", name: "Current B", dnsAvailable: true }), ok(report));
+      activate(settings, "b");
+      await settle();
+      const domains = el("clientDomainRows");
+      assert.equal(el("clientPeriodControls").hidden, false);
+      assert.match(domains.innerHTML, /zero.example.*>0 B</);
+      assert.match(domains.innerHTML, /unknown.example/);
+      assert.doesNotMatch(domains.innerHTML, /42 B/);
+      const reloadDns = el("clientRefresh").onclick;
+      for (const bad of [{ ...report, clientId: "c" }, { ...report, complete: false }]) {
+        replies.push(ok(bad));
+        await reloadDns();
+        assert.doesNotMatch(domains.innerHTML, /zero.example/);
+        assert.match(el("clientTrafficStatus").textContent, /Не удалось/);
+      }
+      const page = { ...report, complete: false, dns: { truncated: true,
+        items: Array.from({ length: 500 }, (_, i) => ({ ...domain, domain: "example" + i + ".org" })) } };
+      replies.push(ok(page), ok(report), json(null, 403));
+      await reloadDns();
+      assert.match(domains.innerHTML, /example0.org/);
+      assert.match(el("clientDnsNote").textContent, /часть доменов/);
+      await domains.onclick({ target: { closest: () => ({ dataset: { dnsSort: "domain" } }) } });
+      assert.match(domains.innerHTML, /unknown.example.*zero.example/);
+      await reloadDns();
+      assert.doesNotMatch(domains.innerHTML, /zero.example/);
+      assert.match(el("clientTrafficStatus").textContent, /Нет доступа/);
+      await noRetry();
+      drawer.close();
+      assert.equal(domains.innerHTML, "");
+
       // A pending/failed refresh is not proof this open client disappeared.
       replies.push(ok({ id: "b", name: "Current B", category: "lan", active: true,
         desiredMode: "VPN", egress: "VPN", appliedMode: "DIRECT", applyState: "pending" }));
@@ -1732,6 +1774,9 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...["c", "c", "b", "c", "c", "c", "c"].map((id) => "/api/v2/ui-next/api/client/" + id),
       ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
+      "/api/v2/ui-next/api/client/b",
+      ...Array(4).fill("/api/v2/ui-next/api/client/b/traffic?weeks=1&limit=500&sort=queries&direction=desc"),
+      ...Array(2).fill("/api/v2/ui-next/api/client/b/traffic?weeks=1&limit=500&sort=domain&direction=asc"),
       "/api/v2/ui-next/api/client/b",
       ...Array(2).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(9).fill("/api/v2/ui-next/api/health"),

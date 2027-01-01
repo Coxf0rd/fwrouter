@@ -85,7 +85,7 @@ def test_core_availability_keeps_existing_fail_closed_classification(
     monkeypatch.setattr(core_intent, "read_core_intent_revision", lambda _connection: current_revision)
     monkeypatch.setattr(jobs, "_lock_tokens", lambda _lock_key: lock_tokens)
 
-    result = service._legacy_admission_core_unavailable_reason(connection)
+    result = service._generation_admission_core_unavailable_reason(connection)
 
     assert result == expected
     assert connection.queries[0] == "SELECT value_json FROM settings WHERE key='core.bypass'"
@@ -121,7 +121,7 @@ def test_core_native_proof_preserves_live_read_order_and_rejects_stale_context(m
     }
     from fwrouter_api.services import core_native_proof
 
-    assert service._collect_legacy_admission_core_native_proof is core_native_proof.collect_core_native_proof
+    assert service._collect_generation_admission_core_native_proof is core_native_proof.collect_core_native_proof
     monkeypatch.setattr(core_native_proof, "db_session", lambda: _connection_scope(connection))
     contexts = iter(({"runtime": 1}, {"runtime": 2}))
     monkeypatch.setattr(core_intent, "read_core_runtime_context", lambda: trace.append("core_context") or next(contexts))
@@ -152,7 +152,7 @@ def test_core_native_proof_preserves_live_read_order_and_rejects_stale_context(m
     monkeypatch.setattr(dataplane_global, "_read_applied_manifest_uncached", lambda: manifest)
     monkeypatch.setattr(dataplane_live, "_probe_live_global_mode_uncached", lambda: {"mode": "direct"})
 
-    result = service._collect_legacy_admission_core_native_proof()
+    result = service._collect_generation_admission_core_native_proof()
 
     assert result == {"ok": False, "reason": "core_runtime_context_changed"}
     assert trace == [
@@ -172,9 +172,9 @@ def test_capture_ordinary_fixed_context_keeps_two_sided_proof_and_narrow_project
     connection = SimpleNamespace(execute=lambda *_args: trace.append("ttl") or _Rows((1,)))
     monkeypatch.setattr(service, "db_session", lambda: _connection_scope(connection))
     monkeypatch.setattr(service, "_capture_generation_auto_selection", lambda: trace.append("selection") or selection)
-    monkeypatch.setattr(service, "_legacy_admission_core_unavailable_reason", lambda _connection: trace.append("core_state") or None)
-    monkeypatch.setattr(service, "_legacy_admission_core_runtime_fingerprint", lambda _connection=None: trace.append("core_fingerprint") or "c" * 64)
-    monkeypatch.setattr(service, "_collect_legacy_admission_core_native_proof", lambda: trace.append("native_proof") or {
+    monkeypatch.setattr(service, "_generation_admission_core_unavailable_reason", lambda _connection: trace.append("core_state") or None)
+    monkeypatch.setattr(service, "_generation_admission_core_runtime_fingerprint", lambda _connection=None: trace.append("core_fingerprint") or "c" * 64)
+    monkeypatch.setattr(service, "_collect_generation_admission_core_native_proof", lambda: trace.append("native_proof") or {
         "ok": True, "manifest_hash": "m" * 64, "apply_id": "apply-4",
         "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn", "raw": "omit",
     })
@@ -218,9 +218,9 @@ def test_ordinary_fixed_context_revalidation_rechecks_source_after_native_proof(
     connection = SimpleNamespace(execute=lambda *_args: _Rows((1,)))
     monkeypatch.setattr(service, "db_session", lambda: _connection_scope(connection))
     monkeypatch.setattr(service, "_capture_generation_auto_selection", lambda: selection)
-    monkeypatch.setattr(service, "_legacy_admission_core_unavailable_reason", lambda _connection: None)
-    monkeypatch.setattr(service, "_legacy_admission_core_runtime_fingerprint", lambda _connection=None: "c" * 64)
-    monkeypatch.setattr(service, "_collect_legacy_admission_core_native_proof", lambda: {
+    monkeypatch.setattr(service, "_generation_admission_core_unavailable_reason", lambda _connection: None)
+    monkeypatch.setattr(service, "_generation_admission_core_runtime_fingerprint", lambda _connection=None: "c" * 64)
+    monkeypatch.setattr(service, "_collect_generation_admission_core_native_proof", lambda: {
         "ok": True, "manifest_hash": "m" * 64, "apply_id": "apply-4",
         "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
     })

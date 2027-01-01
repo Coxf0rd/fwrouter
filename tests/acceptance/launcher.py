@@ -79,6 +79,7 @@ PRODUCTION_MARKERS = (
     Path("/opt/fwrouter-api"), Path("/opt/fwrouter-xray"),
     Path("/opt/fwrouter-mihomo"), Path("/var/lib/fwrouter-v2"),
     Path("/run/fwrouter-v2"), Path("/etc/systemd/system/fwrouter-api.service"),
+    Path("/etc/fwrouter"), Path("/opt/fw-metrics"), Path("/var/lib/fw-metrics"),
 )
 BASE_IMAGE_RE = re.compile(r"^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -87,7 +88,7 @@ _PUBLIC_SECRET = re.compile(
     r"pre[_-]?shared[_-]?key|client[_-]?secret|credential)\b[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
-_PUBLIC_BEARER = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+")
+_PUBLIC_BEARER = re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+")
 _PUBLIC_PEM = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL)
 _PUBLIC_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\b")
 _PUBLIC_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -229,9 +230,10 @@ def _safe_env_field_names(values: Any, *, limit: int = 24) -> list[str]:
 
 def _redact_public(value: bytes | str, *, limit: int = 16 * 1024) -> str:
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
-    text = _PUBLIC_SECRET.sub(r"\1[REDACTED]", text)
-    text = _PUBLIC_BEARER.sub(r"\1[REDACTED]", text)
     text = _PUBLIC_PEM.sub("[REDACTED PEM]", text)
+    text = _PUBLIC_BEARER.sub(r"\1[REDACTED]", text)
+    text = _PUBLIC_SECRET.sub(r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(/s/)[^/?#\s\"'<>]+", r"\1[REDACTED]", text)
     text = _PUBLIC_UUID.sub("[UUID]", text)
     text = _PUBLIC_EMAIL.sub("[EMAIL]", text)
     encoded = text.encode("utf-8", "replace")
@@ -472,17 +474,24 @@ def _under(child: Path, parent: Path) -> bool:
         return False
 
 
+# Positive hosted-runner naming policy. Environment labels alone never qualify a host.
+HOSTED_NODE = re.compile(r"(?:fv-az[0-9]+-[0-9]+|runner(?:vm)?-?(?=[a-z0-9]*[0-9])[a-z0-9]{1,48})", re.ASCII)
+
+
+def hosted_node_name(value: object) -> bool:
+    return isinstance(value, str) and HOSTED_NODE.fullmatch(value.lower()) is not None
+
+
 def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path, ...] = PRODUCTION_MARKERS) -> list[str]:
     """Check runner layout and real host facts; CI env values alone do not qualify."""
     reasons: list[str] = []
     if env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_ENVIRONMENT") != "github-hosted":
         reasons.append("runner is not explicitly identified as GitHub-hosted")
-    if facts.get("uid") in (None, 0):
+    if type(facts.get("uid")) is not int or facts["uid"] <= 0:
         reasons.append("root or unknown uid is not an eligible hosted runner")
-    hostname = str(facts.get("hostname") or "").lower()
-    if hostname == "minisk" or hostname.startswith("minisk."):
-        reasons.append("minisk host identity is refused")
-    if facts.get("pid1_comm") == "systemd" and facts.get("machine_id_matches_production") is True:
+    if not hosted_node_name(facts.get("hostname")):
+        reasons.append("unrecognized hosted runner identity")
+    if facts.get("machine_id_matches_production") is True:
         reasons.append("host matches the production machine identity")
     workspace = Path(env.get("GITHUB_WORKSPACE", "/nonexistent"))
     runner_temp = Path(env.get("RUNNER_TEMP", "/nonexistent"))
@@ -503,7 +512,13 @@ def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path
     except OSError:
         reasons.append("runner workspace or temp does not exist")
     for marker in markers:
-        if marker.exists():
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reasons.append("production marker check failed")
+        else:
             reasons.append(f"production marker exists: {marker}")
     if facts.get("workspace_temp_same_device") is not True:
         reasons.append("runner-owned workspace/temp device relationship was not verified")
@@ -1914,6 +1929,7 @@ try:
         if process.poll() is not None and not raw: raise RuntimeError("worker_exited_before_readiness")
     selector.close()
     worker_stderr=stderr_bytes.decode("utf-8","replace")
+    worker_stderr=re.sub(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+",r"\1[REDACTED]",worker_stderr)
     worker_stderr=re.sub(r"(?i)(password|passwd|secret|token|authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+",r"\1=[REDACTED]",worker_stderr)
     worker_stderr=re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b","[UUID]",worker_stderr)
     worker_stderr=re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b","[EMAIL]",worker_stderr)
@@ -4246,15 +4262,14 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
         command_env = dict(docker_env)
         command_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         command_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        code, output, elapsed = _run_acceptance_tests(command, cwd=ROOT, env=command_env, output_path=output_host)
+        code, _, elapsed = _run_acceptance_tests(command, cwd=ROOT, env=command_env, output_path=output_host)
         if dependency_profile:
             record_docker_root_sample(
                 receipt["image_measurements"], "after_tests", docker=docker,
                 cwd=ROOT, env=docker_env,
                 minimum_free=DOCKER_ROOT_AFTER_RUN_MIN_FREE_BYTES)
         receipt.update({"pytest_exit_code": code, "pytest_elapsed_seconds": elapsed,
-                        "pytest_output_bytes": output_host.stat().st_size,
-                        "pytest_output_tail": output[-8192:]})
+                        "pytest_output_bytes": output_host.stat().st_size})
         copy_result = _docker_copy_capture(docker, container_id, junit_in, junit_host, env=docker_env)
         (artifact_dir / "junit-export.json").write_text(json.dumps(copy_result, sort_keys=True, indent=2) + "\n")
         if not copy_result["copied"]:
@@ -4538,13 +4553,11 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
 
 def host_facts() -> dict[str, Any]:
     # Root/production refusal is based on live host facts, never caller labels.
-    hostname = subprocess.run(["hostname"], text=True, capture_output=True, timeout=3, check=True).stdout.strip()
-    pid1 = Path("/proc/1/comm").read_text(encoding="ascii").strip()
+    hostname = os.uname().nodename
     temp = Path(os.environ.get("RUNNER_TEMP", "/nonexistent"))
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", "/nonexistent"))
     return {
-        "uid": os.getuid(), "hostname": hostname, "pid1_comm": pid1,
-        "machine_id_matches_production": False,
+        "uid": os.getuid(), "hostname": hostname,
         "workspace_temp_same_device": temp.exists() and workspace.exists() and temp.stat().st_dev == workspace.stat().st_dev,
         "hosted_image_marker": Path("/imagegeneration").is_dir() or Path("/etc/runner-image").is_file(),
     }

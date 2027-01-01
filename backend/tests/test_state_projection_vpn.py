@@ -280,7 +280,7 @@ def test_ready_external_adapter_is_not_reported_functionally_running(monkeypatch
     vpn = build_vpn_state_projection(snapshot=StateSnapshot())["vpn"]
     assert vpn["projection"]["state"] != "failed"
     assert vpn["execution"]["error_code"] is None
-    assert vpn["legacy"]["raw"]["module"]["error_code"] == "MIHOMO_OLD_FAILURE"
+    assert "MIHOMO_OLD_FAILURE" not in str(vpn)
 
 
 def test_unknown_external_health_does_not_skip_core_live_readback(monkeypatch) -> None:

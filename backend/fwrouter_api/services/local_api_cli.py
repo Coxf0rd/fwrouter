@@ -37,7 +37,7 @@ _EVENTS_SAMPLE_LIMIT = 10
 _EVENTS_URL = f"http://127.0.0.1:5000/api/v2/events/recent?type=operational&limit={_EVENTS_SAMPLE_LIMIT}&view=summary"
 _RULES_URL = "http://127.0.0.1:5000/api/v2/state/rules"
 _SUBJECT_SAMPLE_LIMIT = 10
-_SUBJECTS_URL = f"http://127.0.0.1:5000/api/v2/state/subjects?limit={_SUBJECT_SAMPLE_LIMIT}&include_legacy=false"
+_SUBJECTS_URL = f"http://127.0.0.1:5000/api/v2/state/subjects?limit={_SUBJECT_SAMPLE_LIMIT}"
 _RESPONSE_LIMIT = 64 * 1024
 _SOCKET_TIMEOUT = 5.0
 _MODULE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -173,7 +173,7 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
         desired = intent["mode"]
         applied = execution["applied_mode"]
         execution_state = execution["state"]
-        legacy_apply_state = execution["legacy_apply_state"]
+        apply_state = execution["apply_state"]
         error_code, error_message = execution["error_code"], execution["error_message"]
         observation_state = observation["state"]
         reconcile_state = reconcile["state"]
@@ -187,8 +187,8 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
         not _state_token(desired, modes)
         or (applied is not None and not _state_token(applied, modes))
         or (live is not None and not _state_token(live, modes | {"core_bypass", "unknown"}))
-        or (legacy_apply_state is not None and not _state_token(
-            legacy_apply_state, {"clean", "pending", "applying", "failed"},
+        or (apply_state is not None and not _state_token(
+            apply_state, {"clean", "pending", "applying", "failed"},
         ))
         or not _state_token(execution_state, {"pending", "running", "failed", "idle", "unknown"})
         or not _state_token(observation_state, {"running", "degraded", "missing"})
@@ -202,7 +202,7 @@ def _project_routing(document: dict[str, object]) -> dict[str, object] | None:
         return None
     return {"ok": True, "routing": {
         # The API projects a DIRECT default even when the intent row is absent.
-        "desired_mode": desired if legacy_apply_state is not None else None,
+        "desired_mode": desired if apply_state is not None else None,
         "applied_mode": applied,
         "live_mode": live,
         "execution_state": execution_state,
@@ -358,7 +358,7 @@ def main(command: str, argv: list[str]) -> int:
         parser.description = (
             "One sample of up to 10 non-deleted subjects, filtered to client types after sampling. "
             "Not a complete client list or a network diagnosis. Not fully passive: on a cache miss the API "
-            "may run its usual Tailscale, Mihomo, and dataplane probes, including active DNS queries "
+            "may run its usual external ingress, runtime, and dataplane probes, including active DNS queries "
             "for configured rules that can populate runtime sets. Use once, not for polling."
         )
         parser.add_argument("action", choices=("summary",))

@@ -1,20 +1,16 @@
 from fwrouter_api.services.external_provider_registry import (
     explicit_external_client_provider_contracts,
-    external_ingress_provider_contract,
 )
 
 
-def test_tailscale_provider_contract_stays_provider_specific() -> None:
-    contract = external_ingress_provider_contract("tailscale")
-
-    assert contract is not None
-    assert contract["provider"] == "tailscale"
-    assert contract["subject_type"] == "external_network_client"
-    assert contract["identity_kind"] == "tailscale_ip"
-    assert contract["ingress_interface"] == "tailscale0"
-    assert contract["payload_source_cidr"] == "100.64.0.0/10"
-    assert contract["collector_config"]["script_id"] == "tailscale_status"
-    assert "subject_id_prefix" not in contract
+def test_external_ingress_contracts_are_registered_generically() -> None:
+    from fwrouter_api.services.external_provider_registry import external_ingress_provider_contracts
+    contracts = external_ingress_provider_contracts()
+    assert contracts
+    for contract in contracts:
+        assert contract["subject_type"] == "external_network_client"
+        assert isinstance(contract["provider"], str) and contract["provider"]
+        assert isinstance(contract["identity_kind"], str) and contract["identity_kind"]
 
 
 def test_xray_provider_contract_stays_provider_specific() -> None:

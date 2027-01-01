@@ -386,7 +386,7 @@ def _db_snapshot(path: Path) -> dict[str, Any]:
     from fwrouter_api.services.core_intent import read_core_intent_revision
     from fwrouter_api.services.subscription import _read_subscription_native_generation, _subscription_inventory_digest
     from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
-    from fwrouter_api.services.xray_subscription_service import _legacy_admission_source_fingerprint
+    from fwrouter_api.services.xray_subscription_service import _generation_admission_source_fingerprint
 
     connection = _open_readonly_database(path)
     try:
@@ -397,7 +397,7 @@ def _db_snapshot(path: Path) -> dict[str, Any]:
         generation = _read_subscription_native_generation(connection)
         selection = read_selection_fence(connection)
         core_revision = read_core_intent_revision(connection)
-        source_fingerprint = _legacy_admission_source_fingerprint(connection)
+        source_fingerprint = _generation_admission_source_fingerprint(connection)
         latest_apply_row = connection.execute(
             "SELECT apply_id, status, core_intent_revision FROM apply_versions "
             "ORDER BY created_at DESC, apply_id DESC LIMIT 1",
@@ -1374,13 +1374,13 @@ def _core_ip_receipt_reattest_facts(
     from fwrouter_api.db.connection import get_db_path
     from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
     from fwrouter_api.services.xray_subscription_service import (
-        _legacy_admission_checkpoint_payload, _xray_generation_checkpoint_path,
+        _generation_admission_checkpoint_payload, _xray_generation_checkpoint_path,
     )
 
     checkpoint_path = _xray_generation_checkpoint_path(DEFAULT_XRAY_ADAPTER)
-    checkpoint = _legacy_admission_checkpoint_payload(checkpoint_path)
+    checkpoint = _generation_admission_checkpoint_payload(checkpoint_path)
     if (not isinstance(checkpoint, dict) or checkpoint.get("phase") != "proof_complete"
-            or checkpoint.get("operation_mode") != "proof_only_legacy_admission"
+            or checkpoint.get("operation_mode") != "proof_only_generation_admission"
             or checkpoint.get("require_native_proof") is not True):
         raise ValueError("CORE_IP_RECEIPT_REATTEST_PROOF_CHECKPOINT_REQUIRED")
     checkpoint_sha = _hash_regular_file(checkpoint_path, maximum_bytes=64 * 1024)
@@ -1415,7 +1415,7 @@ def _core_ip_receipt_reattest_facts(
     # existing exclusive Xray/Core-owner guard.
     core_second = _core_readback(db_before, _expected_stale_receipt_sha256=receipt_sha)
     db_after = _db_snapshot(get_db_path())
-    checkpoint_after = _legacy_admission_checkpoint_payload(checkpoint_path)
+    checkpoint_after = _generation_admission_checkpoint_payload(checkpoint_path)
     checkpoint_sha_after = _hash_regular_file(checkpoint_path, maximum_bytes=64 * 1024)
     if (db_before != db_after or core_before != core_second
             or checkpoint_after != checkpoint or checkpoint_sha_after != checkpoint_sha

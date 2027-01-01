@@ -158,7 +158,7 @@ def _run_identity_migration(args: argparse.Namespace) -> int:
             raise ValueError("IDENTITY_MIGRATION_PLAN_DIGEST_REQUIRED")
         if not args.apply and args.expected_plan_sha256:
             raise ValueError("IDENTITY_MIGRATION_PLAN_DIGEST_UNEXPECTED")
-        from fwrouter_api.services.xray_subscription_service import migrate_subscription_profile_identities
+        from fwrouter_api.services.xray_identity_migration import migrate_subscription_profile_identities
 
         result = migrate_subscription_profile_identities(
             manifest["mappings"],
@@ -264,15 +264,15 @@ def _is_root_process() -> bool:
     return os.geteuid() == 0
 
 
-def _run_legacy_inventory_admission(args: argparse.Namespace) -> int:
+def _run_inventory_admission(args: argparse.Namespace) -> int:
     try:
-        from fwrouter_api.services.xray_subscription_service import (
-            admit_legacy_subscription_inventory, inspect_legacy_subscription_inventory_admission,
+        from fwrouter_api.services.xray_inventory_admission import (
+            admit_subscription_inventory, inspect_subscription_inventory_admission,
         )
 
         if args.plan:
             plan_kwargs = {"require_native_proof": True} if args.require_native_proof else {}
-            result = inspect_legacy_subscription_inventory_admission(**plan_kwargs)
+            result = inspect_subscription_inventory_admission(**plan_kwargs)
             safe_keys = {
                 "ok", "status", "eligible", "action", "native_proof_required", "inventory_digest", "inventory_count",
                 "generation_status", "generation_reason", "checkpoint_mode", "checkpoint_phase",
@@ -291,7 +291,7 @@ def _run_legacy_inventory_admission(args: argparse.Namespace) -> int:
         }
         if args.require_native_proof:
             admission_kwargs["require_native_proof"] = True
-        result = admit_legacy_subscription_inventory(**admission_kwargs)
+        result = admit_subscription_inventory(**admission_kwargs)
         safe_keys = {
             "ok", "status", "reason", "digest", "revision", "already_admitted",
             "last_good_retained",
@@ -347,49 +347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         upgrade_parser.add_argument("--expected-schema", required=True, type=int)
         upgrade_parser.add_argument("--apply", action="store_true")
         upgrade_parser.add_argument("--confirm-offline", action="store_true")
-        preflight_parser = database_subparsers.add_parser(
-            "preflight", help="Read-only admission for a named, reviewed schema profile."
-        )
-        preflight_parser.add_argument("--expected-schema", required=True, type=int)
-        preflight_parser.add_argument("--compatibility-profile", required=True)
         upgrade_args = database_parser.parse_args(arguments[1:])
-        if upgrade_args.database_command == "preflight":
-            expected_profile = "legacy_migrated_schema27_manual_ping_additive"
-            if (upgrade_args.expected_schema != 27
-                    or upgrade_args.compatibility_profile != expected_profile):
-                print(json.dumps({"ok": False,
-                                  "error_code": "DATABASE_COMPATIBILITY_PROFILE_UNSUPPORTED"},
-                                 sort_keys=True))
-                return 2
-            try:
-                from fwrouter_api.core.config import get_settings
-                from fwrouter_api.services.database_admin import validate_database_file
-
-                path = get_settings().paths.db_path
-                _validate_database_path(path)
-                state = validate_database_file(
-                    path, accepted_compatibility_profiles=(expected_profile,),
-                )
-                if str(state.get("actual_schema_version")) != "27":
-                    raise ValueError("DATABASE_SCHEMA_VERSION_MISMATCH")
-                profile = state.get("compatibility_profile")
-                if profile != expected_profile:
-                    raise ValueError("DATABASE_COMPATIBILITY_PROFILE_MISMATCH")
-                print(json.dumps({
-                    "ok": True,
-                    "status": "already_current",
-                    "current_schema": 27,
-                    "target_schema": 27,
-                    "database_changed": False,
-                    "compatibility_profile": profile,
-                    "integrity": "ok",
-                    "foreign_key_violations": 0,
-                }, sort_keys=True))
-                return 0
-            except Exception as exc:
-                code = str(exc) if str(exc).startswith("DATABASE_") else type(exc).__name__
-                print(json.dumps({"ok": False, "error_code": code}, sort_keys=True))
-                return 1
         if upgrade_args.database_command != "upgrade":
             database_parser.print_help()
             return 2
@@ -404,9 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
                 connection.row_factory = sqlite3.Row
                 try:
-                    state = inspect_database_schema(
-                        connection, allow_legacy_schema27_profiles=False,
-                    )
+                    state = inspect_database_schema(connection)
                     integrity = [str(row[0]) for row in connection.execute("PRAGMA integrity_check")]
                     foreign_keys = list(connection.execute("PRAGMA foreign_key_check"))
                 finally:
@@ -491,11 +447,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     supersede_parser.add_argument("--checkpoint-sha256", required=True)
     supersede_parser.add_argument("--migration-plan-sha256", required=True)
     supersede_parser.add_argument("--apply", action="store_true")
-    legacy_admission_parser = generation_subparsers.add_parser("admit-legacy")
-    legacy_admission_parser.add_argument("--plan", action="store_true")
-    legacy_admission_parser.add_argument("--expected-inventory-digest")
-    legacy_admission_parser.add_argument("--confirm")
-    legacy_admission_parser.add_argument(
+    generation_admission_parser = generation_subparsers.add_parser("admit-generation")
+    generation_admission_parser.add_argument("--plan", action="store_true")
+    generation_admission_parser.add_argument("--expected-inventory-digest")
+    generation_admission_parser.add_argument(
+        "--confirm", help="explicitly authorize admission with PROOF_ONLY_GENERATION_ADMISSION",
+    )
+    generation_admission_parser.add_argument(
         "--require-native-proof", action="store_true",
         help="require a complete persisted Native Generation proof when re-proving a verified generation",
     )
@@ -555,8 +513,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_identity_migration(args)
         if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "supersede":
             return _run_checkpoint_supersession(args)
-        if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "admit-legacy":
-            return _run_legacy_inventory_admission(args)
+        if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "admit-generation":
+            return _run_inventory_admission(args)
         parser.print_help()
         return 2
 

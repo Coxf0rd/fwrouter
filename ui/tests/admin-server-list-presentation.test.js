@@ -156,49 +156,49 @@ assert.strictEqual(global.FwrouterAdminAutolist.isConfirmedGlobalAuto("FIXED", "
 assert.strictEqual(global.FwrouterAdminAutolist.isConfirmedGlobalAuto("AUTO", "manual"), false);
 assert.strictEqual(global.FwrouterAdminAutolist.isConfirmedGlobalAuto("AUTO", "auto"), true);
 
-const providerManagedLegacyEn = global.FwrouterAdminAutolist.renderAutolistTableHtml([
-  "legacy-source-server-one",
-  "legacy-source-server-two",
+const providerManagedEn = global.FwrouterAdminAutolist.renderAutolistTableHtml([
+  "managed-source-server-one",
+  "managed-source-server-two",
 ], {
   currentCandidates: [],
-  currentPriorities: { "legacy-source-server-one": 2, "legacy-source-server-two": 1 },
+  currentPriorities: { "managed-source-server-one": 2, "managed-source-server-two": 1 },
   autolistServerMeta: new Map([
-    ["legacy-source-server-one", {
+    ["managed-source-server-one", {
       label: "🇳🇴 Norway Oslo",
-      providerManagedLegacy: true,
+      providerManaged: true,
       topology: { totalMembers: 12 },
     }],
-    ["legacy-source-server-two", {
+    ["managed-source-server-two", {
       label: "🇸🇪 Sweden Stockholm",
-      providerManagedLegacy: true,
+      providerManaged: true,
     }],
   ]),
 });
 for (const [id, label] of [
-  ["legacy-source-server-one", "Norway Oslo"],
-  ["legacy-source-server-two", "Sweden Stockholm"],
+  ["managed-source-server-one", "Norway Oslo"],
+  ["managed-source-server-two", "Sweden Stockholm"],
 ]) {
-  const start = providerManagedLegacyEn.indexOf(`data-auto-server-row="${id}"`);
-  const next = providerManagedLegacyEn.indexOf('class="server-matrix__row', start + 1);
-  assert(start >= 0, `${id} should render as its own provider-managed legacy row`);
-  const row = providerManagedLegacyEn.slice(start, next >= 0 ? next : providerManagedLegacyEn.length);
+  const start = providerManagedEn.indexOf(`data-auto-server-row="${id}"`);
+  const next = providerManagedEn.indexOf('class="server-matrix__row', start + 1);
+  assert(start >= 0, `${id} should render as its own provider-managed row`);
+  const row = providerManagedEn.slice(start, next >= 0 ? next : providerManagedEn.length);
   assert.match(row, new RegExp(label));
   assert.match(row, /Provider managed/);
   assert.match(row, new RegExp(`data-auto-candidate="${id}"[^>]*disabled`));
   assert.match(row, new RegExp(`data-auto-visible="${id}" checked disabled`));
   assert.match(row, new RegExp(`data-auto-priority="${id}"[^>]*disabled`));
   assert.doesNotMatch(row, /Клик - выбрать|Click to select|Участвует в автоподборе|Included in auto-selection|Виден пользователю|Visible to user|VPN-auto priority/,
-    "Disabled legacy rows must not advertise selection or enable actions on hover.");
-  assert.doesNotMatch(row, /data-topology-server=/, "Legacy rows must not expose an actionable member-expansion control.");
+    "Disabled managed rows must not advertise selection or enable actions on hover.");
+  assert.doesNotMatch(row, /data-topology-server=/, "Managed rows must not expose an actionable member-expansion control.");
 }
-assert.strictEqual((providerManagedLegacyEn.match(/admin-provider-managed-badge/g) || []).length, 2,
-  "Every legacy entry must retain its managed status label.");
+assert.strictEqual((providerManagedEn.match(/admin-provider-managed-badge/g) || []).length, 2,
+  "Every managed entry must retain its managed status label.");
 
 global.FwrouterI18n.setLocale("ru");
-const providerManagedLegacyRu = global.FwrouterAdminAutolist.renderAutolistTableHtml(["legacy-source-server"], {
-  autolistServerMeta: new Map([["legacy-source-server", { providerManagedLegacy: true }]]),
+const providerManagedRu = global.FwrouterAdminAutolist.renderAutolistTableHtml(["managed-source-server"], {
+  autolistServerMeta: new Map([["managed-source-server", { providerManaged: true }]]),
 });
-assert.match(providerManagedLegacyRu, /Управляется провайдером/);
+assert.match(providerManagedRu, /Управляется провайдером/);
 global.FwrouterI18n.setLocale("en");
 
 const ordinaryNonSelectable = global.FwrouterAdminAutolist.renderAutolistTableHtml(["ordinary-server"], {
@@ -396,7 +396,7 @@ assert.match(adminJs, /data-topology-members/);
 assert.match(autolist, /data-topology-server/);
 assert.match(adminJs, /server\?\.topology\?\.effective_latency_ms/);
 assert.doesNotMatch(adminJs, /autolistDelays[\s\S]*server\.ping\.last_ping_ms/);
-assert.match(autolist, /const hasMemberExpansion = !providerManagedLegacy && topology\.totalMembers > 0;/);
+assert.match(autolist, /const hasMemberExpansion = !providerManaged && topology\.totalMembers > 0;/);
 assert.match(adminJs, /const expandedTopologyServerIds = new Set\(\);/);
 assert.match(adminJs, /expandedTopologyServerIds\.forEach\([\s\S]*setTopologyMembersExpanded\(serverId, toggle, true\)/);
 assert.match(adminJs, /expandedTopologyServerIds\.add\(serverId\);/);

@@ -19,8 +19,6 @@ from fwrouter_api.services.subject_policy import (
 )
 from fwrouter_api.services.subject_server_override_codec import project_row
 from fwrouter_api.services.subject_taxonomy import (
-    LEGACY_TAILSCALE_SUBJECT_TYPES,
-    LEGACY_SUBJECT_IDENTITIES,
     transparent_ingress_contract_for_subject,
     subject_follows_global_mode,
 )
@@ -37,40 +35,21 @@ def startup_routing_digest(routing: dict[str, Any]) -> str:
 
 
 def read_scoped_recovery_subjects() -> list[dict[str, Any]]:
-    """Return active LAN and registered external subjects with a committed scoped mode."""
-
+    """Return active canonical LAN and registered external subjects with clean apply state."""
     from fwrouter_api.services.scoped_egress import _matcher_from_subject
-
-    aliases = LEGACY_TAILSCALE_SUBJECT_TYPES
-    placeholders = ", ".join("?" for _ in aliases)
     with db_session() as connection:
         rows = connection.execute(
-            f"""
+            """
             SELECT subject_id, subject_type, implementation_kind, desired_mode, applied_mode, apply_state,
                    (SELECT ip_address FROM subject_lan WHERE subject_lan.subject_id=subjects.subject_id) AS lan_ip,
                    CASE WHEN subject_type != 'lan' AND json_valid(metadata_json)
                         THEN json_extract(metadata_json, '$.detail') END AS provider_detail
             FROM subjects
-            WHERE is_active = 1
-              AND is_deleted = 0
-              AND (
-                  subject_type = 'lan'
-                  OR (
-                      subject_type IN ({placeholders})
-                      AND (implementation_kind IS NULL OR implementation_kind IN ('', 'unknown', {placeholders}))
-                      AND subject_role IN ('unknown', 'external_network_source')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM subjects AS other
-                          WHERE other.stable_key = subjects.stable_key AND other.is_deleted = 0
-                            AND other.subject_id != subjects.subject_id
-                            AND other.subject_type IN ('external_network_client', {placeholders})
-                      )
-                  )
-                  OR (
-                      subject_type = 'external_network_client'
-                      AND subject_role = 'external_network_source'
-                  )
-              )
+            WHERE is_active = 1 AND is_deleted = 0
+              AND (subject_type = 'lan' OR (
+                    subject_type = 'external_network_client'
+                    AND subject_role = 'external_network_source'
+                  ))
               AND desired_mode IN ('direct', 'selective', 'vpn')
               AND applied_mode = desired_mode AND apply_state = 'clean'
               AND NOT EXISTS (
@@ -78,18 +57,14 @@ def read_scoped_recovery_subjects() -> list[dict[str, Any]]:
                   WHERE overrides.subject_id = subjects.subject_id
               )
             ORDER BY updated_at DESC, subject_id
-            """,
-            (*aliases, *aliases, *aliases),
+            """
         ).fetchall()
-
     subjects = []
     for row in rows:
         subject = dict(row)
         lan_ip = subject.pop("lan_ip")
         provider_detail = subject.pop("provider_detail")
-        implementation = subject.pop("implementation_kind")
-        if subject["subject_type"] in aliases:
-            implementation = LEGACY_SUBJECT_IDENTITIES[subject["subject_type"]][1]
+        implementation = subject.get("implementation_kind")
         if subject["subject_type"] != "lan" and not transparent_ingress_contract_for_subject(
             subject["subject_type"], implementation,
         ):
@@ -99,14 +74,13 @@ def read_scoped_recovery_subjects() -> list[dict[str, Any]]:
                 source = {**subject, "detail": {"ip_address": lan_ip}}
             else:
                 source = {
-                    **subject, "subject_type": "external_network_client", "implementation_kind": implementation,
+                    **subject,
                     "detail": json.loads(provider_detail) if provider_detail else {},
                 }
             matcher = _matcher_from_subject(source).get("matcher")
             if matcher:
                 subject["matcher"] = matcher
         except (TypeError, ValueError):
-            # A malformed persisted address must never validate an older live rule.
             subject["matcher"] = None
         subjects.append(subject)
     return subjects

@@ -238,9 +238,14 @@ def get_inventory() -> list[dict[str, Any]]:
         if (not isinstance(inspected_id, str) or not re.fullmatch(r"[a-f0-9]{64}", inspected_id)
                 or not inspected_id.startswith(container_id)):
             raise RuntimeError("Docker inventory changed during inspection")
-        labels = inspect_data.get("Config", {}).get("Labels")
-        if isinstance(labels, dict):
-            item["Labels"] = labels
+        config = inspect_data.get("Config")
+        if not isinstance(config, dict) or "Labels" not in config:
+            raise RuntimeError("Docker inspection did not establish container labels")
+        labels = config["Labels"]
+        if labels is not None and not isinstance(labels, dict):
+            raise RuntimeError("Invalid Docker container labels")
+        # Only the inspected label map can identify a Compose service.
+        item["Labels"] = labels or {}
         host_config = inspect_data.get("HostConfig") if isinstance(inspect_data.get("HostConfig"), dict) else {}
         state = inspect_data.get("State") if isinstance(inspect_data.get("State"), dict) else {}
         ip_address, network_name = _network_details(inspect_data)

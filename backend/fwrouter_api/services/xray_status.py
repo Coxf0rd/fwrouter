@@ -33,7 +33,7 @@ def _managed_identity_sets(
 
     prefixes = ("sub-", "vpn-auto-")
     expected = {
-        (str(item.get("client_uuid") or item.get("client_id") or ""), str(item.get("client_email") or ""))
+        (str(item.get("client_uuid") or ""), str(item.get("client_email") or ""))
         for item in [*bindings, *client_modes]
         if str(item.get("client_email") or "").lower().startswith(prefixes)
     }

@@ -73,6 +73,42 @@ def configure_test_state_dir_without_schedulers(monkeypatch: Any, tmp_path: Path
     get_settings.cache_clear()
 
 
+def registry_test_paths(monkeypatch: Any, root: Path) -> tuple[Path, Path, Path, Path]:
+    """Keep the registry, selector, lock, fence and pending updates under one test root."""
+    from fwrouter_api.services import api_client_registry as registry
+
+    host = root / "etc" / "fwrouter"
+    host.mkdir(parents=True, mode=0o700)
+    verifier = host / "presentation-client-list-verifier.json"
+    monkeypatch.setattr(registry, "REGISTRY_PATH", host / "api-clients.json")
+    monkeypatch.setattr(registry, "SELECTOR_PATH", verifier)
+    monkeypatch.setattr(registry, "FENCE_PATH", host / "api-clients.required")
+    monkeypatch.setattr(registry, "PENDING_PATH", host / "api-clients.pending")
+    monkeypatch.setattr(registry, "LOCK_PATH", host / "api-clients.lock")
+    monkeypatch.setattr(registry, "_trusted_uid", os.getuid)
+    return host, verifier, registry.REGISTRY_PATH, registry.FENCE_PATH
+
+
+def presentation_test_tokens(monkeypatch: Any, root: Path) -> dict[str, str]:
+    from fwrouter_api.services import api_client_registry_admin as admin
+
+    host, *_ = registry_test_paths(monkeypatch, root)
+    parser = admin._parser()
+    admin._run(parser.parse_args(["init", "--canonical-origin", "https://router.example.test"]))
+    tokens = {}
+    clients = (("web_ui", "write", "ui.client-list.write"),
+               ("cli", "operator", "ui.client-list.write"), ("web_ui", "read", "events.read"))
+    for revision, (kind, tag, scope) in enumerate(clients, 1):
+        path = host / f"{tag}.token"
+        admin._run(parser.parse_args([
+            "create", "--kind", kind, "--tag", tag, "--scope", scope,
+            "--expected-revision", str(revision), "--secret-file", str(path),
+        ]))
+        tokens[tag] = path.read_text(encoding="ascii").strip()
+    admin._run(parser.parse_args(["cutover", "--expected-revision", str(len(clients) + 1)]))
+    return tokens
+
+
 def maintenance_import_test_client(
     monkeypatch: Any, tmp_path: Path, *, raise_server_exceptions: bool = True,
 ):

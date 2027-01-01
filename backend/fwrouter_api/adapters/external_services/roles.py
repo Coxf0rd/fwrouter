@@ -7,7 +7,6 @@ from typing import Any
 from ..registry import CONTRACT_VERSION
 from ..runtimes.base import (
     RUNTIME_ID_EXTERNAL_VPN,
-    RUNTIME_ID_MIHOMO,
     RUNTIME_ROLE_EXPLICIT_CLIENT,
     RUNTIME_ROLE_VPN_DATAPLANE,
 )
@@ -17,7 +16,7 @@ from .management import management_api_access
 def connection_role(system: dict[str, Any], resolve_target: Callable[[str], str | None]) -> str:
     kind = system.get("connection_type")
     if kind == RUNTIME_ID_EXTERNAL_VPN:
-        target = str(system.get("replacement_target") or "").strip().lower() or RUNTIME_ID_MIHOMO
+        target = str(system.get("replacement_target") or "").strip().lower()
         role = resolve_target(target)
         if role in (RUNTIME_ROLE_VPN_DATAPLANE, RUNTIME_ROLE_EXPLICIT_CLIENT):
             return role
@@ -26,6 +25,8 @@ def connection_role(system: dict[str, Any], resolve_target: Callable[[str], str 
     if kind == "external_network_source":
         if (system.get("collector_config") or {}).get("accounting_source") is True:
             return "traffic_accounting"
+        if (system.get("collector_config") or {}).get("dns_events_source") is True:
+            return "dns_observer"
         return "network_source"
     if kind == "display_only":
         return "display_only"
@@ -36,6 +37,7 @@ def connection_role(system: dict[str, Any], resolve_target: Callable[[str], str 
 # the payload/endpoint contract, not live readiness or effective access.
 ROLE_OPERATIONS = {
     "management_client": ("management_api",),
+    "dns_observer": ("dns_events",),
     "network_source": ("describe_network", "traffic_samples"),
     "traffic_accounting": ("accounting_snapshot",),
     RUNTIME_ROLE_VPN_DATAPLANE: ("transparent_proxy", "traffic_samples", "adapter_response"),
@@ -45,6 +47,7 @@ ROLE_OPERATIONS = {
 }
 
 _ADAPTER_OPERATIONS = {
+    "dns_observer": {"dns_events": "dns_events"},
     "network_source": {"import_subjects": "external.ingress"},
     "traffic_accounting": {"accounting_snapshot": "metrics"},
     RUNTIME_ROLE_VPN_DATAPLANE: {"selector_failover": "runtime.vpn_dataplane"},

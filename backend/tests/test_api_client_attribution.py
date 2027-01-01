@@ -2,11 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-import hashlib
 import json
-import os
-import secrets
 
+from _test_support import registry_test_paths
 from fastapi.testclient import TestClient
 
 from fwrouter_api.db.connection import db_session
@@ -29,7 +27,7 @@ from fwrouter_api.services.ui_client_list_settings import read_client_list_setti
 from fwrouter_api.services.event_contract import normalize_event_details
 
 
-def _identity(*, kind: str = "integration", tag: str = "homeassistant", client_id: str = "client-1",
+def _identity(*, kind: str = "integration", tag: str = "automation-hub", client_id: str = "client-1",
               credential_id: str = "credential-1"):
     return SimpleNamespace(
         assurance="credential_bound",
@@ -54,33 +52,13 @@ def _admin(capsys, command: list[str]) -> dict:
 def _registry_clients(monkeypatch, tmp_path, capsys):
     with attribution._DENIAL_LOCK:
         attribution._DENIAL_BUCKETS.clear()
-    host = tmp_path / "etc" / "fwrouter"
-    host.mkdir(mode=0o700, parents=True)
-    verifier = host / "presentation-client-list-verifier.json"
-    registry_path = host / "api-clients.json"
-    monkeypatch.setattr(registry, "REGISTRY_PATH", registry_path)
-    monkeypatch.setattr(registry, "SELECTOR_PATH", verifier)
-    monkeypatch.setattr(registry, "FENCE_PATH", host / "api-clients.required")
-    monkeypatch.setattr(registry, "PENDING_PATH", host / "api-clients.pending")
-    monkeypatch.setattr(registry, "LOCK_PATH", host / "api-clients.lock")
-    monkeypatch.setattr(registry, "_trusted_uid", os.getuid)
-    monkeypatch.setattr(admission, "VERIFIER_PATH", verifier)
-    monkeypatch.setattr(admission, "_trusted_uid", os.getuid)
-    legacy_token = secrets.token_hex(32)
-    verifier.write_text(json.dumps({
-        "schema_version": 1,
-        "principal": "presentation-operator",
-        "scopes": ["ui.client-list.write"],
-        "token_sha256": hashlib.sha256(legacy_token.encode("ascii")).hexdigest(),
-        "canonical_origin": "https://router.example.test",
-    }), encoding="utf-8")
-    verifier.chmod(0o600)
+    host, *_ = registry_test_paths(monkeypatch, tmp_path)
     _admin(capsys, ["init", "--canonical-origin", "https://router.example.test"])
     clients = {}
     specifications = (
         ("web_ui", "dashboard", "ui.client-list.write"),
         ("cli", "operator-cli", "ui.client-list.write"),
-        ("integration", "homeassistant", "ui.client-list.write"),
+        ("integration", "automation-hub", "ui.client-list.write"),
     )
     for index, (kind, tag, scope) in enumerate(specifications, start=1):
         secret_path = host / f"{tag}.token"
@@ -89,14 +67,15 @@ def _registry_clients(monkeypatch, tmp_path, capsys):
             "--tag", tag, "--scope", scope, "--secret-file", str(secret_path),
         ])
         client["token"] = secret_path.read_text(encoding="ascii").strip()
-        client.update(registry.authenticate(client["token"]))
         clients[tag] = client
     _admin(capsys, ["cutover", "--expected-revision", "4"])
+    for client in clients.values():
+        client.update(registry.authenticate(client["token"]))
     return host, clients
 
 
 def test_display_tags_and_denial_windows_are_bounded_and_identity_scoped():
-    assert safe_display_tag("homeassistant", kind="integration") == "[API:homeassistant]"
+    assert safe_display_tag("automation-hub", kind="integration") == "[API:automation-hub]"
     assert safe_display_tag("<b>[WEB_UI]</b>", kind="integration") == (
         "[API:&lt;b&gt;&#91;WEB_UI&#93;&lt;/b&gt;]"
     )
@@ -156,7 +135,7 @@ def test_registry_credentials_bind_identity_and_http_projections_redact(monkeypa
     stored_identities = []
     # Exercise three distinct registered principals over their admitted
     # transports; caller correlation remains separate from server request ID.
-    for index, tag in enumerate(("dashboard", "operator-cli", "homeassistant")):
+    for index, tag in enumerate(("dashboard", "operator-cli", "automation-hub")):
         registered = clients[tag]
         is_web = registered["kind"] == "web_ui"
         client = TestClient(
@@ -249,7 +228,7 @@ def test_registry_credentials_bind_identity_and_http_projections_redact(monkeypa
     # Renaming updates registry policy only; already written event snapshots
     # keep the original tag and label.
     original_snapshot = stored_identities[-1]
-    _admin(capsys, ["rename", clients["homeassistant"]["client_id"],
+    _admin(capsys, ["rename", clients["automation-hub"]["client_id"],
                     "--expected-revision", "4", "--tag", "ha-renamed"])
     with db_session() as connection:
         historical = connection.execute(
@@ -258,8 +237,8 @@ def test_registry_credentials_bind_identity_and_http_projections_redact(monkeypa
     assert any(
         json.loads(row["details_json"]).get("api_identity", {}).get("api_request_id")
         == original_snapshot["api_request_id"]
-        and json.loads(row["details_json"]).get("api_identity", {}).get("tag_snapshot") == "homeassistant"
-        and json.loads(row["details_json"]).get("api_identity", {}).get("display_tag") == "[API:homeassistant]"
+        and json.loads(row["details_json"]).get("api_identity", {}).get("tag_snapshot") == "automation-hub"
+        and json.loads(row["details_json"]).get("api_identity", {}).get("display_tag") == "[API:automation-hub]"
         for row in historical
     )
     # Revocation is checked against an actual registry credential. The registry
@@ -270,7 +249,7 @@ def test_registry_credentials_bind_identity_and_http_projections_redact(monkeypa
         before = local.get("/api/v2/ui/settings/client-list")
         assert read_client_list_settings()["show_inactive"] is True
 
-        integration = clients["homeassistant"]
+        integration = clients["automation-hub"]
         _admin(capsys, ["revoke-credential", integration["client_id"], integration["credential_id"],
                         "--expected-revision", "5"])
         revoked = local.patch("/api/v2/ui/settings/client-list", json={"show_inactive": False},
@@ -301,13 +280,13 @@ def test_registry_credentials_bind_identity_and_http_projections_redact(monkeypa
             assert "api_identity" not in body, path
             assert "api_request_id" not in body, path
             assert "api_credential_id" not in body, path
-            assert "[API:homeassistant]" not in body, path
+            assert "[API:automation-hub]" not in body, path
             for registered in clients.values():
                 assert registered["token"] not in body, path
 
     spoof_snapshot = build_attribution_snapshot(
         SimpleNamespace(assurance="credential_bound", client_id="real-id", credential_id="real-cred",
-                       kind="integration", display_tag="homeassistant", policy_revision=5)
+                       kind="integration", display_tag="automation-hub", policy_revision=5)
     )
     with attribution_from_snapshot(spoof_snapshot):
         spoofed = apply_attribution({

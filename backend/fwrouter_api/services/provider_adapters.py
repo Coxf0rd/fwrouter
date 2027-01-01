@@ -149,7 +149,7 @@ def configured_provider_binding() -> dict[str, object] | None:
     return None
 
 
-DEFAULT_PROVIDER_ID = DEFAULT_PROVIDER.provider_id
+DEFAULT_PROVIDER_ID = DEFAULT_PROVIDER.provider_id if DEFAULT_PROVIDER is not None else None
 
 
 def provider_choices() -> list[dict[str, str]]:

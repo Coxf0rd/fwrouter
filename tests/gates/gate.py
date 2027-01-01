@@ -47,7 +47,7 @@ ROUTINE_SHARD_GROUPS = (
 ROUTINE_SHARD_DOMAINS = {
     "core-state": {"core", "state", "topology"},
     "routing-adapters": {"routing", "rules", "mihomo", "selector", "protocol", "xray", "subscription", "network"},
-    "services-events": {"events", "runtime", "watchdog", "jobs", "maintenance", "homeassistant"},
+    "services-events": {"events", "runtime", "watchdog", "jobs", "maintenance"},
     "ui-tooling": {"ui", "test-infrastructure"},
     "api-persistence-contracts": {"api-contract", "database"},
     "ui-provider-contracts": {"provider", "ui"},
@@ -77,7 +77,7 @@ def routine_shard_group_for_row(row: dict[str, Any]) -> str:
             return "core-state"
         if domain in {"routing", "selector", "xray", "mihomo", "subscription", "protocol", "rules", "network"}:
             return "routing-adapters"
-        if domain in {"events", "runtime", "watchdog", "jobs", "maintenance", "homeassistant"}:
+        if domain in {"events", "runtime", "watchdog", "jobs", "maintenance"}:
             return "services-events"
         if domain == "test-infrastructure":
             return "ui-tooling"
@@ -92,7 +92,7 @@ def routine_shard_group_for_row(row: dict[str, Any]) -> str:
         return "core-state"
     if domain in {"routing", "selector", "xray", "mihomo", "subscription", "protocol", "rules", "network"}:
         return "routing-adapters"
-    if domain in {"events", "runtime", "watchdog", "jobs", "maintenance", "homeassistant"}:
+    if domain in {"events", "runtime", "watchdog", "jobs", "maintenance"}:
         return "services-events"
     if domain in {"ui", "test-infrastructure"}:
         return "ui-tooling"
@@ -197,10 +197,9 @@ UNIT_FIXTURE_PATHS = (
     "backend/tests/test_state_projection_xray.py",
     "backend/tests/test_state_routes.py",
     "backend/tests/test_system_subjects.py",
-    "backend/tests/test_tailscale_module.py",
+    "backend/tests/test_external_ingress_module.py",
     "backend/tests/test_xray_debounce.py",
     "backend/tests/test_isolation_bootstrap.py",
-    "installer/tests/test_homeassistant_action.py",
     "ui/tests/settings-events.test.js",
 )
 UNIT_FIXTURE_RESIDUAL_PATHS = (
@@ -237,7 +236,7 @@ TEST_FILE_GLOBS = (
     "ui/tests/*.test.js",
     "installer/tests/test_*.py",
     "installer/test-install.sh",
-    "integrations/homeassistant/tests/test_*.py",
+    "integrations/fw-metrics/tests/test_*.py",
     "tests/application_acceptance/test_*.py",
     "tests/gates/test_*.py",
     "tests/acceptance/test_*.py",

@@ -627,15 +627,18 @@ def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(mo
     from fwrouter_api.services import external_connections_registry as registry
     from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
 
-    # Legacy blank target still reserves Mihomo when one transparent port is present.
-    legacy = {
-        "connection_id": "legacy-owner",
+    owner = {
+        "connection_id": "primary-owner",
         "connection_type": "external_vpn_module",
         "endpoints": {"tcp_redir_port": "12001"},
     }
-    registry.upsert_external_connection_record(legacy)
+    with pytest.raises(ExternalConnectionValidationError) as unassigned:
+        registry.upsert_external_connection_record(owner)
+    assert unassigned.value.code == "INVALID_EXTERNAL_CONNECTION"
+    owner["replacement_target"] = "mihomo"
+    registry.upsert_external_connection_record(owner)
     denied = {
-        **legacy, "connection_id": "contender", "replacement_target": "mihomo",
+        **owner, "connection_id": "contender", "replacement_target": "mihomo",
         "collector_config": {"accounting_source": True},
     }
     with pytest.raises(ExternalConnectionValidationError) as conflict:
@@ -646,7 +649,7 @@ def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(mo
     assert invalid_accounting.value.code == "INVALID_TRAFFIC_ACCOUNTING_OWNER"
 
     registry.upsert_external_connection_record({
-        **legacy, "connection_id": "disabled-owner", "enabled": False,
+        **owner, "connection_id": "disabled-owner", "enabled": False,
     })
     traces = []
 
@@ -676,7 +679,7 @@ def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(mo
                 connection.set_trace_callback(None)
 
     monkeypatch.setattr(registry, "db_session", trace_session)
-    stored = registry.upsert_external_connection_record({**legacy, "label": "Updated"})
+    stored = registry.upsert_external_connection_record({**owner, "label": "Updated"})
     assert stored["label"] == "Updated"
     assert traces == [
         ["target_scan"],

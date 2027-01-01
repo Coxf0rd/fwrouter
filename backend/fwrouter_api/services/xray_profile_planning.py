@@ -207,7 +207,7 @@ def prepare_profile_bindings(
                 "client_email": email,
                 "desired_mode": mode,
                 "effective_mode": "unsupported_selective" if mode == "selective" else mode,
-                "mode_support_state": "unsupported_legacy" if mode == "selective" else "supported",
+                "mode_support_state": "unsupported_mode" if mode == "selective" else "supported",
             })
             continue
         binding = _build_binding_for_subject(enriched)

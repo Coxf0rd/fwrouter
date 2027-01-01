@@ -761,7 +761,7 @@ def build_scoped_egress_diagnostics(
                 "code": "SELECTIVE_TRANSPARENT_TCP_UNHEALTHY",
                 "severity": "warning",
                 "status": SCOPED_RUNTIME_BLOCKER_TRANSPARENT_TCP_UNHEALTHY,
-                "message": "Selective LAN/Tailscale subjects are materialized, but transparent TCP ingress is not healthy.",
+                "message": "Selective LAN and external ingress subjects are materialized, but transparent TCP ingress is not healthy.",
                 "count": len(selective_bindings),
             }
         )
@@ -778,7 +778,7 @@ def build_scoped_egress_diagnostics(
     recommendations: list[str] = []
     if unresolved_bindings:
         recommendations.append(
-            "Resolve LAN/Tailscale match keys or add Xray runtime binding support before relying on scoped subject-specific egress."
+            "Resolve LAN and external ingress match keys or add Xray runtime binding support before relying on scoped subject-specific egress."
         )
     if not bool((runtime_enforcement.get("supported_modes") or {}).get("vpn", False)):
         recommendations.append(
@@ -786,7 +786,7 @@ def build_scoped_egress_diagnostics(
         )
     if selective_bindings and not transparent_tcp_ready:
         recommendations.append(
-            "Verify the fwrouter-redir TCP listener and a materialized Mihomo transparent TCP session before trusting selective LAN/Tailscale VPN rules."
+            "Verify the fwrouter-redir TCP listener and a materialized Mihomo transparent TCP session before trusting selective LAN and external ingress VPN rules."
         )
     if bool(bypass.get("enabled")):
         recommendations.append(

@@ -636,14 +636,13 @@ def set_module_desired_state(
         label = str(external_ingress_contract.get("display_label") or provider)
         subject_type = str(external_ingress_contract["subject_type"])
         if desired_state == "enabled":
-            from fwrouter_api.services.external_connections_registry import list_external_connections
+            from fwrouter_api.services.external_source_observations import enabled_ingress_connections, ingress_probe_enabled
             from fwrouter_api.jobs.extended_handlers import register_extended_handlers
 
             ingress_connections = [
-                connection
-                for connection in list_external_connections(enabled_only=True)
-                if str(connection.get("connection_type") or "") == "external_network_source"
-                and str(connection.get("runtime_type") or "").strip().lower() == provider
+                connection for connection in enabled_ingress_connections().values()
+                if ingress_probe_enabled(connection)
+                and str(connection["runtime_type"]).strip().lower() == provider
             ]
             if not ingress_connections:
                 return _update_module_state(

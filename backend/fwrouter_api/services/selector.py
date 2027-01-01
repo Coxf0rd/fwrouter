@@ -197,7 +197,7 @@ def _selection_fence_error(
         vpn_auto_priority=candidate.get("vpn_auto_priority"),
         inventory_state=candidate.get("inventory_state"),
         manually_deleted_at=candidate.get("manually_deleted_at"),
-        provider_managed_legacy=candidate.get("provider_managed_legacy", False),
+        provider_managed=candidate.get("provider_managed", False),
         provider_internal_member=candidate.get("provider_internal_member", False),
     ):
         return "VPN_AUTO_SELECTION_CANDIDATE_NO_LONGER_ELIGIBLE"
@@ -264,7 +264,7 @@ def _reconcile_observed_selection_after_cas_miss(
                 vpn_auto_priority=candidate.get("vpn_auto_priority"),
                 inventory_state=candidate.get("inventory_state"),
                 manually_deleted_at=candidate.get("manually_deleted_at"),
-                provider_managed_legacy=candidate.get("provider_managed_legacy", False),
+                provider_managed=candidate.get("provider_managed", False),
                 provider_internal_member=candidate.get("provider_internal_member", False),
             )
         ):
@@ -408,7 +408,7 @@ def restore_auto_selection_snapshot(
             vpn_auto_priority=candidate.get("vpn_auto_priority"),
             inventory_state=candidate.get("inventory_state"),
             manually_deleted_at=candidate.get("manually_deleted_at"),
-            provider_managed_legacy=candidate.get("provider_managed_legacy", False),
+            provider_managed=candidate.get("provider_managed", False),
             provider_internal_member=candidate.get("provider_internal_member", False),
         ):
             return {"ok": False, "error_code": "VPN_AUTO_ROLLBACK_TARGET_INELIGIBLE"}
@@ -600,7 +600,7 @@ def _auto_selectable_candidates(candidates: list[dict[str, Any]]) -> list[dict[s
             vpn_auto_priority=candidate.get("vpn_auto_priority"),
             inventory_state=candidate.get("inventory_state"),
             manually_deleted_at=candidate.get("manually_deleted_at"),
-            provider_managed_legacy=candidate.get("provider_managed_legacy", False),
+            provider_managed=candidate.get("provider_managed", False),
             provider_internal_member=candidate.get("provider_internal_member", False),
         )
     ]
@@ -832,12 +832,12 @@ def get_vpn_auto_state(*, read_only: bool = False, cache_runtime: bool = False) 
     elif routing.get("server_mode") == "auto" and active_auto_server_id is None:
         problem_code = "needs_initial_auto_selection"
         recommended_action = "run_selector_initial_select"
-    elif not traffic_signal_fresh and not _traffic_collector_installed():
-        problem_code = "traffic_collector_timer_missing"
-        recommended_action = "install_and_enable_traffic_collector_timer"
+    elif not traffic_signal_fresh and traffic_state.get("monthly_source") == "local":
+        problem_code = "metrics_source_unconfigured"
+        recommended_action = "configure_metrics_accounting_source"
     elif not traffic_signal_fresh:
         problem_code = "traffic_signal_unavailable"
-        recommended_action = "collect_traffic_and_wait_for_fresh_signal"
+        recommended_action = "check_metrics_source_and_wait_for_fresh_signal"
 
     return {
         "enabled_candidates_count": len(enabled_candidate_ids),
@@ -904,10 +904,10 @@ def restore_mihomo_selector_state(
         resolved_routing.get("desired_fixed_server_id")
         or ""
     ).strip()
-    from fwrouter_api.services.mihomo_config_proxies import _fixed_targetless_direct_compat
+    from fwrouter_api.services.mihomo_config_proxies import _fixed_direct_mode
 
-    fixed_targetless_direct_compat = bool(
-        _fixed_targetless_direct_compat(resolved_routing)
+    fixed_direct_mode = bool(
+        _fixed_direct_mode(resolved_routing)
         and not str(resolved_routing.get("applied_fixed_server_id") or "").strip()
     )
     active_auto_server_id = str(resolved_routing.get("active_auto_server_id") or "").strip()
@@ -971,8 +971,8 @@ def restore_mihomo_selector_state(
             })
             result["mihomo_runtime_state"] = runtime_state
             return result
-        persisted = None
-        with db_session() as connection:
+
+        def fixed_intent_settled(connection: sqlite3.Connection) -> bool:
             persisted = connection.execute(
                 """SELECT server_mode, desired_mode, applied_mode,
                           desired_fixed_server_id, applied_fixed_server_id,
@@ -981,32 +981,34 @@ def restore_mihomo_selector_state(
                             AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
                    FROM routing_global_state WHERE id=1"""
             ).fetchone()
-        fixed_intent_clean = bool(
-            persisted is not None
-            and str(persisted["server_mode"] or "auto") == "fixed"
-            and str(persisted["apply_state"] or "") == "clean"
-            and persisted["error_code"] is None
-            and persisted["error_message"] is None
-        )
-        if fixed_targetless_direct_compat:
-            settled = bool(
-                fixed_intent_clean
-                and not str(persisted["desired_fixed_server_id"] or "").strip()
-                and not str(persisted["applied_fixed_server_id"] or "").strip()
-                and str(persisted["desired_mode"] or "").strip().lower() == "direct"
-                and str(persisted["applied_mode"] or "").strip().lower() == "direct"
-                and str(resolved_routing.get("applied_fixed_server_id") or "").strip() == ""
+            fixed_intent_clean = bool(
+                persisted is not None
+                and str(persisted["server_mode"] or "auto") == "fixed"
+                and str(persisted["apply_state"] or "") == "clean"
+                and persisted["error_code"] is None
+                and persisted["error_message"] is None
             )
-        else:
-            settled = bool(
-                fixed_intent_clean
-                and str(persisted["desired_fixed_server_id"] or "").strip()
-                and str(persisted["desired_fixed_server_id"] or "")
-                == str(persisted["applied_fixed_server_id"] or "")
-                and str(persisted["desired_fixed_server_id"] or "") == fixed_server_id
-                and bool(persisted["ttl_live"])
-            )
-        if not settled:
+            if fixed_direct_mode:
+                settled = bool(
+                    fixed_intent_clean
+                    and not str(persisted["desired_fixed_server_id"] or "").strip()
+                    and not str(persisted["applied_fixed_server_id"] or "").strip()
+                    and str(persisted["desired_mode"] or "").strip().lower() == "direct"
+                    and str(persisted["applied_mode"] or "").strip().lower() == "direct"
+                    and str(resolved_routing.get("applied_fixed_server_id") or "").strip() == ""
+                )
+            else:
+                settled = bool(
+                    fixed_intent_clean
+                    and str(persisted["desired_fixed_server_id"] or "").strip()
+                    and str(persisted["desired_fixed_server_id"] or "")
+                    == str(persisted["applied_fixed_server_id"] or "")
+                    and str(persisted["desired_fixed_server_id"] or "") == fixed_server_id
+                    and bool(persisted["ttl_live"])
+                )
+            return settled
+
+        def unsettled_intent() -> dict[str, Any]:
             result.update({
                 "ok": False, "blocked": True,
                 "skip_reason": "fixed_routing_intent_unsettled",
@@ -1015,6 +1017,10 @@ def restore_mihomo_selector_state(
             })
             result["mihomo_runtime_state"] = runtime_state
             return result
+
+        with db_session() as connection:
+            if not fixed_intent_settled(connection):
+                return unsettled_intent()
         fixed_core_context = read_core_runtime_context()
         evidence = _selector_evidence(runtime_adapter)
         if fixed_core_context is not None and (not evidence or not evidence.fixed_incarnation or not evidence.fixed_target):
@@ -1039,50 +1045,10 @@ def restore_mihomo_selector_state(
         with db_session() as connection:
             fixed_revision = read_selection_revision(connection)
             fixed_core_revision = read_core_intent_revision(connection)
-            persisted = connection.execute(
-                """SELECT server_mode, desired_mode, applied_mode,
-                          desired_fixed_server_id, applied_fixed_server_id,
-                          fixed_server_until, apply_state, error_code, error_message,
-                          datetime(fixed_server_until) IS NOT NULL
-                            AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
-                   FROM routing_global_state WHERE id=1"""
-            ).fetchone()
-        fixed_intent_clean = bool(
-            persisted is not None
-            and str(persisted["server_mode"] or "auto") == "fixed"
-            and str(persisted["apply_state"] or "") == "clean"
-            and persisted["error_code"] is None
-            and persisted["error_message"] is None
-        )
-        if fixed_targetless_direct_compat:
-            settled = bool(
-                fixed_intent_clean
-                and not str(persisted["desired_fixed_server_id"] or "").strip()
-                and not str(persisted["applied_fixed_server_id"] or "").strip()
-                and str(persisted["desired_mode"] or "").strip().lower() == "direct"
-                and str(persisted["applied_mode"] or "").strip().lower() == "direct"
-                and str(resolved_routing.get("applied_fixed_server_id") or "").strip() == ""
-            )
-        else:
-            settled = bool(
-                fixed_intent_clean
-                and str(persisted["desired_fixed_server_id"] or "").strip()
-                and str(persisted["desired_fixed_server_id"] or "")
-                == str(persisted["applied_fixed_server_id"] or "")
-                and str(persisted["desired_fixed_server_id"] or "") == fixed_server_id
-                and bool(persisted["ttl_live"])
-            )
-        if not settled:
-            result.update({
-                "ok": False, "blocked": True,
-                "skip_reason": "fixed_routing_intent_unsettled",
-                "vpn_global_restore": {"ok": False, "blocked": True,
-                                        "error_code": "FIXED_ROUTING_INTENT_UNSETTLED"},
-            })
-            result["mihomo_runtime_state"] = runtime_state
-            return result
-        if fixed_targetless_direct_compat:
-            result["fixed_targetless_direct_compat"] = True
+            if not fixed_intent_settled(connection):
+                return unsettled_intent()
+        if fixed_direct_mode:
+            result["fixed_direct_mode"] = True
             result["requested_vpn_global_target"] = "vpn-auto"
         else:
             fixed_materialization = evidence.fixed_target(resolved_routing)
@@ -1170,18 +1136,18 @@ def restore_mihomo_selector_state(
         result["ok"] = False
         return result
 
-    if fixed_targetless_direct_compat:
-        # Direct-only compatibility restores no fixed VPN target. Recheck durable
+    if fixed_direct_mode:
+        # Direct mode restores no fixed VPN target. Recheck durable
         # intent and context under the same writer fence as the selector effect.
         with xray_writer_guard(timeout_seconds=30.0):
-            def compatibility_current() -> bool:
+            def fixed_direct_current() -> bool:
                 with db_session() as connection:
                     row = connection.execute("SELECT * FROM routing_global_state WHERE id=1").fetchone()
                     return bool(
                         row is not None
                         and read_selection_revision(connection) == fixed_revision
                         and read_core_intent_revision(connection) == fixed_core_revision
-                        and _fixed_targetless_direct_compat(dict(row))
+                        and _fixed_direct_mode(dict(row))
                         and not str(row["applied_fixed_server_id"] or "").strip()
                         and row["apply_state"] == "clean"
                         and row["error_code"] is None and row["error_message"] is None
@@ -1192,7 +1158,7 @@ def restore_mihomo_selector_state(
             before, _error = _runtime_health_or_error(runtime_adapter, runtime_operations)
             details = getattr(before, "details", None)
             selectors = details.get("selectors", {}) if isinstance(details, dict) else {}
-            if not compatibility_current() or "vpn-auto" not in (selectors.get("vpn_global_targets") or []):
+            if not fixed_direct_current() or "vpn-auto" not in (selectors.get("vpn_global_targets") or []):
                 restored = {"ok": False, "error_code": "FIXED_ROUTING_FENCE_CHANGED"}
             else:
                 if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
@@ -1205,11 +1171,11 @@ def restore_mihomo_selector_state(
                 observed = details.get("selectors", {}) if isinstance(details, dict) else {}
                 restored = {
                     **applied.to_dict(),
-                    "ok": bool(applied.ok and compatibility_current()
+                    "ok": bool(applied.ok and fixed_direct_current()
                                and observed.get("vpn_global_now") == "vpn-auto"),
                 }
             result["vpn_global_restore"] = {
-                **restored, "compatibility_mode": "targetless_fixed_direct",
+                **restored, "compatibility_mode": "fixed_direct",
                 "selected_fixed_target": False,
             }
             result["ok"] = bool(restored.get("ok") and result["vpn_auto_restore"]["ok"])
@@ -1649,7 +1615,7 @@ def _build_on_demand_shortlist(
     priority_order = sorted(
         candidates,
         key=lambda item: (
-            0 if is_auto_eligible(vpn_auto=item.get("vpn_auto"), vpn_auto_priority=item.get("vpn_auto_priority"), inventory_state=item.get("inventory_state"), manually_deleted_at=item.get("manually_deleted_at"), provider_managed_legacy=item.get("provider_managed_legacy", False), provider_internal_member=item.get("provider_internal_member", False)) else 1,
+            0 if is_auto_eligible(vpn_auto=item.get("vpn_auto"), vpn_auto_priority=item.get("vpn_auto_priority"), inventory_state=item.get("inventory_state"), manually_deleted_at=item.get("manually_deleted_at"), provider_managed=item.get("provider_managed", False), provider_internal_member=item.get("provider_internal_member", False)) else 1,
             -int(item.get("vpn_auto_priority") or 0),
             _ping_status_rank(item),
             _latency_sort_value(item),
@@ -1729,7 +1695,7 @@ def _select_candidate_with_priority(
     auto_selectable = [
         candidate
         for candidate in candidates
-        if is_auto_eligible(vpn_auto=candidate.get("vpn_auto"), vpn_auto_priority=candidate.get("vpn_auto_priority"), inventory_state=candidate.get("inventory_state"), manually_deleted_at=candidate.get("manually_deleted_at"), provider_managed_legacy=candidate.get("provider_managed_legacy", False), provider_internal_member=candidate.get("provider_internal_member", False))
+        if is_auto_eligible(vpn_auto=candidate.get("vpn_auto"), vpn_auto_priority=candidate.get("vpn_auto_priority"), inventory_state=candidate.get("inventory_state"), manually_deleted_at=candidate.get("manually_deleted_at"), provider_managed=candidate.get("provider_managed", False), provider_internal_member=candidate.get("provider_internal_member", False))
     ]
     best_by_ping = _select_best_successful_candidate(auto_selectable)
     if best_by_ping is None:
@@ -2074,7 +2040,7 @@ def select_vpn_auto_server(
                 vpn_auto_priority=persisted_candidate.get("vpn_auto_priority"),
                 inventory_state=persisted_candidate.get("inventory_state"),
                 manually_deleted_at=persisted_candidate.get("manually_deleted_at"),
-                provider_managed_legacy=persisted_candidate.get("provider_managed_legacy", False),
+                provider_managed=persisted_candidate.get("provider_managed", False),
                 provider_internal_member=persisted_candidate.get("provider_internal_member", False),
             )
             and active_runtime_target == persisted_target
@@ -2289,7 +2255,7 @@ def select_vpn_auto_server(
         "selected_server_name": selected["server_name"] if selected else None,
         "candidates_count": len(candidates),
         "auto_selectable_candidates_count": sum(
-            1 for candidate in candidates if is_auto_eligible(vpn_auto=candidate.get("vpn_auto"), vpn_auto_priority=candidate.get("vpn_auto_priority"), inventory_state=candidate.get("inventory_state"), manually_deleted_at=candidate.get("manually_deleted_at"), provider_managed_legacy=candidate.get("provider_managed_legacy", False), provider_internal_member=candidate.get("provider_internal_member", False))
+            1 for candidate in candidates if is_auto_eligible(vpn_auto=candidate.get("vpn_auto"), vpn_auto_priority=candidate.get("vpn_auto_priority"), inventory_state=candidate.get("inventory_state"), manually_deleted_at=candidate.get("manually_deleted_at"), provider_managed=candidate.get("provider_managed", False), provider_internal_member=candidate.get("provider_internal_member", False))
         ),
         "runtime_servers_count": len(runtime_servers),
         "mihomo_servers_count": len(runtime_servers),

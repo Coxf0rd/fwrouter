@@ -30,22 +30,22 @@ class _FakeScriptResult:
         }
 
 
-def test_external_ingress_mapper_uses_registry_contract() -> None:
+def test_external_ingress_mapper_uses_registry_contract(mesh_ingress) -> None:
     clients = external_ingress_clients_from_payload(
-        "tailscale",
+        "mesh",
         {
             "Peer": {
                 "peer-a": {
                     "ID": "peer-a",
                     "HostName": "phone",
                     "Online": True,
-                    "TailscaleIPs": ["100.64.0.21"],
+                    "Addresses": ["100.64.0.21"],
                     "UsesExitNode": True,
                 },
                 "peer-b": {
                     "ID": "peer-b",
                     "Online": False,
-                    "TailscaleIPs": ["100.64.0.22"],
+                    "Addresses": ["100.64.0.22"],
                 },
             },
         },
@@ -54,7 +54,7 @@ def test_external_ingress_mapper_uses_registry_contract() -> None:
 
     assert clients == [
         {
-            "provider": "tailscale",
+            "provider": "mesh",
             "connection_id": "connection-a",
             "provider_node_id": "peer-a",
             "subject_type": "external_network_client",
@@ -70,25 +70,25 @@ def test_external_ingress_mapper_uses_registry_contract() -> None:
                 "ID": "peer-a",
                 "HostName": "phone",
                 "Online": True,
-                "TailscaleIPs": ["100.64.0.21"],
+                "Addresses": ["100.64.0.21"],
                 "UsesExitNode": True,
             },
         }
     ]
 
 
-def test_external_ingress_include_all_reports_inventory_only_admission() -> None:
+def test_external_ingress_include_all_reports_inventory_only_admission(mesh_ingress) -> None:
     peers = [
         {"ID": "routed-offline", "Online": False, "UsesExitNode": True},
-        {"ID": "observed-online", "Online": True, "TailscaleIPs": ["192.0.2.21"]},
-        {"ID": "offline-with-address", "Online": False, "TailscaleIPs": ["192.0.2.22"]},
+        {"ID": "observed-online", "Online": True, "Addresses": ["192.0.2.21"]},
+        {"ID": "offline-with-address", "Online": False, "Addresses": ["192.0.2.22"]},
         {"ID": "offline-id-only", "Online": False},
         {"ID": "online-id-only", "Online": True},
     ]
 
     def readback(*, include_all_peers=False):
         rows = external_ingress_clients_from_payload(
-            "tailscale", {"Peers": peers}, connection_id="synthetic-ingress",
+            "mesh", {"Peers": peers}, connection_id="synthetic-ingress",
             include_all_peers=include_all_peers,
         )
         return [
@@ -109,16 +109,16 @@ def test_external_ingress_include_all_reports_inventory_only_admission() -> None
     ]
 
 
-def test_external_ingress_mapper_requires_connection_id() -> None:
+def test_external_ingress_mapper_requires_connection_id(mesh_ingress) -> None:
     clients = external_ingress_clients_from_payload(
-        "tailscale",
+        "mesh",
         {
             "Peer": {
                 "peer-a": {
                     "ID": "peer-a",
                     "HostName": "phone",
                     "Online": True,
-                    "TailscaleIPs": ["100.64.0.21"],
+                    "Addresses": ["100.64.0.21"],
                     "UsesExitNode": True,
                 },
             },
@@ -128,7 +128,7 @@ def test_external_ingress_mapper_requires_connection_id() -> None:
     assert clients == []
 
 
-def test_external_ingress_probe_requires_connection_id(monkeypatch) -> None:
+def test_external_ingress_probe_requires_connection_id(mesh_ingress, monkeypatch) -> None:
     clear_live_probe_cache()
 
     def _fake_run(script_id: str, extra_args=None):
@@ -136,7 +136,7 @@ def test_external_ingress_probe_requires_connection_id(monkeypatch) -> None:
 
     monkeypatch.setattr("fwrouter_api.services.external_ingress.DEFAULT_SCRIPT_RUNNER.run", _fake_run)
 
-    result = probe_external_ingress_runtime("tailscale")
+    result = probe_external_ingress_runtime("mesh")
 
     assert result["ok"] is False
     assert result["connection_id"] is None
@@ -144,7 +144,7 @@ def test_external_ingress_probe_requires_connection_id(monkeypatch) -> None:
     assert result["error_code"] == "EXTERNAL_INGRESS_CONNECTION_REQUIRED"
 
 
-def test_external_ingress_probe_normalizes_runtime_adapter_failure(monkeypatch) -> None:
+def test_external_ingress_probe_normalizes_runtime_adapter_failure(mesh_ingress, monkeypatch) -> None:
     clear_live_probe_cache()
 
     def _runtime_failure(*_args, **_kwargs):
@@ -155,29 +155,29 @@ def test_external_ingress_probe_normalizes_runtime_adapter_failure(monkeypatch) 
         _runtime_failure,
     )
 
-    result = probe_external_ingress_runtime("tailscale", connection_id="connection-a")
+    result = probe_external_ingress_runtime("mesh", connection_id="connection-a")
 
     assert result["ok"] is False
     assert result["runtime_state"] == "not_configured"
-    assert result["error_code"] == "TAILSCALE_SCRIPT_ERROR"
+    assert result["error_code"] == "MESH_SCRIPT_ERROR"
     assert "private adapter diagnostic" not in repr(result)
 
 
-def test_external_ingress_probe_uses_generic_runtime(monkeypatch) -> None:
+def test_external_ingress_probe_uses_generic_runtime(mesh_ingress, monkeypatch) -> None:
     clear_live_probe_cache()
     payload = {
         "Self": {
-            "HostName": "fwrouter-ts",
+            "HostName": "fwrouter-mesh",
             "Online": True,
             "BackendState": "Running",
-            "TailscaleIPs": ["100.64.0.12"],
+            "Addresses": ["100.64.0.12"],
         },
         "Peer": {
             "peer-a": {
                 "ID": "peer-a",
                 "HostName": "phone",
                 "Online": True,
-                "TailscaleIPs": ["100.64.0.21"],
+                "Addresses": ["100.64.0.21"],
             }
         },
     }
@@ -186,13 +186,13 @@ def test_external_ingress_probe_uses_generic_runtime(monkeypatch) -> None:
         lambda script_id, extra_args=None: _FakeScriptResult(script_id, json.dumps(payload)),
     )
 
-    result = probe_external_ingress_runtime("tailscale", connection_id="connection-a")
+    result = probe_external_ingress_runtime("mesh", connection_id="connection-a")
 
     assert result["adapter"] == "external_ingress"
-    assert result["provider"] == "tailscale"
+    assert result["provider"] == "mesh"
     assert result["connection_id"] == "connection-a"
-    assert result["script_id"] == "tailscale_status"
-    assert result["details"]["hostname"] == "fwrouter-ts"
+    assert result["script_id"] == "mesh_status"
+    assert result["details"]["hostname"] == "fwrouter-mesh"
     assert result["details"]["provider_ips"] == ["100.64.0.12"]
 
 
@@ -305,7 +305,7 @@ def test_external_ingress_probe_cache_is_scoped_by_connection_id(monkeypatch) ->
     assert calls == [["provider-a_status", "home"], ["provider-a_status", "lab"]]
 
 
-def test_split_observations_cannot_invoke_writer_scripts(monkeypatch):
+def test_split_observations_cannot_invoke_writer_scripts(mesh_ingress, monkeypatch):
     import pytest
     from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
     from fwrouter_api.services import external_collectors, external_source_observations, traffic
@@ -316,17 +316,17 @@ def test_split_observations_cannot_invoke_writer_scripts(monkeypatch):
     for name in ("dataplane_apply", "dataplane_rollback", "nft_apply", "systemctl_status"):
         config = {"script_id": name}
         assert not probe_external_ingress_runtime(
-            "tailscale", connection_id="connection", collector_config=config,
+            "mesh", connection_id="connection", collector_config=config,
         )["ok"]
         assert not external_source_observations.read_external_source_observations(
-            "tailscale", connection_id="connection", collector_config=config,
+            "mesh", connection_id="connection", collector_config=config,
         )["ok"]
         with pytest.raises(ScriptRunnerError):
             external_collectors._run_command_json(name, extra_args=[], timeout_seconds=1)
-        assert not traffic.collect_traffic_from_script(script_id=name)["ok"]
+        assert not traffic.refresh_traffic_projection(script_id=name)["ok"]
 
 
-def test_split_ingress_status_requires_verified_online_instance_and_redacts_script(monkeypatch):
+def test_split_ingress_status_requires_verified_online_instance_and_redacts_script(mesh_ingress, monkeypatch):
     clear_live_probe_cache()
     calls = []
 
@@ -350,7 +350,7 @@ def test_split_ingress_status_requires_verified_online_instance_and_redacts_scri
     monkeypatch.setattr("fwrouter_api.services.external_ingress.DEFAULT_SCRIPT_RUNNER.run", probe)
     for arg in ("ok", "offline", "partial", "duplicate", "failed", "stopped", "ambiguous", "ok"):
         status = probe_external_ingress_runtime(
-            "tailscale", connection_id="same", collector_config={"extra_args": [arg]},
+            "mesh", connection_id="same", collector_config={"extra_args": [arg]},
         )
         assert status["ok"] is (arg == "ok")
         assert "private diagnostic" not in repr(status)

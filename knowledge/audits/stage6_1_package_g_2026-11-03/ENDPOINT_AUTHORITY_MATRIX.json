@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "source_commit": "273fd64376f4652edacace3f85b0c4f3699f8e75",
-  "inventory_method": "Expanded FastAPI effective route table in app registration order, recursively resolving deferred APIRouter includes; compared to OpenAPI operations while retaining schema-hidden framework routes. Effective FastAPI dependency graphs and app/router/include/route declarations are recorded where exposed.",
+  "source_commit": "cde94d7dcc23516fff4f1471550bf0307ef88849",
+  "inventory_method": "Base commit plus reviewed dev changes identified by the source digests. Expanded FastAPI effective route table in app registration order, recursively resolving deferred APIRouter includes; compared to OpenAPI operations while retaining schema-hidden framework routes. Effective FastAPI dependency graphs and app/router/include/route declarations are recorded where exposed.",
   "counts": {
     "router_includes": 26,
-    "route_declarations": 151,
-    "http_methods": 155,
-    "openapi_paths": 127,
-    "openapi_operations": 146,
+    "route_declarations": 152,
+    "http_methods": 156,
+    "openapi_paths": 128,
+    "openapi_operations": 147,
     "schema_hidden_route_declarations": 5
   },
   "router_includes": [
@@ -1467,6 +1467,24 @@
           "effective_dependencies": []
         },
         {
+          "path": "/api/traffic/domains",
+          "methods": [
+            "GET"
+          ],
+          "handler": "fwrouter_api.routes.ui_next:ui_next_domains",
+          "declared_dependencies": [],
+          "effective_dependencies": []
+        },
+        {
+          "path": "/api/client/{subject_id}/traffic",
+          "methods": [
+            "GET"
+          ],
+          "handler": "fwrouter_api.routes.ui_next:ui_next_client_traffic",
+          "declared_dependencies": [],
+          "effective_dependencies": []
+        },
+        {
           "path": "/api/client/{subject_id}",
           "methods": [
             "GET"
@@ -1574,15 +1592,6 @@
           "handler": "fwrouter_api.routes.xray:export_xray_subscription_endpoint",
           "declared_dependencies": [],
           "effective_dependencies": []
-        },
-        {
-          "path": "/xray/clients/{client_id}/subscription.txt",
-          "methods": [
-            "GET"
-          ],
-          "handler": "fwrouter_api.routes.xray:export_xray_subscription_text_endpoint",
-          "declared_dependencies": [],
-          "effective_dependencies": []
         }
       ]
     },
@@ -1666,15 +1675,15 @@
     },
     {
       "path": "backend/fwrouter_api/routes/servers.py",
-      "sha256": "38d2da7134d504cc68067758fb6df773c9aab857fedc62c4be8ee4e50948d80c"
+      "sha256": "26020fd1c7af0cba6b0026a112b6d9d77fc3bebcd948dd868afa9b16f6c763ab"
     },
     {
       "path": "backend/fwrouter_api/routes/state.py",
-      "sha256": "24b06df7587539e923a1b9cdef307a13bac5119962b8d5540e0a2e7da83a2ed4"
+      "sha256": "ededc20ec9cca3f96b024df51ef26b7194d9c0ee3b868296ce7bce73924cc750"
     },
     {
       "path": "backend/fwrouter_api/routes/subjects.py",
-      "sha256": "67990cf61bf1460967323a2af9f8755df6e38bd04ee6f49a354bbf017f52448c"
+      "sha256": "4c2987211a221bf50f928a50ed9197194ee5c423c812813f833ee18fe14f4ac8"
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
@@ -1690,7 +1699,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/traffic.py",
-      "sha256": "0a4c19f0964a3507005e47b7519035f80e1dcb1277cd937291f4cbde764b40c6"
+      "sha256": "bf8c6de360b9361d3e1fb65bdd1de75a1ac61d4ebbfeed035e6c8313269bc78e"
     },
     {
       "path": "backend/fwrouter_api/routes/transfer.py",
@@ -1702,7 +1711,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/ui_next.py",
-      "sha256": "69865403354e6c12251f8036d0e7967998edfb98dc91c1d8e067369a6c7390d1"
+      "sha256": "119ed8122affc81fc5d0ebfda06b1541bae55de48a56c834c121a26a1cfc02a9"
     },
     {
       "path": "backend/fwrouter_api/routes/watchdog.py",
@@ -1710,7 +1719,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/xray.py",
-      "sha256": "b68480467b857264181ce7076ef6e912991b2e121ac5149e8cbced32e366a496"
+      "sha256": "6c87d6bd0c31ce33b268ca66e24dbafc8663aa272d864f308f63177067b7c529"
     }
   ],
   "admission_contracts": [
@@ -1737,15 +1746,19 @@
       "files": [
         {
           "path": "backend/fwrouter_api/services/api_client_registry.py",
-          "sha256": "0d036150730102cc870736e956d3443946d64d359f93a810bffd2bfa9a29b6d4"
+          "sha256": "10fffa459eb7c1306344c748469d19068381c9583c138402548cd6eb6ae7a720"
         },
         {
           "path": "backend/fwrouter_api/services/presentation_client_list_admission.py",
-          "sha256": "3f34e917f3c17b2f465ec28320bdd732613193fdfc4dfbb3d709720bc8fdc39c"
+          "sha256": "7ef3ba06395cd81859faf99e5f60c115f9909796ec4d331b54ca1a88eea9fc74"
         },
         {
           "path": "backend/fwrouter_api/services/secure_event_read_admission.py",
-          "sha256": "92274a91659f1c0b71853e90df87842b0192fe7bb990a183712d1dbb36cd3a8e"
+          "sha256": "dab9a7add8fa58cf54d7cbcd01e96beec4e74f2ad242aa538b256806498e560b"
+        },
+        {
+          "path": "backend/fwrouter_api/services/api_client_registry_admin.py",
+          "sha256": "30e31dfb6ebbbc75b3d1e2342c835e7e7065e0a3070db95d9299d5012e3fe916"
         }
       ]
     },
@@ -1763,24 +1776,19 @@
       "files": [
         {
           "path": "backend/fwrouter_api/routes/xray.py",
-          "sha256": "b68480467b857264181ce7076ef6e912991b2e121ac5149e8cbced32e366a496"
+          "sha256": "6c87d6bd0c31ce33b268ca66e24dbafc8663aa272d864f308f63177067b7c529"
         },
         {
           "path": "backend/fwrouter_api/services/xray_subscription_service.py",
-          "sha256": "2170071a5ce1ea2edca92e5d11109f3a3b5972d94ded86b15f111d48812f11bf"
-        }
-      ]
-    },
-    {
-      "id": "legacy_subscription_route_no_http_auth",
-      "files": [
+          "sha256": "e06dc0046392eeafa265f34b8d304e60e6d8c7c2cd48c41d69582eb1b6ace1e4"
+        },
         {
-          "path": "backend/fwrouter_api/routes/xray.py",
-          "sha256": "b68480467b857264181ce7076ef6e912991b2e121ac5149e8cbced32e366a496"
+          "path": "backend/fwrouter_api/services/subscription_profiles.py",
+          "sha256": "4af3ea31b5386f42c0f27e809c8984c3c52ebcf865157d2611f81564aa3feace"
         },
         {
           "path": "host/libexec/fwrouter/fwrouter-xray-sub-gateway.py",
-          "sha256": "485058652b70fcc47301bfd285f5ad822ff0bb5f273083b7ccbabbf0369af0ef"
+          "sha256": "1f56fcaf64f1cc9f73c1c2c73b322b02026b4bdbb9db990e5ac5be1b78403102"
         },
         {
           "path": "host/systemd/fwrouter-xray-sub-gateway.service",
@@ -1793,12 +1801,12 @@
       "files": [
         {
           "path": "backend/fwrouter_api/routes/ui_next.py",
-          "sha256": "69865403354e6c12251f8036d0e7967998edfb98dc91c1d8e067369a6c7390d1"
+          "sha256": "119ed8122affc81fc5d0ebfda06b1541bae55de48a56c834c121a26a1cfc02a9"
         }
       ]
     }
   ],
-  "authority_projection_sha256": "b6a24654ebae872dbd5ed3e622bb2d1d49d642b8bd35601a1d78a1a993636f58",
+  "authority_projection_sha256": "02316aceded484b9752caf45438d2cd155338b406ccef2a27e16c45833e3780e",
   "routes": [
     {
       "order": 0,
@@ -2351,7 +2359,7 @@
         "POST"
       ],
       "handler": "fwrouter_api.routes.subjects:sync_subject_inventory_endpoint",
-      "handler_source_sha256": "e4d387857bfb667c6e76b569cbd8028b374055adbdf54bb9ae199336b901d859",
+      "handler_source_sha256": "a83f610940703a953ee4f9af332b396d524baf3c246a7ef3e0a4a6e7584299c1",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -2366,7 +2374,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.servers:list_servers_endpoint",
-      "handler_source_sha256": "d6ae98cca1a6439143e0342cf8e8dbf1499ac47db732c10668e57ed70ea458a9",
+      "handler_source_sha256": "ba65d8baa6a232b8a31c40fc81e494f904e6547a6da6bbb6c175e8d8e384821b",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -2756,7 +2764,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.state:get_state_subjects_endpoint",
-      "handler_source_sha256": "f638b3ca4b49896c08a2a63329fd90acec52fb4989b5bab8636a15d6165fbc0f",
+      "handler_source_sha256": "42c6ea078d73f255305ba6171a9438277f5cdcb9671715965321cb748fd2a843",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3476,7 +3484,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.traffic:list_monthly_traffic_endpoint",
-      "handler_source_sha256": "90497bb5b6405d6b2d601c20ec42c88e47251c8dde35191e59b3244be35247f8",
+      "handler_source_sha256": "78e35dc279c9cbe9ce6e5e41f734f75f051b370c7c67c85e02d72e06909996c9",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3491,7 +3499,7 @@
         "GET"
       ],
       "handler": "fwrouter_api.routes.traffic:native_traffic_bindings_endpoint",
-      "handler_source_sha256": "8e4335e34d3b02d3d09e7de20be47532d0c21a2a4424abce946fb7fe6278d6f1",
+      "handler_source_sha256": "c5ee19716d2b65bfd086b729077df18f59e114d59bac948d154a80541f97db02",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3887,12 +3895,12 @@
     },
     {
       "order": 138,
-      "path": "/api/v2/ui-next/api/client/{subject_id}",
+      "path": "/api/v2/ui-next/api/traffic/domains",
       "methods": [
         "GET"
       ],
-      "handler": "fwrouter_api.routes.ui_next:ui_next_client_details",
-      "handler_source_sha256": "3b7a5ea53ab3f91a8a02005f1a68755fe38371ba75ec1f044ad769658e0e0321",
+      "handler": "fwrouter_api.routes.ui_next:ui_next_domains",
+      "handler_source_sha256": "3709884a1f5811a3658e93d6b359d141ee8492d8c6077e6a8e32f54517c44a42",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],
@@ -3902,6 +3910,36 @@
     },
     {
       "order": 139,
+      "path": "/api/v2/ui-next/api/client/{subject_id}/traffic",
+      "methods": [
+        "GET"
+      ],
+      "handler": "fwrouter_api.routes.ui_next:ui_next_client_traffic",
+      "handler_source_sha256": "5d239576c7d8b46e118ee6368fa9eabf02e749801aa3dce1d04167747c3b8235",
+      "include_in_schema": true,
+      "route_kind": "APIRoute",
+      "application_dependencies": [],
+      "dependencies": [],
+      "authority_class": "trusted_host_uncredentialed",
+      "admission_contract": "secondary_ui_readonly"
+    },
+    {
+      "order": 140,
+      "path": "/api/v2/ui-next/api/client/{subject_id}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "fwrouter_api.routes.ui_next:ui_next_client_details",
+      "handler_source_sha256": "df079488ec523376dd679840acf8c13194540c73e69a815942ec1db733ce63de",
+      "include_in_schema": true,
+      "route_kind": "APIRoute",
+      "application_dependencies": [],
+      "dependencies": [],
+      "authority_class": "trusted_host_uncredentialed",
+      "admission_contract": "secondary_ui_readonly"
+    },
+    {
+      "order": 141,
       "path": "/api/v2/xray",
       "methods": [
         "GET"
@@ -3916,7 +3954,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 140,
+      "order": 142,
       "path": "/api/v2/xray/vpn-auto/reconcile",
       "methods": [
         "POST"
@@ -3931,7 +3969,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 141,
+      "order": 143,
       "path": "/api/v2/xray/clients",
       "methods": [
         "GET"
@@ -3946,7 +3984,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 142,
+      "order": 144,
       "path": "/api/v2/xray/clients",
       "methods": [
         "POST"
@@ -3961,7 +3999,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 143,
+      "order": 145,
       "path": "/api/v2/xray/clients/{client_id}",
       "methods": [
         "PATCH"
@@ -3976,7 +4014,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 144,
+      "order": 146,
       "path": "/api/v2/xray/clients/{client_id}",
       "methods": [
         "DELETE"
@@ -3991,7 +4029,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 145,
+      "order": 147,
       "path": "/api/v2/xray/subscription-profiles/{token}",
       "methods": [
         "DELETE"
@@ -4006,7 +4044,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 146,
+      "order": 148,
       "path": "/api/v2/xray/reload",
       "methods": [
         "POST"
@@ -4021,7 +4059,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 147,
+      "order": 149,
       "path": "/api/v2/xray/sync-subjects",
       "methods": [
         "POST"
@@ -4036,7 +4074,7 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 148,
+      "order": 150,
       "path": "/api/v2/xray/clients/{client_id}/subscription",
       "methods": [
         "GET"
@@ -4051,28 +4089,13 @@
       "admission_contract": "trusted_host_transport_only"
     },
     {
-      "order": 149,
-      "path": "/api/v2/xray/clients/{client_id}/subscription.txt",
-      "methods": [
-        "GET"
-      ],
-      "handler": "fwrouter_api.routes.xray:export_xray_subscription_text_endpoint",
-      "handler_source_sha256": "49e6e527a976b31f96138d6c6990b3db801e9c1542f37b22957f6cf98ca11b0c",
-      "include_in_schema": true,
-      "route_kind": "APIRoute",
-      "application_dependencies": [],
-      "dependencies": [],
-      "authority_class": "legacy_subscription_compatibility",
-      "admission_contract": "legacy_subscription_route_no_http_auth"
-    },
-    {
-      "order": 150,
+      "order": 151,
       "path": "/s/{token}",
       "methods": [
         "GET"
       ],
       "handler": "fwrouter_api.routes.xray:export_public_subscription_endpoint",
-      "handler_source_sha256": "c8687c6bd6591689cb7ed9d3f96d97df2aaf9c5f6030df57f6c6a9e91f4ee900",
+      "handler_source_sha256": "243ec824739d16540d558410f6a137da5386eb01048d156027c593c6bbb7a289",
       "include_in_schema": true,
       "route_kind": "APIRoute",
       "application_dependencies": [],

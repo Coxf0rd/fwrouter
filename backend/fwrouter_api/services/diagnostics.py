@@ -250,7 +250,7 @@ def _safe_subject_label(item: dict[str, Any]) -> str | None:
             continue
         if re.search(r"(?:https?://|/|[0-9a-f]{8}-[0-9a-f-]{27,}|\b[a-f0-9]{20,}\b)", label, re.I):
             continue
-        if re.match(r"^(?:subject|server|entity|connection|client|uuid|id|hash|sha256|tailscale-node)[:_-]", label, re.I):
+        if re.match(r"^(?:subject|server|entity|connection|client|uuid|id|hash|sha256|external-node)[:_-]", label, re.I):
             continue
         return label
     return None
@@ -521,12 +521,6 @@ def _check_database() -> tuple[dict[str, Any], list[DiagnosticProblem]]:
         "status": schema_state.get("status"),
         "problem_count": len(schema_state.get("problems") or []),
     }
-    profile = schema_state.get("compatibility_profile")
-    if isinstance(profile, str):
-        schema_summary["compatibility_profile"] = profile
-        notes = schema_state.get("compatibility_notes")
-        if isinstance(notes, list):
-            schema_summary["compatibility_notes"] = [str(note) for note in notes]
     return {
         "status": severity,
         "reason": reason,
@@ -968,10 +962,9 @@ def _build_watchdog_section(
         item=item,
         reconcile_entities=reconcile_entities,
     )
-    legacy = item.get("legacy") if isinstance(item.get("legacy"), dict) else {}
-    raw = legacy.get("raw") if isinstance(legacy.get("raw"), dict) else {}
-    module = raw.get("module") if isinstance(raw.get("module"), dict) else {}
-    state = raw.get("watchdog_state") if isinstance(raw.get("watchdog_state"), dict) else {}
+    effective = item.get("effective") if isinstance(item.get("effective"), dict) else {}
+    module = effective.get("runtime") if isinstance(effective.get("runtime"), dict) else {}
+    state = effective.get("watchdog_state") if isinstance(effective.get("watchdog_state"), dict) else {}
     section.update(
         {
             "enabled": (

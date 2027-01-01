@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.jsonl_io import jsonl_lease, open_jsonl_read, replace_jsonl
 
 
@@ -48,6 +49,22 @@ _PRIVATE_KEY_BLOCK = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
 )
+
+
+def decode_journal_details(raw: str | None) -> dict[str, Any] | None:
+    if raw is None:
+        return {}
+    try:
+        value = decode_artifact_json(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    if "event_code" in value and (
+        not isinstance(value["event_code"], str) or not value["event_code"].strip()
+    ):
+        return None
+    return value
 
 
 def current_event_context() -> dict[str, Any]:

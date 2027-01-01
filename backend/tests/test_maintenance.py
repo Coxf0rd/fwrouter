@@ -423,7 +423,7 @@ def test_control_plane_maintenance_compacts_jobs_and_cleans_apply_versions(
     assert compacted_payload["summary"]["stage"] == "legacy"
 
 
-def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows(
+def test_control_plane_maintenance_soft_deletes_xray_subscription_shadows(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -467,13 +467,25 @@ def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows
             ],
         )
 
+        connection.executemany(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                   display_name, desired_mode, runtime_state, is_active, metadata_json
+               ) VALUES (?, 'explicit_external_client', ?, 'xray', ?, 'fixture', 'enabled', 'inactive', 0, ?)""",
+            [
+                ("broken", "vless_client", "broken", "{truncated"),
+                ("unrelated", "unknown", "unrelated", '{"detail":{"email":"stepan@fwrouter.local"}}'),
+            ],
+        )
+
     dry_run = run_control_plane_maintenance(dry_run=True)
-    assert dry_run["xray_legacy_shadows"]["candidates_count"] == 1
-    assert dry_run["xray_legacy_shadows"]["soft_deleted_count"] == 0
+    assert dry_run["xray_subscription_shadows"]["candidates_count"] == 1
+    assert dry_run["xray_subscription_shadows"]["soft_deleted_count"] == 0
+    assert [row["subject_id"] for row in dry_run["xray_subscription_shadows"]["candidates"]] == ["xray:legacy-stepan"]
 
     result = run_control_plane_maintenance(dry_run=False)
-    assert result["xray_legacy_shadows"]["candidates_count"] == 1
-    assert result["xray_legacy_shadows"]["soft_deleted_count"] == 1
+    assert result["xray_subscription_shadows"]["candidates_count"] == 1
+    assert result["xray_subscription_shadows"]["soft_deleted_count"] == 1
 
     with db_session() as connection:
         rows = connection.execute(
@@ -497,7 +509,7 @@ def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows
     assert by_subject["xray:portal"]["is_deleted"] == 0
 
     metadata = json.loads(by_subject["xray:legacy-stepan"]["metadata_json"])
-    assert metadata["cleanup"]["reason"] == "xray_legacy_subscription_shadow"
+    assert metadata["cleanup"]["reason"] == "xray_subscription_shadow"
 
 
 def test_maintenance_cleanup_cli_emits_compact_one_line_summary(monkeypatch, capsys) -> None:

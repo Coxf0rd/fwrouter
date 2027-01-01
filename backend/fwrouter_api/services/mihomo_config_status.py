@@ -25,7 +25,7 @@ from fwrouter_api.services.mihomo_config_rules import (
 from fwrouter_api.services.mihomo_config_proxies import (
     _ensure_selector_groups,
     _fixed_routing_server_id,
-    _fixed_targetless_direct_compat,
+    _fixed_direct_mode,
     _logical_profile_groups,
 )
 from fwrouter_api.services.custom_servers import resolve_mihomo_runtime_proxy_rows
@@ -452,9 +452,9 @@ def mihomo_runtime_satisfies_routing(routing: dict[str, Any] | None = None) -> d
     server_mode = str(routing_dict.get("server_mode") or "auto").strip().lower()
     expected_auto_server = str(routing_dict.get("active_auto_server_id") or "").strip()
     fixed_id = _fixed_routing_server_id(routing_dict)
-    legacy_targetless_direct = _fixed_targetless_direct_compat(routing_dict)
+    fixed_direct_mode = _fixed_direct_mode(routing_dict)
     fixed_mode = server_mode == "fixed" and bool(fixed_id)
-    auto_projection = server_mode == "auto" or legacy_targetless_direct
+    auto_projection = server_mode == "auto" or fixed_direct_mode
     global_selector_structure_ok = bool(
         selectors.get("vpn_global_exists")
         and (

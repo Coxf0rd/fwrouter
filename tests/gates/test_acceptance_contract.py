@@ -630,6 +630,32 @@ class AcceptanceContractTests(unittest.TestCase):
             compare(after_server, changed_second_startup, user_rows, copy.deepcopy(user_rows),
                     allow_first_startup_owner=False)
 
+    def test_startup_comparison_copies_only_structured_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            for name in ("hosted-acceptance-report.json", "runtime-scale-metrics.json",
+                         "application-acceptance-receipt.json", "config.json",
+                         "config.yaml", "worker-service-logs.json", "packet-tcp.pcap"):
+                (source / name).write_text(json.dumps({
+                    "status": "passed", "startup_ready": True, "pytest_output_tail": "synthetic-secret",
+                    "config": {"password": "synthetic-secret"},
+                }), encoding="utf-8")
+            destination = root / "output"
+            startup_comparison._copy_attempt_artifacts(source, destination)
+            self.assertEqual({p.name for p in destination.iterdir()}, {
+                "hosted-acceptance-report.json", "runtime-scale-metrics.json",
+                "application-acceptance-receipt.json"})
+            for path in destination.iterdir():
+                self.assertNotIn("synthetic-secret", path.read_text())
+                field = "startup_ready" if path.name == "runtime-scale-metrics.json" else "status"
+                self.assertIn(field, json.loads(path.read_text()))
+            (source / "hosted-acceptance-report.json").unlink()
+            (source / "hosted-acceptance-report.json").symlink_to(source / "config.json")
+            with self.assertRaises(startup_comparison.ComparisonError):
+                startup_comparison._copy_attempt_artifacts(source, root / "unsafe")
+
     def test_startup_comparison_has_three_distinct_immutable_arms_and_nine_runs(self):
         candidate = "c" * 40
         schedule = startup_comparison.comparison_schedule(candidate)
@@ -998,7 +1024,13 @@ class AcceptanceContractTests(unittest.TestCase):
                       workflow)
         self.assertIn("needs.select-stage.outputs.stage == 'startup-comparison'", workflow)
         self.assertIn("tests/acceptance/startup_comparison.py", workflow)
-        self.assertIn("${{ runner.temp }}/phase-d-startup-comparison/**", workflow)
+        comparison = "${{ runner.temp }}/phase-d-startup-comparison/"
+        self.assertNotIn(comparison + "**", workflow)
+        for artifact in ("comparison-summary.json", "source-provenance.json",
+                         "attempt-*/attempt.json", "attempt-*/artifacts/hosted-acceptance-report.json",
+                         "attempt-*/artifacts/runtime-scale-metrics.json",
+                         "attempt-*/artifacts/application-acceptance-receipt.json"):
+            self.assertIn(comparison + artifact, workflow)
         self.assertIn("Provision exact hosted Xray/Mihomo/browser inputs", workflow)
         self.assertIn("FWROUTER_ACCEPTANCE_PLAN_DIGEST", workflow)
         self.assertEqual(2, workflow.count(
@@ -4375,7 +4407,7 @@ class AcceptanceContractTests(unittest.TestCase):
                 "backend/tests/test_xray.py::test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop[exact]",
                 "backend/tests/test_xray.py::test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory[None]",
                 "backend/tests/test_traffic_accounting.py::test_native_duplicate_rejects_whole_batch_before_writes[equal-True]",
-                "backend/tests/test_traffic_accounting.py::test_duplicate_script_batch_skips_cleanup_and_raw_output[False]",
+                "backend/tests/test_traffic_accounting.py::test_timer_rejects_script_arguments_without_reading_or_writing[False]",
             ):
                 with self.subTest(omitted_node=omitted_node):
                     remaining = [node for node in scenarios["nodeids"] if node != omitted_node]
@@ -4409,12 +4441,12 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertEqual(105, len(expected))
         self.assertTrue(all("::" in selector for selector in expected))
         self.assertIn(
-            "tests/test_protocol_native_validation.py::test_stealthsurf_vless_server_envelope_generates_native_grpc_reality_without_sni_or_seed",
+            "tests/test_protocol_native_validation.py::test_provider_vless_generates_native_grpc_reality_without_sni_or_seed",
             expected,
         )
         traffic = "tests/test_traffic_accounting.py::"
         required_traffic_nodes = {
-            traffic + "test_traffic_collect_script_reads_global_vpn_mark_and_xray_stats",
+            traffic + "test_diagnostic_requires_optional_metrics_and_never_uses_legacy_collectors",
         }
         required_traffic_nodes.update(
             f"{traffic}test_native_duplicate_rejects_whole_batch_before_writes[{case}-{dry_run}]"
@@ -4422,7 +4454,7 @@ class AcceptanceContractTests(unittest.TestCase):
             for dry_run in ("True", "False")
         )
         required_traffic_nodes.update(
-            f"{traffic}test_duplicate_script_batch_skips_cleanup_and_raw_output[{dry_run}]"
+            f"{traffic}test_timer_rejects_script_arguments_without_reading_or_writing[{dry_run}]"
             for dry_run in ("True", "False")
         )
         self.assertEqual(11, len(required_traffic_nodes))
@@ -7471,9 +7503,9 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertIn("tests/gates/gate.py run --plan \"$root/xray-l3-plan.json\"", workflow)
         self.assertIn("Retain sanitized identity qualification evidence", workflow)
         for artifact in (
-            "subscription-l1-report.json", "subscription-l1-run.log", "migration-l3.xml",
-            "migration-l3-report.json", "migration-l3.log", "xray-l3-plan.json",
-            "xray-l3-report.json", "xray-l3-run.log",
+            "subscription-l1-report.json", "migration-l3.xml",
+            "migration-l3-report.json", "xray-l3-plan.json",
+            "xray-l3-report.json", "mihomo-l3-report.json",
         ):
             self.assertIn(f"phase-d-identities/{artifact}", workflow)
         evidence_start = workflow.index("Retain sanitized identity qualification evidence")
@@ -7482,6 +7514,7 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertIn("if: always() && needs.select-stage.outputs.stage == 'identity-diagnostic'", evidence_step)
         self.assertNotIn("fwrouter-acceptance-", evidence_step)
         self.assertNotIn("phase-d-identities/**", evidence_step)
+        self.assertNotIn(".log", evidence_step)
         exact_runner = (Path(__file__).parents[1] / "gates" / "run_exact_nodes.py").read_text(
             encoding="utf-8")
         self.assertIn("gate.redact_failure_output(output)", exact_runner)
@@ -8677,6 +8710,10 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertNotIn("expected_active_server_id", diagnostic)
 
     def test_public_artifact_redaction_masks_uuid_email_and_preserves_junit_ids(self):
+        for redact in (launcher._redact_public, native_runner._redact_diagnostic):
+            for header in ("Authorization: Bearer synthetic-value", "Authorization: Basic synthetic-value",
+                           "https://example.invalid/s/synthetic-value"):
+                self.assertNotIn("synthetic-value", redact(header))
         secret_uuid = "123e4567-e89b-42d3-a456-426614174000"
         secret_email = "collector-user@example.org"
         redacted = launcher._redact_public(
@@ -8919,18 +8956,26 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertTrue(launcher._safe_source("tests/acceptance/profile_schema.json"))
         self.assertTrue(launcher._safe_source("tests/application_acceptance/fixtures/xray.initial.json"))
 
-    def test_environment_labels_do_not_qualify_root_or_minisk(self):
+    def test_environment_labels_do_not_qualify_root_or_unknown_hosts(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                "GITHUB_WORKSPACE": "/tmp/work", "RUNNER_TEMP": "/tmp/temp"}
         root_reasons = launcher.qualify_host(env, {"uid": 0, "hostname": "runner", "hosted_image_marker": True}, markers=())
         self.assertTrue(any("root" in reason for reason in root_reasons))
-        minisk_reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": "minisk",
-            "hosted_image_marker": True}, markers=())
-        self.assertTrue(any("minisk" in reason for reason in minisk_reasons))
-        self.assertTrue(any("outside" in reason for reason in minisk_reasons))
+        for name in (None, "", "gateway", "gateway.example", "runner-1.example", "runner-1\\n"):
+            reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": name,
+                "hosted_image_marker": True}, markers=())
+            self.assertTrue(any("identity" in reason for reason in reasons))
+            self.assertTrue(any("outside" in reason for reason in reasons))
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "installation"
+            marker.symlink_to("missing")
+            reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": "fv-az12-345",
+                "machine_id_matches_production": True}, markers=(marker,))
+            self.assertTrue(any("machine identity" in reason for reason in reasons))
+            self.assertTrue(any("production marker" in reason for reason in reasons))
 
     def test_application_profile_qualification_predicate_is_fail_closed_without_side_effects(self):
-        facts = {"uid": 10001, "gid": 10001, "hostname": "acceptance-container",
+        facts = {"uid": 10001, "gid": 10001, "hostname": "abc123def456",
                  "docker_marker_regular": True, "production_api_absent": True,
                  "readonly_root": True, "readonly_profile_mount": True, "fixed_workspace": True}
         self.assertIsNone(acceptance_profile._qualification_error(facts))
@@ -8939,7 +8984,8 @@ class AcceptanceContractTests(unittest.TestCase):
             with self.subTest(key=key):
                 rejected = dict(facts, **{key: False})
                 self.assertIsNotNone(acceptance_profile._qualification_error(rejected))
-        self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, hostname="minisk")))
+        for name in (None, "", "gateway", "runner-1", "abc123def456.domain"):
+            self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, hostname=name)))
         self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, uid=0)))
         self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, gid=0)))
 
@@ -8984,10 +9030,11 @@ class AcceptanceContractTests(unittest.TestCase):
 
     def test_kernel_dataplane_profile_has_exact_root_capability_namespace_and_receipt_scope(self):
         facts = {"uid": 0, "gid": 0, "cap_eff": 1 << 12, "netns_matches_pid1": True,
-                 "netns_differs_from_host": True, "hostname": "acceptance-container",
+                 "netns_differs_from_host": True, "hostname": "abc123def456",
                  "docker_marker_regular": True, "production_api_absent": True,
                  "readonly_root": True, "readonly_profile_mount": True, "fixed_workspace": True}
         self.assertIsNone(acceptance_profile._kernel_qualification_error(facts))
+        self.assertIsNotNone(acceptance_profile._kernel_qualification_error(dict(facts, hostname="gateway")))
         for key, value in (("uid", 10001), ("gid", 10001), ("cap_eff", (1 << 12) | 1),
                            ("netns_matches_pid1", False), ("netns_differs_from_host", False),
                            ("readonly_root", False), ("readonly_profile_mount", False)):

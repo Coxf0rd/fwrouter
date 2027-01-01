@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 from fwrouter_api.adapters.xray import XrayClient
@@ -147,44 +146,26 @@ def cleanup_xray_client_projection(client_id: str) -> dict[str, Any]:
     return _delete_xray_subject_projections([str(row["subject_id"]) for row in rows])
 
 
-def _subscription_token_digest(token: str) -> str:
-    return hashlib.sha1(str(token or "").encode("utf-8")).hexdigest()[:10]
-
-
 def cleanup_xray_subscription_profile_projection(token_or_slug: str, *, connection=None) -> dict[str, Any]:
     token = str(token_or_slug or "").strip().lower()
     if not token:
         return _delete_xray_subject_projections([])
 
-    profile_email_prefix = f"sub-{_subscription_token_digest(token)}-"
     if connection is None:
         with db_session() as active_connection:
             return cleanup_xray_subscription_profile_projection(token, connection=active_connection)
-    rows = connection.execute(
-        """
-            SELECT subject_id
-            FROM subjects
-            WHERE implementation_kind = 'xray'
-              AND subject_type = 'explicit_external_client'
-              AND subject_role = 'vless_client'
-              AND (
-                  lower(coalesce(json_extract(metadata_json, '$.detail.email'), '')) IN (?, ?)
-                  OR lower(coalesce(json_extract(metadata_json, '$.detail.source.email'), '')) IN (?, ?)
-                  OR lower(coalesce(json_extract(metadata_json, '$.detail.email'), '')) LIKE ?
-                  OR lower(coalesce(json_extract(metadata_json, '$.detail.source.email'), '')) LIKE ?
-              )
-        """,
-        (
-            token,
-            f"{token}@fwrouter.local",
-            token,
-            f"{token}@fwrouter.local",
-            f"{profile_email_prefix}%@fwrouter.local",
-            f"{profile_email_prefix}%@fwrouter.local",
-        ),
-    ).fetchall()
+    from fwrouter_api.services.xray_profile_owner import retire_profile_owner
 
-    return _delete_xray_subject_projections([str(row["subject_id"]) for row in rows], connection=connection)
+    subject_ids = retire_profile_owner(connection, token)
+    rows = connection.execute(
+        """SELECT s.subject_id FROM subjects s JOIN subscription_node_credentials c
+             ON c.client_uuid=json_extract(s.metadata_json, '$.detail.client_uuid')
+            AND c.client_email=json_extract(s.metadata_json, '$.detail.email')
+           WHERE s.implementation_kind='xray' AND s.subject_type='explicit_external_client'
+             AND s.subject_role='vless_client' AND c.scope=?""", ("subscription:" + token,),
+    )
+    subject_ids.extend(row["subject_id"] for row in rows)
+    return _delete_xray_subject_projections(subject_ids, connection=connection)
 
 
 def _tombstone_local_xray_subject(client_id: str) -> dict[str, Any]:
@@ -281,6 +262,6 @@ def _sync_xray_inventory(requested_by: str) -> dict[str, Any]:
     return sync_subject_inventory(
         requested_by=requested_by,
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )

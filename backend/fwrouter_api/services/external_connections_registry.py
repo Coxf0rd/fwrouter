@@ -4,7 +4,7 @@ import hashlib
 from typing import Any
 
 from fwrouter_api.adapters.runtimes.base import (
-    RUNTIME_ID_EXTERNAL_VPN, RUNTIME_ID_MIHOMO, RUNTIME_ROLE_EXPLICIT_CLIENT,
+    RUNTIME_ID_EXTERNAL_VPN, RUNTIME_ROLE_EXPLICIT_CLIENT,
     RUNTIME_ROLE_VPN_DATAPLANE, external_selection_cache_key,
 )
 from fwrouter_api.db.connection import db_session
@@ -72,12 +72,7 @@ def list_external_connections(*, enabled_only: bool = False) -> list[dict[str, A
 def list_external_connections_for_target(
     target: str, *, enabled_only: bool = True, connection_type: str = RUNTIME_ID_EXTERNAL_VPN,
 ) -> list[dict[str, Any]]:
-    """Return enabled external instances scoped to one registered replacement target.
-
-    The registry keeps ownership per target. Callers must never scan all instances and
-    then accidentally apply one instance to another runtime role. Legacy blank targets
-    retain their Mihomo meaning for backwards-compatible records.
-    """
+    """An unassigned connection never owns a runtime, even if it exposes transparent ports."""
     normalized_target = str(target or "").strip().lower()
     normalized_type = str(connection_type or "").strip().lower()
     if not normalized_target:
@@ -86,10 +81,7 @@ def list_external_connections_for_target(
         item for item in list_external_connections(enabled_only=enabled_only)
         if isinstance(item, dict)
         and str(item.get("connection_type") or "").strip().lower() == normalized_type
-        and (
-            str(item.get("replacement_target") or "").strip().lower()
-            or (RUNTIME_ID_MIHOMO if normalized_type == RUNTIME_ID_EXTERNAL_VPN else "")
-        ) == normalized_target
+        and str(item.get("replacement_target") or "").strip().lower() == normalized_target
     ]
 
 
@@ -118,7 +110,7 @@ def _selection_cache_binding(item: dict[str, Any] | None) -> tuple[str, str] | N
         or str(item.get("connection_type") or "").strip().lower() != RUNTIME_ID_EXTERNAL_VPN
     ):
         return None
-    target = str(item.get("replacement_target") or "").strip().lower() or RUNTIME_ID_MIHOMO
+    target = str(item.get("replacement_target") or "").strip().lower()
     role = runtime_role_for_replacement_target(target)
     if role not in {RUNTIME_ROLE_VPN_DATAPLANE, RUNTIME_ROLE_EXPLICIT_CLIENT}:
         return None
@@ -165,13 +157,7 @@ def _clear_changed_selection_cache(keys: set[str]) -> None:
 def _connection_conflict_target(item: dict[str, Any]) -> str:
     if str(item.get("connection_type") or "") != "external_vpn_module":
         return ""
-    target = str(item.get("replacement_target") or "").strip().lower()
-    if target:
-        return target
-    endpoints = item.get("endpoints") if isinstance(item.get("endpoints"), dict) else {}
-    if endpoints.get("tcp_redir_port") or endpoints.get("udp_tproxy_port"):
-        return RUNTIME_ID_MIHOMO
-    return ""
+    return str(item.get("replacement_target") or "").strip().lower()
 
 
 def _validate_external_vpn_conflict(item: dict[str, Any], *, connection: Any | None = None) -> None:
@@ -267,8 +253,26 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
     stored["connection_id"] = connection_id
     stored["system_id"] = _slugify_system_id(stored.get("system_id") or connection_id)
     stored["enabled"] = item.get("enabled", True) is not False
+    if stored.get("connection_type") == RUNTIME_ID_EXTERNAL_VPN and not stored.get("replacement_target"):
+        from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+        raise ExternalConnectionValidationError(
+            "INVALID_EXTERNAL_CONNECTION", "Select the runtime to replace.", {"replacement_target": "required"},
+        )
     _validate_external_vpn_conflict(stored)
     accounting_config = stored.get("collector_config")
+    dns_observer = isinstance(accounting_config, dict) and accounting_config.get("dns_events_source") is True
+    if dns_observer:
+        from fwrouter_api.adapters.dns_events import dns_endpoint
+        from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+        try:
+            dns_endpoint(stored)
+        except (ValueError, OSError) as exc:
+            raise ExternalConnectionValidationError(
+                "INVALID_EXTERNAL_CONNECTION", "Invalid DNS observation source.",
+                {"collector_config.dns_events_source": "invalid_dns_observer"},
+            ) from exc
     if isinstance(accounting_config, dict) and accounting_config.get("accounting_source"):
         from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
 
@@ -315,6 +319,15 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                     "External runtime target is not registered.",
                     {"replacement_target": "unsupported"},
                 )
+        if dns_observer and stored["enabled"] and any(
+            other["connection_id"] != connection_id
+            and (other.get("collector_config") or {}).get("dns_events_source") is True
+            for other in _list_external_connections(connection, enabled_only=True)
+        ):
+            raise ExternalConnectionValidationError(
+                "DNS_EVENTS_OWNER_CONFLICT", "Only one DNS observation source can be enabled.",
+                {"collector_config.dns_events_source": "owner_conflict"},
+            )
         if isinstance(accounting_config, dict) and accounting_config.get("accounting_source") is True:
             candidates = connection.execute(
                 "SELECT value_json FROM external_connections WHERE enabled = 1 AND connection_id != ?",

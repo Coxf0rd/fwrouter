@@ -724,10 +724,10 @@ def _assert_managed_contour(config: dict) -> None:
     assert sniffer["enable"] is True
     assert sniffer["force-dns-mapping"] is True
     assert sniffer["parse-pure-ip"] is True
-    assert sniffer["override-destination"] is True
+    assert sniffer["override-destination"] is False
     assert sniffer["sniff"]["HTTP"]["override-destination"] is True
-    assert sniffer["sniff"]["TLS"]["override-destination"] is True
-    assert sniffer["sniff"]["QUIC"]["override-destination"] is True
+    assert sniffer["sniff"]["TLS"]["override-destination"] is False
+    assert sniffer["sniff"]["QUIC"]["override-destination"] is False
 
 
 def test_build_mihomo_config_uses_direct_fallback_by_default(monkeypatch, tmp_path: Path) -> None:
@@ -985,9 +985,9 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
     assert changed_metadata == {"sanitized_managed_listeners"}
     assert first_meta["sanitized_managed_listeners"] == []
     assert len(second_meta["sanitized_managed_listeners"]) == 5
-    assert second_meta["sanitized_legacy_inbound_keys"] == []
+    assert second_meta["removed_unsupported_inbound_keys"] == []
     runtime_fields = set(first_meta) - {
-        "sanitized_legacy_inbound_keys", "sanitized_managed_listeners",
+        "removed_unsupported_inbound_keys", "sanitized_managed_listeners",
     }
     assert {key: first_meta[key] for key in runtime_fields} == {
         key: second_meta[key] for key in runtime_fields
@@ -1000,7 +1000,7 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
     candidate_path = tmp_path / "candidate.yaml"
     candidate_path.write_text(mihomo_config_service.dump_mihomo_config(second), encoding="utf-8")
     active_before = active_path.read_bytes()
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         active_path, candidate_path,
     ) is True
     assert active_path.read_bytes() == active_before
@@ -1009,12 +1009,16 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
         altered = json.loads(json.dumps(second))
         mutator(altered)
         candidate_path.write_text(mihomo_config_service.dump_mihomo_config(altered), encoding="utf-8")
-        return xray_subscription_service._legacy_mihomo_candidate_matches(active_path, candidate_path)
+        return xray_subscription_service._mihomo_candidate_matches(active_path, candidate_path)
 
     assert candidate_matches(lambda value: value["fwrouter"].update({
         "resolved_selective_default": "vpn",
     })) is False
     assert candidate_matches(lambda value: value["rules"].append("MATCH,DIRECT")) is False
+    for protocol in ("TLS", "QUIC"):
+        assert candidate_matches(lambda value, key=protocol: value["sniffer"]["sniff"][key].update({
+            "override-destination": True,
+        })) is False
     assert candidate_matches(lambda value: value["sub-rules"]["fwrouter-transparent"].append(
         "DOMAIN-SUFFIX,unexpected.example,DIRECT",
     )) is False
@@ -1039,7 +1043,7 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
         "candidate_metadata_mutated": True,
     }
     assert candidate_matches(lambda value: value["fwrouter"].update({
-        "sanitized_legacy_inbound_keys": "not-a-list",
+        "removed_unsupported_inbound_keys": "not-a-list",
     })) is False
     assert candidate_matches(lambda value: value["listeners"].append({
         "name": "unexpected-listener", "type": "mixed", "listen": "127.0.0.1", "port": 9,
@@ -1049,12 +1053,12 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
     candidate_path.write_text(mihomo_config_service.dump_mihomo_config(second), encoding="utf-8")
     candidate_path.unlink()
     candidate_path.symlink_to(active_path)
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         active_path, candidate_path,
     ) is False
     candidate_path.unlink()
     os.mkfifo(candidate_path)
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         active_path, candidate_path,
     ) is False
     candidate_path.unlink()
@@ -1070,7 +1074,7 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
     candidate_path.write_text(
         mihomo_config_service.dump_mihomo_config(legacy_candidate), encoding="utf-8",
     )
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         active_path, candidate_path,
     ) is False
     active_path.write_bytes(active_before)
@@ -1079,7 +1083,7 @@ def test_rebuilding_from_active_mihomo_config_changes_only_sanitization_provenan
     monkeypatch.syspath_prepend(str(tests_root))
     from application_acceptance.worker import _safe_mihomo_candidate_diff_summary
 
-    diagnostic_dir = tmp_path / "fwrouter-legacy-admission-diagnostic"
+    diagnostic_dir = tmp_path / "fwrouter-generation-admission-diagnostic"
     diagnostic_dir.mkdir()
     diagnostic_candidate = diagnostic_dir / "candidate.yaml"
     diagnostic_candidate.write_text(yaml.safe_dump(second, sort_keys=False), encoding="utf-8")
@@ -1210,9 +1214,13 @@ def test_build_mihomo_config_upgrades_existing_sniffer_for_transparent_pure_ip_r
             "proxy-groups": [{"name": "vpn-global", "type": "select", "proxies": ["Test VPN", "DIRECT"]}],
             "sniffer": {
                 "enable": False,
+                "override-destination": True,
+                "skip-domain": ["device.example"],
                 "sniff": {
                     "HTTP": {"ports": [80]},
-                    "TLS": {"ports": [443]},
+                    "TLS": {"ports": [443], "override-destination": True},
+                    "tls": {"override-destination": True},
+                    "Quic": {"override-destination": True},
                 },
             },
         },
@@ -1220,17 +1228,15 @@ def test_build_mihomo_config_upgrades_existing_sniffer_for_transparent_pure_ip_r
 
     config = mihomo_config_service.build_mihomo_config()
 
-    assert config["sniffer"]["enable"] is True
-    assert config["sniffer"]["force-dns-mapping"] is True
-    assert config["sniffer"]["parse-pure-ip"] is True
-    assert config["sniffer"]["override-destination"] is True
-    assert config["sniffer"]["sniff"]["HTTP"]["ports"] == [80, 8080]
-    assert config["sniffer"]["sniff"]["HTTP"]["override-destination"] is True
-    assert config["sniffer"]["sniff"]["TLS"]["ports"] == [443, 8443]
-    assert config["sniffer"]["sniff"]["TLS"]["override-destination"] is True
-    assert config["sniffer"]["sniff"]["QUIC"]["ports"] == [443, 8443]
-    assert config["sniffer"]["sniff"]["QUIC"]["override-destination"] is True
     _assert_managed_contour(config)
+    sniffer = config["sniffer"]
+    assert sniffer["skip-domain"] == ["device.example"]
+    assert set(sniffer["sniff"]) == {"HTTP", "TLS", "QUIC"}
+    assert sniffer["sniff"]["HTTP"]["ports"] == [80, 8080]
+    for protocol in ("TLS", "QUIC"):
+        assert sniffer["sniff"][protocol]["ports"] == [443, 8443]
+    _write_yaml(settings.paths.generated_dir / "mihomo" / "config.yaml", config)
+    assert mihomo_config_service.build_mihomo_config()["sniffer"] == sniffer
 
 
 def test_build_mihomo_config_keeps_transparent_ingress_on_wildcard_bind(
@@ -1620,14 +1626,14 @@ def test_large_mihomo_builder_output_matches_strict_proof_comparator(
     candidate_size = candidate_path.stat().st_size
     assert active_size > 20_834_224, active_size
     assert candidate_size > 20_834_224, candidate_size
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         base_path, candidate_path,
     ) is True
 
     changed = json.loads(json.dumps(candidate))
     changed["rules"][0] = "DOMAIN-SUFFIX,changed.example,DIRECT"
     candidate_path.write_text(mihomo_config_service.dump_mihomo_config(changed), encoding="utf-8")
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(
+    assert xray_subscription_service._mihomo_candidate_matches(
         base_path, candidate_path,
     ) is False
 
@@ -2010,7 +2016,7 @@ def test_legacy_candidate_comparator_rejects_identical_ambiguous_yaml(
 
     monkeypatch.setattr(mihomo_config_yaml.yaml, "load", construction_must_not_run)
 
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(active, candidate) is False
+    assert xray_subscription_service._mihomo_candidate_matches(active, candidate) is False
 
 
 def test_legacy_candidate_comparator_rejects_identical_yaml_over_node_limit(
@@ -2031,7 +2037,7 @@ def test_legacy_candidate_comparator_rejects_identical_yaml_over_node_limit(
 
     monkeypatch.setattr(mihomo_config_yaml.yaml, "load", construction_must_not_run)
 
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(active, candidate) is False
+    assert xray_subscription_service._mihomo_candidate_matches(active, candidate) is False
 
 
 def test_legacy_candidate_comparator_rejects_identical_yaml_over_depth_limit(
@@ -2052,7 +2058,7 @@ def test_legacy_candidate_comparator_rejects_identical_yaml_over_depth_limit(
 
     monkeypatch.setattr(mihomo_config_yaml.yaml, "load", construction_must_not_run)
 
-    assert xray_subscription_service._legacy_mihomo_candidate_matches(active, candidate) is False
+    assert xray_subscription_service._mihomo_candidate_matches(active, candidate) is False
 
 
 @pytest.mark.parametrize(
@@ -2520,6 +2526,31 @@ def test_validate_mihomo_candidate_config_accepts_split_redir_tproxy_contract(
     assert result["transparent_redir_port"] == 5202
     assert result["transparent_listener_port"] == 5203
     assert result["transparent_inbound_rule_ok"] is True
+
+
+@pytest.mark.parametrize(("protocol", "global_options", "options"), [
+    ("TLS", {"override-destination": False}, {"override-destination": True}),
+    ("Quic", {"override-destination": False}, {"override-destination": True}),
+    ("tls", {"override-destination": True}, {}),
+    ("QUIC", {}, {}),
+])
+def test_candidate_rejects_encrypted_sniffer_destination_override(
+    monkeypatch, tmp_path, protocol, global_options, options,
+):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    candidate = _base_candidate()
+    candidate["sniffer"] = {
+        "enable": True,
+        **global_options,
+        "sniff": {protocol: {"ports": [443], **options}},
+    }
+    monkeypatch.setattr(mihomo_config_service, "_validate_candidate_with_binary",
+                        lambda path: {"ok": True, "available": False, "stdout_tail": "", "stderr_tail": ""})
+    result = mihomo_config_service.validate_mihomo_candidate_config(
+        {"desired_mode": "vpn"}, candidate_config=candidate,
+    )
+    assert result["error_code"] == "MIHOMO_SNIFFER_DESTINATION_OVERRIDE"
 
 
 def test_reconcile_mihomo_selective_default_fast_requires_full_compile_when_udp_guard_sequence_changes(

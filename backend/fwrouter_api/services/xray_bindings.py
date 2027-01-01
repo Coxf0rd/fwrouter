@@ -214,7 +214,7 @@ def collect_xray_client_mode_directives(
             "client_email": str(row["client_email"] or ""),
             "desired_mode": str(row["desired_mode"] or "enabled"),
             "effective_mode": "unsupported_selective" if mode == "selective" else mode,
-            "mode_support_state": "unsupported_legacy" if mode == "selective" else "legacy_supported_direct" if mode == "direct" else "supported",
+            "mode_support_state": "unsupported_mode" if mode == "selective" else "direct_supported" if mode == "direct" else "supported",
         })
     return directives
 
@@ -236,7 +236,7 @@ def _build_binding_for_subject(subject: dict[str, Any]) -> dict[str, Any] | None
     client_id = str(detail.get("client_id") or "").strip()
     selected_server_id = effective_state.get("selected_server_id")
     selected_server_source = effective_state.get("selected_server_source")
-    if not client_uuid and not client_id:
+    if not client_uuid:
         return None
     if str(effective_state.get("dataplane_path") or "") != "vpn":
         return None
@@ -264,8 +264,8 @@ def _build_binding_for_subject(subject: dict[str, Any]) -> dict[str, Any] | None
 
     return {
         "subject_id": subject.get("subject_id"),
-        "client_id": client_id or client_uuid,
-        "client_uuid": client_uuid or client_id,
+        "client_id": client_id,
+        "client_uuid": client_uuid,
         "client_email": detail.get("email"),
         "selected_server_id": target_server_id_for_handoff,
         "selected_server_source": effective_state.get("selected_server_source"),

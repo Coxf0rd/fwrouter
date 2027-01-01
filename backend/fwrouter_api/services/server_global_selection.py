@@ -5,7 +5,7 @@ import hashlib
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services.auto_eligibility import provider_managed_legacy_sql, provider_internal_member_sql
+from fwrouter_api.services.auto_eligibility import provider_managed_sql, provider_internal_member_sql
 from fwrouter_api.services.subject_taxonomy import explicit_external_client_allows_virtual_vpn_auto as explicit_external_client_allows_virtual_vpn_auto
 
 
@@ -29,7 +29,7 @@ def _get_active_server_row(server_id: str) -> Any | None:
             f"""
             SELECT
                 s.server_id,
-                ({provider_managed_legacy_sql()}) AS provider_managed_legacy,
+                ({provider_managed_sql()}) AS provider_managed,
                 ({provider_internal_member_sql()}) AS provider_internal_member,
                 s.server_name,
                 s.raw_json,
@@ -57,8 +57,8 @@ def _validate_global_fixed_server(server_id: str) -> dict[str, Any]:
             "server": None,
         }
 
-    if row["provider_managed_legacy"] or row["provider_internal_member"]:
-        return {"ok": False, "error_code": "SERVER_PROVIDER_MANAGED" if row["provider_managed_legacy"] else "SERVER_INTERNAL_MEMBER",
+    if row["provider_managed"] or row["provider_internal_member"]:
+        return {"ok": False, "error_code": "SERVER_PROVIDER_MANAGED" if row["provider_managed"] else "SERVER_INTERNAL_MEMBER",
                 "error_message": "Server is not an independent selectable target.", "server": dict(row)}
     if row["manually_deleted_at"]:
         return {

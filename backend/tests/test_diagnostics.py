@@ -187,7 +187,7 @@ def test_subject_problems_preserve_safe_labels_and_aggregate_unknown_evidence() 
             "implementation_kind": "xray",
         }
     confirmed = _projection_item(
-        "subject", "tailscale-node:30", role="external_network_source",
+        "subject", "mesh-node:30", role="external_network_source",
         reconcile_state="stale", projection_state="warning", observed_at="2026-09-30T10:00:00Z",
         evidence={"is_active": True},
     )
@@ -199,7 +199,7 @@ def test_subject_problems_preserve_safe_labels_and_aggregate_unknown_evidence() 
         [
             ReconcileResult(entity_type="subject", entity_id="xray:opaque-a", reconcile_state="stale"),
             ReconcileResult(entity_type="subject", entity_id="xray:opaque-b", reconcile_state="stale"),
-            ReconcileResult(entity_type="subject", entity_id="tailscale-node:30", reconcile_state="stale"),
+            ReconcileResult(entity_type="subject", entity_id="mesh-node:30", reconcile_state="stale"),
         ],
     )
 
@@ -219,8 +219,8 @@ def test_subject_problems_preserve_safe_labels_and_aggregate_unknown_evidence() 
 
 
 def test_unsafe_subject_id_is_not_used_as_display_label() -> None:
-    item = _projection_item("subject", "tailscale-node:30", role="external_network_source")
-    item["entity"]["label"] = "tailscale-node:30"
+    item = _projection_item("subject", "mesh-node:30", role="external_network_source")
+    item["entity"]["label"] = "mesh-node:30"
     assert diagnostics._safe_subject_label(item) is None
 
 
@@ -878,7 +878,7 @@ def test_diagnose_optional_external_connection_warning_does_not_drive_overall(mo
         "list_external_connections",
         lambda enabled_only=False: [
             {
-                "connection_id": "external-network-tailscale",
+                "connection_id": "external-network-mesh",
                 "enabled": True,
                 "refresh_mode": "interval",
                 "last_seen_at": None,

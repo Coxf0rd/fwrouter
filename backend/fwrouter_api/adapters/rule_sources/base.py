@@ -58,6 +58,8 @@ class RuleSource:
 
 class RuleSources:
     def __init__(self, sources: tuple[RuleSource, ...]):
+        if not isinstance(sources, tuple) or not all(isinstance(item, RuleSource) for item in sources):
+            raise AdapterContractError("ADAPTER_REGISTRATION_INVALID")
         self.registry = AdapterRegistry(item.manifest() for item in sources)
         self._by_scheme: dict[str, RuleSource] = {}
         for item in sources:

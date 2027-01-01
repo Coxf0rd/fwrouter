@@ -633,8 +633,8 @@ def test_fixed_selector_validation_requires_exact_failclosed_target_membership(i
     assert _validate_candidate_structure(config, routing=routing)["fixed_global_membership_ok"] is False
 
 
-def test_targetless_fixed_direct_keeps_legacy_group_without_fixed_proof() -> None:
-    runtime_name = _seed_server("fixed-direct-legacy", vpn_auto=True, global_list=True)
+def test_fixed_direct_keeps_auto_group_without_fixed_proof() -> None:
+    runtime_name = _seed_server("fixed-direct", vpn_auto=True, global_list=True)
     routing = {
         "server_mode": "fixed",
         "desired_fixed_server_id": None,
@@ -653,7 +653,7 @@ def test_targetless_fixed_direct_keeps_legacy_group_without_fixed_proof() -> Non
         if isinstance(group, dict)
     }
     assert groups["vpn-global"] == ["vpn-auto", runtime_name, "REJECT"]
-    assert structure["fixed_targetless_direct_compat"] is True
+    assert structure["fixed_direct_mode"] is True
     assert structure["fixed_targetless_intent_supported"] is True
     assert structure["fixed_global_membership_required"] is False
     assert structure["fixed_global_membership_ok"] is False
@@ -681,7 +681,7 @@ def test_targetless_fixed_non_direct_candidate_is_fail_closed_and_rejected(mode:
         if isinstance(group, dict)
     }
     assert groups["vpn-global"] == ["REJECT"]
-    assert structure["fixed_targetless_direct_compat"] is False
+    assert structure["fixed_direct_mode"] is False
     assert structure["fixed_targetless_intent_supported"] is False
     assert structure["fixed_global_membership_ok"] is False
     assert structure["selector_groups_ok"] is False

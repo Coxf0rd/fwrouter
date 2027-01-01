@@ -7,7 +7,9 @@ from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptResult, ScriptRunnerError
 from fwrouter_api.services.artifacts import decode_artifact_json
-from fwrouter_api.services.external_source_observations import external_peer_collection
+from fwrouter_api.services.external_source_observations import (
+    external_peer_collection, mapped_addresses, mapped_string,
+)
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 from fwrouter_api.services.subject_taxonomy import external_ingress_contract
 
@@ -17,29 +19,6 @@ def _provider_contract(provider: str) -> dict[str, Any]:
     if contract is None:
         raise ValueError(f"External ingress provider not found: {provider}")
     return contract
-
-
-def _first_mapping_value(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> Any:
-    for field in fields:
-        if field in item and item[field] not in (None, ""):
-            return item[field]
-    return None
-
-
-def _first_string(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> str:
-    value = _first_mapping_value(item, fields)
-    if isinstance(value, list):
-        value = value[0] if value else ""
-    return str(value or "").strip()
-
-
-def _first_list(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> list[Any]:
-    value = _first_mapping_value(item, fields)
-    if isinstance(value, list):
-        return value
-    if value not in (None, ""):
-        return [value]
-    return []
 
 
 def _truthy_any(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> bool:
@@ -83,10 +62,10 @@ def external_ingress_clients_from_payload(
 
     clients: list[dict[str, Any]] = []
     for item in peers:
-        addresses = _first_list(item, address_fields)
+        addresses = mapped_addresses(item, address_fields)
         address = str(addresses[0]).strip() if addresses else ""
         routing_hint = _truthy_any(item, routing_hint_fields)
-        online = bool(item.get(online_field, False))
+        online = item.get(online_field) is True
         importable = (
             routing_hint or (online and bool(address))
             if not include_all_peers
@@ -95,8 +74,8 @@ def external_ingress_clients_from_payload(
         if not include_all_peers and not importable:
             continue
 
-        provider_node_id = _first_string(item, identity_fields)
-        display_name = _first_string(item, name_fields)
+        provider_node_id = mapped_string(item, identity_fields)
+        display_name = mapped_string(item, name_fields)
         stable_key = provider_node_id or address or display_name
         if not stable_key:
             continue
@@ -118,7 +97,7 @@ def external_ingress_clients_from_payload(
                 "stable_key": stable_key,
                 "display_name": display_name or address or provider_node_id,
                 "ip_address": address,
-                "user_name": _first_string(item, user_fields) or None,
+                "user_name": mapped_string(item, user_fields) or None,
                 "online": online,
                 "routing_hint": routing_hint,
                 "import_reason": import_reason,
@@ -237,17 +216,17 @@ def _probe_external_ingress_runtime_uncached(
 
     if not isinstance(payload, dict) or payload.get("ok", True) is not True:
         return _probe_failure(provider, connection_id, script_id, "STATUS_INVALID")
-    self_info = payload.get(str(mapping.get("self_field") or "Self"))
-    online_field = str(mapping.get("self_online_field") or "Online")
+    self_info = payload.get(str(mapping.get("self_field") or "self"))
+    online_field = str(mapping.get("self_online_field") or "online")
     raw_peers, complete = external_peer_collection(payload, mapping)
     peers = _peer_items(payload, mapping)
     if (not isinstance(self_info, dict) or self_info.get(online_field) is not True
             or not complete or len(raw_peers) != len(peers)):
         return _probe_failure(provider, connection_id, script_id, "STATUS_UNVERIFIED")
     clients = external_ingress_clients_from_payload(provider, payload, connection_id=connection_id)
-    hostname = _first_string(self_info, tuple(mapping.get("self_hostname_fields") or ()))
-    addresses = _first_list(self_info, tuple(mapping.get("self_address_fields") or ()))
-    state_field = str(mapping.get("self_state_field") or "BackendState")
+    hostname = mapped_string(self_info, tuple(mapping.get("self_hostname_fields") or ()))
+    addresses = mapped_addresses(self_info, tuple(mapping.get("self_address_fields") or ()))
+    state_field = str(mapping.get("self_state_field") or "state")
 
     return {
         "ok": True,

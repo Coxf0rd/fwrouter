@@ -19,7 +19,7 @@ from fwrouter_api.services.subscription_refresh_job import (
 )
 from fwrouter_api.services.subscription import (
     DELETE_JOB_ID,
-    compact_subscription_metadata,
+    public_subscription_state,
     get_subscription_state,
     refresh_subscription_inventory_batch,
     redact_subscription_public_value,
@@ -30,21 +30,13 @@ from fwrouter_api.services.subscription import (
 
 router = APIRouter()
 
+
 def _redact_subscription_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    from fwrouter_api.services.provider_managed import provider_projection
+
     if state is None:
         return None
-
-    public = dict(state)
-    public["url_saved"] = bool(public.get("url"))
-    public.pop("url", None)
-
-    metadata = public.get("metadata")
-    if isinstance(metadata, dict):
-        public["metadata"] = compact_subscription_metadata(metadata, redact_urls=True)
-
-    from fwrouter_api.services.provider_managed import provider_projection
-    public["provider_managed"] = provider_projection()
-    return redact_subscription_public_value(public)
+    return public_subscription_state({**state, "provider_managed": provider_projection()})
 
 
 def _redact_validation(validation: dict[str, Any] | None) -> dict[str, Any] | None:

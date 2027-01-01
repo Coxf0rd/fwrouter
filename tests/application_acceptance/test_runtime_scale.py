@@ -320,12 +320,6 @@ def _seed_scale_subscription_profiles(state: Path) -> dict[str, Any]:
         }
 
     with db_session() as connection:
-        connection.execute(
-            """UPDATE modules SET desired_state='enabled', lifecycle_mode='managed',
-                   runtime_state='running', apply_state='clean',
-                   status_text='Owned native Mihomo acceptance child'
-               WHERE module_name='vpn'"""
-        )
         for server in servers:
             server_id = server["server_id"]
             connection.execute(

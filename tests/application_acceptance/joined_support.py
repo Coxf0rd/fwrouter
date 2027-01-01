@@ -1,7 +1,7 @@
 """Owned HTTP boundaries for provider control and native health probes.
 
-The application still uses its real StealthSurf HTTP client, parsing, Core,
-jobs and persistence. Provider API traffic stays loopback-only; the optional
+The example provider implements the public HTTP adapter contract and exercises
+subscription parsing, Core, jobs and persistence. Provider API traffic stays loopback-only; the optional
 Mihomo probe listener binds only the qualified internal handoff address.
 """
 from __future__ import annotations
@@ -15,6 +15,90 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from .http_support import http_json
+
+
+class ExampleHttpProvider:
+    """Transport for the owned test bridge. No production service or settings."""
+
+    provider_id = "example"
+    supported_protocols = ("vless",)
+
+    def __init__(self, api_key, *, endpoint, binding_revision):
+        import httpx
+
+        self.binding_revision = binding_revision
+        self.client = httpx.Client(
+            base_url=endpoint, headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=False, trust_env=False,
+        )
+
+    def close(self):
+        self.client.close()
+
+    def record_operation_outcome(self, outcome):
+        self.outcome = outcome
+
+    def _request(self, method, path, expected, budget, **kwargs):
+        import httpx
+        from fwrouter_api.adapters.provider_base import ProviderError
+
+        timeout = 5.0
+        if budget is not None:
+            budget.consume()
+            timeout = min(timeout, budget.remaining_seconds())
+        try:
+            response = self.client.request(method, path, timeout=timeout, **kwargs)
+        except httpx.TimeoutException:
+            raise ProviderError("PROVIDER_TIMEOUT", retryable=True) from None
+        except httpx.HTTPError:
+            raise ProviderError("PROVIDER_TRANSPORT_ERROR", retryable=True) from None
+        if not response.is_success:
+            code = response.status_code
+            error = {401: "PROVIDER_AUTH_FAILED", 429: "PROVIDER_RATE_LIMIT",
+                     503: "PROVIDER_UNAVAILABLE"}.get(code, "PROVIDER_REQUEST_REJECTED")
+            raise ProviderError(error, status_code=code, retryable=code == 429 or code >= 500)
+        try:
+            body = response.json()
+        except ValueError:
+            raise ProviderError("PROVIDER_INVALID_RESPONSE") from None
+        if (not isinstance(body, dict) or body.get("status") is not True
+                or not isinstance(body.get("data"), expected)
+                or expected is list and any(not isinstance(item, dict) for item in body["data"])):
+            raise ProviderError("PROVIDER_INVALID_RESPONSE")
+        return body["data"]
+
+    def get_configs(self, config_id=None, *, budget=None, max_age_s=None):
+        rows = self._request("GET", "/configs", list, budget)
+        return [row for row in rows if config_id is None or row.get("id") == config_id]
+
+    def get_locations(self, *, budget=None):
+        return self._request("GET", "/locations", list, budget)
+
+    def discover(self, location_id, protocol, *, budget=None, max_age_s=10.0):
+        rows = self._request("GET", "/configs/available-servers", list, budget,
+                             params={"location_id": location_id, "protocol": protocol})
+        return [
+            {"server_id": row["id"], "location_id": location_id, "protocol": protocol,
+             "ip": row["ip"], "available_slots": row["available_slots"],
+             "provider_status": self._status(row), "provider_status_source": "status"}
+            for row in rows
+        ]
+
+    @staticmethod
+    def _status(row):
+        return row["status"] if row.get("status") in ("down", "up", "unavailable") else "unknown"
+
+    def get_server_stats(self, config_id, *, budget=None, max_age_s=None):
+        data = self._request("GET", f"/configs/{config_id}/serverStats", dict, budget)
+        return {"status": self._status(data)}
+
+    def switch_member(self, config_id, location_id, server_id, protocol, *, budget=None):
+        return self._request("PATCH", f"/configs/{config_id}/settings", dict, budget,
+                             json={"location_id": location_id, "server_id": server_id, "protocol": protocol})
+
+    def change_protocol(self, config_id, location_id, protocol, *, budget=None):
+        return self._request("PATCH", f"/configs/{config_id}/settings", dict, budget,
+                             json={"location_id": location_id, "protocol": protocol})
 
 
 class _ReadyThreadingHTTPServer(ThreadingHTTPServer):

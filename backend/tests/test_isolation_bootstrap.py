@@ -100,6 +100,10 @@ def test_qualified_source_digest_uses_shared_complete_allowlisted_inventory(tmp_
         "tests/gates/requirements-ci.txt",
         "host/libexec/fwrouter/traffic-collect.sh",
     }
+    for name in ("fv-az11-234", "runnervm123", "runner-1234"):
+        assert isolation_bootstrap.hosted_node_name(name) and launcher.hosted_node_name(name)
+    for name in ("", "gateway", "gateway.example", None, "runner-123.example", "runner-prod"):
+        assert not isolation_bootstrap.hosted_node_name(name) and not launcher.hosted_node_name(name)
     assert set(isolation_bootstrap.QUALIFIED_SOURCE_FILES) == expected_host_surface
     source_paths = list(isolation_bootstrap.QUALIFIED_SOURCE_FILES)
     for root in isolation_bootstrap.QUALIFIED_SOURCE_ROOTS:
@@ -138,11 +142,12 @@ def test_qualified_source_digest_uses_shared_complete_allowlisted_inventory(tmp_
 
 
 def test_isolated_host_observations_keep_external_source_probe_unavailable(
+    mesh_ingress,
     isolated_host_observations,
 ) -> None:
     from fwrouter_api.services.external_source_observations import read_external_source_observations
 
-    observation = read_external_source_observations("tailscale")
+    observation = read_external_source_observations("mesh")
 
     assert observation["ok"] is False
     assert observation["error_code"] == "EXTERNAL_SOURCE_PROBE_UNAVAILABLE"

@@ -23,33 +23,9 @@ SUBJECT_ROLE_BY_TYPE = {
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
     **SYSTEM_SUBJECT_ROLE_BY_TYPE,
 }
-LEGACY_SUBJECT_IDENTITIES = {
-    "tailscale": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
-    "tailscale_node": (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, "tailscale"),
-    "xray": (EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, "xray"),
-}
-LEGACY_XRAY_SUBJECT_TYPES = tuple(
-    alias for alias, (kind, provider) in LEGACY_SUBJECT_IDENTITIES.items()
-    if kind == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE and provider == "xray"
-)
-# Persisted aliases for this provider only. URL aliases are not stored types.
-LEGACY_TAILSCALE_SUBJECT_TYPES = tuple(
-    alias for alias, (kind, provider) in LEGACY_SUBJECT_IDENTITIES.items()
-    if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE and provider == "tailscale"
-)
-LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES = {
-    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
-    if kind == EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
-}
-LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES = {
-    alias: kind for alias, (kind, _) in LEGACY_SUBJECT_IDENTITIES.items()
-    if kind == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE
-}
-
-EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset(
-    str(provider["subject_type"])
-    for provider in external_ingress_provider_contracts()
-)
+# The stored role survives disabling or removing the last ingress adapter.
+# Actual observation and routing still require the installed provider contract.
+EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset({EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE})
 
 TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES = frozenset(
     {*NATIVE_INGRESS_SUBJECT_TYPES, *EXTERNAL_INGRESS_SUBJECT_TYPES}
@@ -66,31 +42,16 @@ CLIENT_PLANE_SUBJECT_TYPES = frozenset(
 
 SYSTEM_SCOPED_SUBJECT_TYPES = frozenset({"host", "docker"})
 CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES = frozenset({"host", "docker", "fwrouter"})
-LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES = frozenset(LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES)
-LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES = frozenset(
-    LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES
-)
-SUBJECT_TYPE_URL_ALIASES = {
-    "tailscale-nodes": "tailscale_node",
-    "tailscale_nodes": "tailscale_node",
-    "tailscale-node": "tailscale_node",
-}
+UI_ACTIVE_SUBJECT_TYPES = CLIENT_PLANE_SUBJECT_TYPES
+SERVER_OVERRIDE_SUBJECT_TYPES = frozenset({
+    *TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES,
+    *EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
+    *SYSTEM_SCOPED_SUBJECT_TYPES,
+})
 
-UI_ACTIVE_SUBJECT_TYPES = frozenset(
-    {
-        *CLIENT_PLANE_SUBJECT_TYPES,
-        *LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES,
-        *LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
-    }
-)
-SERVER_OVERRIDE_SUBJECT_TYPES = frozenset(
-    {
-        *TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES,
-        *LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES,
-        *EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
-        *SYSTEM_SCOPED_SUBJECT_TYPES,
-    }
-)
+
+def subject_slug(value: str) -> str:
+    return "".join(character.lower() if character.isalnum() else "-" for character in value).strip("-")
 
 
 def external_ingress_contracts() -> list[dict[str, Any]]:
@@ -131,13 +92,7 @@ def transparent_ingress_contract(subject_type: str | None) -> dict[str, Any] | N
 
 
 def _implementation_kind(subject_type: str | None, implementation_kind: str | None) -> str:
-    kind = str(implementation_kind or "").strip().lower()
-    legacy = LEGACY_SUBJECT_IDENTITIES.get(str(subject_type or "").strip().lower())
-    if legacy:
-        if kind in {"", "unknown", legacy[1], str(subject_type).strip().lower()}:
-            return legacy[1]
-        return ""
-    return kind
+    return str(implementation_kind or "").strip().lower()
 
 
 def transparent_ingress_contract_for_subject(
@@ -185,32 +140,15 @@ def external_network_source_display_contract(
 
 
 def stored_subject_types_for_filter(subject_type: str) -> tuple[str, ...]:
-    """Return canonical and legacy persisted types matching a canonical filter."""
-    canonical = normalize_subject_type(subject_type)
-    legacy = {
-        **LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES,
-        **LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES,
-    }
-    return (canonical, *(stored for stored, target in legacy.items() if target == canonical))
+    return (normalize_subject_type(subject_type),)
 
 
 def normalize_subject_type(subject_type: str | None) -> str:
-    normalized = str(subject_type or "").strip().lower()
-    return LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES.get(
-        normalized,
-        LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES.get(normalized, normalized),
-    )
+    return str(subject_type or "").strip().lower()
 
 
-def is_transparent_ingress_subject_type(
-    subject_type: str | None,
-    *,
-    include_legacy: bool = True,
-) -> bool:
-    normalized = str(subject_type or "").strip().lower()
-    if normalized in TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES:
-        return True
-    return include_legacy and normalized in LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES
+def is_transparent_ingress_subject_type(subject_type: str | None) -> bool:
+    return normalize_subject_type(subject_type) in TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES
 
 
 def is_explicit_external_client_subject_type(subject_type: str | None) -> bool:
@@ -222,7 +160,7 @@ def is_system_scoped_subject_type(subject_type: str | None) -> bool:
 
 
 def subject_follows_global_mode(subject_type: str | None) -> bool:
-    return is_transparent_ingress_subject_type(subject_type, include_legacy=True)
+    return is_transparent_ingress_subject_type(subject_type)
 
 
 def explicit_external_client_contract(subject_type: str | None) -> dict[str, Any] | None:

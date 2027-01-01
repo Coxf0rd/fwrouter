@@ -23,12 +23,11 @@ export const showCount = (v) =>
   count(v) === null ? na() : new Intl.NumberFormat(state.locale).format(v);
 const ts = (v) => (typeof v === "string" ? Date.parse(v) : NaN);
 export function validateReport(result, weeks) {
-  if (
-    !isObj(result) ||
-    result.complete === false ||
-    result.period?.weeks !== weeks
-  )
-    throw invalid();
+  if (result?.complete === false) throw invalid();
+  return validatePeriod(result, weeks);
+}
+export function validatePeriod(result, weeks) {
+  if (!isObj(result) || result.period?.weeks !== weeks) throw invalid();
   const start = ts(result.period.startAt),
     end = ts(result.period.endAt);
   if (!Number.isFinite(start) || end - start !== weeks * 7 * DAY)
@@ -37,8 +36,9 @@ export function validateReport(result, weeks) {
 }
 export function drawPeriod({ prefix, weeks, pending = false, available }) {
   if (readOnly) {
-    $(prefix + "PeriodControls").hidden = true;
-    return;
+    const enabled = prefix === "client" && available;
+    $(prefix + "PeriodControls").hidden = !enabled;
+    if (!enabled) return;
   }
   const select = $(prefix + "Period"),
     refresh = $(prefix + "Refresh");

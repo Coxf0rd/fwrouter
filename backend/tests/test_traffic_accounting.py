@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +15,7 @@ from fwrouter_api.jobs.manager import JobManager
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.traffic import (
     cleanup_traffic_history,
-    collect_traffic_from_script,
+    refresh_traffic_projection,
     get_traffic_accounting_state,
     list_monthly_traffic,
     record_traffic_samples,
@@ -26,31 +25,31 @@ from fwrouter_api.services.external_connections_registry import upsert_external_
 
 
 
-@pytest.mark.parametrize("script_ok", [True, False])
-def test_traffic_job_status_matches_collector_result(monkeypatch, tmp_path: Path, script_ok: bool) -> None:
+@pytest.mark.parametrize("available", [True, False])
+def test_traffic_job_status_matches_metrics_owner(monkeypatch, tmp_path: Path, available: bool) -> None:
+    from fwrouter_api.services import traffic
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    script_result = {
-        "ok": script_ok, "returncode": 0 if script_ok else 1,
-        "script_id": "traffic_collect", "stdout": '{"counters": []}',
-        "stderr": "" if script_ok else "collector fixture failed", "duration_seconds": 0.01,
-    }
-    monkeypatch.setattr(
-        "fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run",
-        lambda *_args, **_kwargs: SimpleNamespace(**script_result, to_dict=lambda: dict(script_result)),
-    )
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: {"connection_id": "meter"})
+
+    def monthly(*, allow_stale):
+        assert not allow_stale
+        if not available:
+            raise traffic.ExternalTrafficSourceUnavailable("private source detail")
+        return {"traffic_monthly": [{"subject_id": "private-client"}], "sampled_at": "2026-03-01T00:00:00Z"}
+
+    monkeypatch.setattr(traffic, "get_external_traffic_monthly", monthly)
     manager = JobManager()
     manager.register_handler("traffic_accounting_collect", traffic_accounting_collect_handler)
     job = manager.create("traffic_accounting_collect", input_data={"use_script": True, "dry_run": False})
-
     finished = manager.run_job(job["job_id"])
-
-    assert finished["status"] == ("success" if script_ok else "failed")
-    assert finished["result"]["traffic"]["ok"] is script_ok
-    assert "stdout" not in finished["result"]["traffic"]["script_result"]
-    if not script_ok:
-        assert finished["error_code"] == "SCRIPT_RUN_FAILED"
-        assert finished["error_message"] == "collector fixture failed"
+    assert finished["status"] == ("success" if available else "failed")
+    assert finished["result"]["traffic"]["ok"] is available
+    assert "private" not in json.dumps(finished["result"])
+    if available:
+        assert finished["result"]["traffic"]["processed_count"] == 1
+    else:
+        assert finished["error_code"] == "TRAFFIC_SOURCE_UNAVAILABLE"
 
 
 def _seed_subject(subject_id: str) -> None:
@@ -72,7 +71,7 @@ def _seed_subject(subject_id: str) -> None:
         )
 
 
-def test_record_traffic_samples_aggregates_monthly_deltas(monkeypatch, tmp_path: Path) -> None:
+def test_activity_intervals_do_not_create_monthly_totals(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_subject("lan-1")
@@ -113,11 +112,7 @@ def test_record_traffic_samples_aggregates_monthly_deltas(monkeypatch, tmp_path:
     assert second["total_rx_delta"] == 300
     assert second["total_tx_delta"] == 200
 
-    rows = list_monthly_traffic(subject_id="lan-1")
-    assert len(rows) == 1
-    assert rows[0]["direct_rx_bytes"] == 300
-    assert rows[0]["direct_tx_bytes"] == 200
-    assert rows[0]["total_direct_bytes"] == 500
+    assert list_monthly_traffic(subject_id="lan-1", source="selected") == []
 
 
 @pytest.fixture
@@ -195,7 +190,7 @@ def test_readonly_monthly_local_limit_remains_conservatively_partial(monkeypatch
     rows = [{"subject_id": f"synthetic-{index}", "period_month": "2026-01"} for index in range(500)]
 
     def read_local(*, source, limit):
-        assert source == "legacy" and limit == 500
+        assert source == "selected" and limit == 500
         return rows
 
     def reject_cache(_key):
@@ -241,10 +236,7 @@ def test_first_positive_xray_sample_counts_as_confirmed_activity(monkeypatch, tm
     assert result["total_tx_delta"] == 777
     assert result["processed"][0]["delta_kind"] == "initial_xray_activity"
 
-    rows = list_monthly_traffic(subject_id="xray:uuid-sub-node")
-    assert len(rows) == 1
-    assert rows[0]["vpn_rx_bytes"] == 5649
-    assert rows[0]["vpn_tx_bytes"] == 777
+    assert list_monthly_traffic(subject_id="xray:uuid-sub-node", source="selected") == []
     with db_session() as connection:
         subject = connection.execute(
             "SELECT last_traffic_at, last_seen_at FROM subjects WHERE subject_id = 'xray:uuid-sub-node'"
@@ -311,11 +303,7 @@ def test_record_traffic_samples_accounts_named_vpn_tx_and_rx_deltas(
     assert processed_by_key["nft:counter:cnt_lan_aa_bb_vpn_rx"]["rx_delta"] == 700
     assert processed_by_key["nft:counter:cnt_lan_aa_bb_vpn_rx"]["tx_delta"] == 0
 
-    rows = list_monthly_traffic(subject_id="lan-aa-bb")
-    assert len(rows) == 1
-    assert rows[0]["vpn_rx_bytes"] == 700
-    assert rows[0]["vpn_tx_bytes"] == 300
-    assert rows[0]["total_vpn_bytes"] == 1_000
+    assert list_monthly_traffic(subject_id="lan-aa-bb", source="selected") == []
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -357,115 +345,55 @@ def test_native_duplicate_rejects_whole_batch_before_writes(monkeypatch, tmp_pat
     assert corrected["ok"] and corrected["total_rx_delta"] == 75
     replay = record_traffic_samples(batch[:2], dry_run=False)
     assert replay["ok"] and replay["total_rx_delta"] == 0
-    assert list_monthly_traffic(subject_id="lan-1")[0]["total_direct_bytes"] == 75
+    assert list_monthly_traffic(subject_id="lan-1", source="selected") == []
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_duplicate_script_batch_skips_cleanup_and_raw_output(monkeypatch, tmp_path, dry_run):
+def test_timer_rejects_script_arguments_without_reading_or_writing(monkeypatch, tmp_path, dry_run):
+    from fwrouter_api.services import traffic
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    sample = {"counter_key": "private-key", "subject_id": "fwrouter:synthetic", "path": "vpn"}
-    result = SimpleNamespace(ok=True, stdout=json.dumps({"counters": [sample, sample]}))
-    monkeypatch.setattr("fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run", lambda *a, **kw: result)
-    monkeypatch.setattr("fwrouter_api.services.traffic.cleanup_traffic_history",
-                        lambda **kw: pytest.fail("rejected batch must not clean up history"))
-    rejected = collect_traffic_from_script(dry_run=dry_run)
-    assert not rejected["ok"] and rejected["error_code"] == "TRAFFIC_DUPLICATE_COUNTER_KEY"
-    assert "state" not in rejected and "script_result" not in rejected and "private-key" not in json.dumps(rejected)
+    monkeypatch.setattr(traffic, "get_external_traffic_monthly", lambda **kw: pytest.fail("unexpected read"))
+    monkeypatch.setattr(traffic, "cleanup_traffic_history", lambda **kw: pytest.fail("unexpected cleanup"))
+    rejected = refresh_traffic_projection(dry_run=dry_run, extra_args=["private-key"])
+    assert not rejected["ok"] and rejected["error_code"] == "TRAFFIC_SCRIPT_UNSUPPORTED"
+    assert "private-key" not in json.dumps(rejected)
 
 
-def test_collect_traffic_from_script_reads_json_payload(monkeypatch, tmp_path: Path) -> None:
+def test_timer_without_metrics_leaves_archive_intact(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_subject("lan-2")
+    with db_session() as connection:
+        connection.execute("INSERT INTO traffic_monthly(subject_id, period_month, direct_rx_bytes) "
+                           "VALUES ('lan-2', '2026-01', 54)")
+    result = refresh_traffic_projection(dry_run=False, collector="systemd_timer")
+    assert result["ok"] and result["skipped"] and result["reason"] == "metrics_source_unconfigured"
+    archive = list_monthly_traffic(source="selected")
+    assert archive[0]["direct_rx_bytes"] == 54 and archive[0]["history_only"]
+    state = get_traffic_accounting_state()
+    assert state["snapshots_count"] == 0 and state["monthly_source"] == "local"
+    assert state["monthly_rows_count"] == 1
 
-    class _FakeScriptResult:
-        def __init__(self) -> None:
-            self.ok = True
-            self.stdout = json.dumps(
-                {
-                    "counters": [
-                        {
-                            "counter_key": "lan-2:vpn",
-                            "subject_id": "lan-2",
-                            "path": "vpn",
-                            "rx_bytes": 50,
-                            "tx_bytes": 10,
-                        }
-                    ]
-                }
-            )
-            self.stderr = ""
-
-        def to_dict(self) -> dict[str, object]:
-            return {"ok": True}
-
-    monkeypatch.setattr(
-        "fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run",
-        lambda script_id, extra_args=None: _FakeScriptResult(),
-    )
-
-    result = collect_traffic_from_script(dry_run=False, collector="pytest-script")
-
-    assert result["ok"] is True
-    assert result["script_id"] == "traffic_collect"
-    assert result["processed_count"] == 1
+    from fwrouter_api.services import traffic
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: {"connection_id": "meter"})
+    monkeypatch.setattr(traffic, "peek_live_probe_cache", lambda key: None)
+    state = get_traffic_accounting_state()
+    assert state["monthly_source"] == "external" and state["monthly_rows_count"] == 0
+    assert state["monthly_last_updated_at"] is None
 
 
-def test_traffic_collect_job_result_is_compact(monkeypatch, tmp_path: Path) -> None:
+def test_regressing_epoch_does_not_change_any_watchdog_baseline(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_subject("lan-compact")
-
-    class _FakeScriptResult:
-        ok = True
-        stdout = json.dumps(
-            {
-                "counters": [
-                    {
-                        "counter_key": "lan-compact:vpn",
-                        "subject_id": "lan-compact",
-                        "path": "vpn",
-                        "rx_bytes": 50,
-                        "tx_bytes": 10,
-                    }
-                ]
-            }
-        )
-        stderr = ""
-
-        def to_dict(self) -> dict[str, object]:
-            return {
-                "script_id": "traffic_collect",
-                "returncode": 0,
-                "stdout": self.stdout,
-                "stderr": self.stderr,
-                "duration_seconds": 0.01,
-                "ok": True,
-            }
-
-    monkeypatch.setattr(
-        "fwrouter_api.services.traffic.DEFAULT_SCRIPT_RUNNER.run",
-        lambda script_id, extra_args=None: _FakeScriptResult(),
-    )
-
-    result = traffic_accounting_collect_handler(
-        {
-            "job_id": "job-compact",
-            "input": {
-                "collector": "pytest-script",
-                "dry_run": False,
-                "use_script": True,
-                "script_id": "traffic_collect",
-            },
-        }
-    )
-
-    traffic = result["traffic"]
-    assert traffic["processed_count"] == 1
-    assert "processed" not in traffic
-    assert "stdout" not in traffic["script_result"]
-    assert traffic["script_result"]["returncode"] == 0
+    def pair(a, b):
+        return [{"counter_key": key, "subject_id": "lan-compact", "path": "vpn",
+                 "rx_bytes": value, "tx_bytes": 0, "metadata": {"counter_epoch": "v1"}}
+                for key, value in (("one", a), ("two", b))]
+    assert record_traffic_samples(pair(10, 5), dry_run=False)["ok"]
+    assert record_traffic_samples(pair(20, 1), dry_run=False)["error_code"] == "COUNTER_REGRESSION"
+    assert record_traffic_samples(pair(21, 6), dry_run=False)["total_rx_delta"] == 12
 
 
 def test_traffic_state_exposes_signal_freshness(monkeypatch, tmp_path: Path) -> None:
@@ -474,7 +402,7 @@ def test_traffic_state_exposes_signal_freshness(monkeypatch, tmp_path: Path) -> 
     _seed_subject("lan-state")
 
     baseline = get_traffic_accounting_state()
-    assert baseline["default_use_script"] is True
+    assert baseline["default_use_script"] is False
     assert baseline["signal_authoritative"] is False
 
     record_traffic_samples(
@@ -492,7 +420,7 @@ def test_traffic_state_exposes_signal_freshness(monkeypatch, tmp_path: Path) -> 
     )
 
     current = get_traffic_accounting_state()
-    assert current["source"] == "traffic_collect_script"
+    assert current["source"] == "activity_snapshots"
     assert current["signal_fresh"] is True
     assert current["signal_authoritative"] is True
 
@@ -563,7 +491,8 @@ def test_record_traffic_samples_does_not_write_success_operational_log(monkeypat
     assert after == before
 
 
-def test_record_traffic_samples_maps_tailscale_named_counters_to_tailscale_node_subjects(
+def test_record_traffic_samples_maps_mesh_named_counters_to_mesh_node_subjects(
+    mesh_ingress,
     monkeypatch, tmp_path: Path
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
@@ -581,20 +510,20 @@ def test_record_traffic_samples_maps_tailscale_named_counters_to_tailscale_node_
                 runtime_state,
                 is_active
             )
-            VALUES (?, 'tailscale_node', ?, ?, 'global', 'active', 1)
+            VALUES (?, 'external_network_client', ?, ?, 'global', 'active', 1)
             """,
-            ("tailscale-node:18", "tailscale-node:18", "peer-18"),
+            ("mesh-node:18", "mesh-node:18", "peer-18"),
         )
 
     result = record_traffic_samples(
         [
             {
-                "counter_key": "nft:counter:cnt_tailscale_node_18_vpn_tx",
+                "counter_key": "nft:counter:cnt_mesh_node_18_vpn_tx",
                 "rx_bytes": 150,
                 "tx_bytes": 0,
             },
             {
-                "counter_key": "nft:counter:cnt_tailscale_node_18_vpn_rx",
+                "counter_key": "nft:counter:cnt_mesh_node_18_vpn_rx",
                 "rx_bytes": 300,
                 "tx_bytes": 0,
             },
@@ -606,10 +535,54 @@ def test_record_traffic_samples_maps_tailscale_named_counters_to_tailscale_node_
     assert result["ok"] is True
     assert result["invalid_count"] == 0
     processed_by_key = {item["counter_key"]: item for item in result["processed"]}
-    assert processed_by_key["nft:counter:cnt_tailscale_node_18_vpn_tx"]["subject_id"] == "tailscale-node:18"
-    assert processed_by_key["nft:counter:cnt_tailscale_node_18_vpn_tx"]["tx_bytes"] == 150
-    assert processed_by_key["nft:counter:cnt_tailscale_node_18_vpn_tx"]["rx_bytes"] == 0
-    assert processed_by_key["nft:counter:cnt_tailscale_node_18_vpn_rx"]["subject_id"] == "tailscale-node:18"
+    assert processed_by_key["nft:counter:cnt_mesh_node_18_vpn_tx"]["subject_id"] == "mesh-node:18"
+    assert processed_by_key["nft:counter:cnt_mesh_node_18_vpn_tx"]["tx_bytes"] == 150
+    assert processed_by_key["nft:counter:cnt_mesh_node_18_vpn_tx"]["rx_bytes"] == 0
+    assert processed_by_key["nft:counter:cnt_mesh_node_18_vpn_rx"]["subject_id"] == "mesh-node:18"
+
+
+def test_docker_counter_names_disambiguate_standalone_and_compose(monkeypatch, tmp_path):
+    from fwrouter_api.services import native_traffic_export
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ids = ("docker:project-service", "docker:project:service")
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO subjects (subject_id, subject_type, stable_key, display_name,
+                   desired_mode, runtime_state, is_active)
+               VALUES (?, 'docker', ?, ?, 'direct', 'running', 1)""",
+            [(sid, sid, sid) for sid in ids],
+        )
+    ambiguous = "nft:counter:cnt_docker_project_service_direct_rx"
+    result = record_traffic_samples([{"counter_key": ambiguous, "rx_bytes": 100}], collector="pytest", dry_run=False)
+    assert result["invalid_samples"][0]["error"]["code"] == "TRAFFIC_COUNTER_SUBJECT_AMBIGUOUS"
+    with db_session() as connection:
+        assert not connection.execute(
+            "SELECT 1 FROM traffic_counter_snapshots WHERE counter_key = ?", (ambiguous,)
+        ).fetchone()
+    explicit = record_traffic_samples(
+        [{"counter_key": ambiguous, "subject_id": ids[1], "rx_bytes": 100}], collector="pytest", dry_run=False,
+    )
+    assert explicit["processed"][0]["subject_id"] == ids[1]
+
+    monkeypatch.setattr(native_traffic_export, "_active_subjects", lambda: [
+        {"subject_id": sid, "subject_type": "docker",
+         "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": f"172.18.0.{i}"}}}
+        for i, sid in enumerate(ids, 2)
+    ])
+    inventory = native_traffic_export.native_traffic_bindings()
+    assert inventory["complete"]
+    assert len({row["counter_key"] for row in inventory["bindings"]}) == 8
+    keys = {row["counter_key"]: row["subject_id"] for row in inventory["bindings"]
+            if row["path"] == "direct" and row["direction"] == "rx"}
+    for amount in (100, 150):
+        result = record_traffic_samples(
+            [{"counter_key": key, "rx_bytes": amount} for key in keys], collector="pytest", dry_run=False,
+        )
+        assert result["ok"]
+        assert {row["counter_key"]: row["subject_id"] for row in result["processed"]} == keys
+    assert result["total_rx_delta"] == 100
 
 
 def test_record_traffic_samples_resolves_compose_counter_slug_to_canonical_docker_subject(
@@ -760,13 +733,13 @@ def test_record_traffic_samples_skips_stale_host_named_counters(
     assert rows["count"] == 0
 
 
-def test_record_traffic_samples_deduplicates_repeated_invalid_sample_logs(monkeypatch, tmp_path: Path) -> None:
+def test_record_traffic_samples_deduplicates_repeated_invalid_sample_logs(mesh_ingress, monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
 
     payload = [
         {
-            "counter_key": "nft:counter:cnt_tailscale_node_18_vpn_tx",
+            "counter_key": "nft:counter:cnt_mesh_node_18_vpn_tx",
             "rx_bytes": 150,
             "tx_bytes": 0,
         }
@@ -920,6 +893,7 @@ def test_external_connection_traffic_sample_is_bound_to_registered_connection(
             "system_id": "connection-a",
             "label": "Connection A",
             "connection_type": "external_vpn_module",
+            "replacement_target": "mihomo",
             "runtime_type": "provider-a",
             "location": "host",
         }
@@ -1070,123 +1044,16 @@ def test_external_connection_traffic_rejects_unknown_or_management_system(
     assert management["invalid_samples"][0]["error"]["code"] == "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED"
 
 
-def test_traffic_collect_script_reads_global_vpn_mark_and_xray_stats(tmp_path: Path) -> None:
-    config_path = tmp_path / "xray-config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "api": {
-                    "tag": "fwrouter-api",
-                    "services": ["StatsService"],
-                },
-                "inbounds": [
-                    {
-                        "tag": "vless-ws",
-                        "protocol": "vless",
-                        "settings": {
-                            "clients": [
-                                {
-                                    "id": "uuid-1",
-                                    "email": "stats@example.test",
-                                    "fwrouterBinding": {
-                                        "subject_id": "xray:uuid-1",
-                                    },
-                                },
-                                {
-                                    "id": "uuid-without-binding",
-                                    "email": "unbound-stats@example.test",
-                                }
-                            ]
-                        },
-                    },
-                    {
-                        "tag": "fwrouter-api",
-                        "listen": "127.0.0.1",
-                        "port": 10085,
-                        "protocol": "dokodemo-door",
-                        "settings": {"address": "127.0.0.1"},
-                    },
-                ],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-
-    (fake_bin / "nft").write_text(
-        """#!/bin/sh
-if [ "$1" = "list" ] && [ "$2" = "table" ]; then
-cat <<'EOF'
-table inet fwrouter_v2 {
-  chain prerouting {
-    counter packets 10 bytes 321 comment "global direct path"
-    counter packets 20 bytes 654 comment "fwrouter vpn mark tcp:5202"
-  }
-}
-EOF
-elif [ "$1" = "-j" ] && [ "$2" = "list" ] && [ "$3" = "counters" ]; then
-  printf '{"nftables":[]}'
-else
-  exit 1
-fi
-""",
-        encoding="utf-8",
-    )
-    (fake_bin / "docker").write_text(
-        """#!/bin/sh
-cat <<'EOF'
-{"stat":[
-  {"name":"user>>>stats@example.test>>>traffic>>>downlink","value":1234},
-  {"name":"user>>>stats@example.test>>>traffic>>>uplink","value":567},
-  {"name":"user>>>unbound-stats@example.test>>>traffic>>>downlink","value":4321},
-  {"name":"user>>>unbound-stats@example.test>>>traffic>>>uplink","value":765}
-]}
-EOF
-""",
-        encoding="utf-8",
-    )
-    (fake_bin / "curl").write_text(
-        """#!/bin/sh
-exit 1
-""",
-        encoding="utf-8",
-    )
-
-    for executable in ("nft", "docker", "curl"):
-        path = fake_bin / executable
-        path.chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env['PATH']}"
-    env["FWROUTER_XRAY_CONFIG"] = str(config_path)
-    env["FWROUTER_MIHOMO_CONFIG"] = str(tmp_path / "missing-mihomo.yaml")
-
-    completed = subprocess.run(
-        [str(Path(__file__).resolve().parents[2] / "host/libexec/fwrouter/traffic-collect.sh")],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    payload = json.loads(completed.stdout)
-    counters = {item["counter_key"]: item for item in payload["counters"]}
-
-    assert counters["fwrouter:global:direct"]["rx_bytes"] == 321
-    assert counters["fwrouter:global:vpn"]["rx_bytes"] == 654
-    assert counters["xray:subject:xray:uuid-1"]["subject_id"] == "xray:uuid-1"
-    assert counters["xray:subject:xray:uuid-1"]["path"] == "vpn"
-    assert counters["xray:subject:xray:uuid-1"]["rx_bytes"] == 1234
-    assert counters["xray:subject:xray:uuid-1"]["tx_bytes"] == 567
-    assert counters["xray:subject:xray:uuid-1"]["metadata"]["source"] == "xray_api"
-    assert counters["xray:subject:xray:uuid-1"]["metadata"]["scope"] == "client"
-    assert counters["xray:subject:xray:uuid-without-binding"]["subject_id"] == "xray:uuid-without-binding"
-    assert counters["xray:subject:xray:uuid-without-binding"]["path"] == "vpn"
-    assert counters["xray:subject:xray:uuid-without-binding"]["rx_bytes"] == 4321
-    assert counters["xray:subject:xray:uuid-without-binding"]["tx_bytes"] == 765
+def test_diagnostic_requires_optional_metrics_and_never_uses_legacy_collectors(tmp_path: Path) -> None:
+    # The qualified child image has no installed metrics release. No PATH
+    # fallback, controller access or native counter read is allowed here.
+    source = Path(__file__).resolve().parents[2] / "host/libexec/fwrouter/traffic-collect.sh"
+    reader = tmp_path / "diagnostic.sh"
+    script = source.read_text()
+    assert "publisher=/opt/fw-metrics/" in script
+    reader.write_text(script.replace("publisher=/opt/fw-metrics/", 'publisher="$0.uninstalled"/'))
+    completed = subprocess.run(["/bin/sh", str(reader)], check=False, capture_output=True, text=True,
+                               env={**os.environ, "PATH": str(tmp_path)})
+    assert completed.returncode == 1
+    assert json.loads(completed.stdout) == {"source_complete": False, "status": "unavailable"}
+    assert not completed.stderr

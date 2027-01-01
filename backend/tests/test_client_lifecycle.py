@@ -167,9 +167,13 @@ def test_xray_online_requires_confirmed_activity(
 
 
 def test_misha_like_projection_uses_newest_confirmed_activity(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services.subject_groups import subscription_group_id
+    from fwrouter_api.services.subscription_profiles import _subscription_email
+
+    group_id = subscription_group_id("misha")
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    _seed_xray_subject("xray:sub-misha-ee", email="sub-misha-ee@fwrouter.local", last_traffic_at="2026-09-09T15:39:50+00:00")
+    _seed_xray_subject("xray:sub-misha-ee", email=_subscription_email("misha", "ee"), last_traffic_at="2026-09-09T15:39:50+00:00")
     with db_session() as connection:
         connection.execute(
             "UPDATE subjects SET display_name = 'Misha / Misha / Estonia' WHERE subject_id = 'xray:sub-misha-ee'"
@@ -185,10 +189,10 @@ def test_misha_like_projection_uses_newest_confirmed_activity(monkeypatch, tmp_p
 
     inventory = {item["subject_id"]: item for item in list_ui_settings_inventory(role="vless_client", include_inactive=True, live_observations=False)}
 
-    assert inventory["xray-subscription:misha"]["last_activity_at"] == "2026-09-09T15:39:50+00:00"
-    assert inventory["xray-subscription:misha"]["last_seen_at"] == "2026-09-09T15:39:50+00:00"
-    assert inventory["xray-subscription:misha"]["online"] is False
-    assert inventory["xray-subscription:misha"]["activity_reason"] == "stale_seen"
+    assert inventory[group_id]["last_activity_at"] == "2026-09-09T15:39:50+00:00"
+    assert inventory[group_id]["last_seen_at"] == "2026-09-09T15:39:50+00:00"
+    assert inventory[group_id]["online"] is False
+    assert inventory[group_id]["activity_reason"] == "stale_seen"
 
 
 def test_xray_inventory_presence_does_not_update_semantic_last_seen(monkeypatch, tmp_path: Path) -> None:
@@ -198,7 +202,7 @@ def test_xray_inventory_presence_does_not_update_semantic_last_seen(monkeypatch,
     _write_xray_config(config_path, [{"id": "uuid-presence", "email": "presence@example.test"}])
     _patch_xray(monkeypatch, tmp_path)
 
-    inventory_service.sync_subject_inventory(requested_by="pytest", discover_docker=False, discover_tailscale=False, discover_xray=True)
+    inventory_service.sync_subject_inventory(requested_by="pytest", discover_docker=False, discover_external_ingress=False, discover_xray=True)
 
     with db_session() as connection:
         row = connection.execute("SELECT is_active, last_seen_at FROM subjects WHERE subject_id = 'xray:uuid-presence'").fetchone()

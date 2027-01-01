@@ -119,24 +119,11 @@ assert_not_exists "$xray_target/opt/fwrouter-api"
 assert_contains "$xray_target/opt/fwrouter-xray/docker-compose.yml" 'FWROUTER_DOCKER_PROXY_NETWORK:-fwrouter_proxy'
 assert_not_contains "$xray_target/opt/fwrouter-xray/docker-compose.yml" 'proxy_net:'
 
-ha_target="$(make_target)"
-run_install "$ha_target" --component homeassistant
-assert_exists "$ha_target/app/config/homeassistant/packages/fwrouter_control.yaml"
-assert_exists "$ha_target/app/config/homeassistant/scripts/fwrouter_action.py"
-test "$(stat -c '%a' "$ha_target/app/config/homeassistant/scripts/fwrouter_action.py")" = "755"
-assert_not_exists "$ha_target/opt/fwrouter-api"
-assert_not_exists "$ha_target/opt/fwrouter-ui"
-
 all_target="$(make_target)"
 run_install "$all_target" --all
 assert_exists "$all_target/opt/fwrouter-api"
-assert_not_exists "$all_target/app/config/homeassistant/packages/fwrouter_control.yaml"
-assert_not_exists "$all_target/app/config/homeassistant/scripts/fwrouter_action.py"
-
-all_with_ha_target="$(make_target)"
-run_install "$all_with_ha_target" --all --component homeassistant
-assert_exists "$all_with_ha_target/app/config/homeassistant/packages/fwrouter_control.yaml"
-assert_exists "$all_with_ha_target/app/config/homeassistant/scripts/fwrouter_action.py"
+assert_not_exists "$all_target/opt/fw-metrics"
+assert_not_exists "$all_target/app/config"
 
 backend_deps="$(mktemp "$TEST_ROOT/backend-deps.XXXXXX")"
 "$DEPS_SH" --dry-run --component backend >"$backend_deps"
@@ -184,18 +171,92 @@ assert_not_contains "$root_guard" 'test fixture blocked apt-get'
 
 deploy_target="$(make_target)"
 deploy_repo="$(make_target)"
-(
-  cd "$SCRIPT_DIR/.."
-  tar \
-    --exclude='.git' \
-    --exclude='.venv' \
-    --exclude='__pycache__' \
-    --exclude='.pytest_cache' \
-    -cf - .
-) | (
-  cd "$deploy_repo"
-  tar -xf -
-)
+copy_test_source() {
+  (
+    cd "$1"
+    # The test deploys these components only. Other top-level trees can
+    # contain ignored local state, site integrations or private documents.
+    set --
+    for part in backend installer ui dev-ui runtimes host inputs integrations/fw-metrics; do
+      if [ -d "$part" ] && [ ! -L "$part" ]; then
+        set -- "$@" "$part"
+      fi
+    done
+    [ "$#" -gt 0 ] || exit 1
+    tar \
+      --exclude='.git' --exclude='.private' --exclude='.venv' \
+      --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.ruff_cache' \
+      --exclude='venv' --exclude='local-state' --exclude='*.db-*' --exclude='*.env' \
+      --exclude='.env' --exclude='.env.*' \
+      --exclude='*.key' --exclude='*.pem' --exclude='*.crt' \
+      --exclude='*.p12' --exclude='*.pfx' \
+      --exclude='credentials*' --exclude='secrets*' \
+      --exclude='config.yaml' --exclude='config.json' \
+      --exclude='generated' --exclude='state' --exclude='cache' \
+      --exclude='fwrouter-bindings.json' --exclude='*.log' \
+      --exclude='*.bak*' --exclude='*.tar*' --exclude='*.zip' \
+      --exclude='*.db' --exclude='*.sqlite*' \
+      -cf - "$@"
+  ) | (
+    cd "$2"
+    tar -xf -
+  )
+  # Keep the distribution template required by check-clean-tree-surface.
+  template="$1/backend/.env.example"
+  if [ -f "$template" ] && [ ! -L "$template" ] && [ ! -L "$1/backend" ] && [ ! -L "$2/backend" ]; then
+    cp "$template" "$2/backend/.env.example"
+  fi
+}
+
+# Exercise the copy boundary using synthetic files only.
+privacy_source="$(make_target)"
+privacy_copy="$(make_target)"
+mkdir -p "$privacy_source/backend" "$privacy_source/backend/nested/.private" "$privacy_source/backend/nested/runtime"
+mkdir -p "$privacy_source/local-state" "$privacy_source/integrations/local-service"
+printf 'synthetic secret\n' >"$privacy_source/local-state/fixture"
+printf 'synthetic secret\n' >"$privacy_source/integrations/local-service/fixture"
+printf 'synthetic secret\n' >"$privacy_source/backend/nested/.private/fixture"
+for name in .env .env.local example.key credentials.json secrets.json config.yaml config.json; do
+  printf 'synthetic secret\n' >"$privacy_source/backend/nested/runtime/$name"
+done
+printf 'public fixture\n' >"$privacy_source/backend/nested/runtime/example.txt"
+printf 'public template\n' >"$privacy_source/backend/.env.example"
+printf 'synthetic secret\n' >"$privacy_source/backend/.env.local"
+copy_test_source "$privacy_source" "$privacy_copy"
+cmp "$privacy_source/backend/.env.example" "$privacy_copy/backend/.env.example"
+assert_not_exists "$privacy_copy/backend/.env.local"
+assert_not_exists "$privacy_copy/local-state"
+assert_not_exists "$privacy_copy/integrations/local-service"
+assert_not_exists "$privacy_copy/backend/nested/.private"
+for name in .env .env.local example.key credentials.json secrets.json config.yaml config.json; do
+  assert_not_exists "$privacy_copy/backend/nested/runtime/$name"
+done
+assert_exists "$privacy_copy/backend/nested/runtime/example.txt"
+
+# The diagnostics archive must contain metadata only, even when commands
+# and runtime files contain synthetic credentials.
+diag_root="$(make_target)"
+mkdir -p "$diag_root/bin" "$diag_root/state/generated/mihomo" "$diag_root/state/xray"
+printf 'SYNTHETIC_SECRET\n' >"$diag_root/state/generated/mihomo/config.yaml"
+printf 'SYNTHETIC_SECRET\n' >"$diag_root/state/xray/config.json"
+for command in curl systemctl; do
+  cat >"$diag_root/bin/$command" <<'EOF'
+#!/bin/sh
+echo SYNTHETIC_SECRET
+EOF
+  chmod 0755 "$diag_root/bin/$command"
+done
+FWROUTER_STATE_ROOT="$diag_root/state" FWROUTER_BASE_URL="http://synthetic.invalid" \
+  PATH="$diag_root/bin:$PATH" sh "$SCRIPT_DIR/../backend/scripts/collect-server-diagnostics.sh" \
+  "$diag_root/output" >/dev/null
+set -- "$diag_root"/output/*.tar.gz
+test "$#" -eq 1 && test -f "$1" || fail "expected one diagnostics archive"
+tar -xOzf "$1" >"$diag_root/archive-content"
+assert_not_contains "$diag_root/archive-content" 'SYNTHETIC_SECRET'
+assert_contains "$diag_root/archive-content" 'file mihomo-config: present'
+assert_contains "$diag_root/archive-content" 'file xray-config: present'
+
+copy_test_source "$SCRIPT_DIR/.." "$deploy_repo"
 cat >"$deploy_repo/installer/install-host-dependencies.sh" <<'EOF'
 #!/bin/sh
 echo "dependency installer must not run in deploy mode" >&2
@@ -206,5 +267,64 @@ run_install_with_repo_root "$deploy_repo" --deploy --component backend --compone
 assert_exists "$deploy_target/opt/fwrouter-api"
 assert_exists "$deploy_target/opt/fwrouter-ui"
 assert_not_exists "$deploy_target/opt/fwrouter-mihomo"
+
+# Publish the optional source context only, in a disposable target and checkout.
+metrics_target="$(make_target)"
+metrics_source="$deploy_repo/integrations/fw-metrics"
+metrics_install="$metrics_target/opt/fw-metrics"
+metrics_app="$metrics_install/integrations/fw-metrics"
+publish_metrics() {
+  run_install_with_repo_root "$deploy_repo" --deploy --target "$metrics_target" --component fw-metrics "$@"
+}
+metrics_digest() {
+  python3 -B "$deploy_repo/installer/fw_metrics.py" --digest
+}
+first="$(metrics_digest)"
+echo 'local notes' >"$metrics_source/host/fixture-notes.md"
+test "$(metrics_digest)" = "$first" || fail "local notes changed the fw-metrics release"
+publish_metrics --metrics-release "$first"
+test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"
+assert_exists "$metrics_app/docker-compose.yaml"
+first_image="$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
+assert_exists "$metrics_app/Dockerfile.dockerignore"
+assert_exists "$metrics_app/dns_inputs/dnsmasq_journal.py"
+assert_exists "$metrics_app/host/publish.py"
+assert_exists "$metrics_app/host/domains.py"
+assert_exists "$metrics_app/host/counters.py"
+assert_exists "$metrics_app/host/migrate.py"
+python3 -I -B "$metrics_app/host/migrate.py" --help >/dev/null
+assert_exists "$metrics_app/host/fw-metrics-publish.service"
+assert_exists "$metrics_app/host/fw-metrics-publish.timer"
+assert_exists "$metrics_install/backend/fwrouter_api/adapters/dns_events_contract.py"
+assert_exists "$metrics_install/backend/fwrouter_api/adapters/metrics_contract.py"
+assert_not_exists "$metrics_app/tests"
+assert_not_exists "$metrics_app/README.md"
+assert_not_exists "$metrics_app/host/fixture-notes.md"
+assert_not_exists "$metrics_app/__pycache__"
+assert_not_exists "$metrics_target/etc"
+assert_not_exists "$metrics_target/opt/fwrouter-api"
+publish_metrics
+echo '# extension' >"$metrics_source/host/local_reader.py"
+second="$(metrics_digest)"
+if publish_metrics 2>/dev/null || publish_metrics --expected-bundle "$second" 2>/dev/null ||
+   publish_metrics --expected-bundle "$first" --metrics-release "$first" 2>/dev/null; then
+  fail "fw-metrics update bypassed the digest check"
+fi
+test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"
+publish_metrics --expected-bundle "$first" --metrics-release "$second"
+assert_exists "$metrics_app/host/local_reader.py"
+test "$first_image" != "$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
+ln -s ../app.py "$metrics_source/host/link.py"
+if publish_metrics --expected-bundle "$second" 2>/dev/null; then
+  fail "fw-metrics included a symlink"
+fi
+publish_metrics --expected-bundle "$second" --rollback-bundle "$first"
+assert_not_exists "$metrics_app/host/local_reader.py"
+test "$first_image" = "$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
+echo '# drift' >>"$metrics_target/opt/.fw-metrics-releases/release-$second/integrations/fw-metrics/app.py"
+if publish_metrics --expected-bundle "$first" --rollback-bundle "$second" 2>/dev/null; then
+  fail "fw-metrics accepted a modified rollback release"
+fi
+test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"
 
 echo "installer tests passed"

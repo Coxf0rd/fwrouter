@@ -197,7 +197,7 @@ def test_fixed_xray_staged_apply_promotes_restarts_restores_and_publishes_outer_
         monkeypatch.setattr(runtime_module, "get_mihomo_runtime_incarnation", lambda **_kwargs: "fixed-runtime-proof")
 
     seed_native_binding(monkeypatch, tmp_path, manifest)
-    core_proof = xray_subscription_service._collect_legacy_admission_core_native_proof()
+    core_proof = xray_subscription_service._collect_generation_admission_core_native_proof()
     assert core_proof["ok"] is True, core_proof
     workflow = _update_fixed_workflow(
         fixed["pending_revision"], phase="core_verified",

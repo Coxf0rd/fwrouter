@@ -19,9 +19,6 @@
     "events": [
       "jobs"
     ],
-    "homeassistant": [
-      "api-contract"
-    ],
     "installer": [
       "test-infrastructure"
     ],
@@ -168,7 +165,7 @@
     },
     {
       "path": "backend/tests/test_provider_configuration.py",
-      "node": "test_schema_23_provider_policy_migration_preserves_identity_credentials_and_is_idempotent",
+      "node": "test_current_provider_configuration_persists_without_schema_migration",
       "primary_level": "L2"
     },
     {
@@ -990,10 +987,25 @@
       "glob": "installer/**"
     },
     {
+      "glob": ".gitignore",
       "domains": [
-        "homeassistant"
+        "test-infrastructure",
+        "installer"
+      ]
+    },
+    {
+      "glob": "backend/.env.example",
+      "domains": [
+        "core",
+        "installer"
+      ]
+    },
+    {
+      "domains": [
+        "core",
+        "installer"
       ],
-      "glob": "integrations/homeassistant/**"
+      "glob": "integrations/fw-metrics/**"
     },
     {
       "domains": [
@@ -1372,7 +1384,7 @@
         "backend/tests/test_vpn_auto_exclusive_api.py",
         "ui/tests/domain-model.test.js",
         "ui/tests/ui-action.test.js",
-        "installer/tests/test_homeassistant_action.py"
+        "backend/tests/test_api_client_attribution.py"
       ],
       "shared_domains": [
         "core",
@@ -2223,6 +2235,34 @@
       "slow": false,
       "timeout_seconds": 30,
       "execution_group": "services-events",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_dns_events_contract",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_dns_events_contract.py",
+      "primary_level": "L3",
+      "risk_notes": "file-level default; node overrides may refine mixed tests",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 60,
+      "execution_group": "local-integration",
       "runner": "pytest"
     },
     {
@@ -4337,7 +4377,7 @@
       "duration_measured_seconds": null,
       "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
       "fixture_owner": "backend/tests/conftest.py",
-      "id": "test_stealthsurf_provider_boundary",
+      "id": "test_provider_boundary",
       "isolation": "temporary test state and fake adapters per backend conftest",
       "max_artifact_bytes": 1048576,
       "max_output_bytes": 262144,
@@ -4345,7 +4385,7 @@
       "native": false,
       "network": "controlled",
       "opt_in": false,
-      "path": "backend/tests/test_stealthsurf_provider_boundary.py",
+      "path": "backend/tests/test_provider_boundary.py",
       "primary_level": "L1",
       "risk_notes": "file-level default; node overrides may refine mixed tests",
       "runtime_dependencies": [
@@ -4729,7 +4769,7 @@
       "duration_measured_seconds": null,
       "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
       "fixture_owner": "backend/tests/conftest.py",
-      "id": "test_tailscale_module",
+      "id": "test_external_ingress_module",
       "isolation": "temporary test state and fake adapters per backend conftest",
       "max_artifact_bytes": 1048576,
       "max_output_bytes": 262144,
@@ -4737,7 +4777,7 @@
       "native": false,
       "network": "none",
       "opt_in": false,
-      "path": "backend/tests/test_tailscale_module.py",
+      "path": "backend/tests/test_external_ingress_module.py",
       "primary_level": "L1",
       "risk_notes": "file-level default; node overrides may refine mixed tests",
       "runtime_dependencies": [
@@ -4767,7 +4807,7 @@
       "opt_in": false,
       "path": "backend/tests/test_traffic_accounting.py",
       "primary_level": "L1",
-      "risk_notes": "Invokes the collector shell script with fake PATH tools; requires a qualified child-process profile, not host services.",
+      "risk_notes": "Invokes a private copy of the diagnostic shell wrapper with an absent publisher. Requires a qualified child-process profile.",
       "runtime_dependencies": [
         "Python 3.11",
         "pytest (project dev constraint)",
@@ -5470,34 +5510,6 @@
       "domain": "installer",
       "duration_estimate_seconds": "not_measured",
       "duration_measured_seconds": null,
-      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
-      "fixture_owner": "test module local mocks",
-      "id": "test_homeassistant_action",
-      "isolation": "temporary target or local fakes",
-      "max_artifact_bytes": 1048576,
-      "max_output_bytes": 262144,
-      "max_workers": 1,
-      "native": false,
-      "network": "none",
-      "opt_in": false,
-      "path": "installer/tests/test_homeassistant_action.py",
-      "primary_level": "L1",
-      "risk_notes": "file-level default; node overrides may refine mixed tests",
-      "runtime_dependencies": [
-        "Python 3.11",
-        "pytest"
-      ],
-      "slow": false,
-      "timeout_seconds": 30,
-      "execution_group": "installer-startup",
-      "runner": "pytest"
-    },
-    {
-      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
-      "destructive": false,
-      "domain": "installer",
-      "duration_estimate_seconds": "not_measured",
-      "duration_measured_seconds": null,
       "fixture_identity": "Fixed two-file allowlist and synthetic source/target trees; installer invocation uses a temporary --target",
       "fixture_owner": "installer/tests/test_host_publication.py",
       "id": "test_host_publication",
@@ -5584,29 +5596,113 @@
     {
       "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
       "destructive": false,
-      "domain": "homeassistant",
+      "domain": "core",
       "duration_estimate_seconds": "not_measured",
       "duration_measured_seconds": null,
       "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
-      "fixture_owner": "integrations/homeassistant/tests/test_fwrouter_action.py local API fakes",
-      "id": "test_fwrouter_action",
-      "isolation": "temporary target or local fakes",
+      "fixture_owner": "integrations/fw-metrics/tests/test_client_metrics.py",
+      "id": "fw_metrics_test_client_metrics",
+      "isolation": "private temporary files, simulated host and controller reads",
       "max_artifact_bytes": 1048576,
       "max_output_bytes": 262144,
       "max_workers": 1,
       "native": false,
       "network": "none",
       "opt_in": false,
-      "path": "integrations/homeassistant/tests/test_fwrouter_action.py",
+      "path": "integrations/fw-metrics/tests/test_client_metrics.py",
       "primary_level": "L2",
-      "risk_notes": "file-level default; node overrides may refine mixed tests",
+      "risk_notes": "no deployment, live host reads or Docker required",
       "runtime_dependencies": [
         "Python 3.11",
         "pytest"
       ],
       "slow": false,
       "timeout_seconds": 30,
-      "execution_group": "services-events",
+      "execution_group": "core-state",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "integrations/fw-metrics/tests/test_host_counters.py",
+      "id": "fw_metrics_test_host_counters",
+      "isolation": "private temporary files, simulated host and controller reads",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "integrations/fw-metrics/tests/test_host_counters.py",
+      "primary_level": "L2",
+      "risk_notes": "no deployment, live host reads or Docker required",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "core-state",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "integrations/fw-metrics/tests/test_inputs.py",
+      "id": "fw_metrics_test_inputs",
+      "isolation": "private temporary files, simulated host and controller reads",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "integrations/fw-metrics/tests/test_inputs.py",
+      "primary_level": "L2",
+      "risk_notes": "no deployment, live host reads or Docker required",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "core-state",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "integrations/fw-metrics/tests/test_publisher.py",
+      "id": "fw_metrics_test_publisher",
+      "isolation": "private temporary files, simulated host and controller reads",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "integrations/fw-metrics/tests/test_publisher.py",
+      "primary_level": "L2",
+      "risk_notes": "no deployment, live host reads or Docker required",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "core-state",
       "runner": "pytest"
     },
     {
@@ -7041,9 +7137,9 @@
       "domain": "subscription",
       "duration_estimate_seconds": "not_measured",
       "duration_measured_seconds": null,
-      "fixture_identity": "module-owned synthetic legacy inventory; no production data or provider calls",
-      "fixture_owner": "backend/tests/test_proof_only_legacy_admission.py",
-      "id": "test_proof_only_legacy_admission",
+      "fixture_identity": "module-owned synthetic unmarked inventory; no production data or provider calls",
+      "fixture_owner": "backend/tests/test_generation_admission.py",
+      "id": "test_generation_admission",
       "isolation": "temporary test state and fake adapters per backend conftest",
       "max_artifact_bytes": 1048576,
       "max_output_bytes": 262144,
@@ -7051,9 +7147,9 @@
       "native": false,
       "network": "none",
       "opt_in": false,
-      "path": "backend/tests/test_proof_only_legacy_admission.py",
+      "path": "backend/tests/test_generation_admission.py",
       "primary_level": "L2",
-      "risk_notes": "Proof-only legacy admission state machine, explicit operator gate, checkpoint resume, transactional fences, and zero native/provider mutation under synthetic adapters",
+      "risk_notes": "Proof-only generation admission state machine, explicit operator gate, checkpoint resume, transactional fences, and zero native/provider mutation under synthetic adapters",
       "runtime_dependencies": [
         "Python 3.11",
         "pytest (project dev constraint)"
@@ -7403,6 +7499,34 @@
       "slow": false,
       "timeout_seconds": 60,
       "execution_group": "api-persistence-contracts",
+      "runner": "pytest"
+    },
+    {
+      "baseline_policy": "exact-node-id; fail on novel/unclassified; historical failures are not exemptions",
+      "destructive": false,
+      "domain": "core",
+      "duration_estimate_seconds": "not_measured",
+      "duration_measured_seconds": null,
+      "fixture_identity": "module-owned deterministic fixtures; see test file and fixture_owner",
+      "fixture_owner": "backend/tests/conftest.py",
+      "id": "test_private_adapters",
+      "isolation": "temporary test state and fake adapters per backend conftest",
+      "max_artifact_bytes": 1048576,
+      "max_output_bytes": 262144,
+      "max_workers": 1,
+      "native": false,
+      "network": "none",
+      "opt_in": false,
+      "path": "backend/tests/test_private_adapters.py",
+      "primary_level": "L1",
+      "risk_notes": "Explicit private adapter manifest loading and rejection using synthetic temporary packages only.",
+      "runtime_dependencies": [
+        "Python 3.11",
+        "pytest (project dev constraint)"
+      ],
+      "slow": false,
+      "timeout_seconds": 30,
+      "execution_group": "core-state",
       "runner": "pytest"
     },
     {

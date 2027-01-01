@@ -302,7 +302,7 @@ def test_detect_recent_vpn_traffic_attempts_uses_whole_selected_batch(monkeypatc
     initialize_database()
     _seed_subject("lan-batch")
     now = datetime(2026, 12, 1, 0, 3, tzinfo=timezone.utc)
-    owner = {"connection_id": "metrics", "runtime_type": "minis_metrics"}
+    owner = {"connection_id": "metrics", "runtime_type": "fw_metrics"}
     identity = signal._traffic_owner_identity(owner)
     monkeypatch.setattr(signal, "get_external_traffic_accounting_owner", lambda: owner)
     sampled = (now - timedelta(seconds=20)).isoformat()

@@ -494,16 +494,7 @@ def test_subscription_refresh_does_not_mark_custom_servers_missing(monkeypatch, 
         ),
     )
 
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO subscription_state (id, url, status)
-            VALUES (1, 'https://provider.example.test/config', 'idle')
-            ON CONFLICT(id) DO UPDATE SET url = excluded.url, status = 'idle'
-            """
-        )
-
-    result = refresh_subscription_inventory()
+    result = refresh_subscription_inventory("https://provider.example.test/config")
     assert result["ok"] is True
 
     with db_session() as connection:
@@ -564,13 +555,6 @@ def test_subscription_refresh_identity_churn_preserves_custom_server_state(
         )
         connection.execute(
             """
-            INSERT INTO subscription_state (id, url, status)
-            VALUES (1, 'https://provider.example.test/config', 'idle')
-            ON CONFLICT(id) DO UPDATE SET url = excluded.url, status = 'idle'
-            """
-        )
-        connection.execute(
-            """
             INSERT INTO servers (server_id, server_name, provider_name, raw_json, inventory_state)
             VALUES ('sub:old', 'Subscription Churn', 'subscription', '{}', 'active')
             """
@@ -614,7 +598,7 @@ def test_subscription_refresh_identity_churn_preserves_custom_server_state(
         ),
     )
 
-    result = refresh_subscription_inventory()
+    result = refresh_subscription_inventory("https://provider.example.test/config")
     assert result["ok"] is True
 
     with db_session() as connection:

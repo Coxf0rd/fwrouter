@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from fwrouter_api.adapters.dns_events import dns_endpoint
 from fwrouter_api.adapters.external_services.payloads import select_payload_adapter
 from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
 from fwrouter_api.adapters.http_transport import validate_http_url
@@ -195,16 +196,15 @@ def _normalize_external_connection_input(
         RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE, runtime_role_for_replacement_target,
     )
 
-    replacement_target = _normalize_replacement_target(
-        payload.get("replacement_target", payload.get("replaces", source.get("replacement_target")))
-    )
-    if "replacement_target" in payload and "replaces" in payload and (
-        _normalize_replacement_target(payload["replaces"]) != replacement_target
-    ):
-        field_errors["replacement_target"] = "conflicting_values"
-    elif existing and replacement_target != str(existing.get("replacement_target") or ""):
+    replacement_target = _normalize_replacement_target(source.get("replacement_target"))
+    previous_target = _normalize_replacement_target((existing or {}).get("replacement_target"))
+    if "replaces" in payload:
+        field_errors["replaces"] = "unsupported"
+    if connection_type == "external_vpn_module" and not replacement_target:
+        field_errors["replacement_target"] = "required"
+    elif previous_target and replacement_target != previous_target:
         field_errors["replacement_target"] = "immutable"
-    elif replacement_target and not existing and runtime_role_for_replacement_target(replacement_target) not in {
+    elif replacement_target and not previous_target and runtime_role_for_replacement_target(replacement_target) not in {
         RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE,
     }:
         field_errors["replacement_target"] = "unsupported"
@@ -235,6 +235,13 @@ def _normalize_external_connection_input(
         "connection_type": connection_type, "replacement_target": replacement_target,
         "collector_config": collector_config,
     }, runtime_role_for_replacement_target)
+    if collector_config.get("dns_events_source"):
+        try:
+            dns_endpoint({"connection_type": connection_type, "collector_config": collector_config,
+                          "runtime_type": str(source.get("runtime_type") or "").strip().lower(),
+                          "integration_mode": integration_mode})
+        except (ValueError, OSError):
+            field_errors["collector_config.dns_events_source"] = "invalid_dns_observer"
     if "payload_adapter" in collector_config:
         try:
             select_payload_adapter(collector_config, role)
@@ -332,11 +339,13 @@ def _strict_external_collector_config(
         field_errors["collector_config.payload_adapter"] = "string_required"
     if "accounting_source" in source and type(source.get("accounting_source")) is not bool:
         field_errors["collector_config.accounting_source"] = "boolean_required"
+    if "dns_events_source" in source and type(source.get("dns_events_source")) is not bool:
+        field_errors["collector_config.dns_events_source"] = "boolean_required"
     if result.get("accounting_source") and (
         integration_mode != "http_poll" or refresh_mode != "interval"
     ):
         field_errors["collector_config.accounting_source"] = "requires_interval_http_poll"
-    if result.get("accounting_source") and "timeout_seconds" in source:
+    if (result.get("accounting_source") or result.get("dns_events_source")) and "timeout_seconds" in source:
         timeout = source["timeout_seconds"]
         if type(timeout) is not int or not 1 <= timeout <= 5:
             field_errors["collector_config.timeout_seconds"] = "integer_1_to_5"

@@ -11,7 +11,7 @@ from fwrouter_api.services.auto_eligibility import (
     exclusive_pool_sql,
     exclusive_source_ref_sql,
     is_auto_eligible,
-    provider_managed_legacy_sql,
+    provider_managed_sql,
     provider_internal_member_sql,
     source_refs_sql,
 )
@@ -106,16 +106,16 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
             },
         },
     }
-    legacy = bool(row["provider_managed_legacy"])
+    managed = bool(row["provider_managed"])
     internal = bool(row["provider_internal_member"])
     server["source_refs"] = json.loads(row["source_refs_json"] or "[]")
-    server["provider_managed_legacy"] = legacy
+    server["provider_managed"] = managed
     server["provider_internal_member"] = internal
     preferences = server["preferences"]
     base_auto_eligible = is_auto_eligible(
         vpn_auto=preferences["vpn_auto"], vpn_auto_priority=preferences["vpn_auto_priority"],
         inventory_state=server["inventory_state"], manually_deleted_at=preferences["manually_deleted_at"],
-        provider_managed_legacy=legacy, provider_internal_member=internal)
+        provider_managed=managed, provider_internal_member=internal)
     exclusive_ref = str(row["vpn_auto_exclusive_source_ref"] or "").strip() or None
     in_exclusive_pool = bool(row["in_vpn_auto_exclusive_pool"])
     server["vpn_auto_exclusive_source_ref"] = exclusive_ref
@@ -123,12 +123,12 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
         exclusive_ref
         and server["inventory_state"] == "active"
         and not preferences["manually_deleted_at"]
-        and not legacy
+        and not managed
         and not internal
         and not in_exclusive_pool
     )
     server["auto_eligible"] = bool(base_auto_eligible and in_exclusive_pool)
-    server["selectable"] = bool(not legacy and not internal and server["inventory_state"] == "active"
+    server["selectable"] = bool(not managed and not internal and server["inventory_state"] == "active"
         and not preferences["manually_deleted_at"] and (preferences["global_list"] or base_auto_eligible))
     if topology is None:
         topology = (
@@ -169,7 +169,7 @@ def list_servers(
     vpn_auto: bool | None = None,
     global_list: bool | None = None,
     limit: int = 500,
-    include_provider_legacy: bool = False,
+    include_provider_managed: bool = False,
     observe_runtime: bool = False,
     server_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     catalog_order: bool = False,
@@ -186,7 +186,7 @@ def list_servers(
     params: list[Any] = []
 
     if inventory_state:
-        where.append(f"(s.inventory_state = ? OR ({provider_managed_legacy_sql()}))" if include_provider_legacy else "s.inventory_state = ?")
+        where.append(f"(s.inventory_state = ? OR ({provider_managed_sql()}))" if include_provider_managed else "s.inventory_state = ?")
         params.append(inventory_state)
 
     if vpn_auto is not None:
@@ -194,7 +194,7 @@ def list_servers(
         params.append(1 if vpn_auto else 0)
 
     if vpn_auto is True or global_list is True:
-        where.append(f"NOT ({provider_managed_legacy_sql()} OR {provider_internal_member_sql()})")
+        where.append(f"NOT ({provider_managed_sql()} OR {provider_internal_member_sql()})")
     if global_list is not None:
         where.append("COALESCE(p.global_list, 1) = ?")
         params.append(1 if global_list else 0)
@@ -256,7 +256,7 @@ def _read_server_page(
                 ({exclusive_source_ref_sql()}) AS vpn_auto_exclusive_source_ref,
                 ({exclusive_pool_sql()}) AS in_vpn_auto_exclusive_pool,
                 ({source_refs_sql()}) AS source_refs_json,
-                ({provider_managed_legacy_sql()}) AS provider_managed_legacy,
+                ({provider_managed_sql()}) AS provider_managed,
                 ({provider_internal_member_sql()}) AS provider_internal_member,
                 s.server_name,
                 s.provider_name,

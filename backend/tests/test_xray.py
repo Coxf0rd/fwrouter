@@ -546,7 +546,7 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False, prepare
                                "SET desired_state='enabled', lifecycle_mode='managed', runtime_state='running', apply_state='clean'")
             connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
                                "VALUES ('fixed-startup', 'fixture', 'applied', '2099', ?)", (read_core_intent_revision(connection),))
-            monkeypatch.setattr(xray_subscription_service, "_collect_legacy_admission_core_native_proof", lambda: {
+            monkeypatch.setattr(xray_subscription_service, "_collect_generation_admission_core_native_proof", lambda: {
                 "ok": True, "apply_id": "fixed-startup", "manifest_hash": "1" * 64,
                 "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
             })
@@ -559,7 +559,7 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False, prepare
     assert fingerprint["hash"] != fingerprints.current_mihomo_input_fingerprint()["hash"]
     xsha, msha = adapter.get_runtime_config_sha256(), fingerprints.active_config_hash()
     assert fingerprints.write_mihomo_reconcile_fingerprint_state(
-        fingerprint=fingerprint, result={"reconcile_reason": "proof_only_legacy_admission"},
+        fingerprint=fingerprint, result={"reconcile_reason": "proof_only_generation_admission"},
         native_proof=mihomo_reconcile._native_udp_policy_proof(),
         expected_active_hash=msha, expected_runtime_incarnation=fingerprints._current_runtime_incarnation(),
     )
@@ -723,7 +723,7 @@ def _exercise_staged_startup_profile(monkeypatch, tmp_path, case, *, fixed):
                 patch.setitem(pending, "inventory_admission", object())
                 assert not pinned()
             for excluded in ({"fixed_workflow_revision": 1}, {"fixed_routing_snapshot": {}},
-                             {"fixed_origin_selection_revision": 1}, {"operation_mode": "proof_only_legacy_admission"},
+                             {"fixed_origin_selection_revision": 1}, {"operation_mode": "proof_only_generation_admission"},
                              {"selection_verification_required": True}, {"supersession": {}},
                              {"phase": "restore_started"}, {"phase": "selection_verified"}):
                 assert not pinned(**excluded)
@@ -832,7 +832,7 @@ def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_invento
         core_revision = read_core_intent_revision(connection)
         connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
                            "VALUES ('fixed-owner', 'fixture', 'applied', '2099', ?)", (core_revision,))
-    monkeypatch.setattr(xray_subscription_service, "_collect_legacy_admission_core_native_proof", lambda: {
+    monkeypatch.setattr(xray_subscription_service, "_collect_generation_admission_core_native_proof", lambda: {
         "ok": True, "apply_id": "fixed-owner", "manifest_hash": "1" * 64,
         "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
     })
@@ -2815,7 +2815,6 @@ def test_xray_create_subscription_identity_is_not_persisted_in_event_logs(monkey
     monkeypatch.setattr(xray_clients_service, "_xray_adapter", lambda: _Adapter())
     monkeypatch.setattr(xray_clients_service, "_sync_xray_inventory", lambda requested_by: None)
     monkeypatch.setattr(xray_clients_service, "_set_local_alias", lambda client_id, alias: None)
-    monkeypatch.setattr(xray_clients_service, "ensure_subscription_identity", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "fwrouter_api.services.xray_subscription_service.reconcile_xray_subscription_profile_nodes",
         lambda **kwargs: {"ok": True},
@@ -2830,6 +2829,7 @@ def test_xray_create_subscription_identity_is_not_persisted_in_event_logs(monkey
         lambda client_id: {"ok": True, "subscription_uri": "vless://private@example.test?token=secret"},
     )
 
+    monkeypatch.setattr(xray_clients_service, "_profile_available", lambda _token: True)
     payload = xray_clients_service.create_xray_client(alias="Sentinel", email=sentinel)
 
     assert payload["ok"] is True
@@ -2865,7 +2865,7 @@ def test_xray_client_create_is_blocked_before_mutation_when_checkpoint_is_pendin
     if checkpoint_state == "ordinary":
         checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
     elif checkpoint_state == "proof_only":
-        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+        checkpoint.write_text('{"operation_mode":"proof_only_generation_admission"}', encoding="utf-8")
 
     adapter_create_calls: list[bool] = []
     inventory_calls: list[bool] = []
@@ -2916,7 +2916,7 @@ def test_xray_client_create_is_blocked_before_mutation_when_checkpoint_is_pendin
         assert checkpoint.read_text(encoding="utf-8") == (
             '{"operation_mode":"inventory_generation"}'
             if checkpoint_state == "ordinary"
-            else '{"operation_mode":"proof_only_legacy_admission"}'
+            else '{"operation_mode":"proof_only_generation_admission"}'
         )
     with db_session() as connection:
         events = connection.execute(
@@ -2940,7 +2940,7 @@ def test_subscription_inventory_checkpoint_write_gate_is_read_only_and_fails_clo
     if checkpoint_state == "ordinary":
         checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
     elif checkpoint_state == "proof_only":
-        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+        checkpoint.write_text('{"operation_mode":"proof_only_generation_admission"}', encoding="utf-8")
     elif checkpoint_state == "dangling_symlink":
         checkpoint.symlink_to(checkpoint.parent / "missing-checkpoint-target")
     monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: object())
@@ -3223,7 +3223,7 @@ def test_alias_update_does_not_change_uuid(monkeypatch, tmp_path: Path) -> None:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -3253,7 +3253,7 @@ def test_list_clients_feeds_subject_inventory_discover_xray(monkeypatch, tmp_pat
     result = inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     alice = get_subject("xray:uuid-a")
@@ -3325,7 +3325,7 @@ def test_export_xray_subscription_includes_fwrouter_binding_context(monkeypatch,
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -5012,7 +5012,7 @@ def test_materialize_xray_bindings_fails_when_scoped_rule_missing(monkeypatch, t
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     monkeypatch.setattr(
@@ -5106,7 +5106,7 @@ def test_materialize_xray_bindings_fails_when_client_rule_points_to_fwrouter_api
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     monkeypatch.setattr(
@@ -5392,7 +5392,7 @@ def test_external_client_create_materializes_subscription_profile_and_delete_har
     assert len(before_delete_subjects) >= 2
     assert len(before_delete_overrides) >= 1
     assert len(other_subjects_before) >= 1
-    assert deleted_payload["deleted_compatibility_clients_count"] == 1
+    assert deleted_payload["deleted_linked_clients_count"] == 1
     assert deleted_payload["cleanup"]["subjects_deleted"] == len(before_delete_subjects)
     assert deleted_payload["cleanup"]["server_overrides_deleted"] == len(before_delete_overrides)
     assert deleted_again_payload["ok"] is False
@@ -5841,7 +5841,7 @@ def _seed_proof_only_empty_profile_delete(monkeypatch, tmp_path: Path, *, runtim
     checkpoint.parent.mkdir(mode=0o700)
     checkpoint.parent.chmod(0o700)
     xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps({
-        "schema": 1, "operation_mode": "proof_only_legacy_admission",
+        "schema": 1, "operation_mode": "proof_only_generation_admission",
         "operation_id": "a" * 32, "phase": "proof_complete", "require_native_proof": True,
         "candidate_digest": "b" * 64, "candidate_revision": 1,
         "source_fingerprint": "c" * 64, "selection_revision": 0,
@@ -6081,7 +6081,31 @@ def test_subscription_profile_delete_preserves_database_rows_when_materialize_fa
     assert "misha" not in json.dumps(details)
 
 
-def test_subscription_profile_delete_failure_writes_external_client_event(monkeypatch, tmp_path: Path) -> None:
+def test_linked_client_delete_retry_requires_disabled_owner_and_absent_identifiers(monkeypatch, tmp_path):
+    from fwrouter_api.services.subscription_profiles import ensure_subscription_identity, disable_subscription_identity
+    from fwrouter_api.services.xray_profile_owner import (
+        ProfileOwnerConflict, bind_created_profile_client, owned_profile_client,
+    )
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    token = "retry-client"
+    profile = ensure_subscription_identity(token)
+    native = {"client_id": "id-one", "client_uuid": "uuid-one", "email": token}
+    bind_created_profile_client(token, profile, native)
+    with pytest.raises(ProfileOwnerConflict):
+        owned_profile_client(token, [], deleting=True)
+    disable_subscription_identity(token)
+    assert owned_profile_client(token, [], deleting=True) is None
+    with pytest.raises(ProfileOwnerConflict):
+        owned_profile_client(token, [])
+    for change in ({"email": "renamed"}, {"client_uuid": "uuid-other"}, {"client_id": "id-other"}):
+        other = XrayClient(**{**native, **change}, alias=None, enabled=True, raw={})
+        with pytest.raises(ProfileOwnerConflict):
+            owned_profile_client(token, [other], deleting=True)
+
+
+def test_subscription_profile_delete_refuses_unowned_native_client_before_disable(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _patch_runtime(monkeypatch)
@@ -6121,12 +6145,7 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
             ]
 
         def delete_client(self, client_id: str) -> XrayApplyResult:
-            return XrayApplyResult(
-                ok=False,
-                message=f"delete failed for {client_id}",
-                error_code="XRAY_DELETE_FAILED",
-                details={"client_id": client_id},
-            )
+            pytest.fail("An email match cannot authorize native deletion")
 
     adapter = _FailingDeleteAdapter()
     monkeypatch.setattr(xray_service, "DEFAULT_XRAY_ADAPTER", adapter)
@@ -6145,9 +6164,12 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
     assert deleted.status_code == 200
     payload = deleted.json()["data"]["subscription_profile"]
     assert payload["ok"] is False
-    assert payload["stage"] == "delete_compatibility_client"
+    assert payload["stage"] == "verify_profile_owner"
+    assert payload["error_code"] == "SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN"
 
     with db_session() as connection:
+        assert connection.execute("SELECT enabled FROM subscription_accounts WHERE slug='misha'").fetchone()[0] == 1
+        assert connection.execute("SELECT enabled FROM subscription_clients WHERE token='misha'").fetchone()[0] == 1
         event = connection.execute(
             """
             SELECT level, event_type, details_json
@@ -6164,7 +6186,7 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
     assert details["subscription_ref"].startswith("sub-profile:")
     assert "uuid-misha" not in json.dumps(details)
     assert "misha" not in json.dumps(details)
-    assert details["error_code"] == "XRAY_DELETE_FAILED"
+    assert details["error_code"] == "SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN"
 
 
 def test_public_subscription_route_detects_happ(monkeypatch, tmp_path: Path) -> None:
@@ -6268,7 +6290,7 @@ def test_public_subscription_request_id_header_policy(monkeypatch, tmp_path: Pat
             if method == "HEAD":
                 assert response.content == b""
             if path == "/s/unknown-alias":
-                assert response.text == "Subscription token is not registered: unknown-alias"
+                assert response.text == "Subscription unavailable."
 
 
 def test_public_subscription_middleware_preserves_context_and_propagates_errors(monkeypatch) -> None:
@@ -6491,21 +6513,30 @@ def test_public_subscription_route_does_not_reconcile_on_get(monkeypatch, tmp_pa
     assert _database_snapshot() == before
 
 
-def test_public_subscription_route_unknown_alias_does_not_create_legacy_identity(monkeypatch, tmp_path: Path) -> None:
+def test_public_subscription_route_requires_exact_enabled_client_token(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    config_path, _ = _xray_paths()
+    _write_xray_config(config_path, [])
+    _patch_xray_adapters(monkeypatch, _build_adapter(tmp_path, runner=_FakeRunner()))
     _seed_server("server-1")
+    _seed_subscription_identity(slug="team", token="client-key")
+    _seed_subscription_identity(slug="inactive", token="disabled-key")
+    with db_session() as connection:
+        connection.execute("UPDATE subscription_clients SET enabled=0 WHERE token='disabled-key'")
     app = create_app(enable_startup_tasks=False)
     before = _database_snapshot()
-
     with TestClient(app) as client:
-        response = client.get("/s/unknown-alias")
-
-    assert response.status_code == 404
+        granted = client.get("/s/client-key")
+        assert granted.status_code == 200 and granted.headers["profile-title"] == "Team"
+        for value in ("unknown-alias", "team", "TEAM", "client-key%20", "disabled-key"):
+            response = client.get(f"/s/{value}")
+            assert response.status_code == 404
+            assert response.text == "Subscription unavailable."
     assert _database_snapshot() == before
 
 
-def test_xray_client_subscription_text_get_is_read_only(monkeypatch, tmp_path: Path) -> None:
+def test_xray_client_subscription_text_route_is_removed(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     config_path, _ = _xray_paths()
@@ -6519,8 +6550,7 @@ def test_xray_client_subscription_text_get_is_read_only(monkeypatch, tmp_path: P
     with TestClient(app) as client:
         response = client.get("/api/v2/xray/clients/uuid-stepan/subscription.txt")
 
-    assert response.status_code == 200
-    assert base64.b64decode(response.text).decode("utf-8").startswith("vless://uuid-stepan@")
+    assert response.status_code == 404
     assert runner.calls == []
     assert _database_snapshot() == before
 
@@ -6562,7 +6592,6 @@ def test_vpn_auto_subscription_text_get_does_not_create_or_materialize(monkeypat
         response = client.get("/api/v2/xray/clients/vpn-auto/subscription.txt")
 
     assert response.status_code == 404
-    assert "not materialized" in response.text
     assert runner.calls == []
     assert _database_snapshot() == before
 
@@ -6923,7 +6952,7 @@ def test_materialize_xray_bindings_reconciles_stale_inactive_override_status(mon
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -7033,7 +7062,7 @@ def test_xray_effective_state_for_enabled_subject(monkeypatch, tmp_path: Path) -
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -7054,7 +7083,7 @@ def test_xray_server_override_exposes_pending_scoped_runtime(monkeypatch, tmp_pa
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -7121,7 +7150,7 @@ def test_xray_server_override_endpoint_persists_pending_runtime_gap(monkeypatch,
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -7170,7 +7199,7 @@ def test_xray_virtual_vpn_auto_override_post_is_persisted_and_materialized(monke
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7435,7 +7464,7 @@ def test_xray_binding_materialization_writes_runtime_metadata(monkeypatch, tmp_p
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -7482,7 +7511,7 @@ def test_xray_collects_vpn_auto_bindings_without_active_auto_server_id(monkeypat
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7521,7 +7550,7 @@ def test_xray_manual_only_custom_proxy_is_fixed_logical_handoff(monkeypatch, tmp
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server(
@@ -7596,7 +7625,7 @@ def test_xray_collects_bindings_without_per_subject_runtime_snapshot_calls(monke
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7622,7 +7651,7 @@ def test_xray_user_override_is_forbidden(monkeypatch, tmp_path: Path) -> None:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -7643,11 +7672,11 @@ def test_list_subjects_with_effective_state_includes_xray(monkeypatch, tmp_path:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
-    subjects = list_subjects_with_effective_state(subject_type="xray")
+    subjects = list_subjects_with_effective_state(subject_type="explicit_external_client")
 
     assert len(subjects) == 1
     assert subjects[0]["lifecycle"]["visible_in_ui"] is True

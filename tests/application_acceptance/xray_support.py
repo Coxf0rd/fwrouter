@@ -25,9 +25,9 @@ def binding_identity_summary(bindings: list[dict], expected: set[tuple[str, str]
         email = pair[1]
         origins.append({
             "subject_type": origin.get("subject_type") if origin.get("subject_type") in
-                {"explicit_external_client", "core_module", "service", "lan_client", "tailscale_client"} else "other",
+                {"explicit_external_client", "fwrouter", "host", "docker", "lan", "external_network_client"} else "other",
             "subject_role": origin.get("subject_role") if origin.get("subject_role") in
-                {"vless_client", "module", "service", "lan_client", "tailscale_client"} else "other",
+                {"vless_client", "router_core", "host_runtime", "docker_runtime", "lan_client", "external_network_source"} else "other",
             "is_active": bool(origin.get("is_active")), "is_deleted": bool(origin.get("is_deleted")),
             "is_auxiliary_upstream_email": email == "acceptance-provider-upstream",
             "is_internal_auto_email": email.startswith("vpn-auto-"),
@@ -114,10 +114,10 @@ def enable_vpn_from_synthetic_subscription(api: str, state: Path, expected_url: 
         "error_code": (response.get("error") or {}).get("code")
         if isinstance(response.get("error"), dict) else None,
     }
-    assert (initial_module.get("module_name"), initial_module.get("desired_state"),
-            initial_module.get("lifecycle_mode")) == ("vpn", "disabled", "managed"), (
-                "synthetic acceptance fixture is not in the expected disabled managed state"
-            )
+    assert (initial_module.get("module_name"), initial_module.get("lifecycle_mode")) == ("vpn", "managed")
+    assert initial_module.get("desired_state") in {"disabled", "enabled"}
+    if initial_module["desired_state"] == "enabled":
+        assert initial_module.get("runtime_state") == "running", "managed VPN child is not running"
     code, response = http_json(
         f"{api}/modules/vpn/desired-state",
         method="POST",

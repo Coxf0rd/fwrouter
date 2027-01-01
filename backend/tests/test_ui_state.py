@@ -170,6 +170,16 @@ def _seed_expired_fixed_routing_state() -> None:
         )
 
 
+def _bind_mesh_connections(monkeypatch, *connection_ids: str) -> None:
+    from fwrouter_api.services import external_source_observations as observations
+
+    connections = {
+        key: {"connection_id": key, "runtime_type": "mesh", "integration_mode": "command_probe", "collector_config": {"script_id": "mesh_status"}}
+        for key in connection_ids
+    }
+    monkeypatch.setattr(observations, "enabled_ingress_connections", lambda: connections)
+
+
 def _seed_ui_clients() -> None:
     current_month = _month_key()
     with db_session() as connection:
@@ -180,7 +190,7 @@ def _seed_ui_clients() -> None:
                 desired_mode, runtime_state, is_active, last_seen_at
             ) VALUES
                 ('lan:aa-bb', 'lan', 'lan_client', 'lan', 'lan:aa-bb', 'Desktop', 'Desktop', 'global', 'active', 1, '2026-06-01T10:00:00Z'),
-                ('tailscale:node-1', 'external_network_client', 'external_network_source', 'tailscale', 'tailscale:node-1', 'TS Macbook', 'TS Macbook', 'global', 'active', 1, '2026-06-01T09:00:00Z'),
+                ('connection-a:node-1', 'external_network_client', 'external_network_source', 'mesh', 'connection-a:node-1', 'Mesh Macbook', 'Mesh Macbook', 'global', 'active', 1, '2026-06-01T09:00:00Z'),
                 ('xray:human-1', 'explicit_external_client', 'vless_client', 'xray', 'xray:human-1', 'stepan', 'Stepan', 'enabled', 'running', 0, '2026-06-01T08:00:00Z'),
                 ('xray:internal-1', 'explicit_external_client', 'vless_client', 'xray', 'xray:internal-1', 'vpn-auto-test', 'vpn-auto-test', 'enabled', 'running', 0, '2026-06-01T07:00:00Z')
             """
@@ -202,11 +212,11 @@ def _seed_ui_clients() -> None:
                 (
                     json.dumps(
                         {
-                            "provider": "tailscale",
+                            "provider": "mesh",
                             "connection_id": "connection-a",
                             "detail": {
                                 "node_id": "node-1",
-                                "tailscale_ip": "100.64.0.20",
+                                "provider_ip": "100.64.0.20",
                                 "ip_address": "100.64.0.20",
                                 "hostname": "macbook",
                                 "user_name": "sergey",
@@ -216,7 +226,7 @@ def _seed_ui_clients() -> None:
                         ensure_ascii=False,
                         sort_keys=True,
                     ),
-                    "tailscale:node-1",
+                    "connection-a:node-1",
                 ),
                 (
                     json.dumps(
@@ -270,7 +280,7 @@ def _seed_ui_clients() -> None:
                 subject_id, period_month, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes, vpn_tx_bytes
             ) VALUES
                 ('lan:aa-bb', ?, 1000, 2000, 0, 0),
-                ('tailscale:node-1', ?, 0, 0, 4000, 5000),
+                ('connection-a:node-1', ?, 0, 0, 4000, 5000),
                 ('xray:human-1', ?, 0, 0, 6000, 7000)
             """,
             (current_month, current_month, current_month),
@@ -394,7 +404,7 @@ def test_ui_settings_inventory_get_does_not_expire_fixed_server_ttl(monkeypatch,
     assert _routing_rows() == before
 
 
-def test_ui_readmodels_share_subject_health_from_projection(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+def test_ui_readmodels_share_subject_health_from_projection(monkeypatch, tmp_path: Path, isolated_host_observations, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
@@ -413,8 +423,8 @@ def test_ui_readmodels_share_subject_health_from_projection(monkeypatch, tmp_pat
     inventory = {item["subject_id"]: item for item in list_ui_settings_inventory(include_inactive=True)}
 
     assert clients["lan:aa-bb"]["health"]["state"] == inventory["lan:aa-bb"]["health"]["state"]
-    assert clients["tailscale:node-1"]["health"]["state"] == inventory["tailscale:node-1"]["health"]["state"]
-    assert inventory["tailscale:node-1"]["health"]["state"] in {
+    assert clients["connection-a:node-1"]["health"]["state"] == inventory["connection-a:node-1"]["health"]["state"]
+    assert inventory["connection-a:node-1"]["health"]["state"] in {
         "healthy",
         "warning",
         "degraded",
@@ -782,20 +792,20 @@ def test_ui_display_settings_drops_unknown_builtin_visibility_keys(monkeypatch, 
         {
             "system_visibility": {
                 "lan": True,
-                "tailscale": True,
+                "mesh": True,
                 "xray": False,
                 "mihomo": True,
                 "custom-monitor": False,
-                "external-management-homeassistant": True,
+                "external-management-sample-controller": True,
             },
         }
     )
 
-    assert "tailscale" not in saved["system_visibility"]
+    assert "mesh" not in saved["system_visibility"]
     assert "xray" not in saved["system_visibility"]
     assert "mihomo" not in saved["system_visibility"]
     assert saved["system_visibility"]["custom-monitor"] is False
-    assert saved["system_visibility"]["external-management-homeassistant"] is True
+    assert saved["system_visibility"]["external-management-sample-controller"] is True
 
 
 def test_external_vpn_connection_exposes_identity_replacement_and_readiness(
@@ -1168,10 +1178,7 @@ def test_external_vpn_xray_replacement_contract_endpoint(monkeypatch, tmp_path: 
     for target, endpoints, declared_capabilities, missing in (
         ("xray", {}, capabilities, ["controller_or_healthcheck_url"]),
         ("xray", healthcheck, {}, ["capabilities"]),
-        *[
-            (target, healthcheck, capabilities, ["proxy_or_transparent_endpoint", "tcp_redir_port", "udp_tproxy_port"])
-            for target in ("mihomo", "")
-        ],
+        ("mihomo", healthcheck, capabilities, ["proxy_or_transparent_endpoint", "tcp_redir_port", "udp_tproxy_port"]),
     ):
         incomplete = preview(target, endpoints, declared_capabilities)
         assert incomplete["ok"] is False
@@ -1220,7 +1227,7 @@ def test_external_management_contract_endpoint_requires_registered_connection_id
         details={
             "management_attribution": {
                 "source_type": "external_client",
-                "client_name": "homeassistant",
+                "client_name": "sample-controller",
                 "channel": "local_api",
                 "action": "set_global_mode",
             }
@@ -1228,33 +1235,33 @@ def test_external_management_contract_endpoint_requires_registered_connection_id
     )
 
     response = TestClient(create_app(enable_startup_tasks=False)).get(
-        "/api/v2/ui/external-connections/external-management-homeassistant/contract"
+        "/api/v2/ui/external-connections/external-management-sample-controller/contract"
     )
     assert response.status_code == 200
     payload = response.json()
     assert payload["ok"] is False
     assert payload["error"]["code"] == "EXTERNAL_CONNECTION_NOT_FOUND"
-    assert get_external_connection("external-management-homeassistant") is None
+    assert get_external_connection("external-management-sample-controller") is None
 
 
-def test_list_ui_clients_includes_traffic_and_filters_internal_xray(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+def test_list_ui_clients_includes_traffic_and_filters_internal_xray(monkeypatch, tmp_path: Path, isolated_host_observations, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
     with db_session() as connection:
-        connection.execute("UPDATE subjects SET applied_mode = 'direct' WHERE subject_id = 'tailscale:node-1'")
+        connection.execute("UPDATE subjects SET applied_mode = 'direct' WHERE subject_id = 'connection-a:node-1'")
 
     clients = list_ui_clients()
     by_subject = {item["subject_id"]: item for item in clients}
 
     assert by_subject["lan:aa-bb"]["applied_mode"] == "GLOBAL"
     assert by_subject["lan:aa-bb"]["recorded_applied_mode"] is None
-    assert by_subject["tailscale:node-1"]["applied_mode"] == by_subject["tailscale:node-1"]["recorded_applied_mode"] == "DIRECT"
+    assert by_subject["connection-a:node-1"]["applied_mode"] == by_subject["connection-a:node-1"]["recorded_applied_mode"] == "DIRECT"
     assert by_subject["lan:aa-bb"]["traffic_total_bytes"] == 3000
-    assert by_subject["tailscale:node-1"]["traffic_total_bytes"] == 9000
+    assert by_subject["connection-a:node-1"]["traffic_total_bytes"] == 9000
     assert by_subject["lan:aa-bb"]["traffic_month"]["direct_rx_bytes"] == 1000
     assert by_subject["lan:aa-bb"]["traffic_month"]["direct_tx_bytes"] == 2000
-    assert by_subject["tailscale:node-1"]["traffic_panel_metrics"][0]["key"] == "vpn_rx_bytes"
+    assert by_subject["connection-a:node-1"]["traffic_panel_metrics"][0]["key"] == "vpn_rx_bytes"
     assert "xray:human-1" not in by_subject
     assert "xray:internal-1" not in by_subject
     assert by_subject["lan:aa-bb"]["effective_mode"] == "DIRECT"
@@ -1299,11 +1306,11 @@ def test_list_ui_clients_includes_traffic_and_filters_internal_xray(monkeypatch,
     hidden_ids = {item["subject_id"] for item in hidden}
 
     assert "lan:aa-bb" not in hidden_ids
-    assert "tailscale:node-1" in hidden_ids
+    assert "connection-a:node-1" in hidden_ids
     assert "xray:internal-1" not in hidden_ids
 
 
-def test_system_visibility_filters_ui_clients_and_inventory(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+def test_system_visibility_filters_ui_clients_and_inventory(monkeypatch, tmp_path: Path, isolated_host_observations, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
@@ -1327,12 +1334,12 @@ def test_system_visibility_filters_ui_clients_and_inventory(monkeypatch, tmp_pat
     inventory_ids = {item["subject_id"] for item in list_ui_settings_inventory(role="all", query="", limit=50)}
 
     assert "lan:aa-bb" in filtered_ids
-    assert "tailscale:node-1" not in filtered_ids
+    assert "connection-a:node-1" not in filtered_ids
     assert "lan:aa-bb" in inventory_ids
-    assert "tailscale:node-1" not in inventory_ids
+    assert "connection-a:node-1" not in inventory_ids
 
 
-def test_ui_settings_workspace_exposes_active_apply_job_and_logs(monkeypatch, tmp_path: Path) -> None:
+def test_ui_settings_workspace_exposes_active_apply_job_and_logs(monkeypatch, tmp_path: Path, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
@@ -1642,42 +1649,29 @@ def test_system_inventory_preserves_partial_external_directions_only_while_avail
             assert [item["traffic_month"][key] for key in ("vpn_rx_bytes", "vpn_tx_bytes")] == expected
 
 
-def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path, isolated_host_observations, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
-    monkeypatch.setattr(
-        "fwrouter_api.services.ui_state_inventory.cached_external_source_observations",
-        lambda provider: {
-            "ok": True,
-            "observed_at": "2026-09-05T13:00:00Z",
-            "by_subject_id": {
-                "tailscale:node-1": {
-                    "provider": provider,
-                    "subject_id": "tailscale:node-1",
-                    "presence": "online",
-                    "runtime_state": "online",
-                    "ip_address": "100.64.0.20",
-                    "display_name": "ts-node",
-                    "observed_at": "2026-09-05T13:00:00Z",
-                }
-            },
-        },
-    )
+    from fwrouter_api.services import external_source_observations as observations
 
+    def fake_read(provider, *, connection_id, collector_config):
+        assert (provider, connection_id, collector_config) == ("mesh", "connection-a", {"script_id": "mesh_status"})
+        return observations.external_source_observations_from_payload(
+            provider,
+            {"Peer": [{"ID": "node-1", "Online": True, "Addresses": ["192.0.2.20"]}]},
+            connection_id=connection_id,
+        )
+
+    monkeypatch.setattr(observations, "cached_external_source_observations", fake_read)
+    # A provider contract alone does not authorize an instance probe.
     original_scoped = next(
         item for item in list_ui_settings_inventory(role="external_network_source", query="", limit=50)
-        if item["subject_id"] == "tailscale:node-1"
+        if item["subject_id"] == "connection-a:node-1"
     )
     assert original_scoped["live_observation"] is None and original_scoped["live_state"] == "unknown"
     assert original_scoped["online"] is True and original_scoped["hostname"] == "macbook"
-
-    # This node's positive observation is for the unscoped legacy subject.
-    with db_session() as connection:
-        connection.execute(
-            "UPDATE subjects SET metadata_json = json_remove(metadata_json, '$.connection_id') WHERE subject_id = ?",
-            ("tailscale:node-1",),
-        )
+    _bind_mesh_connections(monkeypatch, "connection-a")
 
     all_items = list_ui_settings_inventory(role="all", query="", limit=50)
     docker_items = list_ui_settings_inventory(role="docker_runtime", query="", limit=50)
@@ -1688,11 +1682,12 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
 
     assert any(item["subject_id"] == "lan:aa-bb" for item in all_items)
     assert all(item["subject_id"] != "xray:human-1" for item in vless_hidden_items)
-    assert [item["subject_id"] for item in external_network_items] == ["tailscale:node-1"]
+    assert [item["subject_id"] for item in external_network_items] == ["connection-a:node-1"]
     assert external_network_items[0]["inventory_role"] == "external_network_source"
     assert external_network_items[0]["kind"] == "external_network_source"
-    assert external_network_items[0]["implementation_kind"] == "tailscale"
-    assert external_network_items[0]["display_system_id"] == "external-network-tailscale"
+    assert external_network_items[0]["implementation_kind"] == "mesh"
+    assert external_network_items[0]["implementation_label"] == "Mesh"
+    assert external_network_items[0]["display_system_id"] == "external-network-mesh"
     assert external_network_items[0]["live_state"] == "online"
     assert all(item["inventory_role"] == "vless_client" for item in vless_items)
     assert all(item["kind"] == "vless_client" for item in vless_items)
@@ -1708,54 +1703,66 @@ def test_ui_settings_inventory_is_loaded_separately(monkeypatch, tmp_path: Path,
     assert workspace["counts"]["external_network_source"] == 1
     assert workspace["counts"]["vless_client"] == 0
 
-    from fwrouter_api.services import external_source_observations, ui_state_inventory
-    from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 
-    scope = "tailscale-node"
-    subject_id = f"{scope}:shared-peer"
+
+def test_ui_inventory_scopes_live_and_cached_observations_by_connection(
+    monkeypatch, tmp_path: Path, mesh_ingress, isolated_host_observations,
+) -> None:
+    from fwrouter_api.services import external_source_observations as observations
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    scopes = ("connection-a", "connection-b")
+    _bind_mesh_connections(monkeypatch, *scopes)
     with db_session() as connection:
-        connection.execute(
+        connection.executemany(
             """
             INSERT INTO subjects (
                 subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
                 desired_mode, applied_mode, apply_state, runtime_state, is_active, metadata_json
-            ) VALUES (?, 'external_network_client', 'external_network_source', 'tailscale', ?, '',
+            ) VALUES (?, 'external_network_client', 'external_network_source', 'mesh', ?, '',
                       'direct', 'direct', 'clean', 'active', 1, json(?))
             """,
-            (subject_id, subject_id, json.dumps({
-                "connection_id": scope,
-                "detail": {"provider_ip": "192.0.2.21", "online": False},
-            })),
+            [
+                (f"{scope}:shared-peer", f"{scope}:shared-peer", json.dumps({
+                    "provider": "mesh",
+                    "connection_id": scope,
+                    "detail": {"provider_ip": "192.0.2.21", "online": False},
+                })) for scope in scopes
+            ],
         )
 
-    sample = external_source_observations.external_source_observations_from_payload("tailscale", {
-        "Peer": [{
-            "ID": "shared-peer",
-            "Online": True,
-            "HostName": "unscoped-peer",
-            "TailscaleIPs": ["192.0.2.22"],
-        }],
-    })
-    assert sample["by_subject_id"][subject_id]["presence"] == "online"
-    cache_key = external_source_observations.external_source_observation_cache_key("tailscale")
+    sample = observations.external_source_observations_from_payload(
+        "mesh",
+        {"Peer": [{"ID": "shared-peer", "Online": True, "HostName": "first-peer", "Addresses": ["192.0.2.22"]}]},
+        connection_id="connection-a",
+    )
     calls = []
 
-    def fake_read(provider):
-        assert provider == "tailscale"
-        calls.append(provider)
-        return get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
+    def fake_read(provider, *, connection_id, collector_config):
+        assert provider == "mesh" and collector_config == {"script_id": "mesh_status"}
+        calls.append(connection_id)
+        # Even a misplaced response must not be used by a different connection.
+        key = observations.external_source_observation_cache_key(provider, connection_id, collector_config)
+        return get_live_probe_cache(key, ttl_seconds=3600.0, loader=lambda: sample)
 
-    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", fake_read)
+    monkeypatch.setattr(observations, "cached_external_source_observations", fake_read)
     clear_live_probe_cache()
-    # The blocking health projection can consult this same cache before the inventory reader.
-    get_live_probe_cache(cache_key, ttl_seconds=3600.0, loader=lambda: sample)
     for live in (True, False):
-        assert peek_live_probe_cache(cache_key) == sample
-        item = next(
-            item for item in list_ui_settings_inventory(role="external_network_source", live_observations=live)
-            if item["subject_id"] == subject_id
-        )
-        assert calls == ["tailscale"]
+        rows = {
+            item["subject_id"]: item for item in list_ui_settings_inventory(
+                role="external_network_source", live_observations=live,
+            )
+        }
+        assert set(calls) == set(scopes)
+        if live:
+            live_calls = list(calls)
+        else:
+            assert calls == live_calls
+        matched = rows["connection-a:shared-peer"]
+        assert matched["live_state"] == "online" and matched["online"] is True
+        assert matched["hostname"] == "first-peer" and matched["ip_address"] == "192.0.2.22"
+        item = rows["connection-b:shared-peer"]
         assert item["live_observation"] is None and item["live_state"] == "unknown"
         assert item["online"] is False
         assert item["ip_address"] == "192.0.2.21"
@@ -1811,12 +1818,13 @@ def test_ui_settings_inventory_external_client_exposes_subscription_url(monkeypa
     assert human["email"] == "misha"
 
 
-def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, tmp_path: Path) -> None:
+def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, tmp_path: Path, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
+    _bind_mesh_connections(monkeypatch, "connection-a")
 
-    def fail_live_probe(provider: str) -> dict[str, object]:
+    def fail_live_probe(provider: str, **kwargs) -> dict[str, object]:
         raise AssertionError(f"unexpected live provider acquisition for {provider}")
 
     monkeypatch.setattr(
@@ -1826,7 +1834,7 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
         else {},
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.ui_state_inventory.cached_external_source_observations",
+        "fwrouter_api.services.external_source_observations.cached_external_source_observations",
         fail_live_probe,
     )
 
@@ -1837,7 +1845,7 @@ def test_ui_settings_inventory_can_skip_blocking_live_observations(monkeypatch, 
         live_observations=False,
     )
 
-    assert [item["subject_id"] for item in items] == ["tailscale:node-1"]
+    assert [item["subject_id"] for item in items] == ["connection-a:node-1"]
     assert items[0]["live_state"] in {"unknown", "offline"}
     assert items[0]["health"]["state"] == "unknown"
     assert items[0]["health"]["reason"] == "HEALTH_EVIDENCE_NOT_LOADED"
@@ -1874,15 +1882,16 @@ def test_ui_next_inventory_keeps_policy_separate_from_last_apply(monkeypatch, tm
             assert "observedEgress" not in row
 
 
-def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path) -> None:
+def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch, tmp_path: Path, mesh_ingress) -> None:
     from unittest.mock import Mock
 
     from _test_support import database_table_snapshot
-    from fwrouter_api.services import provider_recovery, subject_policy, ui_state_inventory
+    from fwrouter_api.services import external_source_observations, provider_recovery, subject_policy
 
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
+    _bind_mesh_connections(monkeypatch, "connection-a")
     _seed_expired_fixed_routing_state()
     with db_session() as connection:
         connection.execute(
@@ -1896,7 +1905,7 @@ def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch
         )
         connection.execute(
             """UPDATE subjects SET desired_mode='selective', applied_mode='vpn', apply_state='pending'
-               WHERE subject_id='tailscale:node-1'"""
+               WHERE subject_id='connection-a:node-1'"""
         )
         for desired in ("global", "direct", "disabled"):
             subject_id = f"lan:{desired}"
@@ -1913,7 +1922,7 @@ def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch
     monkeypatch.setattr(provider_recovery, "emergency_override", emergency)
     monkeypatch.setattr(subject_policy, "_load_active_user_override", forbidden)
     monkeypatch.setattr(subject_policy, "_effective_binding", forbidden)
-    monkeypatch.setattr(ui_state_inventory, "cached_external_source_observations", forbidden)
+    monkeypatch.setattr(external_source_observations, "cached_external_source_observations", forbidden)
     client = TestClient(create_app(enable_startup_tasks=False))
 
     def inventory():
@@ -1927,7 +1936,7 @@ def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch
         emergency.assert_called_once_with()
         forbidden.assert_not_called()
         rows = {item["subject_id"]: item for item in payload["data"]["items"]}
-        lan, external = rows["lan:aa-bb"], rows["tailscale:node-1"]
+        lan, external = rows["lan:aa-bb"], rows["connection-a:node-1"]
         assert lan["committed_desired_mode"] == lan["desired_mode"] == "GLOBAL"
         assert lan["applied_mode"] == "DIRECT"
         assert external["committed_desired_mode"] == external["desired_mode"] == "SELECTIVE"
@@ -1941,7 +1950,7 @@ def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch
 
     normal = {
         "lan:aa-bb": ("VPN", "USER_OVERRIDE"),
-        "tailscale:node-1": ("SELECTIVE", "ADMIN_LOCKED"),
+        "connection-a:node-1": ("SELECTIVE", "ADMIN_LOCKED"),
         "lan:global": ("SELECTIVE", "GLOBAL"),
         "lan:direct": ("DIRECT", "ADMIN_LOCKED"),
         "lan:disabled": ("DISABLED", "ADMIN_LOCKED"),
@@ -1951,20 +1960,21 @@ def test_settings_inventory_projects_ingress_policy_across_emergency(monkeypatch
     assert inventory() == {
         **normal,
         "lan:aa-bb": ("DIRECT", "EMERGENCY_DIRECT"),
-        "tailscale:node-1": ("DIRECT", "EMERGENCY_DIRECT"),
+        "connection-a:node-1": ("DIRECT", "EMERGENCY_DIRECT"),
         "lan:global": ("DIRECT", "EMERGENCY_DIRECT"),
     }
     emergency.return_value = None
     assert inventory() == normal
 
 
-def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent(monkeypatch, tmp_path: Path) -> None:
+def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent(monkeypatch, tmp_path: Path, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()
+    _bind_mesh_connections(monkeypatch, "connection-a")
     with db_session() as connection:
         connection.execute(
-            "UPDATE subjects SET desired_mode = 'disabled' WHERE subject_id = 'tailscale:node-1'"
+            "UPDATE subjects SET desired_mode = 'disabled' WHERE subject_id = 'connection-a:node-1'"
         )
         connection.execute(
             "UPDATE subjects SET is_active = 0, runtime_state = 'inactive' WHERE subject_id = 'lan:aa-bb'"
@@ -1975,8 +1985,8 @@ def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent
         lambda *, blocking=True: {},
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.ui_state_inventory.cached_external_source_observations",
-        lambda provider: {},
+        "fwrouter_api.services.external_source_observations.cached_external_source_observations",
+        lambda provider, **kwargs: {},
     )
 
     items = list_ui_settings_inventory(
@@ -1988,7 +1998,7 @@ def test_ui_settings_inventory_cache_miss_preserves_disabled_and_inactive_intent
     )
     by_subject = {str(item.get("subject_id")): item for item in items if item.get("subject_id")}
 
-    assert by_subject["tailscale:node-1"]["health"] == {"state": "disabled"}
+    assert by_subject["connection-a:node-1"]["health"] == {"state": "disabled"}
     assert by_subject["lan:aa-bb"]["health"] == {"state": "inactive"}
 
 
@@ -2136,7 +2146,7 @@ def test_external_connection_record_requires_connection_id(monkeypatch, tmp_path
     assert get_external_connection("legacy-system") is None
 
 
-def test_external_connection_migration_does_not_create_implicit_instances(monkeypatch, tmp_path: Path) -> None:
+def test_external_connection_migration_does_not_create_implicit_instances(monkeypatch, tmp_path: Path, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     with db_session() as connection:
@@ -2166,8 +2176,8 @@ def test_external_connection_migration_does_not_create_implicit_instances(monkey
                 subject_id, subject_type, subject_role, implementation_kind, stable_key,
                 display_name, desired_mode, runtime_state, is_active
             ) VALUES (
-                'tailscale:node-1', 'tailscale_node', 'external_network_source', 'tailscale_node',
-                'tailscale:node-1', 'TS node', 'global', 'active', 1
+                'connection-a:node-1', 'external_network_client', 'external_network_source', 'mesh',
+                'connection-a:node-1', 'Mesh node', 'global', 'active', 1
             )
             """
         )
@@ -2176,7 +2186,7 @@ def test_external_connection_migration_does_not_create_implicit_instances(monkey
 
     assert list_external_connections() == []
     assert get_external_connection("connection-a") is None
-    assert get_external_connection("external-network-tailscale") is None
+    assert get_external_connection("external-network-mesh") is None
 
 
 def test_two_external_network_connections_same_provider_are_independent(monkeypatch, tmp_path: Path) -> None:
@@ -2732,6 +2742,10 @@ def test_external_connection_generated_state_regeneration_is_idempotent(monkeypa
 
 
 def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+    from fwrouter_api.services.subject_groups import subscription_group_id
+    from fwrouter_api.services.subscription_profiles import _subscription_email
+
+    group_id = subscription_group_id("nina")
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     current_month = _month_key()
@@ -2751,9 +2765,9 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
         connection.executemany(
             "UPDATE subjects SET metadata_json = json(?) WHERE subject_id = ?",
             [
-                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-de", "client_uuid": "nina-de", "email": "sub-nina-de@fwrouter.local", "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-de"),
-                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-nl", "client_uuid": "nina-nl", "email": "sub-nina-nl@fwrouter.local", "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-nl"),
-                (json.dumps({"provider": "xray", "detail": {"client_id": "alex-de", "client_uuid": "alex-de", "email": "sub-alex-de@fwrouter.local", "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-alex-de"),
+                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-de", "client_uuid": "nina-de", "email": _subscription_email("nina", "de"), "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-de"),
+                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-nl", "client_uuid": "nina-nl", "email": _subscription_email("nina", "nl"), "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-nl"),
+                (json.dumps({"provider": "xray", "detail": {"client_id": "alex-de", "client_uuid": "alex-de", "email": _subscription_email("alex", "de"), "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-alex-de"),
             ],
         )
         connection.execute(
@@ -2791,7 +2805,7 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
 
     assert len(active_xray_clients) == 1
     grouped = active_xray_clients[0]
-    assert grouped["subject_id"] == "xray-subscription:nina"
+    assert grouped["subject_id"] == group_id
     assert grouped["subject_ids"] == ["xray:sub-nina-nl", "xray:sub-nina-de"]
     assert grouped["member_count"] == 2
     assert grouped["display_name"] == "Nina"
@@ -2817,10 +2831,10 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
         connection.execute("UPDATE subjects SET apply_state = 'clean' WHERE subject_id = 'xray:sub-nina-nl'")
 
     panel_ids = {item["subject_id"] for item in filter_ui_clients(clients)}
-    assert "xray-subscription:nina" in panel_ids
+    assert group_id in panel_ids
 
     inventory = list_ui_settings_inventory(role="vless_client", query="", limit=50)
-    assert [item["subject_id"] for item in inventory] == ["xray-subscription:nina"]
+    assert [item["subject_id"] for item in inventory] == [group_id]
     assert inventory[0]["delete_ref"] == "subscription-account:2"
     assert inventory[0]["desired_mode"] == "VPN"
     assert inventory[0]["desired_mode_mixed"] is False
@@ -2861,7 +2875,7 @@ def test_xray_subscription_profiles_are_grouped_by_client(monkeypatch, tmp_path:
     monkeypatch.setattr("fwrouter_api.services.ui_state_clients._traffic_maps", lambda: maps)
     monkeypatch.setattr("fwrouter_api.services.ui_state_inventory._traffic_maps", lambda: maps)
     for result in (list_ui_clients(), list_ui_settings_inventory(role="vless_client")):
-        group = next(row for row in result if row["subject_id"] == "xray-subscription:nina")
+        group = next(row for row in result if row["subject_id"] == group_id)
         assert group["traffic_month"]["vpn_rx_bytes"] is None
         assert group["traffic_month"]["vpn_tx_bytes"] == 0
         assert group["traffic_total_bytes"] is None and group["traffic_month_bytes"] is None
@@ -3024,6 +3038,10 @@ def test_opaque_xray_subscription_profile_nodes_are_hidden(monkeypatch, tmp_path
 
 
 def test_xray_subscription_group_mode_route_expands_subject_ids(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services.subject_groups import subscription_group_id
+    from fwrouter_api.services.subscription_profiles import _subscription_email
+
+    group_id = subscription_group_id("nina")
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
 
@@ -3041,8 +3059,8 @@ def test_xray_subscription_group_mode_route_expands_subject_ids(monkeypatch, tmp
         connection.executemany(
             "UPDATE subjects SET metadata_json = json(?) WHERE subject_id = ?",
             [
-                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-de", "client_uuid": "nina-de", "email": "sub-nina-de@fwrouter.local", "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-de"),
-                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-nl", "client_uuid": "nina-nl", "email": "sub-nina-nl@fwrouter.local", "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-nl"),
+                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-de", "client_uuid": "nina-de", "email": _subscription_email("nina", "de"), "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-de"),
+                (json.dumps({"provider": "xray", "detail": {"client_id": "nina-nl", "client_uuid": "nina-nl", "email": _subscription_email("nina", "nl"), "enabled": True}}, ensure_ascii=False, sort_keys=True), "xray:sub-nina-nl"),
             ],
         )
 
@@ -3055,14 +3073,14 @@ def test_xray_subscription_group_mode_route_expands_subject_ids(monkeypatch, tmp
     monkeypatch.setattr("fwrouter_api.routes.subjects.submit_apply_mutation", fake_submit_apply_mutation)
 
     response = set_subject_mode_endpoint(
-        "xray-subscription:nina",
+        group_id,
         SetSubjectModeRequest(mode="vpn", actor_scope="admin", requested_by="pytest", run_now=False),
     )
 
     assert response.ok is True
     assert captured["intent"] == "set_subject_admin_mode"
     payload = captured["payload"]
-    assert payload["subject_id"] == "xray-subscription:nina"
+    assert payload["subject_id"] == group_id
     assert set(payload["subject_ids"]) == {"xray:sub-nina-nl", "xray:sub-nina-de"}
     assert payload["mode"] == "vpn"
 
@@ -3102,7 +3120,7 @@ def test_subscription_display_name_different_from_token_stays_in_inventory(monke
     assert "runtime_enabled" not in matching[0]
     from fwrouter_api.services.subject_groups import resolve_xray_subscription_group_subject_ids
     assert resolve_xray_subscription_group_subject_ids(matching[0]["subject_id"]) == ["xray:nikita"]
-    assert resolve_xray_subscription_group_subject_ids("xray-subscription:nikitaplus") == ["xray:nikita"]
+    assert resolve_xray_subscription_group_subject_ids("xray-subscription:nikitaplus") == []
 
     second_token = "other-link"
     with db_session() as connection:
@@ -3123,9 +3141,13 @@ def test_subscription_display_name_different_from_token_stays_in_inventory(monke
     assert len(matching) == 2
     assert len({item["subject_id"] for item in matching}) == 2
     assert {item["subscription_url"] for item in matching} == {f"/s/{token}", f"/s/{second_token}"}
+    assert resolve_xray_subscription_group_subject_ids("xray-subscription:nikitaplus") == []
+    for item in matching:
+        expected = "xray:nikita" if item["subscription_url"] == f"/s/{token}" else "xray:nikita-other"
+        assert resolve_xray_subscription_group_subject_ids(item["subject_id"]) == [expected]
 
 
-def test_list_ui_clients_reuses_cached_traffic_and_effective_state(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
+def test_list_ui_clients_reuses_cached_traffic_and_effective_state(monkeypatch, tmp_path: Path, isolated_host_observations, mesh_ingress) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_ui_clients()

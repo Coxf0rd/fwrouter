@@ -33,7 +33,7 @@ _SECRET_VALUE = re.compile(
     r"private[_-]?key|pre[_-]?shared[_-]?key|client[_-]?secret|credential)\b[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
-_BEARER_VALUE = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+")
+_BEARER_VALUE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+")
 _PEM_BLOCK = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL)
 _UUID_VALUE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\b")
 _EMAIL_VALUE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -44,9 +44,10 @@ def _redact_diagnostic(value: bytes | str, *, limit: int = DIAGNOSTIC_STREAM_LIM
     if limit < 1:
         return ""
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
-    text = _SECRET_VALUE.sub(r"\1[REDACTED]", text)
-    text = _BEARER_VALUE.sub(r"\1[REDACTED]", text)
     text = _PEM_BLOCK.sub("[REDACTED PEM]", text)
+    text = _BEARER_VALUE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_VALUE.sub(r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(/s/)[^/?#\s\"'<>]+", r"\1[REDACTED]", text)
     text = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", text)
     text = _UUID_VALUE.sub("[UUID]", text)
     text = _EMAIL_VALUE.sub("[EMAIL]", text)
@@ -253,6 +254,13 @@ class NativeXrayProcess:
         boot_line = next(line for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
         epoch = int(boot_line.split()[1]) + start_ticks / os.sysconf("SC_CLK_TCK")
         return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    @property
+    def xray_process_id(self) -> str:
+        """Expose a full Compose-shaped identity bound to this exact child launch."""
+        if self.process is None or self.started_at is None:
+            raise RuntimeError("no owned Xray process")
+        return hashlib.sha256(f"xray:{self.process.pid}:{self.started_at}".encode()).hexdigest()
 
     def _wait_api(self) -> None:
         deadline = time.monotonic() + 10
@@ -789,10 +797,10 @@ class NativeXrayProcess:
         if action == "runtime_container_id":
             if self.process is None or self.process.poll() is not None:
                 return {"ok": False, "message": "Xray process is stopped", "error_code": "XRAY_RUNTIME_NOT_RUNNING", "details": {}}
-            return {"ok": True, "message": "owned process identity", "details": {"stdout": f"{self.process.pid:x}"}}
+            return {"ok": True, "message": "owned process identity", "details": {"stdout": self.xray_process_id}}
         if action == "runtime_inspect":
-            pid_hex = str(payload.get("container_id") or "")
-            if self.process is None or pid_hex != f"{self.process.pid:x}" or self.process.poll() is not None:
+            process_id = str(payload.get("container_id") or "")
+            if self.process is None or process_id != self.xray_process_id or self.process.poll() is not None:
                 return {"ok": False, "message": "process identity mismatch", "error_code": "XRAY_RUNTIME_ID_INVALID", "details": {}}
             try:
                 started_at = self._process_started_at(self.process.pid)
@@ -800,10 +808,10 @@ class NativeXrayProcess:
                 return {"ok": False, "message": "could not revalidate process start time", "error_code": "XRAY_RUNTIME_NOT_RUNNING", "details": {}}
             if started_at != self.started_at:
                 return {"ok": False, "message": "process start identity changed", "error_code": "XRAY_RUNTIME_ID_CHANGED_DURING_READ", "details": {}}
-            return {"ok": True, "message": "owned process incarnation", "details": {"stdout": f"{pid_hex}|true|{started_at}"}}
+            return {"ok": True, "message": "owned process incarnation", "details": {"stdout": f"{process_id}|true|{started_at}"}}
         if action == "runtime_config_archive":
-            pid_hex = str(payload.get("container_id") or "")
-            if self.process is None or pid_hex != f"{self.process.pid:x}" or self.process.poll() is not None or self._native_config_path is None:
+            process_id = str(payload.get("container_id") or "")
+            if self.process is None or process_id != self.xray_process_id or self.process.poll() is not None or self._native_config_path is None:
                 return {"ok": False, "message": "process config unavailable", "error_code": "XRAY_RUNTIME_CONFIG_READ_FAILED", "details": {}}
             with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as bundle:
                 with tarfile.open(fileobj=bundle, mode="w") as archive:
@@ -814,7 +822,7 @@ class NativeXrayProcess:
                     archive.addfile(info, __import__("io").BytesIO(data))
                 bundle.seek(0)
                 data = bundle.read(MAX_RESPONSE)
-            if self.process.poll() is not None or pid_hex != f"{self.process.pid:x}":
+            if self.process.poll() is not None or process_id != self.xray_process_id:
                 return {"ok": False, "message": "process changed during config archive read", "error_code": "XRAY_RUNTIME_ID_CHANGED_DURING_READ", "details": {}}
             return {"ok": True, "message": "native process launch config archive", "details": {"archive_bytes_b64": base64.b64encode(data).decode("ascii"), "native_config_path": str(self._native_config_path), "native_argv": self._native_argv}}
         if action == "mihomo_test_config":

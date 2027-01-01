@@ -546,8 +546,8 @@ def _fixed_routing_server_id(routing: dict[str, Any] | None) -> str:
     return str(routing.get("desired_fixed_server_id") or "").strip()
 
 
-def _fixed_targetless_direct_compat(routing: dict[str, Any] | None) -> bool:
-    """Retain the legacy direct-only startup shape without fixed proof."""
+def _fixed_direct_mode(routing: dict[str, Any] | None) -> bool:
+    """Retain the fixed direct startup shape without fixed proof."""
     if not isinstance(routing, dict):
         return False
     return bool(
@@ -656,7 +656,7 @@ def _ensure_selector_groups(
     }
 
     fixed_mode = str((routing or {}).get("server_mode") or "auto").strip().lower() == "fixed"
-    targetless_direct_compat = _fixed_targetless_direct_compat(routing)
+    fixed_direct_mode = _fixed_direct_mode(routing)
     if fixed_server_id:
         # A pending fixed intent must not inherit a cached vpn-auto or global
         # target while the explicit owner is materializing and proving it.
@@ -667,7 +667,7 @@ def _ensure_selector_groups(
             if fixed_runtime_target not in proxy_name_set:
                 raise ValueError("FIXED_GLOBAL_SERVER_TARGET_NOT_GENERATED")
             vpn_global_proxies.append(fixed_runtime_target)
-    elif fixed_mode and not targetless_direct_compat:
+    elif fixed_mode and not fixed_direct_mode:
         # Keep malformed fixed intent fail-closed while structural validation
         # rejects it before any native promotion or restart.
         vpn_global_proxies = ["REJECT"]

@@ -7,7 +7,6 @@ tests replace those constants with disposable files under tmp_path.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import contextvars
 import base64
 import fcntl
 import hashlib
@@ -44,7 +43,6 @@ BIDI_CONTROLS = {"\u061c", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c",
 REGISTRY_KEYS = {"schema_version", "policy_revision", "canonical_origin", "clients"}
 CLIENT_KEYS = {"client_id", "kind", "display_tag", "status", "credentials"}
 CREDENTIAL_KEYS = {"credential_id", "token_sha256", "status", "scopes"}
-LEGACY_SELECTOR_KEYS = {"schema_version", "principal", "scopes", "token_sha256", "canonical_origin"}
 PENDING_KEYS = {"schema_version", "target", "previous_sha256", "prepared_sha256",
                 "prepared_b64", "policy_revision"}
 
@@ -93,24 +91,8 @@ class RegistryError(ValueError):
         self.code = code
 
 
-_TRUSTED_UID_OVERRIDE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "fwrouter_api_client_registry_trusted_uid_override", default=None,
-)
-
-
 def _trusted_uid() -> int:
-    override = _TRUSTED_UID_OVERRIDE.get()
-    return 0 if override is None else override
-
-
-@contextmanager
-def trusted_uid_context(uid: int) -> Iterator[None]:
-    """Propagate the established verifier trust identity into policy reads."""
-    marker = _TRUSTED_UID_OVERRIDE.set(uid)
-    try:
-        yield
-    finally:
-        _TRUSTED_UID_OVERRIDE.reset(marker)
+    return 0
 
 
 def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -170,23 +152,6 @@ def valid_origin(value: object) -> bool:
 def is_registry_selector(value: object) -> bool:
     return (isinstance(value, dict) and type(value.get("schema_version")) is int
             and value == {"schema_version": 2, "provider": "client_registry_v1"})
-
-
-def validate_legacy_selector(value: object) -> dict[str, Any]:
-    scope_re = re.compile(r"[a-z][a-z0-9.-]{0,63}")
-    if (not isinstance(value, dict) or set(value) != LEGACY_SELECTOR_KEYS
-            or type(value.get("schema_version")) is not int or value["schema_version"] != 1
-            or value.get("principal") != "presentation-operator"
-            or not isinstance(value.get("scopes"), list)
-            or not 1 <= len(value["scopes"]) <= 16
-            or any(not isinstance(scope, str) or not scope_re.fullmatch(scope)
-                   for scope in value["scopes"])
-            or len(set(value["scopes"])) != len(value["scopes"])
-            or not isinstance(value.get("token_sha256"), str)
-            or not TOKEN_RE.fullmatch(value["token_sha256"])
-            or not valid_origin(value.get("canonical_origin"))):
-        raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
-    return value
 
 
 def _tag(value: object) -> str:
@@ -484,33 +449,23 @@ def _ensure_no_pending(path: Path | None = None) -> None:
         raise RegistryError("API_CLIENT_POLICY_RECOVERY_REQUIRED") from exc
 
 
-def selector_mode(*, selector_path: Path | None = None, fence_path: Path | None = None,
-                  registry_path: Path | None = None, pending_path: Path | None = None) -> tuple[str, dict[str, Any]]:
-    selector_path = selector_path or SELECTOR_PATH
-    _ensure_no_pending(pending_path)
-    fenced = _fence_state(fence_path)
+def selector_mode() -> tuple[str, dict[str, Any]]:
+    _ensure_no_pending()
+    fenced = _fence_state()
     try:
-        raw = _read_fixed(selector_path, 4096)
+        raw = _read_fixed(SELECTOR_PATH, 4096)
         assert raw is not None
         selector = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID") from exc
-    if (isinstance(selector, dict) and set(selector) == {
-            "schema_version", "principal", "scopes", "token_sha256", "canonical_origin"}
-            and type(selector.get("schema_version")) is int and selector["schema_version"] == 1):
-        if fenced is not None:
-            raise RegistryError("API_CLIENT_CUTOVER_REQUIRED")
-        return "legacy", validate_legacy_selector(selector)
-    if is_registry_selector(selector):
-        if fenced is None:
-            raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
-        policy = load_policy(registry_path)
-        return "registry", policy
-    raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
+    if not is_registry_selector(selector) or fenced is None:
+        raise RegistryError("API_CLIENT_CUTOVER_STATE_INVALID")
+    return "registry", load_policy()
 
 
 def authenticate(token: str) -> dict[str, Any]:
-    policy = load_policy()
+    """Bind the credential, scopes and origin to the same admitted registry revision."""
+    _, policy = selector_mode()
     digest = hashlib.sha256(token.encode("ascii")).hexdigest()
     found: tuple[dict[str, Any], dict[str, Any]] | None = None
     for client in policy["clients"]:

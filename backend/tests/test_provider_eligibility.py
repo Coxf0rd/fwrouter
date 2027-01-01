@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import pytest
+from _example_provider import provider_catalog as provider_catalog
+
 from fwrouter_api.db.connection import db_session, initialize_database
 from fwrouter_api.db import provider_managed as store
 from fwrouter_api.services.server_inventory import list_servers
@@ -10,6 +12,8 @@ from fwrouter_api.services.selector import _load_selector_candidates
 from fwrouter_api.services.server_preferences import update_server_preferences
 from fwrouter_api.services.mihomo_config_proxies import _load_vpn_auto_proxy_names
 from fwrouter_api.services.xray_subscription_service import _vpn_auto_servers_for_xray_subscription
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
 
 
 @pytest.fixture
@@ -22,14 +26,14 @@ def inventory():
             c.execute('INSERT INTO server_preferences(server_id,vpn_auto,global_list) VALUES(?,1,1)',(sid,))
         for sid in ('old','managed'):
             c.execute('INSERT INTO subscription_server_memberships(source_id,server_id,source_url,entry_identity_hash) VALUES(?,?,?,?)',('source-a',sid,'fixture',sid))
-        store.save_binding(c,'source-a','stealthsurf',123,'managed','hysteria2',True)
+        store.save_binding(c,'source-a','example',123,'managed','hysteria2',True)
         c.execute("INSERT INTO logical_server_topology(logical_server_id,topology_kind,selection_policy) VALUES('managed','logical_multi','fallback')")
         c.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,member_config_json,transport_fingerprint,member_order) VALUES('managed','internal','internal','{}','fixture',0)")
 
 
 def test_enabled_source_masks_ordinary_entries_and_internal_members(inventory):
     rows={r['server_id']:r for r in list_servers()}
-    assert rows['old']['provider_managed_legacy'] and not rows['old']['selectable'] and not rows['old']['auto_eligible']
+    assert rows['old']['provider_managed'] and not rows['old']['selectable'] and not rows['old']['auto_eligible']
     assert rows['old']['preferences']['vpn_auto']  # persistent preferences are preserved
     assert rows['internal']['provider_internal_member'] and not rows['internal']['selectable']
     assert rows['managed']['selectable'] and rows['ordinary']['selectable']
@@ -47,19 +51,21 @@ def test_user_and_admin_validation_reject_phantom_targets(inventory):
     assert not update_server_preferences('old',vpn_auto=True,reconcile_mihomo=False)['ok']
 
 
-def test_admin_can_include_missing_legacy_without_reactivating_it(inventory):
+def test_admin_can_include_missing_provider_entry_without_reactivating_it(inventory):
     with db_session() as c:
         c.execute("UPDATE servers SET inventory_state='missing' WHERE server_id='old'")
     assert 'old' not in {r['server_id'] for r in list_servers(inventory_state='active')}
-    row=next(r for r in list_servers(inventory_state='active',include_provider_legacy=True) if r['server_id']=='old')
-    assert row['inventory_state']=='missing' and row['provider_managed_legacy'] and not row['selectable']
+    from fwrouter_api.routes.servers import list_servers_endpoint
+    response = list_servers_endpoint(inventory_state="active", include_provider_managed=True, limit=500)
+    row = next(r for r in response.data["servers"] if r["server_id"] == "old")
+    assert row['inventory_state']=='missing' and row['provider_managed'] and not row['selectable']
 
 
 def test_active_shared_ordinary_owner_preserves_eligibility(inventory):
     with db_session() as c:
         c.execute("INSERT INTO subscription_server_memberships(source_id,server_id,source_url,entry_identity_hash) VALUES('source-b','old','fixture','shared')")
     row=next(r for r in list_servers() if r['server_id']=='old')
-    assert not row['provider_managed_legacy'] and row['selectable'] and row['auto_eligible']
+    assert not row['provider_managed'] and row['selectable'] and row['auto_eligible']
     assert _validate_user_selectable_server('old')['ok']
 
 
@@ -79,7 +85,7 @@ def test_manual_only_with_no_visible_list_is_not_a_user_target(inventory):
     assert _validate_global_fixed_server('ordinary')['ok']
 
 
-def test_all_legacy_entries_and_materialized_members_inherit_source(inventory):
+def test_all_provider_entries_and_materialized_members_inherit_source(inventory):
     with db_session() as c:
         raw = c.execute("SELECT raw_json FROM servers WHERE server_id='old'").fetchone()[0]
         for sid, name in [('old-2', 'Legacy two'), ('old-3', 'Legacy three'), ('old-member', 'Legacy member')]:
@@ -90,9 +96,9 @@ def test_all_legacy_entries_and_materialized_members_inherit_source(inventory):
         c.execute("INSERT INTO logical_server_topology(logical_server_id,topology_kind,selection_policy) VALUES('old','logical_multi','fallback')")
         c.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,member_config_json,transport_fingerprint,member_order) VALUES('old','old-member','Legacy member','{}','fixture-old',0)")
         c.execute("INSERT INTO subscription_server_memberships(source_id,server_id,source_url,entry_identity_hash) VALUES('source-other','ordinary','fixture','ordinary')")
-    rows = {r['server_id']: r for r in list_servers(include_provider_legacy=True)}
+    rows = {r['server_id']: r for r in list_servers(include_provider_managed=True)}
     for sid in ('old', 'old-2', 'old-3', 'old-member'):
-        assert rows[sid]['provider_managed_legacy']
+        assert rows[sid]['provider_managed']
         assert rows[sid]['source_refs'] == ['source-a']
         assert not rows[sid]['selectable'] and not rows[sid]['auto_eligible']
         assert rows[sid]['server_name']
@@ -110,4 +116,4 @@ def test_member_ordinary_owner_is_resolved_through_logical_group(inventory):
         c.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,member_config_json,transport_fingerprint,member_order) VALUES('ordinary','old','old','{}','fixture-other',0)")
     old = next(r for r in list_servers() if r['server_id']=='old')
     assert set(old['source_refs']) == {'source-a','source-other'}
-    assert old['selectable'] and not old['provider_managed_legacy']
+    assert old['selectable'] and not old['provider_managed']

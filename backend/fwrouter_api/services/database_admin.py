@@ -24,8 +24,8 @@ from fwrouter_api.services.control_plane_transfer import (
     import_control_plane_snapshot,
     resolve_control_plane_snapshot_source,
 )
+from fwrouter_api.services.event_history import HISTORY_MARKER
 from fwrouter_api.services.logs import write_operational_log
-from fwrouter_api.services.external_connections_registry import list_external_connections
 from fwrouter_api.services.system_subjects import ensure_builtin_system_subjects
 from fwrouter_api.services.subject_inventory import sync_subject_inventory
 from fwrouter_api.adapters.xray_common import xray_writer_guard
@@ -138,10 +138,7 @@ def _verified_replayed_import(
     return {**receipt["result"], "replayed": True}
 
 
-def _validate_database_file(
-    path: Path, *, allow_legacy_schema27_profiles: bool = True,
-    accepted_compatibility_profiles: tuple[str, ...] | frozenset[str] | None = None,
-) -> dict[str, Any]:
+def _validate_database_file(path: Path) -> dict[str, Any]:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o600):
@@ -153,38 +150,17 @@ def _validate_database_file(
         connection.execute("BEGIN")
         integrity = [str(row[0]) for row in connection.execute("PRAGMA integrity_check")]
         foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
-        schema = inspect_database_schema(
-            connection,
-            allow_legacy_schema27_profiles=(
-                allow_legacy_schema27_profiles or accepted_compatibility_profiles is not None
-            ),
-        )
+        schema = inspect_database_schema(connection)
         if integrity != ["ok"] or foreign_keys or not schema.get("ok"):
             raise ValueError("DATABASE_REBUILD_DATABASE_VALIDATION_FAILED")
-        if accepted_compatibility_profiles is not None:
-            accepted = frozenset(accepted_compatibility_profiles)
-            if (schema.get("compatibility_profile") is not None
-                    and schema.get("compatibility_profile") not in accepted):
-                raise ValueError("DATABASE_REBUILD_DATABASE_COMPATIBILITY_PROFILE_REJECTED")
         return schema
     finally:
         connection.close()
 
 
-def validate_database_file(
-    path: Path, *, accepted_compatibility_profiles: tuple[str, ...] | frozenset[str] = (),
-) -> dict[str, Any]:
-    """Validate an owned SQLite file, accepting canonical schema plus named exact profiles.
-
-    The empty default is canonical-only. A compatibility profile is admitted only
-    when schema inspection matches its complete reviewed structural fingerprint.
-    Integrity, foreign-key, regular-file, owner, and mode checks always apply.
-    """
-    return _validate_database_file(
-        path,
-        allow_legacy_schema27_profiles=False,
-        accepted_compatibility_profiles=accepted_compatibility_profiles,
-    )
+def validate_database_file(path: Path) -> dict[str, Any]:
+    """Validate an owned SQLite file against the canonical schema contract."""
+    return _validate_database_file(path)
 
 
 def _logical_database_digest(path: Path) -> str:
@@ -596,8 +572,9 @@ def _selection_fence_state(db_path: Path) -> dict[str, Any] | None:
             if connection.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None:
                 unsupported.append(table)
         if "schema_meta" in tables:
-            schema_rows = connection.execute("SELECT key,value FROM schema_meta").fetchall()
-            if len(schema_rows) != 1 or tuple(schema_rows[0]) != ("schema_version", "27"):
+            # The journal stamp is derived and is recreated on the next bootstrap.
+            schema_rows = {tuple(row) for row in connection.execute("SELECT key,value FROM schema_meta")}
+            if schema_rows - {HISTORY_MARKER} != {("schema_version", "27")}:
                 unsupported.append("schema_meta")
         if "sqlite_sequence" in tables:
             invalid_sequences = connection.execute(
@@ -647,7 +624,7 @@ def _finish_candidate_rebuild(
         if not replay.get("ok") or replay.get("operation_id") != operation_id_hex:
             raise ValueError("DATABASE_REBUILD_CANDIDATE_REPLAY_CONFLICT")
         _checkpoint_database_for_publication(candidate, "CANDIDATE")
-        _validate_database_file(candidate, allow_legacy_schema27_profiles=False)
+        _validate_database_file(candidate)
         from fwrouter_api.services.maintenance_lifecycle_admission import offline_rebuild_phase
         if offline_rebuild_phase() == "pending":
             _offline_phase("candidate_ready")
@@ -683,7 +660,7 @@ def _finish_candidate_rebuild(
         if Path(f"{candidate}{suffix}").exists():
             raise ValueError("DATABASE_REBUILD_CANDIDATE_SIDECAR_REMAINS")
     os.chmod(candidate, 0o600, follow_symlinks=False)
-    _validate_database_file(candidate, allow_legacy_schema27_profiles=False)
+    _validate_database_file(candidate)
     file_fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         os.fsync(file_fd)
@@ -759,21 +736,15 @@ def backup_database_file(*, operation_id: str | None = None) -> dict[str, Any]:
 
 def reconcile_control_plane_runtime(*, requested_by: str = "database_reconcile") -> dict[str, Any]:
     ensure_builtin_system_subjects()
-    external_ingress_providers = [
-        str(connection.get("runtime_type") or "").strip()
-        for connection in list_external_connections(enabled_only=True)
-        if str(connection.get("connection_type") or "") == "external_network_source"
-        and str(connection.get("runtime_type") or "").strip()
-    ]
     sync_result = sync_subject_inventory(
         requested_by=requested_by,
         discover_docker=True,
         discover_host=True,
-        discover_external_ingress_providers=external_ingress_providers,
+        discover_external_ingress=True,
         discover_xray=True,
         include_all_external_ingress_peers=False,
         lan_clients=[],
-        tailscale_nodes=[],
+        external_ingress_nodes=[],
         host_services=[],
     )
     return {
@@ -901,7 +872,7 @@ def rebuild_control_plane_database(
             db_path, backup, operation_id=operation_id, state_root=admitted_root,
         )
         _offline_phase("published")
-        _validate_database_file(db_path, allow_legacy_schema27_profiles=False)
+        _validate_database_file(db_path)
         if _database_receipt(db_path, operation_id) is None:
             raise ValueError("DATABASE_REBUILD_PUBLISHED_RECEIPT_MISSING")
     reconciliation = reconcile_control_plane_runtime(requested_by=requested_by)
@@ -985,9 +956,9 @@ def cleanup_runtime_state(*, requested_by: str = "database_cleanup") -> dict[str
         "lan-vpn",
         "legacy-ts-1",
         "ts-node-2",
-        "tailscale-node:peer-1",
-        "tailscale-node:peer-a",
-        "tailscale-node:test-peer",
+        "external-node:peer-1",
+        "external-node:peer-a",
+        "external-node:test-peer",
         "xray:uuid-list",
     }
 

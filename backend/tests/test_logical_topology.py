@@ -1832,7 +1832,7 @@ def test_provider_material_health_fences_aba_late_result_and_preserves_noop(monk
     initialize_database()
     url = "https://provider.example.invalid/inventory"
     ref = subscription._source_id(url)
-    provider = {"provider_id": "stealthsurf", "source_ref": ref}
+    provider = {"provider_id": "example", "source_ref": ref}
     logical_id, target = "provider-fixture", "Provider Fixture"
     member_id = provider_managed.provider_runtime_member_id(provider, "901", "hysteria2")
     runtime_name = f"{target} :: {member_id.removeprefix('sub:')[:12]}"
@@ -1842,7 +1842,7 @@ def test_provider_material_health_fences_aba_late_result_and_preserves_noop(monk
         connection.execute(
             "INSERT INTO provider_bindings(source_ref,provider_id,resource_id,logical_server_id,protocol,enabled,"
             "binding_revision,current_member_id,current_location_id,observed_protocol,applied_member_id,applied_protocol,"
-            "applied_revision,updated_at) VALUES (?,'stealthsurf','11',?,'hysteria2',1,1,'901','6','hysteria2','901','hysteria2',1,1)",
+            "applied_revision,updated_at) VALUES (?,'example','11',?,'hysteria2',1,1,'901','6','hysteria2','901','hysteria2',1,1)",
             (ref, logical_id),
         )
         logical_topology.sync_logical_topology(connection, [unrelated])
@@ -1872,7 +1872,7 @@ def test_provider_material_health_fences_aba_late_result_and_preserves_noop(monk
             connection.execute(
                 "INSERT INTO servers(server_id,server_name,provider_name,raw_json,inventory_state) VALUES (?,?,?,?, 'active') "
                 "ON CONFLICT(server_id) DO UPDATE SET raw_json=excluded.raw_json",
-                (logical_id, target, "stealthsurf", json.dumps(candidate["raw"])),
+                (logical_id, target, "example", json.dumps(candidate["raw"])),
             )
             connection.execute(
                 "INSERT OR IGNORE INTO subscription_server_memberships(source_id,server_id,source_url,entry_identity_hash,parser_format) "

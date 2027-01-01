@@ -20,9 +20,8 @@ class ClientCounter:
         return self.prefix + subject_id
 
 
-def _counter_catalog() -> tuple[dict[str, str], dict[str, str], dict[str, ClientCounter]]:
+def _counter_catalog() -> tuple[dict[str, str], dict[str, ClientCounter]]:
     named = {kind + "_": kind + ":" for kind in ("lan", "host", "docker", "fwrouter")}
-    legacy: dict[str, str] = {}
     clients: dict[str, ClientCounter] = {}
     explicit = explicit_external_client_provider_contracts()
     for contract in (*external_ingress_provider_contracts(), *explicit):
@@ -35,14 +34,7 @@ def _counter_catalog() -> tuple[dict[str, str], dict[str, str], dict[str, Client
                     or any(slug.startswith(key) or key.startswith(slug) for key in named)):
                 raise AdapterContractError("ADAPTER_COUNTER_ALIAS_INVALID")
         named.update(aliases)
-    for contract in explicit:
-        provider = contract["provider"]
-        prefix = contract.get("legacy_subject_prefix")
-        if prefix is not None:
-            if (not isinstance(prefix, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*:", prefix)
-                    or prefix in legacy):
-                raise AdapterContractError("ADAPTER_COUNTER_ALIAS_INVALID")
-            legacy[prefix] = provider
+        provider = contract.get("provider")
         fields = contract.get("client_counter")
         if fields is None:
             continue
@@ -65,10 +57,10 @@ def _counter_catalog() -> tuple[dict[str, str], dict[str, str], dict[str, Client
                 or any(c.prefix == counter.prefix or c.source == counter.source for c in clients.values())):
             raise AdapterContractError("ADAPTER_COUNTER_INVALID")
         clients[provider] = counter
-    return named, legacy, clients
+    return named, clients
 
 
-_NAMED, _LEGACY, _CLIENTS = _counter_catalog()
+_NAMED, _CLIENTS = _counter_catalog()
 _NAMED_PREFIXES = sorted(_NAMED, key=len, reverse=True)
 
 
@@ -80,17 +72,8 @@ def named_counter_subject(name: str) -> str:
     return name.replace("_", ":")
 
 
-def legacy_client_provider(subject_id: str) -> str | None:
-    namespace, separator, identifier = subject_id.partition(":")
-    return _LEGACY.get(namespace + separator) if identifier else None
-
-
 def client_counter(provider: str) -> ClientCounter | None:
     return _CLIENTS.get(provider)
-
-
-def client_counter_scripts() -> frozenset[str]:
-    return frozenset(item.script_id for item in _CLIENTS.values() if item.script_id is not None)
 
 
 def _match_client_counter(counter_key: str, source: str) -> ClientCounter | None:

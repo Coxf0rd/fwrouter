@@ -108,9 +108,9 @@ def refresh_rollout_native_evidence(
             if set(before) - {"schema", "status", "candidate_digest", "candidate_revision",
                               "verified_digest", "verified_revision", "reason", "inventory_count", "native_proof"}:
                 raise ValueError("ROLLOUT_NATIVE_UNKNOWN_MARKER_FIELDS")
-            source_fingerprint = owner._legacy_admission_source_fingerprint()
+            source_fingerprint = owner._generation_admission_source_fingerprint()
             adapter = owner._xray_adapter()
-            proof = owner._collect_legacy_inventory_native_proof(
+            proof = owner._collect_inventory_native_proof(
                 adapter, expected_digest=expected_generation_digest, source_fingerprint=source_fingerprint,
                 checkpoint_path=owner._xray_generation_checkpoint_path(adapter),
             )
@@ -158,8 +158,8 @@ def refresh_rollout_native_evidence(
                     and _checkpoint(state_root, operation_id, expected_backend_manifest_sha256,
                                     expected_checkpoint_sha256) == checkpoint
                     and _verified_marker(expected_generation_digest, expected_generation_revision) == before
-                    and owner._legacy_admission_source_fingerprint() == source_fingerprint
-                    and owner._legacy_admission_runtime_fences_match(fence)
+                    and owner._generation_admission_source_fingerprint() == source_fingerprint
+                    and owner._generation_admission_runtime_fences_match(fence)
                 )
 
             if not owner._publish_mihomo_udp_receipt_with_owner(

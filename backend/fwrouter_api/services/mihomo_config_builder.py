@@ -31,6 +31,7 @@ from fwrouter_api.services.mihomo_config_inbounds import (
     _managed_transparent_tproxy_port,
     _resolve_transparent_bind_address,
     _sanitize_fwrouter_managed_inbounds,
+    _sniffer_preserves_destination,
 )
 from fwrouter_api.services.mihomo_config_proxies import (
     _ensure_selector_groups,
@@ -138,7 +139,7 @@ def build_mihomo_config(
                 "full_vpn_tproxy_port": full_vpn_tproxy_port,
                 "transparent_listener_port": transparent_tproxy_port,
                 "transparent_inbound_rules": [],
-                "sanitized_legacy_inbound_keys": list(sanitized_inbounds["removed_top_level_keys"]),
+                "removed_unsupported_inbound_keys": list(sanitized_inbounds["removed_top_level_keys"]),
                 "sanitized_managed_listeners": list(sanitized_inbounds["removed_listener_names"]),
             }
         )
@@ -252,11 +253,11 @@ def validate_mihomo_candidate_config(
         stderr_tail = (
             "Mihomo routing-mark does not match the FWRouter bypass mark contract."
         )
-    elif structural["legacy_inbound_keys_present"]:
-        error_code = "MIHOMO_LEGACY_INBOUND_CONFLICT"
+    elif structural["unsupported_inbound_keys_present"]:
+        error_code = "MIHOMO_UNSUPPORTED_INBOUND_CONFLICT"
         stderr_tail = (
-            "Candidate Mihomo config still contains legacy top-level inbound keys: "
-            + ", ".join(structural["legacy_inbound_keys_present"])
+            "Candidate Mihomo config still contains unsupported top-level inbound keys: "
+            + ", ".join(structural["unsupported_inbound_keys_present"])
         )
     elif structural["mixed_listener_count"] != 1:
         error_code = "MIHOMO_MIXED_LISTENER_CONFLICT"
@@ -279,7 +280,7 @@ def validate_mihomo_candidate_config(
         stderr_tail = "Candidate Mihomo config is missing vpn-global selector."
     elif (
         str((routing or {}).get("server_mode") or "auto").strip().lower() == "fixed"
-        and not structural.get("fixed_targetless_direct_compat")
+        and not structural.get("fixed_direct_mode")
         and not structural.get("fixed_global_membership_ok")
     ):
         error_code = "MIHOMO_FIXED_GLOBAL_MEMBERSHIP_INVALID"
@@ -327,6 +328,9 @@ def validate_mihomo_candidate_config(
     elif structural["xray_handoff_targets_missing"]:
         error_code = "MIHOMO_XRAY_HANDOFF_TARGET_MISSING"
         stderr_tail = "One or more Xray handoff listeners reference missing proxy or selector targets."
+    elif not _sniffer_preserves_destination(candidate_config):
+        error_code = "MIHOMO_SNIFFER_DESTINATION_OVERRIDE"
+        stderr_tail = "TLS and QUIC sniffing must preserve the original destination."
     elif not binary_validation["ok"]:
         error_code = "MIHOMO_BINARY_VALIDATION_FAILED"
         stderr_tail = binary_validation["stderr_tail"] or "Mihomo binary validation failed."
@@ -345,7 +349,7 @@ def validate_mihomo_candidate_config(
         "allow_lan_enabled": structural["allow_lan_enabled"],
         "routing_mark_value": structural["routing_mark_value"],
         "expected_routing_mark_value": structural["expected_routing_mark_value"],
-        "legacy_inbound_keys_present": structural["legacy_inbound_keys_present"],
+        "unsupported_inbound_keys_present": structural["unsupported_inbound_keys_present"],
         "vpn_auto_present": structural["vpn_auto_present"],
         "vpn_global_present": structural["vpn_global_present"],
         "vpn_global_has_vpn_auto": structural["vpn_global_has_vpn_auto"],

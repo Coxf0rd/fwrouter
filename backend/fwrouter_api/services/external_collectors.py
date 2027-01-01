@@ -22,6 +22,11 @@ from fwrouter_api.services.external_connections_registry import collection_ident
 from fwrouter_api.services.external_provider_registry import external_ingress_provider_contracts
 from fwrouter_api.services.logs import write_technical_log
 from fwrouter_api.services.artifacts import ArtifactTooLarge, decode_artifact_json, read_regular_artifact
+from fwrouter_api.adapters.dns_events import dns_endpoint
+from fwrouter_api.adapters.dns_events_contract import (
+    DnsEventsAdapterError, MAX_BATCH_BYTES, decode_dns_events_json,
+)
+from fwrouter_api.services.dns_events import ingest_dns_events
 from fwrouter_api.services.traffic import (
     ExternalTrafficOwnerConflict,
     MAX_ACCOUNTING_SAMPLES,
@@ -86,8 +91,9 @@ def _load_interval_external_systems() -> list[dict[str, Any]]:
     for system in list_external_connections(enabled_only=True):
         connection_id = str(system.get("connection_id") or "")
         config = system.get("collector_config") if isinstance(system.get("collector_config"), dict) else {}
-        # Display visibility must not disable the explicitly selected accounting owner.
-        if visibility.get(connection_id) is False and config.get("accounting_source") is not True:
+        # Hiding a configured source in the dashboard must not disable collection.
+        if (visibility.get(connection_id) is False and config.get("accounting_source") is not True
+                and config.get("dns_events_source") is not True):
             continue
         if system.get("refresh_mode") != "interval":
             continue
@@ -295,13 +301,20 @@ def run_external_connection_collector(
                     "connection_id": resolved_connection_id}
     try:
         decoder = None
-        if captured_owner_identity is None:
+        dns_source = dns_url = None
+        if config.get("dns_events_source"):
+            dns_source, dns_url = dns_endpoint(system)
+        elif captured_owner_identity is None:
             decoder = select_payload_adapter(config, role)
         elif "payload_adapter" in config:
             raise AdapterContractError("EXTERNAL_ACCOUNTING_DECODER_FORBIDDEN")
         timeout_seconds = int(config.get("timeout_seconds") or 5)
         if integration_mode == "http_poll":
-            if captured_owner_identity is not None:
+            if dns_url is not None:
+                payload = decode_dns_events_json(
+                    read_json_bytes(dns_url, timeout=timeout_seconds, limit=MAX_BATCH_BYTES)
+                )
+            elif captured_owner_identity is not None:
                 adapter, base, timeout_seconds = accounting_endpoint(str(system.get("runtime_type") or ""), config)
                 endpoint = base._replace(path=adapter["snapshot_path"])
                 payload = _read_local_accounting_json(endpoint.geturl(), timeout_seconds)
@@ -330,7 +343,7 @@ def run_external_connection_collector(
             "integration_mode": integration_mode,
             "refresh_mode": refresh_mode,
         }
-        if isinstance(exc, (MetricsAdapterError, AdapterContractError)):
+        if isinstance(exc, (MetricsAdapterError, AdapterContractError, DnsEventsAdapterError)):
             failure["adapter_error_code"] = exc.code
         write_technical_log(
             component="external-collector",
@@ -344,9 +357,10 @@ def run_external_connection_collector(
         return failure
 
     traffic_result = None
-    samples = _payload_samples(payload)
+    dns_result = None
+    samples = [] if dns_source is not None else _payload_samples(payload)
     try:
-        owner = get_external_traffic_accounting_owner()
+        owner = get_external_traffic_accounting_owner() if dns_source is None else None
     except ExternalTrafficOwnerConflict:
         return {"ok": False, "error_code": "TRAFFIC_ACCOUNTING_OWNER_CONFLICT",
                 "connection_id": resolved_connection_id}
@@ -355,6 +369,18 @@ def run_external_connection_collector(
     if (collection_identity(get_external_connection(resolved_connection_id)) != captured_connection
             or _collection_role(system) != role):
         return {"ok": False, "error_code": "EXTERNAL_CONNECTION_CHANGED", "connection_id": resolved_connection_id}
+    if dns_source is not None:
+        try:
+            dns_result = ingest_dns_events(
+                payload, system=system, expected_source=dns_source, dry_run=dry_run,
+            )
+        except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error) as exc:
+            return {
+                "ok": False, "error_code": "DNS_EVENTS_INGEST_FAILED",
+                "error_message": "DNS observation batch could not be accepted.",
+                "connection_id": resolved_connection_id,
+                "adapter_error_code": exc.code if isinstance(exc, DnsEventsAdapterError) else "DNS_EVENTS_STORE",
+            }
     is_owner = captured_owner_identity is not None
     if is_owner:
         try:
@@ -408,9 +434,10 @@ def run_external_connection_collector(
         "connection_id": resolved_connection_id,
         "integration_mode": integration_mode,
         "refresh_mode": refresh_mode,
+        **({"dns_events": dns_result} if dns_result is not None else {}),
         "dry_run": dry_run,
         "collected_at": _utc_timestamp(),
-        "payload_summary": _payload_summary(payload),
+        "payload_summary": {"status": "ok"} if dns_result is not None else _payload_summary(payload),
         "traffic_result": traffic_result,
     }
 

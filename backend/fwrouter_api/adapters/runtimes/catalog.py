@@ -7,8 +7,9 @@ Native installation and ownership proof are separate privileged contracts.
 
 from ..managed_components import MIHOMO_AVAILABLE, XRAY_AVAILABLE
 from . import base, vpn
+from fwrouter_api.core.private import load_family
 
-EXTRA_RUNTIMES: tuple[base.RuntimeAdapterRegistration, ...] = ()
+EXTRA_RUNTIMES: tuple[base.RuntimeAdapterRegistration, ...] = tuple(load_family("runtime"))
 
 
 def registrations(

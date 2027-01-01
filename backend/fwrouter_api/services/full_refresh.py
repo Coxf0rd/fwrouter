@@ -7,7 +7,6 @@ from fwrouter_api.services.jobs import JobLockConflictError
 from fwrouter_api.services.rules import submit_rules_full_update
 from fwrouter_api.services.subscription_pipeline import apply_subscription_refresh
 from fwrouter_api.services.system_subjects import request_system_subject_sync
-from fwrouter_api.services.external_connections_registry import list_external_connections
 from fwrouter_api.services.xray import sync_xray_subjects
 
 
@@ -20,12 +19,7 @@ def _run_subject_inventory_sync(*, requested_by: str) -> dict[str, Any]:
         input_data={
             "discover_docker": True,
             "discover_host": True,
-            "discover_external_ingress_providers": [
-                str(connection.get("runtime_type") or "").strip()
-                for connection in list_external_connections(enabled_only=True)
-                if str(connection.get("connection_type") or "") == "external_network_source"
-                and str(connection.get("runtime_type") or "").strip()
-            ],
+            "discover_external_ingress": True,
             "discover_xray": True,
         },
     )

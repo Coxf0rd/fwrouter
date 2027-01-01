@@ -55,12 +55,11 @@ def test_explicit_external_client_contract_is_not_transparent_policy(monkeypatch
     assert taxonomy.subject_needs_transparent_policy("external_network_client")
 
 
-def test_legacy_provider_subject_names_normalize_to_generic_types() -> None:
-    assert taxonomy.normalize_subject_type("tailscale_node") == "external_network_client"
-    assert taxonomy.normalize_subject_type("tailscale") == "external_network_client"
-    assert taxonomy.normalize_subject_type("xray") == "explicit_external_client"
-    assert taxonomy.subject_follows_global_mode("tailscale_node")
-    assert taxonomy.is_explicit_external_client_subject_type("xray")
+def test_noncanonical_subject_names_are_not_normalized() -> None:
+    assert taxonomy.normalize_subject_type("mesh_node") == "mesh_node"
+    assert taxonomy.normalize_subject_type("xray") == "xray"
+    assert not taxonomy.subject_follows_global_mode("mesh_node")
+    assert not taxonomy.is_explicit_external_client_subject_type("xray")
 
 
 def test_external_network_source_display_contract_is_taxonomy_derived(monkeypatch) -> None:
@@ -85,23 +84,14 @@ def test_watchdog_counter_prefixes_are_taxonomy_derived() -> None:
     assert "external_network_client_" in prefixes
     assert "host_" in prefixes
     assert "docker_" in prefixes
-    assert "tailscale_node_" not in prefixes
-    assert "tailscale_" not in prefixes
+    assert "mesh_node_" not in prefixes
+    assert "mesh_" not in prefixes
     assert "xray_" not in prefixes
 
 
-def test_legacy_tailscale_types_exclude_url_aliases_and_other_providers() -> None:
-    assert taxonomy.LEGACY_TAILSCALE_SUBJECT_TYPES == ("tailscale", "tailscale_node")
-    assert set(taxonomy.LEGACY_TAILSCALE_SUBJECT_TYPES).isdisjoint(
-        {*taxonomy.SUBJECT_TYPE_URL_ALIASES, "xray"}
-    )
-
-
-def test_stored_subject_types_for_filter_uses_canonical_legacy_registry() -> None:
-    assert taxonomy.stored_subject_types_for_filter("external_network_client") == (
-        "external_network_client", "tailscale", "tailscale_node")
-    assert taxonomy.stored_subject_types_for_filter("explicit_external_client") == (
-        "explicit_external_client", "xray")
+def test_stored_subject_types_for_filter_is_canonical_only() -> None:
+    assert taxonomy.stored_subject_types_for_filter("external_network_client") == ("external_network_client",)
+    assert taxonomy.stored_subject_types_for_filter("explicit_external_client") == ("explicit_external_client",)
     assert taxonomy.stored_subject_types_for_filter("lan") == ("lan",)
 
 
@@ -114,8 +104,8 @@ def test_ui_inventory_roles_match_stored_subject_types_without_url_aliases() -> 
         assert kinds == set(taxonomy.stored_subject_types_for_filter(canonical))
         for kind in kinds:
             assert ui._inventory_role_for_kind(kind) == role
-    assert ui._inventory_role_for_kind("tailscale-nodes") == "unknown"
-    assert ui._inventory_role_for_kind(" XRAY ") == "vless_client"
+    assert ui._inventory_role_for_kind("mesh-nodes") == "unknown"
+    assert ui._inventory_role_for_kind(" XRAY ") == "unknown"
     assert ui._normalize_inventory_role(" external_network ") == "external_network_source"
     assert ui._normalize_inventory_role("client_core") == "vless_client"
     assert ui._normalize_inventory_role("") == "all"

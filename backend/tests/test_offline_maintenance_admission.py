@@ -995,7 +995,7 @@ def test_offline_rebuild_rejects_unexported_durable_rows_before_backup(
         initialize_database()
         db_path = get_db_path()
         ledger_only = scenario == "historical-marker"
-        marker = ("bootstrap_discovered_tailscale_v1", "2026-08-27 12:00:00")
+        marker = ("bootstrap_discovered_mesh_v1", "2026-08-27 12:00:00")
         with closing(sqlite3.connect(db_path)) as connection:
             if ledger_only:
                 connection.execute(

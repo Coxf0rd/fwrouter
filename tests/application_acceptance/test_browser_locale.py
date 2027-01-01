@@ -482,12 +482,11 @@ def test_real_chromium_navigation_locale_and_settings_write(acceptance_stack, re
 def test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate(
     acceptance_stack, request, record_property,
 ):
-    from .test_core_provider_mihomo import _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source
+    from .test_core_provider_mihomo import _configure_provider, _seed_source
     from .joined_support import await_core_job
 
     stack = acceptance_stack
     api, bridge = stack["api"], stack["provider_bridge"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, enable = http_json(f"{api}/subscription/sources/{source_ref}/provider", method="POST",
@@ -560,7 +559,7 @@ def test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_can
             code, subscription = http_json(f"{api}/subscription")
             assert code == 200 and subscription.get("ok") is True, subscription
             assert subscription["data"]["subscription"]["vpn_auto_exclusive"]["source_ref"] == source_ref
-            code, servers = http_json(f"{api}/servers?inventory_state=active&limit=1000&include_provider_legacy=true")
+            code, servers = http_json(f"{api}/servers?inventory_state=active&limit=1000&include_provider_managed=true")
             assert code == 200 and servers.get("ok") is True, servers
             server_rows = servers.get("data", {}).get("servers", [])
             provider_row = next((item for item in server_rows if item.get("server_id") == logical_id), None)
@@ -626,7 +625,7 @@ def test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_can
                 ordinary_candidate.locator("xpath=..").click()
             response_summary = _bounded_browser_api_response(save.value)
             assert response_summary["status"] == 200, response_summary
-            code, after_servers = http_json(f"{api}/servers?inventory_state=active&limit=1000&include_provider_legacy=true")
+            code, after_servers = http_json(f"{api}/servers?inventory_state=active&limit=1000&include_provider_managed=true")
             assert code == 200 and after_servers.get("ok") is True, after_servers
             after_rows = after_servers.get("data", {}).get("servers", [])
             provider_after = next(item for item in after_rows if item.get("server_id") == logical_id)
@@ -732,9 +731,8 @@ def test_real_chromium_xray_client_editor_uses_api_jobs_and_native_readback(
     api, profile = stack["api"], stack["profile"]
     from .joined_support import await_core_job
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     provider_code, provider_enable = http_json(

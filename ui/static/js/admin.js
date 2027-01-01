@@ -845,9 +845,9 @@
 
   async function loadAutolistHistoryPingData(force = false) {
     const data = !dataStore
-      ? await fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_legacy=true", { cache: "no-store" })
-      : force ? await dataStore.getServers({ include_provider_legacy: true, force: true })
-        : await dataStore.getServers({ include_provider_legacy: true });
+      ? await fetchApiV2("/servers?inventory_state=active&limit=1000&include_provider_managed=true", { cache: "no-store" })
+      : force ? await dataStore.getServers({ include_provider_managed: true, force: true })
+        : await dataStore.getServers({ include_provider_managed: true });
     if (!Array.isArray(data?.servers)) throw new Error(t("state.apply_unconfirmed"));
     const seen = new Set();
     for (const server of data.servers) {
@@ -861,7 +861,7 @@
       if (id.startsWith("virtual:")) continue;
       const prefs = server.preferences || {};
       const editable = server.inventory_state === "active" && !prefs.manually_deleted_at
-        && !server.provider_managed_legacy && (!server.kind || isGlobalFixedTargetKind(server.kind));
+        && !server.provider_managed && (!server.kind || isGlobalFixedTargetKind(server.kind));
       if (editable && (typeof prefs.vpn_auto !== "boolean" || typeof prefs.global_list !== "boolean"
           || !Number.isInteger(prefs.vpn_auto_priority) || prefs.vpn_auto_priority < -1 || prefs.vpn_auto_priority > 5
           || !["auto", "manual", "legacy"].includes(prefs.vpn_auto_priority_origin))) {
@@ -869,11 +869,11 @@
       }
       catalog.set(id, {
         id, editable: editable && server.preferences_version_supported === true, preferences: prefs,
-        label: String(server.provider_managed_legacy ? (server.server_name || id)
+        label: String(server.provider_managed ? (server.server_name || id)
           : (server.provider_group_label || server.server_name || id)),
         kind: String(server.kind || ""),
         providerRoot: Boolean(server.provider_admin_group),
-        providerManagedLegacy: Boolean(server.provider_managed_legacy),
+        providerManaged: Boolean(server.provider_managed),
         vpnAutoExcluded: Boolean(server.vpn_auto_excluded),
         autoEligible: server.auto_eligible !== false,
         vpnAutoExclusiveSourceRef: String(server.vpn_auto_exclusive_source_ref || ""),
@@ -1939,7 +1939,7 @@
 
       const name = row.dataset.autoServerRow || "";
       if (!name) return;
-      if (autolistServerMeta.get(name)?.providerManagedLegacy) return;
+      if (autolistServerMeta.get(name)?.providerManaged) return;
 
       selectedAutolistServerKey = name;
       document.querySelectorAll("[data-auto-server-row]").forEach((candidate) => {

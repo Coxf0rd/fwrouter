@@ -650,7 +650,7 @@ def default_health_cache_applicable(role: str) -> bool:
         if (registration.adapter_id == external_id and registration.resolver is external_resolver
                 and registration.operations_factory is _no_runtime_operations):
             if any(_normalize_token(item.get("connection_type")) == RUNTIME_ID_EXTERNAL_VPN
-                   and (_normalize_token(item.get("replacement_target")) or RUNTIME_ID_MIHOMO) == target
+                   and _normalize_token(item.get("replacement_target")) == target
                    for item in list_external_connections(enabled_only=True)):
                 return False
             if peek_live_probe_cache(external_selection_cache_key(target, role)) is not None:

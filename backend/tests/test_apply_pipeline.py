@@ -35,9 +35,7 @@ from fwrouter_api.services.server_layout import SERVER_LAYOUT_CONTRACT_VERSION
 FORBIDDEN_SCRIPT_PATTERNS = (
     "flush ruleset",
     "iptables-restore",
-    "systemctl restart",
-    "docker restart",
-    "tailscale restart",
+    " restart",
 )
 
 
@@ -821,10 +819,7 @@ def test_dataplane_scripts_are_safe_owned_table_only(monkeypatch, tmp_path: Path
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     monorepo_root = Path(__file__).resolve().parents[2]
-    legacy_root = Path(__file__).resolve().parents[3]
     script_root = monorepo_root / "host/libexec/fwrouter"
-    if not script_root.exists():
-        script_root = legacy_root / "usr/local/libexec/fwrouter"
     scripts = [
         script_root / "dataplane-check.sh",
         script_root / "dataplane-apply.sh",
@@ -1070,7 +1065,8 @@ def test_apply_pipeline_requires_existing_job_for_fk(monkeypatch, tmp_path: Path
     assert count == 0
 
 
-def test_render_owned_table_candidate_classifies_tailscale_exit_node_payload(
+def test_render_owned_table_candidate_classifies_mesh_exit_node_payload(
+    mesh_ingress,
     isolated_host_observations,
 ) -> None:
     manifest = {
@@ -1104,8 +1100,8 @@ def test_render_owned_table_candidate_classifies_tailscale_exit_node_payload(
 
     candidate = render_owned_table_candidate(manifest)
 
-    assert 'iifname "tailscale0" accept comment "immunity: tailscale ingress"' not in candidate
-    assert 'oifname "tailscale0" accept comment "immunity: tailscale egress"' in candidate
+    assert 'iifname "mesh0" accept comment "immunity: mesh ingress"' not in candidate
+    assert 'oifname "mesh0" accept comment "immunity: mesh egress"' in candidate
 
 
 def test_render_owned_table_candidate_uses_auto_merge_for_interval_sets(
@@ -1679,9 +1675,9 @@ def test_render_owned_table_candidate_blocks_disabled_host_network_docker_listen
         },
         "subjects": [
             {
-                "subject_id": "docker:compose:homeassistant",
+                "subject_id": "docker:compose:automation-hub",
                 "subject_type": "docker",
-                "display_name": "homeassistant",
+                "display_name": "automation-hub",
                 "desired_mode": "disabled",
                 "effective_mode": "disabled",
                 "is_active": True,
@@ -1699,7 +1695,7 @@ def test_render_owned_table_candidate_blocks_disabled_host_network_docker_listen
     input_chain = _chain_block(candidate, "input")
 
     assert 'iifname "lo" meta l4proto tcp tcp dport 8123 accept' in input_chain
-    assert 'iifname != "lo" meta l4proto tcp tcp dport 8123 reject comment "disabled service listener: docker:compose:homeassistant"' in input_chain
+    assert 'iifname != "lo" meta l4proto tcp tcp dport 8123 reject comment "disabled service listener: docker:compose:automation-hub"' in input_chain
 
 
 def test_render_owned_table_candidate_blocks_disabled_bridge_docker_in_both_directions(
@@ -1809,9 +1805,9 @@ def test_build_dataplane_manifest_carries_network_listeners_for_disabled_subject
         },
         subjects=[
             {
-                "subject_id": "docker:compose:homeassistant",
+                "subject_id": "docker:compose:automation-hub",
                 "subject_type": "docker",
-                "display_name": "homeassistant",
+                "display_name": "automation-hub",
                 "desired_mode": "disabled",
                 "applied_mode": "disabled",
                 "runtime_state": "running",
@@ -2223,26 +2219,21 @@ def test_build_dataplane_manifest_ignores_vless_forced_vpn_for_transparent_polic
         subjects=[
             {
                 "subject_id": "xray:test-client",
-                "subject_type": "xray",
+                "subject_type": "explicit_external_client",
+                "implementation_kind": "xray",
                 "display_name": "Subscription client",
                 "desired_mode": "enabled",
                 "applied_mode": None,
                 "runtime_state": "active",
                 "is_active": True,
-                "effective_state": {
-                    "effective_mode": "forced_vpn",
-                    "mode_source": "xray_runtime",
-                    "dataplane_path": "vpn",
-                    "selected_server_id": "vpn-auto",
-                    "selected_server_source": "xray_binding",
-                    "runtime_enforcement": {},
-                    "scoped_runtime": {},
-                },
             }
         ],
         extra={"rules_effective": {"rules": []}},
     )
 
+    client, = manifest["subjects"]
+    assert client["effective_mode"] == "forced_vpn"
+    assert client["dataplane_path"] == "vpn"
     assert manifest["summary"]["requires_vpn_policy_routing"] is False
     assert manifest["global_preflight"]["vpn_policy_required"] is False
     assert manifest["vpn_contour"] is None
@@ -2282,7 +2273,8 @@ def test_render_owned_table_candidate_does_not_infer_transparent_vpn_requirement
         "subjects": [
             {
                 "subject_id": "xray:test-client",
-                "subject_type": "xray",
+                "subject_type": "explicit_external_client",
+                "implementation_kind": "xray",
                 "is_active": True,
                 "dataplane_path": "vpn",
                 "effective_state": {

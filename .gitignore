@@ -64,3 +64,11 @@ AGENTS.md
 .DS_Store
 *.swp
 *.swo
+
+# Site-specific integration kept outside distributed source
+/integrations/homeassistant/
+
+# Local extensions and working documentation
+/.private/
+/knowledge/
+/docs/

@@ -2,31 +2,36 @@
 (function () {
   const t = (key) => window.FwrouterI18n?.t(key) || key;
 
+  const domainCategories = {
+    local_client: "local_client",
+    lan: "local_client",
+    lan_client: "local_client",
+    external_client: "external_client",
+    explicit_external_client: "external_client",
+    vless_client: "external_client",
+    xray: "external_client",
+    external_network_source: "external_network_source",
+    external_network_client: "external_network_source",
+    service: "service",
+    docker: "service",
+    docker_runtime: "service",
+    host: "service",
+    host_runtime: "service",
+    infrastructure: "infrastructure",
+    fwrouter: "infrastructure",
+    router_core: "infrastructure",
+  };
+
   function subjectDomainCategory(value) {
-    const raw = typeof value === "object" && value !== null
-      ? String(value.domain_category || value.subject_role || value.inventory_role || value.implementation_kind || "").toLowerCase()
-      : String(value || "").toLowerCase();
-    return ({
-      local_client: "local_client",
-      lan: "local_client",
-      lan_client: "local_client",
-      external_client: "external_client",
-      explicit_external_client: "external_client",
-      vless_client: "external_client",
-      xray: "external_client",
-      external_network_source: "external_network_source",
-      external_network_client: "external_network_source",
-      tailscale: "external_network_source",
-      tailscale_node: "external_network_source",
-      service: "service",
-      docker: "service",
-      docker_runtime: "service",
-      host: "service",
-      host_runtime: "service",
-      infrastructure: "infrastructure",
-      fwrouter: "infrastructure",
-      router_core: "infrastructure",
-    }[raw] || "local_client");
+    const candidates = value && typeof value === "object"
+      ? [value.domain_category, value.subject_role, value.inventory_role, value.subject_type, value.kind, value.implementation_kind]
+      : [value];
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const key = candidate.trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(domainCategories, key)) return domainCategories[key];
+    }
+    return "local_client";
   }
 
   function domainCategoryLabel(category) {
@@ -40,21 +45,24 @@
     }[value] || t("subject.kind.client"));
   }
 
+  const implementationLabels = {
+    lan: "LAN",
+    xray: "Xray/VLESS",
+    explicit_external_client: "Xray/VLESS",
+    docker: "Docker",
+    host: "Host",
+    fwrouter: "FWRouter",
+    mihomo: "Mihomo",
+  };
+
   function implementationLabel(value) {
-    const raw = typeof value === "object" && value !== null
-      ? String(value.implementation_label || value.implementation_kind || value.subject_type || "").toLowerCase()
-      : String(value || "").toLowerCase();
-    return ({
-      lan: "LAN",
-      xray: "Xray/VLESS",
-      explicit_external_client: "Xray/VLESS",
-      tailscale: "Tailscale",
-      tailscale_node: "Tailscale",
-      docker: "Docker",
-      host: "Host",
-      fwrouter: "FWRouter",
-      mihomo: "Mihomo",
-    }[raw] || String(value?.implementation_label || value || "").trim());
+    const label = value?.implementation_label;
+    if (typeof label === "string" && label.trim()) return label.trim();
+    const kind = typeof value === "string" ? value : value?.implementation_kind || value?.subject_type;
+    if (typeof kind !== "string") return "";
+    const key = kind.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(implementationLabels, key)
+      ? implementationLabels[key] : kind.trim();
   }
 
   function settingsSubjectKindLabel(kind) {

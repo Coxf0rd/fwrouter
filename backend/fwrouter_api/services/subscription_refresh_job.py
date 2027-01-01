@@ -8,7 +8,7 @@ from fwrouter_api.jobs.manager import JobManager
 from fwrouter_api.services.jobs import update_job_running_result
 from fwrouter_api.services.subscription import (
     DELETE_JOB_ID,
-    compact_subscription_metadata,
+    public_subscription_state,
     delete_subscription_source_intent,
     redact_subscription_public_value,
     resume_subscription_source_delete,
@@ -32,21 +32,6 @@ SUBSCRIPTION_REFRESH_STAGES = [
     "apply_runtime",
     "verify",
 ]
-
-
-def _redact_subscription_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
-    if state is None:
-        return None
-
-    public = dict(state)
-    public["url_saved"] = bool(public.get("url"))
-    public.pop("url", None)
-
-    metadata = public.get("metadata")
-    if isinstance(metadata, dict):
-        public["metadata"] = compact_subscription_metadata(metadata, redact_urls=True)
-
-    return redact_subscription_public_value(public)
 
 
 def _redact_validation(validation: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -81,7 +66,7 @@ def _redact_subscription_refresh_result(result: dict[str, Any]) -> dict[str, Any
     refresh = dict(public.get("refresh") or {})
 
     refresh["validation"] = _redact_validation(refresh.get("validation"))
-    refresh["state"] = _redact_subscription_state(refresh.get("state"))
+    refresh["state"] = public_subscription_state(refresh.get("state"))
     refresh["refresh"] = _redact_adapter_refresh(refresh.get("refresh"))
 
     batch = refresh.get("batch")

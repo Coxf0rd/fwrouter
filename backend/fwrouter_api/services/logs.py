@@ -181,7 +181,11 @@ def write_operational_log(
     if causation_id:
         context["causation_id"] = str(causation_id)
     safe_component = str(component or (details or {}).get("component") or "fwrouter-api")
-    category = str(event_category or (details or {}).get("event_category") or classify_event(event_type, details=details))
+    code = str(event_code or (details or {}).get("event_code") or event_type)
+    category = classify_event(
+        event_type, event_code=code,
+        details={**(details or {}), "event_category": event_category} if event_category else details,
+    )
     canonical = apply_attribution(details or {})
     if not str(event_code or canonical.get("event_code") or "").strip():
         canonical["event_code_compatibility"] = "legacy_event_type"
@@ -197,7 +201,7 @@ def write_operational_log(
         severity=level,
         component=safe_component,
         event_category=category,
-        event_code=str(event_code or (details or {}).get("event_code") or event_type),
+        event_code=code,
         event_type=event_type,
         api_identity_snapshot=canonical.get("api_identity") if isinstance(canonical.get("api_identity"), dict) else None,
         server_api_request_id=canonical.get("api_request_id") if isinstance(canonical.get("api_request_id"), str) else None,
@@ -314,6 +318,10 @@ def write_operational_log_in_connection(
     details = apply_attribution(details or {})
     if not str(details.get("event_code") or "").strip():
         details["event_code_compatibility"] = "legacy_event_type"
+    code = str(details.get("event_code") or event_type)
+    event_category = classify_event(
+        event_type, event_code=code, details={**details, "event_category": event_category},
+    )
     canonical = normalize_event_details(
         details,
         event_id=event_id,
@@ -321,7 +329,7 @@ def write_operational_log_in_connection(
         severity=level,
         component=component,
         event_category=event_category,
-        event_code=str(details.get("event_code") or event_type),
+        event_code=code,
         event_type=event_type,
         api_identity_snapshot=details.get("api_identity") if isinstance(details.get("api_identity"), dict) else None,
         server_api_request_id=details.get("api_request_id") if isinstance(details.get("api_request_id"), str) else None,

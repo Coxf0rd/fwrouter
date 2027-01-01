@@ -6,6 +6,7 @@ activate anything. Runtime dispatch must still select and fence the current owne
 """
 from __future__ import annotations
 
+from fwrouter_api.adapters.dns_events import dns_events_registry
 from fwrouter_api.adapters.external_services.catalog import EXTERNAL_REGISTRY
 from fwrouter_api.adapters.metrics import metrics_registry
 from fwrouter_api.adapters.metrics.sinks import metrics_sink_registry
@@ -22,6 +23,6 @@ def discover_adapter_registry() -> AdapterRegistry:
     return AdapterRegistry((
         *runtime_registry().discover(), *protocol_registry().discover(),
         *SUBSCRIPTION_REGISTRY.discover(), *PROVIDER_REGISTRY.discover(),
-        *SOURCES.registry.discover(), *metrics_registry().discover(),
+        *SOURCES.registry.discover(), *metrics_registry().discover(), *dns_events_registry().discover(),
         *EXTERNAL_REGISTRY.discover(), *metrics_sink_registry().discover(),
     ))

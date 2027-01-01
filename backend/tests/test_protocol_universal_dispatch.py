@@ -8,7 +8,7 @@ import pytest
 
 from fwrouter_api.adapters.protocol_integration import integration_for_proxy
 from fwrouter_api.adapters.provider_base import ProviderError
-from fwrouter_api.adapters.stealthsurf_protocols import parse_material
+from _example_provider import parse_material
 from fwrouter_api.adapters.subscription import SubscriptionRefreshStatus, parse_subscription_payload
 
 
@@ -167,15 +167,15 @@ def test_provider_managed_and_ordinary_inputs_share_the_same_family_normalizatio
 def test_protocol_adapter_modules_have_no_provider_or_subscription_ownership_imports() -> None:
     root = Path(__file__).parents[1] / "fwrouter_api" / "adapters"
     files = [root / "protocol_integration.py", *sorted((root / "protocols").glob("*.py"))]
-    prohibited_roots = {"stealthsurf", "provider_managed", "provider_adapters", "subscription"}
+    prohibited_roots = {"providers", "provider_managed", "provider_adapters", "subscription"}
 
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                imported = {alias.name.split(".")[-1] for alias in node.names}
+                imported = {part for alias in node.names for part in alias.name.split(".")}
             elif isinstance(node, ast.ImportFrom):
-                imported = {(node.module or "").split(".")[-1]}
+                imported = set((node.module or "").split(".")) | {alias.name for alias in node.names}
             else:
                 continue
             assert not (imported & prohibited_roots), f"provider/source coupling in {path.name}"

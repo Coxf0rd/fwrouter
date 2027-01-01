@@ -1,0 +1,7 @@
+**
+!backend/fwrouter_api/adapters/dns_events_contract.py
+!integrations/fw-metrics/app.py
+!integrations/fw-metrics/observations.py
+!integrations/fw-metrics/dns_inputs/*.py
+!backend/fwrouter_api/adapters/metrics_contract.py
+!integrations/fw-metrics/client_metrics.py

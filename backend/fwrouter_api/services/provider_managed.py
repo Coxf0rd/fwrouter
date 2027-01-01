@@ -306,13 +306,13 @@ def provider_projection() -> dict[str, Any]:
     state = get_subscription_state()
     sources = _subscription_sources(state.get("metadata"))
     refs = {_source_id(str(item["url"])) for item in sources if item.get("url")}
-    if state.get("url"):
-        refs.add(_source_id(state["url"]))
     existing = {b["source_ref"] for b in bindings}
     bindings.extend({"source_ref": ref, "enabled": False, "configured": False, "members": [],
                      "supported_protocols": [], "last_outcome": "disabled"} for ref in sorted(refs-existing))
     selected = {item["provider_id"] for item in bindings if item.get("enabled") and item.get("provider_id")}
-    metrics = {provider: provider_metrics(provider) for provider in sorted(selected or {DEFAULT_PROVIDER_ID})}
+    if not selected and DEFAULT_PROVIDER_ID:
+        selected.add(DEFAULT_PROVIDER_ID)
+    metrics = {provider: provider_metrics(provider) for provider in sorted(selected)}
     return {"bindings": bindings, "configured": True, "providers": provider_choices(),
             "default_provider_id": DEFAULT_PROVIDER_ID,
             "effective_override": "emergency_direct" if emergency_override() else None,

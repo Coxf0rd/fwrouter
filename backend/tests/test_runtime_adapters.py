@@ -4,6 +4,7 @@ from pathlib import Path
 from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
 
 import pytest
+from _example_provider import provider_catalog as provider_catalog
 
 from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.db.connection import db_session
@@ -1360,9 +1361,9 @@ def test_external_owner_resolution_keeps_replacement_targets_separate(monkeypatc
     records = [
         row("Link.Hidden", "Node.Visible", "mihomo", 11001, 11002),
         row("Link.Partial", "Node.Partial", "synthetic", 12001),
-        # A blank target on a record is a legacy Mihomo replacement only.
+        row("Link.Unassigned", "Node.Unassigned", "", 12501, 12502),
         row(
-            "Link.Main", "Node.Main", "", 13001, 13002,
+            "Link.Main", "Node.Main", "mihomo", 13001, 13002,
             full_tcp_redir_port=13003, full_udp_tproxy_port=13004,
         ),
         other,
@@ -1560,8 +1561,8 @@ def test_external_owner_cache_follows_committed_registry_changes(monkeypatch, tm
     assert peek(_MIHOMO_OWNER_KEY) == (None, 102.0)
     assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
 
-    mihomo = _external_row_for_freshness("")
-    assert registry.upsert_external_connection_record(mihomo)["replacement_target"] == ""
+    mihomo = _external_row_for_freshness("mihomo")
+    assert registry.upsert_external_connection_record(mihomo)["replacement_target"] == "mihomo"
     assert peek(_MIHOMO_OWNER_KEY) is None
     assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
     assert reconcile()["external_vpn_module"]["connection_id"] == "external-owner"
@@ -1581,7 +1582,7 @@ def test_external_owner_cache_follows_committed_registry_changes(monkeypatch, tm
         scoped.setattr(events, "write_audit_event", fail_audit)
         with pytest.raises(RuntimeError, match="synthetic audit failure"):
             registry.upsert_external_connection_record(xray)
-    assert registry.get_external_connection("external-owner")["replacement_target"] == ""
+    assert registry.get_external_connection("external-owner")["replacement_target"] == "mihomo"
     assert peek(_MIHOMO_OWNER_KEY)[0] is cached_mihomo[0]
     assert peek(_XRAY_OWNER_KEY) == (None, 102.0)
 
@@ -1802,7 +1803,8 @@ def test_compatible_resolver_uses_registration_capabilities(monkeypatch, descrip
     assert adapter["capabilities"] == ["health"]
 
 
-def test_discovery_is_pure_and_scoped_by_family(monkeypatch):
+@pytest.mark.usefixtures("provider_catalog")
+def test_discovery_is_pure_and_scoped_by_family(monkeypatch, mesh_ingress):
     from fwrouter_api.services import runtime_adapters, adapter_catalog
     from fwrouter_api.adapters.registry import AdapterContractError, AdapterManifest, AdapterRegistry
 
@@ -1821,8 +1823,8 @@ def test_discovery_is_pure_and_scoped_by_family(monkeypatch):
     keys = [(item.family, item.adapter_id) for item in entries]
     assert keys == sorted(set(keys))
     for key in (("runtime.probe", "vless"), ("protocol", "vless"), ("metrics", "standard_http_v1"),
-                ("subscription", "clash_yaml"), ("provider", "stealthsurf"),
-                ("external.client", "xray"), ("external.ingress", "tailscale")):
+                ("subscription", "clash_yaml"), ("provider", "example"),
+                ("external.client", "xray"), ("external.ingress", "mesh")):
         assert key in keys
     assert registry.select("protocol", "vless", requires=("parse_uri",)).contract_version == 1
     assert registry.select("runtime.probe", "vless", requires=("health",)).required == frozenset()

@@ -7,7 +7,6 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.events import safe_human_label, write_audit_event
 from fwrouter_api.services.subject_taxonomy import (
-    SUBJECT_TYPE_URL_ALIASES,
     normalize_subject_type,
     stored_subject_types_for_filter,
 )
@@ -20,19 +19,10 @@ DETAIL_TABLE_BY_TYPE = {
     "host": "subject_host",
     "fwrouter": "subject_fwrouter",
 }
-SUBJECT_TYPE_FILTER_ALIASES = SUBJECT_TYPE_URL_ALIASES
 
 
 def canonical_subject_type(subject_type: str | None) -> str | None:
-    if subject_type is None:
-        return None
-
-    normalized = subject_type.strip().lower()
-    if not normalized:
-        return None
-
-    aliased = SUBJECT_TYPE_FILTER_ALIASES.get(normalized, normalized)
-    return normalize_subject_type(aliased)
+    return normalize_subject_type(subject_type) or None
 
 
 def _json_loads(value: str | None) -> dict[str, Any] | None:
@@ -198,25 +188,27 @@ def find_subject_by_ip(ip_address: str) -> dict[str, Any] | None:
                 WHERE s.is_active = 1
                   AND s.is_deleted = 0
                   AND s.subject_role = 'external_network_source'
-                  AND (
-                      json_extract(s.metadata_json, '$.detail.provider_ip') = ?
-                      OR json_extract(s.metadata_json, '$.detail.ip_address') = ?
-                      OR json_extract(s.metadata_json, '$.detail.tailscale_ip') = ?
-                  )
+                  AND CASE WHEN json_valid(s.metadata_json) THEN
+                      ? IN (
+                          json_extract(s.metadata_json, '$.detail.provider_ip'),
+                          json_extract(s.metadata_json, '$.detail.ip_address')
+                      )
+                  END
                 ORDER BY COALESCE(s.last_seen_at, s.updated_at, s.created_at) DESC
                 LIMIT 1
                 """,
-                (normalized_ip, normalized_ip, normalized_ip),
+                (normalized_ip,),
             ).fetchone()
 
-    if row is not None:
-        subject = _row_to_subject(row)
-        subject["detail"] = get_subject_detail(
-            subject_id=subject["subject_id"],
-            subject_type=subject["subject_type"],
-        )
-        return subject
-    return None
+    if row is None:
+        return None
+    subject = _row_to_subject(row)
+    if subject["subject_type"] in DETAIL_TABLE_BY_TYPE:
+        subject["detail"] = get_subject_detail(subject["subject_id"], subject["subject_type"])
+    else:
+        # Keep external details tied to the same metadata that matched the IP.
+        subject["detail"] = _metadata_detail(subject)
+    return subject
 
 
 _ALIAS_UNSET = object()

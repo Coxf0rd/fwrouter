@@ -9,12 +9,12 @@ import re
 from typing import Any
 
 from ..registry import CONTRACT_VERSION, AdapterContractError, AdapterManifest, AdapterRegistry
-from .management import EXTERNAL_MANAGEMENT_ADAPTERS
+from fwrouter_api.core.private import load_family
+from .management import EXTERNAL_MANAGEMENT_ADAPTERS as BUILTIN_EXTERNAL_MANAGEMENT_ADAPTERS
 from .payloads import PAYLOAD_REGISTRY
-from .tailscale import TAILSCALE_INGRESS_PROVIDER
 from . import xray_client
 
-EXTERNAL_INGRESS_ADAPTERS = (TAILSCALE_INGRESS_PROVIDER,)
+EXTERNAL_INGRESS_ADAPTERS = tuple(load_family("external.ingress"))
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,11 @@ class ClientAdapter:
 
 EXTERNAL_CLIENT_ADAPTERS = (
     ClientAdapter(xray_client.XRAY_CLIENT_PROVIDER, xray_client.read_bindings, xray_client.materialize),
+    *load_family("external.client"),
+)
+EXTERNAL_MANAGEMENT_ADAPTERS = (
+    *BUILTIN_EXTERNAL_MANAGEMENT_ADAPTERS,
+    *load_family("external.management"),
 )
 
 
@@ -38,6 +43,8 @@ def client_adapter_for(contract: dict[str, Any] | None) -> ClientAdapter | None:
 def _validate_catalog() -> None:
     modules = set()
     for item in EXTERNAL_INGRESS_ADAPTERS:
+        if not isinstance(item, dict) or not isinstance(item.get("provider"), str):
+            raise AdapterContractError("ADAPTER_REGISTRATION_INVALID")
         module = item.get("module_concept") or item["provider"]
         if module in modules or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", module):
             raise AdapterContractError("ADAPTER_MODULE_INVALID")
@@ -54,9 +61,18 @@ def _validate_catalog() -> None:
         )):
             raise AdapterContractError("ADAPTER_DNS_INVALID")
     for adapter in EXTERNAL_CLIENT_ADAPTERS:
-        if (adapter.contract["subject_type"] != "explicit_external_client"
+        if not isinstance(adapter, ClientAdapter):
+            raise AdapterContractError("ADAPTER_REGISTRATION_INVALID")
+        if (not isinstance(adapter.contract, dict)
+                or adapter.contract.get("subject_type") != "explicit_external_client"
                 or not adapter.contract.get("runtime_binding")
                 or not callable(adapter.read_bindings) or not callable(adapter.materialize)):
+            raise AdapterContractError("ADAPTER_REGISTRATION_INVALID")
+    for item in EXTERNAL_MANAGEMENT_ADAPTERS:
+        if (not isinstance(item, dict)
+                or not isinstance(item.get("adapter_id"), str)
+                or not isinstance(item.get("capabilities"), (tuple, list, frozenset, set))
+                or not isinstance(item.get("contract_version"), int)):
             raise AdapterContractError("ADAPTER_REGISTRATION_INVALID")
     for group in (EXTERNAL_INGRESS_ADAPTERS, tuple(item.contract for item in EXTERNAL_CLIENT_ADAPTERS)):
         kinds = [item.get("implementation_kind") or item["provider"] for item in group]

@@ -28,19 +28,19 @@ from fwrouter_api.services.subscription_profiles import (
 )
 from fwrouter_api.services.xray_admission_config_proof import (
     _fixed_listener_history_match,
-    _legacy_mihomo_candidate_matches,
-    _legacy_xray_candidate_matches_active,
+    _mihomo_candidate_matches,
+    _xray_candidate_matches_active,
 )
 from fwrouter_api.services.xray_bindings import _applied_handoff_assignments
 from fwrouter_api.services.xray_generation_observation import (
     capture_generation_selection as _capture_generation_auto_selection,
-    collect_core_native_proof as _collect_legacy_admission_core_native_proof,
+    collect_core_native_proof as _collect_generation_admission_core_native_proof,
     fixed_generation_context_matches as _fixed_xray_generation_context_matches,
     fixed_routing_projection as _fixed_xray_routing_projection,
     fixed_routing_snapshot_matches as _fixed_xray_routing_snapshot_matches,
-    legacy_admission_source_fingerprint as _legacy_admission_source_fingerprint,
-    legacy_core_runtime_fingerprint as _legacy_admission_core_runtime_fingerprint,
-    legacy_core_unavailable_reason as _legacy_admission_core_unavailable_reason,
+    generation_admission_source_fingerprint as _generation_admission_source_fingerprint,
+    generation_core_runtime_fingerprint as _generation_admission_core_runtime_fingerprint,
+    generation_core_unavailable_reason as _generation_admission_core_unavailable_reason,
 )
 from fwrouter_api.services.xray_generation_views import (
     bindings_artifact_parity as _current_bindings_artifact_parity,
@@ -56,7 +56,7 @@ from fwrouter_api.services.xray_profile_planning import (
 from fwrouter_api.services.xray_runtime_state import _module_state
 
 __all__ = [
-    "collect_legacy_inventory_proof",
+    "collect_inventory_proof",
     "log_input_context_change",
     "prepare_native_candidates",
     "summarize_input_context",
@@ -474,7 +474,7 @@ def prepare_native_candidates(
         ),
     }
 
-def collect_legacy_inventory_proof(
+def collect_inventory_proof(
     adapter: Any,
     *,
     expected_digest: str,
@@ -512,15 +512,15 @@ def collect_legacy_inventory_proof(
     try:
         with db_session() as connection:
             digest, count = _subscription_inventory_digest(connection)
-            source_now = _legacy_admission_source_fingerprint(connection)
+            source_now = _generation_admission_source_fingerprint(connection)
             selection = read_selection_fence(connection)
-            core_unavailable = _legacy_admission_core_unavailable_reason(connection)
-            core_runtime_fingerprint = _legacy_admission_core_runtime_fingerprint(connection)
+            core_unavailable = _generation_admission_core_unavailable_reason(connection)
+            core_runtime_fingerprint = _generation_admission_core_runtime_fingerprint(connection)
         if digest != expected_digest or count <= 0 or source_now != source_fingerprint:
             return {"ok": False, "reason": "durable_source_changed"}
         if core_unavailable is not None:
             return {"ok": False, "reason": core_unavailable}
-        core_native_proof = _collect_legacy_admission_core_native_proof()
+        core_native_proof = _collect_generation_admission_core_native_proof()
         if core_native_proof.get("ok") is not True:
             return {"ok": False, "reason": core_native_proof.get("reason", "core_native_enforcement_unproven")}
         if not callable(getattr(adapter, "stage_subscription_generation", None)):
@@ -612,7 +612,7 @@ def collect_legacy_inventory_proof(
         artifact_ok, bindings_artifact_sha = _current_bindings_artifact_parity(bindings, modes)
         if not artifact_ok:
             return {"ok": False, "reason": "xray_bindings_artifact_mismatch"}
-        with tempfile.TemporaryDirectory(prefix="fwrouter-legacy-admission-") as raw_dir:
+        with tempfile.TemporaryDirectory(prefix="fwrouter-generation-admission-") as raw_dir:
             private_dir = Path(raw_dir)
             private_dir.chmod(0o700)
             xray_candidate = private_dir / "xray-candidate.json"
@@ -623,7 +623,7 @@ def collect_legacy_inventory_proof(
             )
             if not staged.ok:
                 return {"ok": False, "reason": "xray_candidate_native_validation_failed"}
-            if not _legacy_xray_candidate_matches_active(xray_path, xray_candidate):
+            if not _xray_candidate_matches_active(xray_path, xray_candidate):
                 return {"ok": False, "reason": "xray_candidate_differs_from_active"}
             expected_ids = sorted((str(item[0]), str(item[1])) for item in staged.details.get("expected_client_identities", []))
             loaded_ids = sorted((str(pair[0]), str(pair[1])) for pair in adapter.list_loaded_client_identities())
@@ -652,7 +652,7 @@ def collect_legacy_inventory_proof(
             )
             if not local_validation.get("ok"):
                 return {"ok": False, "reason": "mihomo_candidate_validation_failed"}
-            if not _legacy_mihomo_candidate_matches(mihomo_path, mihomo_candidate):
+            if not _mihomo_candidate_matches(mihomo_path, mihomo_candidate):
                 return {"ok": False, "reason": "mihomo_candidate_differs_from_active"}
             native = _native_udp_policy_proof()
             if not (
@@ -664,11 +664,11 @@ def collect_legacy_inventory_proof(
                 return {"ok": False, "reason": "mihomo_native_policy_unproven"}
         # Detect source/runtime changes that occurred while expensive native
         # readbacks were in flight. The caller repeats CAS at marker promotion.
-        core_native_recheck = _collect_legacy_admission_core_native_proof()
+        core_native_recheck = _collect_generation_admission_core_native_proof()
         if (
-            _legacy_admission_source_fingerprint() != source_fingerprint
-            or _legacy_admission_core_unavailable_reason() is not None
-            or _legacy_admission_core_runtime_fingerprint() != core_runtime_fingerprint
+            _generation_admission_source_fingerprint() != source_fingerprint
+            or _generation_admission_core_unavailable_reason() is not None
+            or _generation_admission_core_runtime_fingerprint() != core_runtime_fingerprint
             or _capture_generation_auto_selection() != expected_selection
             or adapter.get_runtime_incarnation() != xray_incarnation
             or adapter.get_runtime_config_sha256() != active_xray_sha

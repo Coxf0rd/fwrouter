@@ -55,12 +55,12 @@ def list_monthly_traffic_endpoint(
     subject_id: str | None = None,
     period_month: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    source: str = Query(default="selected", pattern="^(selected|external|legacy)$"),
+    source: str = Query(default="selected", pattern="^(selected|external)$"),
 ) -> ApiResponse:
     try:
-        owner = get_external_traffic_accounting_owner() if source != "legacy" else None
+        owner = get_external_traffic_accounting_owner()
         owner_identity = _traffic_owner_identity(owner)
-        if owner and source != "legacy":
+        if owner:
             monthly = get_external_traffic_monthly()
             rows = monthly_rows_from_snapshot(monthly, subject_id=subject_id, period_month=period_month, limit=limit)
             source_meta = {key: monthly.get(key) for key in (
@@ -69,7 +69,7 @@ def list_monthly_traffic_endpoint(
         else:
             rows = list_monthly_traffic(subject_id=subject_id, period_month=period_month, limit=limit, source=source)
             source_meta = {"source": "fwrouter", "source_state": "available"}
-        if source != "legacy" and _traffic_owner_identity(get_external_traffic_accounting_owner()) != owner_identity:
+        if _traffic_owner_identity(get_external_traffic_accounting_owner()) != owner_identity:
             raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
     except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable):
         return ApiResponse(ok=False, data={"traffic_monthly": [], "source_state": "unavailable"},
@@ -79,7 +79,7 @@ def list_monthly_traffic_endpoint(
 
 @router.get("/traffic/native-bindings", response_model=ApiResponse, summary="Export native traffic counter bindings")
 def native_traffic_bindings_endpoint() -> ApiResponse:
-    return ApiResponse(ok=True, data=native_traffic_bindings())
+    return ApiResponse(ok=True, data=native_traffic_bindings(include_clients=True))
 
 
 @router.get("/traffic/native-xray", response_model=ApiResponse, summary="Export read-only Xray traffic counters")

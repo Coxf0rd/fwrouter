@@ -4,6 +4,7 @@ from fwrouter_api.db.connection import initialize_database
 
 
 import json
+import sqlite3
 
 import pytest
 from pathlib import Path
@@ -13,6 +14,7 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.adapters.xray import XrayClient
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
 from fwrouter_api.services.subject_inventory import sync_subject_inventory
+from fwrouter_api.services.system_subject_migration import upgrade_subject_identities
 from fwrouter_api.services.subjects import find_subject_by_ip, list_subjects, update_subject_alias
 
 
@@ -39,17 +41,18 @@ def test_subject_inventory_sync_imports_docker_and_lan(monkeypatch, tmp_path: Pa
     initialize_database()
 
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
+        if script_id == "docker_inventory":
             return _FakeScriptResult(
-                "docker_ps",
+                "docker_inventory",
                 json.dumps(
                     {
-                        "ID": "abc",
+                        "ID": "a" * 12,
+                        "Inspect": {"Id": "a" * 64},
                         "Image": "ghcr.io/example/app:latest",
-                        "Names": "homeassistant",
+                        "Names": "automation-hub",
                         "Labels": {
                             "com.docker.compose.project": "compose",
-                            "com.docker.compose.service": "homeassistant",
+                            "com.docker.compose.service": "automation-hub",
                         },
                         "State": "running",
                     }
@@ -71,7 +74,7 @@ def test_subject_inventory_sync_imports_docker_and_lan(monkeypatch, tmp_path: Pa
     lan_subjects = list_subjects(subject_type="lan")
     assert len(docker_subjects) == 1
     assert any(subject["display_name"] == "phone" for subject in lan_subjects)
-    assert docker_subjects[0]["display_name"] == "homeassistant"
+    assert docker_subjects[0]["display_name"] == "automation-hub"
 
 
 def test_subject_inventory_sync_preserves_manual_lan_alias(monkeypatch, tmp_path: Path) -> None:
@@ -202,6 +205,18 @@ def test_find_subject_by_ip_uses_direct_active_detail_lookup(monkeypatch, tmp_pa
             ),
         )
 
+        connection.executemany(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, stable_key, desired_mode,
+                   is_active, is_deleted, metadata_json
+               ) VALUES (?, 'external_network_client', 'external_network_source', ?, 'global', 1, 0, ?)""",
+            [
+                ("malformed", "bad", '{"detail":'),
+                ("fallback", "ip", '{"detail":{"ip_address":"192.0.2.7"}}'),
+                ("shared", "shared", '{"detail":{"provider_ip":"192.168.0.10"}}'),
+            ],
+        )
+
     lan = find_subject_by_ip("192.168.0.10")
     external = find_subject_by_ip("100.64.0.10")
 
@@ -212,22 +227,25 @@ def test_find_subject_by_ip_uses_direct_active_detail_lookup(monkeypatch, tmp_pa
     assert external is not None
     assert external["subject_id"] == "connection-a:active"
     assert external["detail"]["hostname"] == "active-external"
+    assert find_subject_by_ip("192.0.2.7")["subject_id"] == "fallback"
+    assert find_subject_by_ip("192.0.2.8") is None
 
 
-def test_subject_inventory_sync_imports_docker_with_string_labels(monkeypatch, tmp_path: Path) -> None:
+def test_subject_inventory_sync_imports_standalone_inspected_docker(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
 
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
+        if script_id == "docker_inventory":
             return _FakeScriptResult(
-                "docker_ps",
+                "docker_inventory",
                 json.dumps(
                     {
-                        "ID": "abc",
+                        "ID": "a" * 12,
+                        "Inspect": {"Id": "a" * 64},
                         "Image": "ghcr.io/example/app:latest",
-                        "Names": "fwrouter-mihomo",
-                        "Labels": "com.docker.compose.project=fwrouter-mihomo,com.docker.compose.service=mihomo",
+                        "Names": "example-gateway",
+                        "Labels": {},
                         "State": "running",
                     }
                 ),
@@ -244,11 +262,12 @@ def test_subject_inventory_sync_imports_docker_with_string_labels(monkeypatch, t
     assert result["synced_counts"]["docker"] == 1
     docker_subjects = list_subjects(subject_type="docker")
     assert len(docker_subjects) == 1
-    assert docker_subjects[0]["subject_id"] == "docker:fwrouter-mihomo:mihomo"
-    assert docker_subjects[0]["display_name"] == "mihomo"
+    assert docker_subjects[0]["subject_id"] == "docker:example-gateway"
+    assert docker_subjects[0]["display_name"] == "example-gateway"
 
 
-def test_subject_inventory_sync_imports_routed_and_online_tailscale_peers(
+def test_subject_inventory_sync_imports_routed_and_online_mesh_peers(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -260,42 +279,42 @@ def test_subject_inventory_sync_imports_routed_and_online_tailscale_peers(
             "system_id": "connection-a",
             "label": "Connection A",
             "connection_type": "external_network_source",
-            "runtime_type": "tailscale",
+            "runtime_type": "mesh",
             "integration_mode": "command_probe",
             "refresh_mode": "manual",
-            "collector_config": {"script_id": "tailscale_status"},
+            "collector_config": {"script_id": "mesh_status"},
         }
     )
 
-    tailscale_payload = {
+    mesh_payload = {
         "Peer": {
             "peer-1": {
                 "ID": "peer-1",
                 "HostName": "routed-node",
-                "TailscaleIPs": ["100.64.0.2"],
+                "Addresses": ["100.64.0.2"],
                 "Online": True,
                 "through_fwrouter": True,
             },
             "peer-2": {
                 "ID": "peer-2",
                 "HostName": "online-overlay",
-                "TailscaleIPs": ["100.64.0.3"],
+                "Addresses": ["100.64.0.3"],
                 "Online": True,
             },
             "peer-3": {
                 "ID": "peer-3",
                 "HostName": "offline-overlay",
-                "TailscaleIPs": ["100.64.0.4"],
+                "Addresses": ["100.64.0.4"],
                 "Online": False,
             },
         }
     }
 
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
-            return _FakeScriptResult("docker_ps", "")
-        if script_id == "tailscale_status":
-            return _FakeScriptResult("tailscale_status", json.dumps(tailscale_payload))
+        if script_id == "docker_inventory":
+            return _FakeScriptResult("docker_inventory", "")
+        if script_id == "mesh_status":
+            return _FakeScriptResult("mesh_status", json.dumps(mesh_payload))
         raise AssertionError(script_id)
 
     monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", _fake_run)
@@ -303,7 +322,7 @@ def test_subject_inventory_sync_imports_routed_and_online_tailscale_peers(
     result = sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=True,
+        discover_external_ingress=True,
     )
 
     assert result["synced_counts"]["external_network_client"] == 2
@@ -323,7 +342,49 @@ def test_subject_inventory_sync_imports_routed_and_online_tailscale_peers(
     assert {item["connection_id"] for item in metadata} == {"connection-a"}
 
 
+def test_external_inventory_binds_each_node_to_its_enabled_connection(mesh_ingress, monkeypatch, tmp_path):
+    from fwrouter_api.adapters.external_services import providers
+    from fwrouter_api.services import subject_inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setitem(providers.EXTERNAL_INGRESS_PROVIDERS, "tunnel", {
+        **mesh_ingress, "provider": "tunnel", "implementation_kind": "overlay",
+        "collector_config": {"script_id": "tunnel_status"},
+    })
+    monkeypatch.setattr(subject_inventory, "enabled_ingress_connections", lambda: {
+        key: {"connection_id": key, "runtime_type": provider, "integration_mode": "command_probe"}
+        for key, provider in (("one", "mesh"), ("two", "tunnel"))
+    })
+    probes = []
+
+    def probe(script_id, extra_args=None):
+        probes.append(script_id)
+        return _FakeScriptResult(script_id, '{"Peer": []}')
+
+    monkeypatch.setattr(subject_inventory, "_run_script", probe)
+    result = sync_subject_inventory(
+        discover_docker=False, discover_external_ingress=True,
+        external_ingress_nodes=[
+            {"connection_id": key, "node_id": "Shared", "subject_id_prefix": "forged:"}
+            for key in ("one", "two", "missing", "metrics")
+        ],
+    )
+    assert set(probes) == {"mesh_status", "tunnel_status"}
+    assert result["external_ingress_policy"]["providers"] == ["mesh", "tunnel"]
+    assert any(item["error_code"] == "EXTERNAL_INGRESS_CONNECTION_REQUIRED" for item in result["warnings"])
+    clients = list_subjects(subject_type="external_network_client")
+    assert {row["subject_id"]: row["implementation_kind"] for row in clients} == {
+        "one:shared": "mesh", "two:shared": "overlay",
+    }
+    probes.clear()
+    sync_subject_inventory(discover_docker=False, discover_external_ingress=True,
+                           discover_external_ingress_providers=["tunnel"])
+    assert probes == ["tunnel_status"]
+
+
 def test_external_ingress_provider_discovery_requires_registered_connection(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -338,17 +399,18 @@ def test_external_ingress_provider_discovery_requires_registered_connection(
     result = sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_external_ingress_providers=["tailscale"],
+        discover_external_ingress_providers=["mesh"],
     )
 
     assert result["synced_counts"]["external_network_client"] == 0
-    assert result["external_ingress_policy"]["providers"] == ["tailscale"]
+    assert result["external_ingress_policy"]["providers"] == ["mesh"]
     assert result["external_ingress_policy"]["connections"] == []
     assert result["warnings"][0]["error_code"] == "EXTERNAL_INGRESS_CONNECTION_REQUIRED"
     assert list_subjects(subject_type="external_network_client") == []
 
 
 def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -361,10 +423,10 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
                 "system_id": connection_id,
                 "label": connection_id,
                 "connection_type": "external_network_source",
-                "runtime_type": "tailscale",
+                "runtime_type": "mesh",
                 "integration_mode": "command_probe",
                 "refresh_mode": "manual",
-                "collector_config": {"script_id": "tailscale_status", "extra_args": [extra_arg]},
+                "collector_config": {"script_id": "mesh_status", "extra_args": [extra_arg]},
             }
         )
 
@@ -374,7 +436,7 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
                 "shared-node": {
                     "ID": "shared-node",
                     "HostName": "Home",
-                    "TailscaleIPs": ["100.64.0.2"],
+                    "Addresses": ["100.64.0.2"],
                     "Online": True,
                 }
             }
@@ -384,7 +446,7 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
                 "shared-node": {
                     "ID": "shared-node",
                     "HostName": "Lab",
-                    "TailscaleIPs": ["100.64.0.3"],
+                    "Addresses": ["100.64.0.3"],
                     "Online": True,
                 }
             }
@@ -402,7 +464,7 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     result = sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_external_ingress_providers=["tailscale"],
+        discover_external_ingress_providers=["mesh"],
     )
 
     assert result["synced_counts"]["external_network_client"] == 2
@@ -423,7 +485,7 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     # Structured input is an update, not a snapshot of this or any other connection.
     partial = sync_subject_inventory(
         requested_by="pytest", discover_docker=False,
-        tailscale_nodes=[{"connection_id": "connection-b", "node_id": "extra", "online": True}],
+        external_ingress_nodes=[{"connection_id": "connection-b", "node_id": "extra", "online": True}],
     )
     assert "external_network_client" not in partial["stale_counts"]
     both = {"connection-a:shared-node", "connection-b:shared-node", "connection-b:extra"}
@@ -436,7 +498,7 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
     ):
         payloads["lab"] = invalid
         result = sync_subject_inventory(
-            requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["tailscale"],
+            requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["mesh"],
         )
         assert active_sources() == both
         assert result["stale_counts"]["external_network_client"] == 0
@@ -448,12 +510,12 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
         }
 
     previous = scoped_subjects()
-    changed = {"ID": "shared-node", "HostName": "Unconfirmed change", "TailscaleIPs": ["192.0.2.10"], "Online": True}
-    new_unconfirmed = {"ID": "unconfirmed", "TailscaleIPs": ["192.0.2.11"], "Online": True}
+    changed = {"ID": "shared-node", "HostName": "Unconfirmed change", "Addresses": ["192.0.2.10"], "Online": True}
+    new_unconfirmed = {"ID": "unconfirmed", "Addresses": ["192.0.2.11"], "Online": True}
     for failed in (False, None, 1, "true"):
         payloads["lab"] = {"ok": failed, "Peer": [changed, new_unconfirmed]}
         result = sync_subject_inventory(
-            requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["tailscale"],
+            requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["mesh"],
         )
         assert scoped_subjects() == previous
         assert result["stale_counts"]["external_network_client"] == 0
@@ -466,25 +528,25 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
             changed,
             {**new_unconfirmed, "Online": False},
             new_unconfirmed,
-            {"ID": "extra", "HostName": "Type mismatch", "TailscaleIPs": ["192.0.2.12"], "Online": "false"},
-            {"ID": "unconfirmed-text", "TailscaleIPs": ["192.0.2.13"], "Online": "false"},
-            {"HostName": "Neighbor", "TailscaleIPs": ["192.0.2.14"], "Online": True},
+            {"ID": "extra", "HostName": "Type mismatch", "Addresses": ["192.0.2.12"], "Online": "false"},
+            {"ID": "unconfirmed-text", "Addresses": ["192.0.2.13"], "Online": "false"},
+            {"HostName": "Neighbor", "Addresses": ["192.0.2.14"], "Online": True},
         ],
     }
     result = sync_subject_inventory(
-        requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["tailscale"],
+        requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["mesh"],
     )
     assert scoped_subjects() == {**previous, "connection-b:192-0-2-14": ("Neighbor", "active", True)}
     assert result["stale_counts"]["external_network_client"] == 0
     assert result["sources"]["connection-b"]["peers_imported_count"] == 1
     assert result["sources"]["connection-b"]["complete"] is False
 
-    payloads["lab"] = {"Peer": [{"ID": "new", "Online": True, "TailscaleIPs": ["192.0.2.5"]}], "partial": True}
+    payloads["lab"] = {"Peer": [{"ID": "new", "Online": True, "Addresses": ["192.0.2.5"]}], "partial": True}
     payloads["home"] = {"Peer": {}}
     result = sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_external_ingress_providers=["tailscale"],
+        discover_external_ingress_providers=["mesh"],
     )
 
     subjects_by_id = {subject["subject_id"]: subject for subject in list_subjects(subject_type="external_network_client")}
@@ -500,21 +562,22 @@ def test_external_ingress_sync_scopes_subjects_and_stale_state_by_connection(
 
     # A connection label does not prove that the corresponding built-in source ran.
     monkeypatch.setattr(
-        "fwrouter_api.services.subject_inventory._external_ingress_connections_for_requested_providers",
-        lambda _: ([{
-            "connection_id": "xray", "runtime_type": "tailscale",
-            "collector_config": {"script_id": "tailscale_status", "extra_args": ["lab"]},
-        }], set()),
+        "fwrouter_api.services.subject_inventory.enabled_ingress_connections",
+        lambda: {"xray": {
+            "connection_id": "xray", "runtime_type": "mesh", "integration_mode": "command_probe",
+            "collector_config": {"script_id": "mesh_status", "extra_args": ["lab"]},
+        }},
     )
     payloads["lab"] = {"Peer": [], "partial": True}
     result = sync_subject_inventory(
-        requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["tailscale"],
+        requested_by="pytest", discover_docker=False, discover_external_ingress_providers=["mesh"],
     )
     assert "explicit_external_client" not in result["stale_counts"]
     assert "external_network_client" not in result["stale_counts"]
 
 
-def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
+def test_mesh_inventory_evidence_stays_separate_from_scoped_subject_intent(
+    mesh_ingress,
     monkeypatch, tmp_path: Path,
 ) -> None:
     from fwrouter_api.services.subject_policy import resolve_effective_capture_mode
@@ -527,22 +590,22 @@ def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
         upsert_external_connection_record({
             "connection_id": connection_id,
             "connection_type": "external_network_source",
-            "runtime_type": "tailscale",
+            "runtime_type": "mesh",
             "integration_mode": "command_probe",
             "refresh_mode": "manual",
-            "collector_config": {"script_id": "tailscale_status", "extra_args": [tag]},
+            "collector_config": {"script_id": "mesh_status", "extra_args": [tag]},
         })
 
     peer_id = "shared-peer"
     subject_a, subject_b = "synthetic-a:shared-peer", "synthetic-b:shared-peer"
     peers = {
         "scope-a": {"ID": peer_id, "Online": False, "through_fwrouter": True},
-        "scope-b": {"ID": peer_id, "Online": True, "TailscaleIPs": ["192.0.2.24"]},
+        "scope-b": {"ID": peer_id, "Online": True, "Addresses": ["192.0.2.24"]},
     }
     script_calls = []
 
     def fake_run(script_id, extra_args=None):
-        assert script_id == "tailscale_status" and extra_args in (["scope-a"], ["scope-b"])
+        assert script_id == "mesh_status" and extra_args in (["scope-a"], ["scope-b"])
         tag = extra_args[0]
         script_calls.append(tag)
         return _FakeScriptResult(script_id, json.dumps({"Peer": {peer_id: peers[tag]}}))
@@ -553,7 +616,7 @@ def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
     def sync(*, include_all=False):
         result = sync_subject_inventory(
             requested_by="pytest", discover_docker=False, discover_host=False, discover_xray=False,
-            discover_external_ingress_providers=["tailscale"], include_all_external_ingress_peers=include_all,
+            discover_external_ingress_providers=["mesh"], include_all_external_ingress_peers=include_all,
         )
         assert result["warnings"] == []
         assert result["external_ingress_policy"]["connections"] == ["synthetic-a", "synthetic-b"]
@@ -566,7 +629,7 @@ def test_tailscale_inventory_evidence_stays_separate_from_scoped_subject_intent(
         contract = transparent_ingress_contract_for_subject(
             subject["subject_type"], subject["implementation_kind"],
         )
-        assert contract["provider"] == "tailscale"
+        assert contract["provider"] == "mesh"
         assert subject["metadata"]["connection_id"] == subject_id.split(":")[0]
         assert subject["metadata"]["import_reason"] == reason
         assert subject["is_active"] is active
@@ -715,6 +778,14 @@ def test_subject_inventory_sync_maps_ssh_service_to_builtin_subject(monkeypatch,
             """
         )
 
+    with monkeypatch.context() as blocked:
+        blocked.setattr("fwrouter_api.services.subscription._subscription_inventory_checkpoint_write_gate",
+                        lambda: {"ok": False, "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"})
+        assert upgrade_subject_identities()["deferred"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+        assert {row["subject_id"] for row in list_subjects(subject_type="host")} == {"host:ssh-service"}
+    assert upgrade_subject_identities()["system"] == 1
+    assert upgrade_subject_identities()["system"] == 0
+
     def _fake_run(script_id: str, extra_args=None):
         if script_id == "host_services":
             return _FakeScriptResult(
@@ -741,18 +812,17 @@ def test_subject_inventory_sync_maps_ssh_service_to_builtin_subject(monkeypatch,
     )
 
     assert result["synced_counts"]["host"] == 1
-    assert result["tombstoned_counts"]["host_legacy"] == 1
     subjects = list_subjects(subject_type="host", include_deleted=True)
     subject_ids = {subject["subject_id"] for subject in subjects}
     assert "host:ssh" in subject_ids
-    legacy = next(subject for subject in subjects if subject["subject_id"] == "host:ssh-service")
-    assert legacy["is_deleted"] is True
+    assert "host:ssh-service" not in subject_ids
     ssh = next(subject for subject in subjects if subject["subject_id"] == "host:ssh")
     assert ssh["is_active"] is True
     assert ssh["runtime_state"] == "running"
 
 
 def test_subject_inventory_sync_does_not_mark_host_missing_when_host_discovery_is_disabled(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -774,8 +844,8 @@ def test_subject_inventory_sync_does_not_mark_host_missing_when_host_discovery_i
                     ]
                 ),
             )
-        if script_id == "tailscale_status":
-            return _FakeScriptResult("tailscale_status", json.dumps({"Peer": {}}))
+        if script_id == "mesh_status":
+            return _FakeScriptResult("mesh_status", json.dumps({"Peer": {}}))
         raise AssertionError(script_id)
 
     monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", _fake_run)
@@ -792,7 +862,7 @@ def test_subject_inventory_sync_does_not_mark_host_missing_when_host_discovery_i
         requested_by="pytest",
         discover_docker=False,
         discover_host=False,
-        discover_tailscale=True,
+        discover_external_ingress=True,
     )
 
     subjects = list_subjects(subject_type="host")
@@ -836,15 +906,15 @@ def test_subject_inventory_sync_does_not_mark_docker_missing_when_discovery_fail
         )
 
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
-            return _FakeScriptResult("docker_ps", "", ok=False, stderr="docker unavailable")
+        if script_id == "docker_inventory":
+            return _FakeScriptResult("docker_inventory", "", ok=False, stderr="docker unavailable")
         raise AssertionError(script_id)
 
     monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", _fake_run)
 
     result = sync_subject_inventory(requested_by="pytest", discover_docker=True)
 
-    assert result["warnings"][0]["error_code"] == "DOCKER_PS_FAILED"
+    assert result["warnings"][0]["error_code"] == "DOCKER_INVENTORY_FAILED"
     assert "docker" not in result["stale_counts"]
     docker_subject = next(
         subject
@@ -1036,7 +1106,7 @@ def test_subject_inventory_xray_observations_refresh_only_collection_timestamps(
     assert second["apply_state"] == "clean" and second["last_seen_at"] == "2026-10-19 09:00:00"
 
 
-def test_subject_inventory_sync_tombstones_inactive_legacy_compose_docker_subject(
+def test_compose_upgrade_preserves_subject_history_and_settings_across_discovery(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -1065,13 +1135,36 @@ def test_subject_inventory_sync_tombstones_inactive_legacy_compose_docker_subjec
             """
         )
 
+        connection.execute("UPDATE subjects SET alias='custom',desired_mode='vpn' WHERE subject_id='docker:project-service'")
+        connection.execute("INSERT INTO traffic_monthly(subject_id,period_month,vpn_rx_bytes) VALUES ('docker:project-service','2026-03',72)")
+        connection.execute("INSERT INTO traffic_counter_snapshots(counter_key,subject_id,path) VALUES ('meter','docker:project-service','vpn')")
+        connection.execute("INSERT INTO subject_user_overrides(subject_id,override_mode) VALUES ('docker:project-service','selective')")
+        connection.execute("INSERT INTO subject_server_overrides(subject_id,selected_target_kind) VALUES ('docker:project-service','vpn_auto')")
+        connection.execute(
+            "INSERT INTO settings(key,value_json) VALUES ('ui.admin_client_display.v1',?)",
+            (json.dumps({"hidden_subject_ids": ["docker:project-service"],
+                         "subject_traffic_preferences": {"docker:project-service": ["rx", "tx"]}}),),
+        )
+
+    assert upgrade_subject_identities()["system"] == 1
+    assert upgrade_subject_identities()["system"] == 0
+    with db_session() as connection:
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+        for table in ("traffic_monthly", "traffic_counter_snapshots", "subject_user_overrides", "subject_server_overrides"):
+            assert connection.execute(f"SELECT subject_id FROM {table}").fetchone()[0] == "docker:project:service"
+        assert connection.execute("SELECT vpn_rx_bytes FROM traffic_monthly").fetchone()[0] == 72
+        settings = json.loads(connection.execute("SELECT value_json FROM settings WHERE key='ui.admin_client_display.v1'").fetchone()[0])
+        assert settings["hidden_subject_ids"] == ["docker:project:service"]
+        assert settings["subject_traffic_preferences"] == {"docker:project:service": ["rx", "tx"]}
+
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
+        if script_id == "docker_inventory":
             return _FakeScriptResult(
-                "docker_ps",
+                "docker_inventory",
                 json.dumps(
                     {
-                        "ID": "abc",
+                        "ID": "a" * 12,
+                        "Inspect": {"Id": "a" * 64},
                         "Image": "example:new",
                         "Names": "project-service-1",
                         "Labels": {
@@ -1089,16 +1182,37 @@ def test_subject_inventory_sync_tombstones_inactive_legacy_compose_docker_subjec
     result = sync_subject_inventory(requested_by="pytest", discover_docker=True)
 
     assert result["synced_counts"]["docker"] == 1
-    assert result["tombstoned_counts"]["docker_legacy"] == 1
     subjects = list_subjects(subject_type="docker", include_deleted=True)
     canonical = next(
         subject for subject in subjects if subject["subject_id"] == "docker:project:service"
     )
-    legacy = next(
-        subject for subject in subjects if subject["subject_id"] == "docker:project-service"
-    )
     assert canonical["is_active"] is True
-    assert legacy["is_deleted"] is True
+    assert canonical["alias"] == "custom"
+    assert canonical["desired_mode"] == "vpn"
+    assert {row["subject_id"] for row in subjects} == {"docker:project:service"}
+
+
+def test_compose_upgrade_requires_evidence_and_rolls_back_conflicting_history(monkeypatch, tmp_path):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        for key in ("docker:a-b", "docker:a:b", "docker:stand-alone"):
+            connection.execute(
+                "INSERT INTO subjects(subject_id,subject_type,stable_key,desired_mode) VALUES (?,'docker',?,'direct')",
+                (key, key),
+            )
+            if key != "docker:stand-alone":
+                connection.execute("INSERT INTO subject_docker(subject_id,compose_project,compose_service) VALUES (?,'a','b')", (key,))
+                connection.execute("INSERT INTO traffic_monthly(subject_id,period_month,vpn_tx_bytes) VALUES (?,'2026-01',23)", (key,))
+    with pytest.raises(sqlite3.IntegrityError):
+        upgrade_subject_identities()
+    with db_session() as connection:
+        assert connection.execute("SELECT count(*) FROM traffic_monthly").fetchone()[0] == 2
+        connection.execute("UPDATE traffic_monthly SET period_month='2026-02' WHERE subject_id='docker:a:b'")
+    assert upgrade_subject_identities()["system"] == 1
+    with db_session() as connection:
+        assert {r[0] for r in connection.execute("SELECT subject_id FROM subjects")} == {"docker:a:b", "docker:stand-alone"}
+        assert connection.execute("SELECT sum(vpn_tx_bytes) FROM traffic_monthly WHERE subject_id='docker:a:b'").fetchone()[0] == 46
 
 
 def test_subject_inventory_sync_imports_enriched_docker_runtime_details(
@@ -1109,17 +1223,18 @@ def test_subject_inventory_sync_imports_enriched_docker_runtime_details(
     initialize_database()
 
     def _fake_run(script_id: str, extra_args=None):
-        if script_id in {"docker_inventory", "docker_ps"}:
+        if script_id == "docker_inventory":
             return _FakeScriptResult(
                 script_id,
                 json.dumps(
                     {
-                        "ID": "abc",
-                        "Image": "ghcr.io/example/homeassistant:latest",
-                        "Names": "homeassistant",
+                        "ID": "a" * 12,
+                        "Inspect": {"Id": "a" * 64},
+                        "Image": "ghcr.io/example/automation-hub:latest",
+                        "Names": "automation-hub",
                         "Labels": {
                             "com.docker.compose.project": "compose",
-                            "com.docker.compose.service": "homeassistant",
+                            "com.docker.compose.service": "automation-hub",
                         },
                         "State": "running",
                         "NetworkMode": "host",
@@ -1139,93 +1254,27 @@ def test_subject_inventory_sync_imports_enriched_docker_runtime_details(
     result = sync_subject_inventory(requested_by="pytest", discover_docker=True)
 
     assert result["sources"]["docker"]["script_id"] == "docker_inventory"
-    subject = next(subject for subject in list_subjects(subject_type="docker") if subject["subject_id"] == "docker:compose:homeassistant")
+    subject = next(subject for subject in list_subjects(subject_type="docker") if subject["subject_id"] == "docker:compose:automation-hub")
     assert subject["detail"]["ip_address"] is None
     assert subject["detail"]["source"]["NetworkMode"] == "host"
     assert subject["detail"]["source"]["ProcessUids"] == [0, 65532]
     assert subject["detail"]["source"]["Listeners"][0]["port"] == 8123
 
 
-def test_subject_type_filter_queries_only_canonical_and_its_legacy_rows(monkeypatch, tmp_path: Path) -> None:
-    _configure_env(monkeypatch, tmp_path)
-    initialize_database()
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO subjects (
-                subject_id, subject_type, subject_role, implementation_kind, stable_key,
-                display_name, desired_mode, runtime_state, is_active, is_deleted
-            ) VALUES
-                ('ts:canonical', 'external_network_client', 'external_network_source', 'tailscale',
-                 'ts:canonical', 'Tailscale canonical', 'global', 'active', 1, 0),
-                ('ts:legacy', 'tailscale_node', 'external_network_source', 'tailscale',
-                 'ts:legacy', 'Tailscale legacy', 'global', 'active', 1, 0),
-                ('ts:other', 'tailscale', 'external_network_source', 'tailscale',
-                 'ts:other', 'Tailscale old', 'global', 'active', 1, 0),
-                ('xray:canonical', 'explicit_external_client', 'vless_client', 'xray',
-                 'xray:canonical', 'Xray canonical', 'enabled', 'active', 1, 0),
-                ('xray:legacy', 'xray', 'vless_client', 'xray',
-                 'xray:legacy', 'Xray legacy', 'enabled', 'active', 1, 0)
-            """
-        )
-    tailscale = list_subjects(subject_type="tailscale-nodes", limit=10)
-    assert {item["subject_id"] for item in tailscale} == {"ts:canonical", "ts:legacy", "ts:other"}
-    xray = list_subjects(subject_type="explicit_external_client", limit=10)
-    assert {item["subject_id"] for item in xray} == {"xray:canonical", "xray:legacy"}
-    assert not ({item["subject_id"] for item in tailscale} & {item["subject_id"] for item in xray})
 
 
-def test_missing_subjects_respect_stored_aliases_and_connection_scope(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.services.subject_inventory import _mark_missing_subjects
-
-    _configure_env(monkeypatch, tmp_path)
-    initialize_database()
-    ingress = "external_network_client"
-    explicit = "explicit_external_client"
-    rows = [
-        ("ts:seen", "tailscale_node", "a"),
-        ("ts:old", "tailscale", "a"),
-        ("ts:new", ingress, "a"),
-        ("ts:other", "tailscale_node", "b"),
-        ("xr:old", "xray", "a"),
-        ("xr:new", explicit, "a"),
-    ]
-    with db_session() as connection:
-        connection.executemany(
-            """INSERT INTO subjects (
-                subject_id, subject_type, stable_key, display_name, desired_mode,
-                runtime_state, is_active, is_deleted, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, 'active', 1, 0, ?)""",
-            [(key, kind, key, key, "enabled" if key.startswith("xr:") else "global",
-              json.dumps({"connection_id": scope})) for key, kind, scope in rows],
-        )
-
-    def active():
-        with db_session() as connection:
-            return {row["subject_id"] for row in connection.execute(
-                "SELECT subject_id FROM subjects WHERE is_active = 1"
-            )} & {key for key, _, _ in rows}
-
-    assert _mark_missing_subjects(ingress, set(), connection_id=" ") == 0
-    assert active() == {key for key, _, _ in rows}
-    assert _mark_missing_subjects(ingress, {"ts:seen"}, connection_id="a") == 2
-    assert active() == {"ts:seen", "ts:other", "xr:old", "xr:new"}
-    _mark_missing_subjects(ingress, set(), connection_id="a")
-    assert active() == {"ts:other", "xr:old", "xr:new"}
-    assert _mark_missing_subjects(explicit, set(), connection_id="a") == 2
-    assert active() == {"ts:other"}
 
 
 @pytest.mark.parametrize("failure", [
     "malformed", "bad_shape", "missing_id", "incomplete", "identity_changed",
-    "duplicate", "timeout", "missing_helper", "permission",
+    "duplicate", "timeout", "missing_helper", "permission", "bare_listing", "string_labels", "partial_compose",
 ])
 def test_docker_partial_snapshot_preserves_last_good_subjects(monkeypatch, failure):
     from fwrouter_api.adapters.scripts import ScriptRunnerError
     from fwrouter_api.services import subject_inventory
 
-    record = {"ID": "abc", "Names": "service", "IPAddress": "172.20.0.5",
-              "Inspect": {"Id": "abc" + "0" * 61}}
+    record = {"ID": "a" * 12, "Labels": {}, "Names": "service", "IPAddress": "172.20.0.5",
+              "Inspect": {"Id": "a" * 64}}
     snapshot = json.dumps(record)
     monkeypatch.setattr(subject_inventory, "_run_script", lambda name: _FakeScriptResult(name, snapshot))
     assert sync_subject_inventory()["synced_counts"]["docker"] == 1
@@ -1251,8 +1300,11 @@ def test_docker_partial_snapshot_preserves_last_good_subjects(monkeypatch, failu
             raise PermissionError("private diagnostic")
         additional = {
             "malformed": "{", "bad_shape": "null", "missing_id": "{}",
-            "identity_changed": json.dumps({"ID": "def", "Inspect": {"Id": "abc"}}),
-            "incomplete": json.dumps({"ID": "def", "Inspect": {"Id": None}}),
+            "identity_changed": json.dumps({**record, "ID": "b" * 12}),
+            "incomplete": json.dumps({**record, "Inspect": {"Id": None}}),
+            "bare_listing": json.dumps({"ID": "b" * 12, "Names": "other", "Labels": {}}),
+            "string_labels": json.dumps({**record, "Names": "other", "Labels": "project=x"}),
+            "partial_compose": json.dumps({**record, "Names": "other", "Labels": {"com.docker.compose.project": "p"}}),
             "duplicate": snapshot,
         }
         changed = json.dumps({**record, "IPAddress": "172.20.0.9"})
@@ -1269,7 +1321,7 @@ def test_docker_partial_snapshot_preserves_last_good_subjects(monkeypatch, failu
     assert sync_subject_inventory()["stale_counts"]["docker"] == 1
 
 
-@pytest.mark.parametrize("bad", ["", "{}", "[null]", '[{"systemd_unit":"a.service","is_active":"true"}]',
+@pytest.mark.parametrize("bad", ["", "{}", "[null]", '[{"process_name":"ssh"}]', '[{"systemd_unit":"a.service","is_active":"true"}]',
                                  '[{"systemd_unit":"a.service"},{"systemd_unit":"a.service"}]'])
 def test_split_host_inventory_preserves_previous_subjects(monkeypatch, tmp_path, bad):
     _configure_env(monkeypatch, tmp_path)
@@ -1286,13 +1338,13 @@ def test_split_host_inventory_preserves_previous_subjects(monkeypatch, tmp_path,
     assert list_subjects(subject_type="host")[0]["is_active"] is True
 
 
-def test_split_xray_duplicate_subject_and_foreign_collector_do_not_replace_inventory(monkeypatch, tmp_path):
+def test_split_xray_duplicate_subject_and_foreign_collector_do_not_replace_inventory(mesh_ingress, monkeypatch, tmp_path):
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _seed_active_xray_subject()
     upsert_external_connection_record({
         "connection_id": "foreign", "system_id": "foreign", "label": "foreign",
-        "connection_type": "external_network_source", "runtime_type": "tailscale",
+        "connection_type": "external_network_source", "runtime_type": "mesh",
         "integration_mode": "command_probe", "refresh_mode": "manual",
         "collector_config": {"script_id": "dataplane_apply"},
     })
@@ -1301,7 +1353,7 @@ def test_split_xray_duplicate_subject_and_foreign_collector_do_not_replace_inven
                         lambda *args, **kwargs: pytest.fail("unexpected command"))
     monkeypatch.setattr("fwrouter_api.services.subject_inventory.DEFAULT_XRAY_ADAPTER.list_clients",
                         lambda: [XrayClient(client_id=value, client_uuid=value) for value in ("A-B", "a_b")])
-    result = sync_subject_inventory(requested_by="pytest", discover_tailscale=True,
+    result = sync_subject_inventory(requested_by="pytest", discover_external_ingress=True,
                                     discover_docker=False, discover_host=False, discover_xray=True)
     assert {item["error_code"] for item in result["warnings"]} == {
         "EXTERNAL_INGRESS_COLLECTOR_NOT_CONFIGURED", "XRAY_DISCOVERY_ERROR",
@@ -1325,3 +1377,18 @@ def test_split_explicit_host_rows_do_not_retire_unobserved_services(monkeypatch,
     assert {row["subject_id"] for row in list_subjects(subject_type="host") if row["is_active"]} == {
         "host:existing-service", "host:added-service",
     }
+
+
+def test_subject_type_filter_uses_canonical_rows_only(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                display_name, desired_mode, runtime_state, is_active, is_deleted
+            ) VALUES ('external:canonical', 'external_network_client', 'external_network_source',
+                      'provider-a', 'external:canonical', 'External', 'global', 'active', 1, 0)"""
+        )
+    rows = list_subjects(subject_type="external_network_client", limit=10)
+    assert [item["subject_id"] for item in rows] == ["external:canonical"]

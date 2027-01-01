@@ -13,7 +13,7 @@ def test_inventory_roles_project_to_domain_categories() -> None:
     assert _domain_category_for_inventory_role("router_core") == "infrastructure"
 
 
-def test_implementation_labels_are_details_not_categories() -> None:
+def test_implementation_labels_are_details_not_categories(mesh_ingress) -> None:
     assert _implementation_label_for_kind("xray") == "Xray/VLESS"
-    assert _implementation_label_for_kind("tailscale") == "Tailscale"
+    assert _implementation_label_for_kind("mesh") == "Mesh"
     assert _implementation_label_for_kind("docker") == "Docker"

@@ -29,12 +29,11 @@ from fwrouter_api.services.subject_policy import enrich_subject_with_effective_s
 from fwrouter_api.services.subject_server_override_codec import project_row
 from fwrouter_api.services.subjects import SUBJECT_PAGE_LIMIT, get_subject, list_subjects, list_subjects_page
 from fwrouter_api.services.external_source_observations import (
-    cached_external_source_observations,
-    resolve_unscoped_subject_observation,
+    external_subject_states,
+    resolve_subject_observation,
 )
 from fwrouter_api.services.health_contract import is_unconfirmed_stale_explicit_xray
 from fwrouter_api.services.provider_recovery import emergency_override
-from fwrouter_api.services.subject_taxonomy import external_ingress_contract
 from fwrouter_api.services.ui_state_common import _xray_subject_recent_activity_ids
 from fwrouter_api.services.watchdog_status import load_watchdog_module
 from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state
@@ -119,8 +118,8 @@ def compute_staleness(
     }
 
 
-def _execution_state(legacy_apply_state: str | None, *, error_code: str | None = None) -> str:
-    state = str(legacy_apply_state or "").strip().lower()
+def _execution_state(apply_state: str | None, *, error_code: str | None = None) -> str:
+    state = str(apply_state or "").strip().lower()
     if state in {"pending", "applying", "running"}:
         return "running" if state == "applying" else "pending"
     if state == "failed" or error_code:
@@ -130,10 +129,10 @@ def _execution_state(legacy_apply_state: str | None, *, error_code: str | None =
     return "unknown"
 
 
-def _module_execution_state(module_name: Any, legacy_apply_state: str | None, *, error_code: str | None = None) -> str:
+def _module_execution_state(module_name: Any, apply_state: str | None, *, error_code: str | None = None) -> str:
     if str(module_name or "") == "watchdog" and str(error_code or "") in NONBLOCKING_WATCHDOG_ERROR_CODES:
-        return _execution_state(legacy_apply_state)
-    return _execution_state(legacy_apply_state, error_code=error_code)
+        return _execution_state(apply_state)
+    return _execution_state(apply_state, error_code=error_code)
 
 
 def _is_nonblocking_watchdog_error(module_name: Any, error_code: Any) -> bool:
@@ -413,7 +412,7 @@ def _project_module(module: dict[str, Any], runtime_context: dict[str, Any] | No
             module.get("apply_state"),
             error_code=module.get("error_code"),
         ),
-        legacy_apply_state=module.get("apply_state"),
+        apply_state=module.get("apply_state"),
         error_code=module.get("error_code"),
         error_message=module.get("error_message"),
         updated_at=module.get("updated_at"),
@@ -472,7 +471,6 @@ def _project_module(module: dict[str, Any], runtime_context: dict[str, Any] | No
             "stale_after": observation.stale_after,
         },
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": module},
     )
 
 
@@ -620,7 +618,7 @@ def _subject_observation(
 
 
 def _project_subject(
-    subject: dict[str, Any], *, include_legacy: bool = True, external_observation_unconfirmed: bool = False,
+    subject: dict[str, Any], *, external_observation_unconfirmed: bool = False,
 ) -> EntityStateProjectionDTO:
     effective = subject.get("effective_state") if isinstance(subject.get("effective_state"), dict) else {}
     scoped_runtime = effective.get("scoped_runtime") if isinstance(effective.get("scoped_runtime"), dict) else None
@@ -628,7 +626,7 @@ def _project_subject(
     apply_state = str(subject.get("apply_state") or "clean")
     execution = StateExecutionDTO(
         state=_execution_state(apply_state),
-        legacy_apply_state=apply_state,
+        apply_state=apply_state,
         applied_mode=subject.get("applied_mode"),
         updated_at=subject.get("updated_at"),
         details={
@@ -821,7 +819,6 @@ def _project_subject(
             "mode_source": effective.get("mode_source"),
             "source": observation.source,
         },
-        legacy={"raw": subject} if include_legacy else {},
     )
 
 
@@ -862,7 +859,6 @@ def build_subject_state_projection(
     subject_id: str | None = None,
     include_deleted: bool = False,
     limit: int = SUBJECT_PAGE_LIMIT,
-    include_legacy: bool = True,
     snapshot: StateSnapshot | None = None,
 ) -> dict[str, Any]:
     if subject_id:
@@ -883,22 +879,15 @@ def build_subject_state_projection(
     subject_ids = [str(subject["subject_id"]) for subject in subjects]
     user_overrides = snapshot.user_overrides(subject_ids) if snapshot else _read_active_user_overrides_readonly(subject_ids)
     server_overrides = snapshot.server_overrides(subject_ids) if snapshot else _read_active_server_overrides_readonly(subject_ids)
-    external_source_providers = sorted(
-        {
-            str(subject.get("implementation_kind") or "").strip().lower()
-            for subject in subjects
-            if str(subject.get("subject_role") or "").strip().lower() == "external_network_source"
-            and external_ingress_contract(str(subject.get("implementation_kind") or "").strip().lower()) is not None
-        }
+    def binding(subject: dict[str, Any]) -> tuple[str, str | None]:
+        metadata = subject.get("metadata")
+        key = metadata.get("connection_id") if isinstance(metadata, dict) else None
+        return str(subject.get("implementation_kind") or "").strip().lower(), key if isinstance(key, str) else None
+
+    external_source_states = external_subject_states(
+        (binding(subject) for subject in subjects if subject.get("subject_role") == "external_network_source"),
+        snapshot=snapshot,
     )
-    external_source_states = {
-        provider: (
-            snapshot.external_source_observations(provider)
-            if snapshot
-            else cached_external_source_observations(provider)
-        )
-        for provider in external_source_providers
-    }
 
     enriched = []
     unconfirmed_subject_ids: set[str] = set()
@@ -911,22 +900,16 @@ def build_subject_state_projection(
             runtime_enforcement=runtime_enforcement,
             bypass_state=bypass,
         )
-        implementation_kind = str(enriched_subject.get("implementation_kind") or "").strip().lower()
         subject_key = str(enriched_subject.get("subject_id") or "")
         if str(enriched_subject.get("subject_role") or "").strip().lower() == "external_network_source":
-            provider_state = external_source_states.get(implementation_kind)
-            metadata = enriched_subject.get("metadata")
-            live_observation, resolution = resolve_unscoped_subject_observation(
-                implementation_kind,
-                subject_key,
-                metadata.get("connection_id") if isinstance(metadata, dict) else None,
-                provider_state,
-            )
+            identity = binding(enriched_subject)
+            provider_state = external_source_states.get(identity)
+            live_observation, resolution = resolve_subject_observation(subject_key, identity[1], provider_state)
             if resolution in {"unconfirmed", "unavailable"}:
                 unconfirmed_subject_ids.add(subject_key)
             elif resolution == "missing" and isinstance(provider_state, dict):
                 live_observation = {
-                    "provider": implementation_kind,
+                    "provider": provider_state["provider"],
                     "provider_connection_id": provider_state.get("provider_connection_id"),
                     "external_id": subject_key,
                     "subject_id": subject_key,
@@ -946,12 +929,9 @@ def build_subject_state_projection(
         projected = _dump(
             _project_subject(
                 enriched_by_id.get(subject_key, item),
-                include_legacy=include_legacy,
                 external_observation_unconfirmed=subject_key in unconfirmed_subject_ids,
             )
         )
-        if not include_legacy:
-            projected.pop("legacy", None)
         items.append(projected)
     if subject_id:
         return {"subject": items[0] if items else None}
@@ -979,7 +959,7 @@ def build_routing_state_projection(*, snapshot: StateSnapshot | None = None) -> 
     apply_state = (routing or {}).get("apply_state")
     execution = StateExecutionDTO(
         state=_execution_state(apply_state, error_code=(routing or {}).get("error_code")),
-        legacy_apply_state=apply_state,
+        apply_state=apply_state,
         applied_mode=applied_mode,
         error_code=(routing or {}).get("error_code"),
         error_message=(routing or {}).get("error_message"),
@@ -1104,7 +1084,6 @@ def build_routing_state_projection(*, snapshot: StateSnapshot | None = None) -> 
             "source": observation.source,
             **({"message_key": "provider_emergency_direct"} if emergency else {}),
         },
-        legacy={"raw": routing or {}, "runtime_enforcement": runtime},
     )
     return {"routing": _dump(item)}
 
@@ -1120,7 +1099,7 @@ def build_watchdog_state_projection(*, snapshot: StateSnapshot | None = None) ->
             module.get("apply_state"),
             error_code=module.get("error_code"),
         ),
-        legacy_apply_state=module.get("apply_state"),
+        apply_state=module.get("apply_state"),
         error_code=module.get("error_code"),
         error_message=module.get("error_message"),
         updated_at=module.get("updated_at"),
@@ -1161,8 +1140,8 @@ def build_watchdog_state_projection(*, snapshot: StateSnapshot | None = None) ->
             reconcile=reconcile,
             disabled=desired_state == "disabled",
         ),
+        effective={"runtime": runtime, "watchdog_state": _read_watchdog_runtime_state()},
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": {"module": module, "watchdog_state": runtime}},
     )
     return {"watchdog": _dump(item)}
 
@@ -1231,7 +1210,7 @@ def build_rules_state_projection(*, snapshot: StateSnapshot | None = None) -> di
     error_code = state.get("error_code")
     execution = StateExecutionDTO(
         state=_execution_state(state.get("status"), error_code=error_code),
-        legacy_apply_state=state.get("status"),
+        apply_state=state.get("status"),
         job_id=state.get("last_apply_job_id") or state.get("last_update_job_id"),
         error_code=error_code,
         error_message=state.get("error_message"),
@@ -1264,7 +1243,7 @@ def build_rules_state_projection(*, snapshot: StateSnapshot | None = None) -> di
         observation=observation,
         reconcile=reconcile,
         projection=_basic_projection(execution=execution, observation=observation, reconcile=reconcile),
-        legacy={"raw": {"state": state, "metadata": metadata}},
+        effective={"paths": paths, "metadata_count": len(metadata)},
     )
     return {"rules": _dump(item)}
 
@@ -1298,7 +1277,6 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
                 "failed_apply_count": 0,
             },
             reason={"code": "XRAY_NOT_CONFIGURED", "source": "configuration"},
-            legacy={"raw": {"module": {}, "bindings": bindings}},
         )
         return {"xray": _dump(item)}
 
@@ -1366,7 +1344,7 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
     active_bound_count = len(active_subject_ids & applied_binding_subject_ids)
     execution = StateExecutionDTO(
         state=_execution_state(module.get("apply_state"), error_code=module.get("error_code")),
-        legacy_apply_state=module.get("apply_state"),
+        apply_state=module.get("apply_state"),
         error_code=module.get("error_code") or bindings.get("error_code"),
         error_message=module.get("error_message") or health.get("message"),
         updated_at=module.get("updated_at"),
@@ -1438,7 +1416,6 @@ def build_xray_state_projection(*, snapshot: StateSnapshot | None = None) -> dic
             "failed_apply_count": len(failed_binding_ids),
         },
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": {"module": module, "bindings": bindings}},
     )
     return {"xray": _dump(item)}
 
@@ -1491,7 +1468,7 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
             if module_execution_relevant
             else "unknown"
         ),
-        legacy_apply_state=module.get("apply_state") if module_execution_relevant else None,
+        apply_state=module.get("apply_state") if module_execution_relevant else None,
         error_code=module.get("error_code") if module_execution_relevant else None,
         error_message=(module.get("error_message") if module_execution_relevant else None) or health.get("message"),
         updated_at=module.get("updated_at") if module_execution_relevant else None,
@@ -1571,7 +1548,6 @@ def build_vpn_state_projection(*, snapshot: StateSnapshot | None = None) -> dict
             "fallback_state": execution.details["fallback_state"],
         },
         reason={"code": reconcile.reason_code, "source": observation.source},
-        legacy={"raw": {"module": module, "routing": routing_source if vpn_not_configured else routing}},
     )
     return {"vpn": _dump(item)}
 

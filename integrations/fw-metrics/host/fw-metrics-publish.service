@@ -1,0 +1,23 @@
+[Unit]
+Description=Publish FWRouter client observations for fw-metrics
+After=fwrouter-api.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /opt/fw-metrics/integrations/fw-metrics/host/publish.py --counters
+StateDirectory=fw-metrics-publisher
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=55
+LimitFSIZE=8M
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

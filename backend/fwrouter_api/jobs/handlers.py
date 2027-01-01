@@ -8,24 +8,8 @@ from fwrouter_api.services.apply_orchestrator import execute_apply_mutation
 from fwrouter_api.services.jobs_retention import cleanup_jobs_retention
 from fwrouter_api.services.runtime import get_runtime_summary
 from fwrouter_api.services.server_ping import check_server_delay_sweep
+from fwrouter_api.services.subscription import public_subscription_state
 from fwrouter_api.services.subscription_pipeline import prepare_subscription_refresh
-
-
-def _redact_subscription_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
-    if state is None:
-        return None
-
-    public = dict(state)
-    public["url_saved"] = bool(public.get("url"))
-    public.pop("url", None)
-
-    metadata = public.get("metadata")
-    if isinstance(metadata, dict):
-        metadata_public = dict(metadata)
-        metadata_public.pop("url", None)
-        public["metadata"] = metadata_public
-
-    return public
 
 
 def _redact_validation(validation: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -60,7 +44,7 @@ def _redact_subscription_prepare_result(result: dict[str, Any]) -> dict[str, Any
     refresh = dict(public.get("refresh") or {})
 
     refresh["validation"] = _redact_validation(refresh.get("validation"))
-    refresh["state"] = _redact_subscription_state(refresh.get("state"))
+    refresh["state"] = public_subscription_state(refresh.get("state"))
     refresh["refresh"] = _redact_adapter_refresh(refresh.get("refresh"))
 
     public["refresh"] = refresh

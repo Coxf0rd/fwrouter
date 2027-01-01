@@ -1,10 +1,12 @@
 """Source-installed descriptors for trusted standardized metrics HTTP sources."""
 from __future__ import annotations
+import json
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from ..http_transport import read_json_bytes
+from fwrouter_api.core.private import load_family
 
 read_metrics_response = read_json_bytes
 
@@ -36,6 +38,18 @@ def discover_metrics_adapters() -> dict[str, dict[str, Any]]:
             found[item["source"]] = item
     except OSError as exc:
         raise MetricsAdapterError("Metrics adapter discovery failed.") from exc
+    for private_item in load_family("metrics"):
+        if not isinstance(private_item, dict):
+            raise MetricsAdapterError("Private metrics descriptor is invalid.")
+        try:
+            item = parse_metrics_descriptor(
+                json.dumps(private_item, separators=(",", ":")).encode()
+            )
+        except (TypeError, ValueError, MetricsAdapterError) as exc:
+            raise MetricsAdapterError("Private metrics descriptor is invalid.") from exc
+        if item["source"] in found or any(v["runtime_type"] == item["runtime_type"] for v in found.values()):
+            raise MetricsAdapterError("Duplicate metrics adapter selection.")
+        found[item["source"]] = item
     return found
 
 

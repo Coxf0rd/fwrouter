@@ -29,7 +29,7 @@ from .http_support import http_json
 from .joined_support import await_core_job
 from .native_runner import _redact_diagnostic
 from .synthetic_subscription import SyntheticSubscriptionSource
-from .test_core_provider_mihomo import _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source
+from .test_core_provider_mihomo import _configure_provider, _seed_source
 from .test_xray_generation import (
     _safe_mihomo_reconcile_diagnostics_since,
     _snapshot_provider_worker_logs,
@@ -1687,7 +1687,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         finally:
             connection.close()
         digest_code, digest_result = http_json(
-            f"{api}/__acceptance/subscription/legacy-inventory-digest",
+            f"{api}/__acceptance/subscription/generation-inventory-digest",
         )
         expected_digest = digest_result.get("digest")
         assert digest_code == 200 and digest_result.get("ok") is True
@@ -1763,7 +1763,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         calls_before_admission = source_bridge.snapshot_calls()
         requests_before_admission = source.snapshot_requests()
         admission_code, admission = http_json(
-            f"{api}/__acceptance/subscription/admit-legacy-inventory", method="POST",
+            f"{api}/__acceptance/subscription/admit-generation-inventory", method="POST",
             payload={"expected_digest": expected_digest}, timeout=90,
         )
         assert admission_code == 200 and admission.get("ok") is True, admission
@@ -5538,7 +5538,6 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
     assert isinstance(xray, dict) and xray.get("running") is True
     assert xray.get("binary_sha256") == profile.get("xray", {}).get("sha256")
 
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _set_packet_provider_capability(bridge, "true")
     _configure_provider(api, source_ref)

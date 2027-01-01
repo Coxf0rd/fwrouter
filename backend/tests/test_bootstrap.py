@@ -135,119 +135,97 @@ def test_startup_apply_reconcile_preserves_enabled_step_results(monkeypatch) -> 
     assert result == {"scope": "startup_apply_reconcile", **expected}
 
 
-def test_bootstrap_normalizes_legacy_tailscale_subjects(monkeypatch, tmp_path: Path) -> None:
+@pytest.fixture
+def ingress_provider(monkeypatch):
+    from fwrouter_api.adapters.external_services import providers
+
+    monkeypatch.setattr(providers, "EXTERNAL_INGRESS_PROVIDERS", {
+        "mesh": {"provider": "mesh", "subject_type": "external_network_client",
+                 "implementation_kind": "mesh", "identity_kind": "provider_ip"},
+    })
+
+
+def _seed_external_client(*, mode="selective") -> None:
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                   desired_mode, applied_mode, apply_state, runtime_state, is_active, metadata_json
+               ) VALUES ('mesh:1', 'external_network_client', 'external_network_source', 'mesh',
+                         'node-1', ?, ?, 'clean', 'active', 1, ?)""",
+            (mode, mode, '{"detail":{"provider_ip":"192.0.2.8"}}'),
+        )
+
+
+def test_bootstrap_preserves_external_identity(monkeypatch, tmp_path: Path, ingress_provider) -> None:
     _configure_env(monkeypatch, tmp_path)
     _stub_bootstrap_recovery(monkeypatch)
     initialize_database()
-
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO servers (
-                server_id,
-                server_name,
-                provider_name,
-                inventory_state
-            )
-            VALUES ('server-1', 'server-1', 'pytest', 'active')
-            """
-        )
-        connection.execute(
-            """
-            INSERT INTO subjects (
-                subject_id,
-                subject_type,
-                stable_key,
-                display_name,
-                desired_mode,
-                runtime_state,
-                is_active
-            )
-            VALUES ('legacy-ts-1', 'tailscale', 'legacy-ts-1', 'legacy-ts-1', 'global', 'active', 1)
-            """
-        )
-
-    result = bootstrap_backend()
-    subject = get_subject("legacy-ts-1")
-
-    assert result["subject_taxonomy"]["normalized_external_network_client_count"] == 1
-    assert subject is not None
-    assert subject["subject_type"] == "external_network_client"
-    assert subject["stored_subject_type"] == "external_network_client"
-    assert subject["implementation_kind"] == "tailscale"
+    _seed_external_client(mode="global")
+    before = get_subject("mesh:1")
+    assert before["subject_type"] == before["stored_subject_type"] == "external_network_client"
+    assert before["implementation_kind"] == "mesh"
+    for _ in range(2):
+        result = bootstrap_backend()
+        assert result["subject_taxonomy"] == {"status": "unchanged", "skipped": True}
+        assert get_subject("mesh:1") == before
 
 
-def test_conflicting_tailscale_aliases_are_never_promoted_or_replayed(monkeypatch, tmp_path: Path) -> None:
+def test_conflicting_external_identities_are_not_promoted_or_replayed(
+    monkeypatch, tmp_path: Path, ingress_provider,
+) -> None:
     _configure_env(monkeypatch, tmp_path)
+    _stub_bootstrap_recovery(monkeypatch)
     initialize_database()
+    rows = [
+        ("foreign", "mesh", "external_network_source", "mesh", "reserved"),
+        ("wrong-role", "external_network_client", "lan_client", "mesh", "node-2"),
+        ("owner", "external_network_client", "external_network_source", "other", "reserved"),
+    ]
     with db_session() as connection:
         connection.executemany(
             """INSERT INTO subjects (
-                   subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
                    desired_mode, applied_mode, apply_state, runtime_state, is_active
-               ) VALUES (?, ?, ?, ?, ?, 'TS', 'vpn', 'direct', 'pending', 'active', 1)""",
-            [
-                ("ts1", "tailscale", "unknown", "unknown", "shared"),
-                ("ts2", "tailscale_node", "unknown", "unknown", "shared"),
-                ("ts3", "tailscale", "unknown", "other", "custom"),
-                ("ts4", "tailscale_node", "lan_client", "tailscale", "role"),
-                ("ts5", "tailscale", "unknown", "unknown", "reserved"),
-                ("owner", "external_network_client", "external_network_source", "other", "reserved"),
-            ],
+               ) VALUES (?, ?, ?, ?, ?, 'vpn', 'vpn', 'clean', 'active', 1)""", rows,
         )
     for _ in range(2):
+        bootstrap_backend()
         assert bootstrap._read_persisted_scoped_routing_subjects() == []
-        report = bootstrap.normalize_subject_taxonomy()
-        assert report["conflicting_tailscale_subjects_count"] == 5
-        assert report["normalized_external_network_client_count"] == 0
+        with db_session() as connection:
+            stored = connection.execute(
+                """SELECT subject_id, subject_type, subject_role, implementation_kind, stable_key
+                   FROM subjects WHERE subject_id IN ('foreign', 'wrong-role', 'owner')"""
+            )
+            assert {tuple(row) for row in stored} == set(rows)
 
 
-def test_legacy_xray_normalization_preserves_intent_and_rejects_conflicts(monkeypatch, tmp_path: Path) -> None:
+def test_bootstrap_preserves_explicit_client_intent_and_override(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
+    _stub_bootstrap_recovery(monkeypatch)
     initialize_database()
     with db_session() as connection:
-        connection.executemany(
+        connection.execute(
             """INSERT INTO subjects (
-                subject_id, subject_type, subject_role, implementation_kind, stable_key,
-                display_name, desired_mode, applied_mode, apply_state, runtime_state,
-                is_active, is_deleted, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, 'vpn', 'disabled', 'pending', 'inactive', 0, 0, ?)""",
-            [
-                ("legacy", "xray", "unknown", "unknown", "legacy", "Legacy", '{"detail":{"email":"a"}}'),
-                ("custom", "xray", "vless_client", "custom", "custom", "Custom", "{}"),
-                ("wrong-role", "xray", "lan_client", "xray", "wrong-role", "Wrong role", "{}"),
-                ("collision", "xray", "vless_client", "xray", "same", "Collision", "{}"),
-                ("canonical", "explicit_external_client", "vless_client", "xray", "same", "Canonical", "{}"),
-                ("other", "tailscale", "external_network_source", "tailscale", "other", "Other", "{}"),
-            ],
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                   desired_mode, applied_mode, apply_state, runtime_state, is_active, metadata_json
+               ) VALUES ('client', 'explicit_external_client', 'vless_client', 'xray', 'client',
+                         'vpn', 'disabled', 'pending', 'inactive', 0, ?)""",
+            ('{"detail":{"email":"client@example.test"}}',),
         )
         connection.execute(
             """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
-               VALUES ('legacy', 'direct', '2999-01-01', 'test')"""
+               VALUES ('client', 'direct', '2999-01-01', 'test')"""
         )
-    first = bootstrap.normalize_subject_taxonomy()
-    assert first["normalized_explicit_external_client_count"] == 1
-    assert first["conflicting_xray_subjects_count"] == 1
-    with db_session() as connection:
-        row = connection.execute(
-            """SELECT subject_type, subject_role, implementation_kind, desired_mode, applied_mode,
-                      apply_state, runtime_state, is_active, is_deleted, metadata_json
-               FROM subjects WHERE subject_id = 'legacy'"""
-        ).fetchone()
-        assert tuple(row) == (
-            "explicit_external_client", "vless_client", "xray", "vpn", "disabled",
-            "pending", "inactive", 0, 0, '{"detail":{"email":"a"}}',
-        )
-        assert tuple(connection.execute(
-            "SELECT override_mode, override_until, created_by FROM subject_user_overrides WHERE subject_id = 'legacy'"
-        ).fetchone()) == ("direct", "2999-01-01", "test")
-        untouched = dict(connection.execute(
-            "SELECT subject_id, subject_type FROM subjects WHERE subject_id IN ('custom', 'wrong-role', 'collision')"
-        ).fetchall())
-        assert untouched == {"custom": "xray", "wrong-role": "xray", "collision": "xray"}
-    second = bootstrap.normalize_subject_taxonomy()
-    assert second["normalized_explicit_external_client_count"] == 0
-    assert second["conflicting_xray_subjects_count"] == 1
+    before = get_subject("client")
+    assert before["detail"]["email"] == "client@example.test"
+    for _ in range(2):
+        bootstrap_backend()
+        assert get_subject("client") == before
+        with db_session() as connection:
+            assert tuple(connection.execute(
+                "SELECT override_mode, override_until FROM subject_user_overrides WHERE subject_id='client'"
+            ).fetchone()) == ("direct", "2999-01-01")
 
 
 def test_bootstrap_preserves_builtin_timestamps_when_rows_are_already_canonical(
@@ -453,7 +431,7 @@ def test_bootstrap_does_not_mutate_or_run_recovery_for_integrity_invalid_databas
         pytest.fail("bootstrap must stop before DB cleanup or recovery after failed admission")
 
     monkeypatch.setattr("fwrouter_api.services.bootstrap.cleanup_stale_running_jobs", unexpected)
-    monkeypatch.setattr("fwrouter_api.services.bootstrap.normalize_subject_taxonomy", unexpected)
+    monkeypatch.setattr("fwrouter_api.services.bootstrap.upgrade_event_history", unexpected)
     monkeypatch.setattr("fwrouter_api.services.bootstrap.ensure_builtin_system_subjects", unexpected)
     monkeypatch.setattr("fwrouter_api.services.bootstrap._run_startup_live_recovery_steps", unexpected)
     monkeypatch.setattr("fwrouter_api.services.bootstrap._run_startup_apply_reconcile_steps", unexpected)
@@ -509,31 +487,13 @@ def test_api_startup_aborts_before_handlers_or_schedulers_when_database_admissio
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-def test_list_subjects_accepts_tailscale_alias_filter(monkeypatch, tmp_path: Path) -> None:
+def test_subject_filter_uses_type_independently_of_provider(monkeypatch, tmp_path: Path, ingress_provider) -> None:
     _configure_env(monkeypatch, tmp_path)
-    _stub_bootstrap_recovery(monkeypatch)
     initialize_database()
-
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO subjects (
-                subject_id,
-                subject_type,
-                stable_key,
-                display_name,
-                desired_mode,
-                runtime_state,
-                is_active
-            )
-            VALUES ('ts-node-2', 'tailscale_node', 'ts-node-2', 'ts-node-2', 'global', 'active', 1)
-            """
-        )
-
-    subjects = list_subjects(subject_type="tailscale")
-
-    assert len(subjects) == 1
-    assert subjects[0]["subject_type"] == "external_network_client"
+    _seed_external_client()
+    assert list_subjects(subject_type="mesh") == []
+    subjects = list_subjects(subject_type=" External_Network_Client ")
+    assert [(row["subject_id"], row["implementation_kind"]) for row in subjects] == [("mesh:1", "mesh")]
 
 
 def test_bootstrap_reapplies_intended_non_direct_mode_when_live_drifts(monkeypatch, tmp_path: Path) -> None:
@@ -777,16 +737,16 @@ def test_recover_startup_scoped_subject_routing_reapplies_missing_live_rules(
 @pytest.mark.parametrize(
     "subject_role, implementation_kind, mode, expected",
     [
-        ("external_network_source", "tailscale", "selective", True),
-        ("external_network_source", "tailscale", "global", False),
-        ("external_network_source", "tailscale", "disabled", False),
+        ("external_network_source", "mesh", "selective", True),
+        ("external_network_source", "mesh", "global", False),
+        ("external_network_source", "mesh", "disabled", False),
         ("external_network_source", "other", "selective", False),
-        ("vless_client", "tailscale", "selective", False),
+        ("vless_client", "mesh", "selective", False),
         ("unknown", "unknown", "selective", False),
     ],
 )
-def test_scoped_startup_recovery_selects_only_normalized_tailscale_subjects(
-    monkeypatch, tmp_path: Path, subject_role, implementation_kind, mode, expected,
+def test_scoped_startup_recovery_selects_only_registered_ingress_subjects(
+    monkeypatch, tmp_path: Path, ingress_provider, subject_role, implementation_kind, mode, expected,
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
@@ -817,63 +777,35 @@ def test_scoped_startup_recovery_selects_only_normalized_tailscale_subjects(
     assert applied == ([(subject_id, mode, "startup-scoped-subject-recovery")] if expected else [])
 
 
-def test_scoped_startup_recovery_finds_tailscale_after_taxonomy_normalization(
-    monkeypatch, tmp_path: Path,
-) -> None:
+def test_scoped_recovery_reads_external_client_matcher(monkeypatch, tmp_path: Path, ingress_provider) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
-    with db_session() as connection:
-        connection.execute(
-            """INSERT INTO subjects (
-                   subject_id, subject_type, stable_key, display_name, desired_mode,
-                   applied_mode, apply_state, runtime_state, is_active
-               ) VALUES ('legacy-ts-scoped', 'tailscale', 'legacy-ts-scoped', 'TS',
-                         'selective', 'selective', 'clean', 'active', 1)"""
-        )
-    bootstrap.normalize_subject_taxonomy()
-    with db_session() as connection:
-        row = connection.execute(
-            "SELECT subject_type, subject_role, implementation_kind FROM subjects WHERE subject_id=?",
-            ("legacy-ts-scoped",),
-        ).fetchone()
-    assert tuple(row) == ("external_network_client", "external_network_source", "tailscale")
+    _seed_external_client()
     assert bootstrap._read_persisted_scoped_routing_subjects() == [{
-        "subject_id": "legacy-ts-scoped", "subject_type": "external_network_client",
+        "subject_id": "mesh:1", "subject_type": "external_network_client", "implementation_kind": "mesh",
         "desired_mode": "selective", "applied_mode": "selective", "apply_state": "clean",
+        "matcher": {"family": "ipv4", "nft_type": "ipv4_addr", "nft_expr": "ip saddr", "value": "192.0.2.8"},
     }]
 
 
-def test_scoped_startup_preserves_tailscale_override_after_normalization(monkeypatch, tmp_path: Path) -> None:
+def test_scoped_startup_preserves_external_override(monkeypatch, tmp_path: Path, ingress_provider) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    _seed_external_client(mode="vpn")
+    assert len(bootstrap._read_persisted_scoped_routing_subjects()) == 1
     with db_session() as connection:
-        connection.execute(
-            """INSERT INTO subjects (
-                   subject_id, subject_type, stable_key, display_name, desired_mode, runtime_state, is_active
-               ) VALUES ('ts-override', 'tailscale_node', 'ts-override', 'TS', 'vpn', 'active', 1)"""
-        )
         connection.execute(
             """INSERT INTO subject_user_overrides (subject_id, override_mode, override_until, created_by)
-               VALUES ('ts-override', 'direct', datetime('now', '+1 day'), 'user')"""
+               VALUES ('mesh:1', 'direct', datetime('now', '+1 day'), 'user')"""
         )
-        before = dict(connection.execute("SELECT * FROM subject_user_overrides WHERE subject_id='ts-override'").fetchone())
-    bootstrap.normalize_subject_taxonomy()
-    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {"ok": True, "raw_chain": ""})
-    monkeypatch.setattr(
-        "fwrouter_api.services.apply_orchestrator.run_apply_mutation",
-        lambda *_args, **_kwargs: pytest.fail("startup must preserve conflicting override intent"),
-    )
-
+        query = "SELECT * FROM subject_user_overrides WHERE subject_id='mesh:1'"
+        before = dict(connection.execute(query).fetchone())
+    monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: pytest.fail("no eligible client"))
     result = recover_startup_scoped_subject_routing()
-
     assert result["reapply_required"] is False
     with db_session() as connection:
-        assert dict(connection.execute(
-            "SELECT * FROM subject_user_overrides WHERE subject_id='ts-override'"
-        ).fetchone()) == before
-        assert connection.execute(
-            "SELECT desired_mode FROM subjects WHERE subject_id='ts-override'"
-        ).fetchone()[0] == "vpn"
+        assert dict(connection.execute(query).fetchone()) == before
+    assert get_subject("mesh:1")["desired_mode"] == "vpn"
 
 
 def test_recover_startup_scoped_subject_routing_logs_failed_apply_as_warning(
@@ -1852,7 +1784,7 @@ def test_startup_missing_xray_module_preserves_and_blocks_generation_checkpoint(
     if checkpoint_state == "ordinary":
         checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
     elif checkpoint_state == "proof_only":
-        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+        checkpoint.write_text('{"operation_mode":"proof_only_generation_admission"}', encoding="utf-8")
     elif checkpoint_state == "dangling_symlink":
         checkpoint.symlink_to(checkpoint.parent / "missing-checkpoint-target")
     if checkpoint_state == "unavailable":
@@ -1910,7 +1842,7 @@ def test_startup_missing_xray_module_preserves_and_blocks_generation_checkpoint(
     if checkpoint_state == "ordinary":
         assert checkpoint.read_text(encoding="utf-8") == '{"operation_mode":"inventory_generation"}'
     elif checkpoint_state == "proof_only":
-        assert checkpoint.read_text(encoding="utf-8") == '{"operation_mode":"proof_only_legacy_admission"}'
+        assert checkpoint.read_text(encoding="utf-8") == '{"operation_mode":"proof_only_generation_admission"}'
     elif checkpoint_state == "dangling_symlink":
         assert checkpoint.is_symlink()
 
@@ -2405,7 +2337,7 @@ def test_split_unverified_selector_response_cannot_confirm_restore(monkeypatch, 
 
 
 @pytest.mark.parametrize("live_ip", ["100.64.0.8", "100.64.0.9"])
-def test_split_scoped_tailscale_recovery_binds_normalized_address(monkeypatch, tmp_path, live_ip):
+def test_split_scoped_ingress_recovery_binds_normalized_address(monkeypatch, tmp_path, live_ip, ingress_provider):
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     with db_session() as connection:
@@ -2413,16 +2345,16 @@ def test_split_scoped_tailscale_recovery_binds_normalized_address(monkeypatch, t
             """INSERT INTO subjects (
                    subject_id, subject_type, subject_role, implementation_kind, stable_key, desired_mode,
                    applied_mode, apply_state, runtime_state, is_active, metadata_json
-               ) VALUES ('ts:7', 'external_network_client', 'external_network_source', 'tailscale',
-                         'ts:7', 'direct', 'direct', 'clean', 'active', 1, ?)""",
-            ('{"detail":{"tailscale_ip":"100.64.0.8"}}',),
+               ) VALUES ('mesh:7', 'external_network_client', 'external_network_source', 'mesh',
+                         'mesh:7', 'direct', 'direct', 'clean', 'active', 1, ?)""",
+            ('{"detail":{"provider_ip":"100.64.0.8"}}',),
         )
     monkeypatch.setattr(bootstrap, "_read_live_classify_chain", lambda: {
-        "ok": True, "raw_chain": f'ip saddr {live_ip} goto fwrouter_direct comment "scoped direct override: ts:7"',
+        "ok": True, "raw_chain": f'ip saddr {live_ip} goto fwrouter_direct comment "scoped direct override: mesh:7"',
     })
     calls = []
     monkeypatch.setattr("fwrouter_api.services.apply_orchestrator.run_apply_mutation",
                         lambda payload, **kw: calls.append(payload["subject_id"]) or {"ok": False})
     monkeypatch.setattr(bootstrap, "write_technical_log", lambda **kwargs: None)
     result = recover_startup_scoped_subject_routing()
-    assert result["missing_subject_ids"] == calls == ([] if live_ip == "100.64.0.8" else ["ts:7"])
+    assert result["missing_subject_ids"] == calls == ([] if live_ip == "100.64.0.8" else ["mesh:7"])

@@ -4,11 +4,9 @@ from typing import Any, NamedTuple
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.external_source_observations import (
-    cached_external_source_observations,
-    external_source_observation_cache_key,
-    resolve_unscoped_subject_observation,
+    external_subject_states,
+    resolve_subject_observation,
 )
-from fwrouter_api.services.live_probe_cache import peek_live_probe_cache
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subject_policy import (
     ADMIN_MODES_BY_SUBJECT_TYPE,
@@ -31,17 +29,16 @@ from fwrouter_api.services.ui_state_common import (
     _populate_traffic,
     _row_bool,
     _subject_health_by_subject_for_ui,
-    _subscription_client_for_group,
+    _subscription_clients_by_group,
     _subscription_client_map,
     _subscription_client_recent,
-    _subscription_group_token,
     _traffic_maps,
     _xray_group_mode,
     _xray_internal,
-    _xray_legacy_subscription_shadow,
-    _xray_opaque_subscription_label,
+    _xray_subscription_shadow,
     _xray_service_subject,
     _xray_subscription_group,
+    _subscription_group_label,
 )
 from fwrouter_api.services.ui_state_settings import get_ui_display_settings
 
@@ -58,10 +55,10 @@ def _xray_mode_support(mode: Any) -> str:
     return {
         "vpn": "supported",
         "disabled": "supported",
-        "enabled": "legacy_vpn_alias",
-        "direct": "legacy_supported_direct",
-        "selective": "unsupported_legacy",
-    }.get(value, "unsupported_legacy")
+        "enabled": "vpn_alias",
+        "direct": "direct_supported",
+        "selective": "unsupported_mode",
+    }.get(value, "unsupported_mode")
 
 
 class InventorySnapshot(NamedTuple):
@@ -101,6 +98,7 @@ def read_ui_settings_inventory_snapshot(
     health_cache_pending = not live_observations and not health_by_subject
     traffic_maps = _traffic_maps() if include_traffic else None
     subscription_map = _subscription_client_map()
+    group_clients = _subscription_clients_by_group(subscription_map)
     include_client_kinds = normalized_role in {"all", "lan_client", "external_network_source", "vless_client"}
     include_system_kinds = normalized_role in {"all", "docker_runtime", "host_runtime", "router_core"}
     routing = get_routing_global_state(expire_ttl=False) or {"desired_mode": "direct"}
@@ -205,7 +203,6 @@ def read_ui_settings_inventory_snapshot(
                         s.apply_state, s.runtime_state, s.is_active, s.last_seen_at, s.last_traffic_at,
                         json_extract(s.metadata_json, '$.connection_id') AS provider_connection_id,
                         json_extract(s.metadata_json, '$.detail.provider_ip') AS provider_ip,
-                        json_extract(s.metadata_json, '$.detail.tailscale_ip') AS legacy_provider_ip,
                         json_extract(s.metadata_json, '$.detail.ip_address') AS ip_address,
                         json_extract(s.metadata_json, '$.detail.hostname') AS hostname,
                         json_extract(s.metadata_json, '$.detail.user_name') AS user_name,
@@ -219,34 +216,23 @@ def read_ui_settings_inventory_snapshot(
                     (raw_limit,),
                 ).fetchall()
                 raw_limit_reached |= len(rows) >= raw_limit
-                external_providers = sorted(
-                    {
-                        str(row["implementation_kind"] or row["subject_type"] or "").strip().lower()
-                        for row in rows
-                    }
+                provider_states = external_subject_states(
+                    ((str(row["implementation_kind"] or "").strip().lower(), row["provider_connection_id"])
+                     for row in rows),
+                    live=live_observations,
                 )
-                provider_states = {}
-                for provider in external_providers:
-                    if not provider:
-                        continue
-                    if live_observations:
-                        provider_states[provider] = cached_external_source_observations(provider)
-                    else:
-                        cached_state = peek_live_probe_cache(external_source_observation_cache_key(provider))
-                        if isinstance(cached_state, dict):
-                            provider_states[provider] = cached_state
                 user_override_modes = _active_user_override_modes([str(row["subject_id"]) for row in rows])
                 for row in rows:
                     subject_id = str(row["subject_id"])
                     desired = str(row["desired_mode"] or "global").upper()
                     applied = str(row["applied_mode"] or row["desired_mode"] or "global").upper()
                     implementation_kind = str(row["implementation_kind"] or row["subject_type"] or "external_network_client")
-                    provider = implementation_kind.strip().lower()
-                    live_observation, _ = resolve_unscoped_subject_observation(
-                        provider, subject_id, row["provider_connection_id"], provider_states.get(provider)
+                    connection_id = row["provider_connection_id"]
+                    live_observation, _ = resolve_subject_observation(
+                        subject_id, connection_id, provider_states.get((implementation_kind.strip().lower(), connection_id))
                     )
                     live_presence = str((live_observation or {}).get("presence") or "")
-                    live_online = live_presence == "online" if live_presence else None
+                    live_online = {"online": True, "offline": False}.get(live_presence)
                     live_ip = live_observation.get("ip_address") if live_observation else None
                     live_hostname = live_observation.get("display_name") if live_observation else None
                     items.append(
@@ -256,10 +242,10 @@ def read_ui_settings_inventory_snapshot(
                             "kind": str(row["subject_role"] or "external_network_source"),
                             "implementation_kind": implementation_kind,
                             "display_system_id": _display_system_id_for_external_network_source(implementation_kind),
-                            "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or live_hostname or row["provider_ip"] or row["ip_address"] or row["legacy_provider_ip"] or live_ip or subject_id),
+                            "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or live_hostname or row["provider_ip"] or row["ip_address"] or live_ip or subject_id),
                             "alias": row["alias"],
                             "hostname": row["hostname"] or live_hostname,
-                            "ip_address": live_ip or row["ip_address"] or row["provider_ip"] or row["legacy_provider_ip"],
+                            "ip_address": live_ip or row["ip_address"] or row["provider_ip"],
                             "mac_address": None,
                             "user_name": row["user_name"],
                             "online": bool(live_online) if live_online is not None else _row_bool(row, "online"),
@@ -312,7 +298,7 @@ def read_ui_settings_inventory_snapshot(
                     email = str(row["email"] or "")
                     if _xray_service_subject(email):
                         continue
-                    if _xray_legacy_subscription_shadow(email, subscription_map):
+                    if _xray_subscription_shadow(email, subscription_map):
                         continue
                     token = _localpart(email)
                     subscription_client: dict[str, Any] = {}
@@ -320,12 +306,16 @@ def read_ui_settings_inventory_snapshot(
                     applied = str(row["applied_mode"] or row["desired_mode"] or "enabled").upper()
                     alias = str(row["alias"] or "").strip() or None
                     group = _xray_subscription_group(row)
+                    if group is None and _xray_internal(email):
+                        continue
                     if group is not None:
-                        group_subject_id, group_label = group
-                        subscription_client = _subscription_client_for_group(group_subject_id, subscription_map)
+                        group_subject_id = group[0]
+                        subscription_client = group_clients.get(group_subject_id)
                         if not subscription_client:
                             continue
-                        group_label = str(subscription_client.get("display_name") or "").strip() or group_label
+                        group_label = _subscription_group_label(subscription_client, group)
+                        if not group_label:
+                            continue
                         bucket = grouped_xray.setdefault(
                             group_subject_id,
                             {
@@ -424,8 +414,6 @@ def read_ui_settings_inventory_snapshot(
                         }
                     )
                 for bucket in grouped_xray.values():
-                    if _xray_opaque_subscription_label(bucket["display_name"]):
-                        continue
                     subject_id = str(bucket["subject_id"])
                     group_runtime_present = bool(bucket["is_active"])
                     group_last_seen_at = _latest_text(bucket["last_seen_values"])
@@ -476,7 +464,6 @@ def read_ui_settings_inventory_snapshot(
                             "subscription_url": (
                                 _subscription_url_for_token(
                                     (bucket["subscription_client"] or {}).get("token")
-                                    or _subscription_group_token(subject_id)
                                 )
                                 if bool((bucket["subscription_client"] or {}).get("enabled"))
                                 else None

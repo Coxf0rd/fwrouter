@@ -210,7 +210,7 @@ def test_prospective_binding_projection_preserves_read_order_fallback_and_select
         {
             "subject_id": "persisted:known-id", "client_id": "known-id", "client_uuid": "known-id",
             "client_email": "sub-known@example.test", "desired_mode": "selective",
-            "effective_mode": "unsupported_selective", "mode_support_state": "unsupported_legacy",
+            "effective_mode": "unsupported_selective", "mode_support_state": "unsupported_mode",
         },
     ]
     assert assignments == [{"subject_id": "unmanaged"}, {"subject_id": "xray:new-id"}]

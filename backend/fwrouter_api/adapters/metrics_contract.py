@@ -80,3 +80,18 @@ def parse_metrics_descriptor(raw: bytes) -> dict[str, Any]:
                 or ".." in path or "." in path.split("/")):
             raise MetricsAdapterError("Invalid metrics endpoint path.", code="METRICS_PATH_INVALID")
     return item
+
+
+def counter_interval(rx: int, tx: int, epoch: str | None,
+                     previous: dict[str, Any]) -> tuple[int, int, str]:
+    """Difference one cumulative pair. Only a declared epoch can prove a reset."""
+    prior_epoch = (previous.get("metadata") or {}).get("counter_epoch")
+    if epoch is not None and prior_epoch is not None and str(epoch) != str(prior_epoch):
+        return rx, tx, "counter_epoch_changed"
+    drx, dtx = rx - previous["rx_bytes"], tx - previous["tx_bytes"]
+    if drx < 0 or dtx < 0:
+        if epoch is not None and prior_epoch is not None:
+            raise MetricsAdapterError("Counters decreased without an epoch change.", code="COUNTER_REGRESSION")
+        # Old activity-only push adapters do not carry a reset identity.
+        return rx if drx < 0 else drx, tx if dtx < 0 else dtx, "counter_reset"
+    return drx, dtx, "delta"

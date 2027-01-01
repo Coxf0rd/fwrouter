@@ -21,43 +21,14 @@ PASSTHROUGH_HEADERS = {
     "cache-control",
 }
 
-UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
-TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$")
-
-LEGACY_SUB_RE = re.compile(
-    r"^/api/v2/xray/clients/([^/]+)/subscription\.txt$"
-)
-
-PUBLIC_SUB_RE = re.compile(
-    r"^/s/([^/]+)$"
-)
-
-
-def _build_path(path: str, query: str) -> str:
-    return path + (f"?{query}" if query else "")
+PUBLIC_SUB_RE = re.compile(r"/s/[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
 
 
 def _resolve_upstream_path(raw_path: str) -> str | None:
     parsed = urlsplit(raw_path)
-    path = parsed.path
-    query = parsed.query
-
-    public_match = PUBLIC_SUB_RE.match(path)
-    if public_match:
-        token = public_match.group(1)
-        if not TOKEN_RE.match(token):
-            return None
-        return _build_path(path, query)
-
-    legacy_match = LEGACY_SUB_RE.match(path)
-    if legacy_match:
-        client_id = legacy_match.group(1)
-
-        # Real UUID clients keep the old endpoint.
-        if UUID_RE.match(client_id):
-            return _build_path(path, query)
-
-    return None
+    if not PUBLIC_SUB_RE.fullmatch(parsed.path):
+        return None
+    return parsed.path + (f"?{parsed.query}" if parsed.query else "")
 
 
 class Handler(BaseHTTPRequestHandler):

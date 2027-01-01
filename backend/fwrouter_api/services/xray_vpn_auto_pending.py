@@ -224,7 +224,7 @@ def _complete_revision_in_connection(connection: Any, revision: int) -> bool:
 
 
 def _admission_fixed_workflow_pending(connection: Any | None = None) -> bool:
-    """Fail closed at legacy admission while a unified fixed workflow is pending."""
+    """Fail closed at generation admission while a unified fixed workflow is pending."""
     if connection is not None:
         return _pending_fixed_owner(_load_row(connection))
     return pending_fixed_workflow_state() is not None

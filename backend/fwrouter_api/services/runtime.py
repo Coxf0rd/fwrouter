@@ -29,10 +29,10 @@ from fwrouter_api.services.scoped_egress import (
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.scoped_egress import summarize_scoped_subjects
 from fwrouter_api.services.subject_policy import list_subjects_effective_summaries
-from fwrouter_api.services.subscription import compact_subscription_metadata, get_subscription_state
+from fwrouter_api.services.subscription import get_subscription_state, public_subscription_state
 from fwrouter_api.services.system_subjects import enrich_system_subject_summary
 from fwrouter_api.services.external_ingress import probe_external_ingress_runtime
-from fwrouter_api.services.external_connections_registry import list_external_connections
+from fwrouter_api.services.external_source_observations import enabled_ingress_connections, ingress_probe_enabled
 from fwrouter_api.services.traffic import get_traffic_accounting_state
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
 
@@ -76,27 +76,6 @@ def _cached_xray_health():
         return XrayHealth(health.runtime_state, message=health.message,
                           details={**health.details, "forced_vpn_ready": False, "traffic_available": False})
     return health
-
-
-def _legacy_tailscale_runtime_summary(
-    external_ingress_probes: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    probe = next(
-        (
-            item
-            for item in external_ingress_probes.values()
-            if str(item.get("provider") or "").strip().lower() == "tailscale"
-        ),
-        {},
-    )
-    return {
-        "adapter": probe.get("adapter", "external_ingress"),
-        "runtime_state": probe.get("runtime_state", "not_configured"),
-        "message": probe.get("message"),
-        "error_code": probe.get("error_code"),
-        "error_message": probe.get("error_message"),
-        "details": probe.get("details", {}),
-    }
 
 
 def _project_module_runtime(
@@ -248,10 +227,7 @@ def _build_runtime_summary() -> dict[str, Any]:
     database_summary = summarize_schema_state(schema_state)
     settings = get_settings()
     external_ingress_connections = [
-        connection
-        for connection in list_external_connections(enabled_only=True)
-        if str(connection.get("connection_type") or "").strip().lower() == "external_network_source"
-        and str(connection.get("runtime_type") or "").strip()
+        item for item in enabled_ingress_connections().values() if ingress_probe_enabled(item)
     ]
     with ThreadPoolExecutor(max_workers=6, thread_name_prefix="fwrouter-runtime") as pool:
         future_mihomo_health = pool.submit(_cached_mihomo_health)
@@ -312,7 +288,7 @@ def _build_runtime_summary() -> dict[str, Any]:
                     "message": "External ingress status is unavailable.", "details": {},
                 }
             external_ingress_probes[connection_id] = observation
-        subscription_state = future_subscription_state.result()
+        subscription_state = public_subscription_state(future_subscription_state.result()) or {}
         modules = future_modules.result()
         live_dataplane_payload = future_live_dataplane_payload.result()
 
@@ -323,7 +299,7 @@ def _build_runtime_summary() -> dict[str, Any]:
         subscription_error_message
         or (
             "Subscription URL is configured."
-            if subscription_state.get("url")
+            if subscription_state.get("url_saved")
             else "Subscription URL is not configured."
         )
     )
@@ -475,18 +451,13 @@ def _build_runtime_summary() -> dict[str, Any]:
             "details": xray_health.details,
         },
         "external_ingress": external_ingress_probes,
-        "tailscale": _legacy_tailscale_runtime_summary(external_ingress_probes),
         "subscription": {
-            "adapter": "http" if subscription_state.get("url") else "noop",
-            "refresh_available": bool(subscription_state.get("url")),
+            "adapter": "http" if subscription_state.get("url_saved") else "noop",
+            "refresh_available": bool(subscription_state.get("url_saved")),
             "status": subscription_status,
             "error_code": subscription_error_code,
             "message": subscription_message,
-            "state": {
-                **subscription_state,
-                "url_saved": bool(subscription_state.get("url")),
-                "metadata": compact_subscription_metadata(subscription_state.get("metadata"), redact_urls=True),
-            },
+            "state": subscription_state,
         },
         "automation": {
             **startup_automation,

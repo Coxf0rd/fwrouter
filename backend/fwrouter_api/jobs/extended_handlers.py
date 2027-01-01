@@ -7,23 +7,7 @@ from fwrouter_api.services.maintenance import run_control_plane_maintenance
 from fwrouter_api.services.rules import run_rules_full_update
 from fwrouter_api.services.subject_inventory import sync_subject_inventory
 from fwrouter_api.services.subject_policy import expire_subject_overrides
-from fwrouter_api.services.traffic import collect_traffic_from_script, record_traffic_samples
-
-
-def _compact_script_result(script_result: object) -> dict[str, object] | None:
-    if not isinstance(script_result, dict):
-        return None
-
-    compact: dict[str, object] = {
-        "script_id": script_result.get("script_id"),
-        "returncode": script_result.get("returncode"),
-        "duration_seconds": script_result.get("duration_seconds"),
-        "ok": script_result.get("ok"),
-    }
-    stderr = str(script_result.get("stderr") or "").strip()
-    if stderr:
-        compact["stderr"] = stderr[:1000]
-    return compact
+from fwrouter_api.services.traffic import refresh_traffic_projection, record_traffic_samples
 
 
 def _compact_traffic_result(traffic: object) -> dict[str, object]:
@@ -72,10 +56,6 @@ def _compact_traffic_result(traffic: object) -> dict[str, object]:
             ]
             if key in state
         }
-
-    script_result = _compact_script_result(traffic.get("script_result"))
-    if script_result is not None:
-        compact["script_result"] = script_result
 
     invalid_samples = traffic.get("invalid_samples")
     if isinstance(invalid_samples, list) and invalid_samples:
@@ -132,7 +112,7 @@ def traffic_accounting_collect_handler(job: dict[str, object]) -> dict[str, obje
             for item in raw_extra_args
             if isinstance(raw_extra_args, list) and isinstance(item, (str, int, float))
         ]
-        traffic = collect_traffic_from_script(
+        traffic = refresh_traffic_projection(
             script_id=str(input_data.get("script_id") or "traffic_collect"),
             dry_run=dry_run,
             collector=collector,
@@ -167,7 +147,7 @@ def subject_inventory_sync_handler(job: dict[str, object]) -> dict[str, object]:
             requested_by=str(job.get("requested_by") or "job"),
             discover_docker=bool(input_data.get("discover_docker", True)),
             discover_host=bool(input_data.get("discover_host", False)),
-            discover_tailscale=bool(input_data.get("discover_tailscale", False)),
+            discover_external_ingress=bool(input_data.get("discover_external_ingress", False)),
             discover_external_ingress_providers=(
                 input_data.get("discover_external_ingress_providers")
                 if isinstance(input_data.get("discover_external_ingress_providers"), list)
@@ -177,9 +157,8 @@ def subject_inventory_sync_handler(job: dict[str, object]) -> dict[str, object]:
             include_all_external_ingress_peers=bool(
                 input_data.get("include_all_external_ingress_peers", False)
             ),
-            include_all_tailscale_peers=bool(input_data.get("include_all_tailscale_peers", False)),
             lan_clients=input_data.get("lan_clients") if isinstance(input_data.get("lan_clients"), list) else [],
-            tailscale_nodes=input_data.get("tailscale_nodes") if isinstance(input_data.get("tailscale_nodes"), list) else [],
+            external_ingress_nodes=input_data.get("external_ingress_nodes") if isinstance(input_data.get("external_ingress_nodes"), list) else [],
             host_services=input_data.get("host_services") if isinstance(input_data.get("host_services"), list) else [],
             allow_empty_host_inventory=bool(input_data.get("allow_empty_host_inventory", False)),
         ),

@@ -167,7 +167,7 @@ for (const locale of ["ru", "en"]) {
       { source_ref: "ordinary", label: "Ordinary" },
     ],
     settingsWorkspace: { subscription: { provider_managed: { bindings: [
-      { source_ref: "source-a", binding_revision: 3, enabled: true, configured: true, allow_automatic_member_switch: true, provider_id: "stealthsurf", resource_id: 42, available_configs: [{ resource_id: 42, label: "Main" }, { resource_id: 43, label: "Backup" }], protocol: "hysteria2", supported_protocols: ["hysteria2"], provider_evidence: { status: "up" } },
+      { source_ref: "source-a", binding_revision: 3, enabled: true, configured: true, allow_automatic_member_switch: true, provider_id: "test_provider", resource_id: 42, available_configs: [{ resource_id: 42, label: "Main" }, { resource_id: 43, label: "Backup" }], protocol: "hysteria2", supported_protocols: ["hysteria2"], provider_evidence: { status: "up" } },
       { source_ref: "source-b", enabled: false, configured: false },
       { source_ref: "source-c", enabled: true, configured: false, available_configs: [] },
     ] } } },
@@ -269,7 +269,7 @@ assert.ok(providerConfigSource);
 (async () => {
   const requests = [];
   const elements = {
-    "[data-provider-id]": { value: "stealthsurf" },
+    "[data-provider-id]": { value: "test_provider" },
     "[data-provider-key]": { value: "new-secret" },
     "[data-provider-replace-key]": { checked: false },
     "[data-provider-resource-id]": { value: "73" },
@@ -295,7 +295,7 @@ assert.ok(providerConfigSource);
   await context.runProviderConfigurationAction({}, "save_config");
   assert.strictEqual(requests.length, 1);
   assert.match(requests[0].url, /provider\/configuration$/);
-  assert.deepStrictEqual(requests[0].body, { provider_id: "stealthsurf", api_key: "new-secret", resource_id: 73 });
+  assert.deepStrictEqual(requests[0].body, { provider_id: "test_provider", api_key: "new-secret", resource_id: 73 });
   assert.strictEqual(reloadCount, 1);
   binding.configured = true;
   await context.runProviderConfigurationAction({}, "discover");

@@ -129,13 +129,13 @@ def _verify_active_config_bindings(
     verified = 0
     for binding in bindings:
         email = str(binding.get("client_email") or "").strip()
-        client_id = str(binding.get("client_uuid") or binding.get("client_id") or "").strip()
+        client_id = str(binding.get("client_uuid") or "").strip()
         handoff = binding.get("handoff") if isinstance(binding.get("handoff"), dict) else {}
         expected_outbound = str(handoff.get("outbound_tag") or "").strip()
         if not email or not expected_outbound:
             continue
         verified += 1
-        if not _client_present_in_vless_inbound(inbounds, client_id=client_id, email=email):
+        if not client_id or not _client_present_in_vless_inbound(inbounds, client_id=client_id, email=email):
             missing_clients.append({"email": email, "client_id": client_id})
         if expected_outbound not in outbound_tags:
             missing_outbounds.append({"email": email, "outbound": expected_outbound})
@@ -249,12 +249,12 @@ def _verify_active_config_client_modes(client_modes: list[dict[str, Any]]) -> di
     verified = 0
     for directive in client_modes:
         email = str(directive.get("client_email") or "").strip()
-        client_id = str(directive.get("client_uuid") or directive.get("client_id") or "").strip()
+        client_id = str(directive.get("client_uuid") or "").strip()
         mode = str(directive.get("effective_mode") or "").strip().lower()
         if not email or mode not in {"direct", "disabled", "unsupported_selective"}:
             continue
         verified += 1
-        if not _client_present_in_vless_inbound(inbounds, client_id=client_id, email=email):
+        if not client_id or not _client_present_in_vless_inbound(inbounds, client_id=client_id, email=email):
             missing_clients.append({"subject_id": str(directive.get("subject_id") or "")})
             continue
         outbound = XRAY_EXPLICIT_DIRECT_OUTBOUND_TAG if mode == "direct" else XRAY_FALLBACK_OUTBOUND_TAG

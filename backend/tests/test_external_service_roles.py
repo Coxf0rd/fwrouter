@@ -24,7 +24,7 @@ def _draft(kind, **fields):
 @pytest.mark.parametrize(("kind", "target", "role", "operations"), [
     ("external_management", "", "management_client", ["management_api"]),
     ("external_network_source", "", "network_source", ["describe_network", "traffic_samples"]),
-    ("external_vpn_module", "", "vpn_dataplane", ["transparent_proxy", "traffic_samples", "adapter_response"]),
+    ("external_vpn_module", "mihomo", "vpn_dataplane", ["transparent_proxy", "traffic_samples", "adapter_response"]),
     ("external_vpn_module", "xray", "explicit_client_runtime", ["explicit_client_endpoints", "traffic_samples"]),
     ("display_only", "", "display_only", []),
 ])
@@ -61,6 +61,30 @@ def test_preview_and_saved_contract_use_registered_role(monkeypatch, tmp_path, k
         assert preview["traffic_accounting"]["body"]["collector"] == "external_connection:sample"
     else:
         assert "traffic_accounting" not in preview
+
+
+def test_unassigned_runtime_cannot_claim_an_implicit_target(monkeypatch, tmp_path):
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    client = TestClient(create_app(enable_startup_tasks=False))
+    payload = _draft("external_vpn_module", endpoints={"tcp_redir_port": "12001"})
+    for attributes in ({}, {"replacement_target": " "}, {"replaces": "mihomo"}):
+        invalid = {**payload, **attributes}
+        assert not client.post(f"{BASE}/preview", json=invalid).json()["ok"]
+        assert not client.put(f"{BASE}/sample", json=invalid).json()["ok"]
+        assert get_external_connection("sample") is None
+
+    # Previously stored rows without a target can be assigned once, explicitly.
+    from fwrouter_api.db.connection import db_session
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO external_connections (connection_id, system_id, label, connection_type, value_json)
+               VALUES ('sample', 'sample', 'Example', 'external_vpn_module', '{}')"""
+        )
+    assert client.patch(f"{BASE}/sample", json={"replacement_target": "mihomo"}).json()["ok"]
+    assert get_external_connection("sample")["replacement_target"] == "mihomo"
+    assert not client.patch(f"{BASE}/sample", json={"replacement_target": "xray"}).json()["ok"]
+    assert get_external_connection("sample")["replacement_target"] == "mihomo"
 
 
 def test_runtime_role_follows_registered_target_without_resolving_runtime(monkeypatch):
@@ -116,12 +140,13 @@ def test_display_only_never_runs_collectors(monkeypatch, tmp_path):
     ("display_only", "", {}, "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED"),
     ("external_management", "", {"role": "vpn_dataplane"}, "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED"),
     ("external_vpn_module", "missing", {}, "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED"),
-    ("external_vpn_module", "", {"connection_id": "other"}, "EXTERNAL_CONNECTION_ID_MISMATCH"),
+    ("external_vpn_module", "mihomo", {"connection_id": "other"}, "EXTERNAL_CONNECTION_ID_MISMATCH"),
     ("external_network_source", "", {"watchdog_signal": "dataplane"}, "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED"),
     ("external_network_source", "", {"source": "nftables"}, "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED"),
     ("external_network_source", "", {"watchdog_signal": "external_vpn_module_response"}, "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED"),
     ("external_vpn_module", "xray", {"watchdog_signal": "adapter_response"}, "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED"),
-    ("external_vpn_module", "", {"watchdog_signal": "adapter_response"}, None),
+    ("external_vpn_module", "mihomo", {"watchdog_signal": "adapter_response"}, None),
+    ("external_vpn_module", "", {}, "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED"),
     ("external_network_source", "", {"role": "vpn_dataplane", "connection_type": "external_vpn_module"}, None),
 ])
 def test_bound_sample_uses_registry_role(monkeypatch, kind, target, metadata, error):

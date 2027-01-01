@@ -12,6 +12,7 @@ from fwrouter_api.services.control_plane_transfer_common import (
     _detail_table_for_subject_type,
     _insert_rows,
     _state_from_snapshot,
+    subscription_memberships_for_import,
 )
 from fwrouter_api.services.control_plane_transfer_validation import validate_control_plane_snapshot
 from fwrouter_api.services.control_plane_import_admission import (
@@ -22,9 +23,11 @@ from fwrouter_api.services.logs import write_operational_log
 from fwrouter_api.services.rules import get_rules_state
 from fwrouter_api.services.runtime import get_scoped_egress_runtime_summary
 from fwrouter_api.services.subject_taxonomy import (
-    LEGACY_SUBJECT_IDENTITIES,
-    SUBJECT_ROLE_BY_TYPE,
     normalize_subject_type,
+)
+from fwrouter_api.services.subscription import (
+    _subscription_inventory_checkpoint_write_gate,
+    normalize_subscription_registry,
 )
 from fwrouter_api.services.system_summary import build_system_summary
 
@@ -63,83 +66,17 @@ def _normalized_routing_row(row: dict[str, Any] | None, *, normalize_runtime_sta
 
 def _normalized_subject_row(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
     normalized = dict(row)
-    subject_id = str(normalized.get("subject_id") or "")
-    stored_type = str(normalized.get("stored_subject_type") or "").strip()
-    raw_subject_type = (stored_type or str(normalized.get("subject_type") or "")).strip().lower()
-    subject_type = normalize_subject_type(raw_subject_type)
-    normalized["subject_type"] = subject_type
-    legacy = LEGACY_SUBJECT_IDENTITIES.get(raw_subject_type)
-    if legacy is not None:
-        normalized["subject_role"] = SUBJECT_ROLE_BY_TYPE[subject_type]
-        normalized["implementation_kind"] = legacy[1]
-
-    if subject_id == "fwrouter:global" or subject_type == "fwrouter":
+    normalized["subject_type"] = normalize_subject_type(
+        str(normalized.get("subject_type") or "").strip()
+    )
+    if normalized["subject_type"] == "fwrouter":
         normalized["desired_mode"] = "direct"
         normalized["applied_mode"] = None if normalize_runtime_state else "direct"
         normalized["apply_state"] = "pending" if normalize_runtime_state else "clean"
         return normalized
-
     if not normalize_runtime_state:
         return normalized
-    return {
-        **normalized,
-        "applied_mode": None,
-        "apply_state": "pending",
-    }
-
-
-def _merge_metadata_detail(subject: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
-    metadata = subject.get("metadata") if isinstance(subject.get("metadata"), dict) else {}
-    current_detail = metadata.get("detail") if isinstance(metadata.get("detail"), dict) else {}
-    subject["metadata"] = {
-        **metadata,
-        "detail": {
-            **current_detail,
-            **{key: value for key, value in detail.items() if value is not None},
-        },
-    }
-    return subject
-
-
-def _merge_legacy_provider_detail_rows(subjects: list[dict[str, Any]], state: dict[str, Any]) -> None:
-    subjects_by_id = {str(row.get("subject_id") or ""): row for row in subjects}
-    for row in (state.get("subject_tailscale") or []):
-        if not isinstance(row, dict):
-            continue
-        subject = subjects_by_id.get(str(row.get("subject_id") or ""))
-        if subject is None:
-            continue
-        _merge_metadata_detail(
-            subject,
-            {
-                "node_id": row.get("node_id"),
-                "provider_node_id": row.get("node_id"),
-                "tailscale_ip": row.get("tailscale_ip"),
-                "ip_address": row.get("tailscale_ip"),
-                "hostname": row.get("hostname"),
-                "user_name": row.get("user_name"),
-                "online": bool(row.get("online")),
-                "source": row.get("source"),
-            },
-        )
-    for row in (state.get("subject_xray") or []):
-        if not isinstance(row, dict):
-            continue
-        subject = subjects_by_id.get(str(row.get("subject_id") or ""))
-        if subject is None:
-            continue
-        _merge_metadata_detail(
-            subject,
-            {
-                "client_id": row.get("client_id"),
-                "client_uuid": row.get("client_uuid"),
-                "email": row.get("email"),
-                "subscription_path": row.get("subscription_path"),
-                "last_subscription_at": row.get("last_subscription_at"),
-                "enabled": bool(row.get("enabled", True)),
-                "source": row.get("source"),
-            },
-        )
+    return {**normalized, "applied_mode": None, "apply_state": "pending"}
 
 
 def _normalized_subject_server_override(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
@@ -159,48 +96,10 @@ def _normalized_subject_server_override(row: dict[str, Any], *, normalize_runtim
 def _normalized_subscription_state(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
     normalized = dict(row)
     if normalize_runtime_state:
-        normalized["status"] = "idle" if normalized.get("url") else "not_configured"
-        normalized["error_code"] = None
-        normalized["error_message"] = None
-
-    url = str(normalized.get("url") or "").strip()
-    if not url:
-        return normalized
-
-    metadata = normalized.get("metadata") if isinstance(normalized.get("metadata"), dict) else {}
-    subscriptions = metadata.get("subscriptions") if isinstance(metadata.get("subscriptions"), dict) else {}
-    items = subscriptions.get("items") if isinstance(subscriptions.get("items"), list) else []
-    existing_urls = {
-        str(item.get("url") or "").strip()
-        for item in items
-        if isinstance(item, dict)
-    }
-    if url in existing_urls:
-        return {**normalized, "metadata": metadata}
-
-    next_items = [
-        item
-        for item in items
-        if isinstance(item, dict) and str(item.get("url") or "").strip()
-    ]
-    next_items.append(
-        {
-            "url": url,
-            "enabled": True,
-            "status": normalized.get("status") or "idle",
-            "last_refresh_at": normalized.get("last_refresh_at"),
-            "last_success_at": normalized.get("last_success_at"),
-            "servers_count": 0,
-        }
-    )
-    normalized["metadata"] = {
-        **metadata,
-        "subscriptions": {
-            **subscriptions,
-            "version": subscriptions.get("version") or 1,
-            "items": next_items,
-        },
-    }
+        normalized.update(status="idle", error_code=None, error_message=None)
+    normalized = normalize_subscription_registry(normalized)
+    if normalize_runtime_state and not normalized.get("url"):
+        normalized["status"] = "not_configured"
     return normalized
 
 
@@ -309,6 +208,10 @@ def _import_control_plane_snapshot_validated(
                     "receipt_scope": "historical_operation"}
         if connection.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone():
             return {"ok": False, "imported": False, "error_code": "IMPORT_ACTIVE_JOB_CONFLICT"}
+        gate = _subscription_inventory_checkpoint_write_gate()
+        if not gate.get("ok"):
+            return {"ok": False, "imported": False,
+                    "error_code": gate.get("error_code") or "XRAY_GENERATION_RECOVERY_REQUIRED"}
         count = connection.execute("SELECT count(*) FROM settings WHERE key GLOB ?", (RECEIPT_PREFIX + "*",)).fetchone()[0]
         if count >= 4096:
             return {"ok": False, "imported": False, "error_code": "IMPORT_RECEIPT_CAPACITY_REACHED"}
@@ -398,7 +301,6 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         for row in (state.get("subjects") or [])
         if isinstance(row, dict)
     ]
-    _merge_legacy_provider_detail_rows(subjects, state)
     subject_user_overrides = [
         dict(row) for row in (state.get("subject_user_overrides") or []) if isinstance(row, dict)
     ]
@@ -417,10 +319,16 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         advance_selection_revision, read_selection_revision, selection_pool_signature,
         update_imported_routing_intent,
     )
-    settings_rows = [row for row in settings_rows if not str(row.get("key") or "").startswith(RECEIPT_PREFIX) and str(row.get("key") or "") not in {
+    # Native client ownership is local evidence, never authority supplied by a snapshot.
+    local_keys = {
         SELECTION_PROVENANCE_KEY, SELECTION_REVISION_KEY,
         "core.intent_revision", "subscriptions.native_generation.v1",
-    }]
+    }
+    settings_rows = [
+        row for row in settings_rows
+        if not str(row.get("key") or "").startswith((RECEIPT_PREFIX, "xray.profile_owner.v1."))
+        and str(row.get("key") or "") not in local_keys
+    ]
     servers = [dict(row) for row in (state.get("servers") or []) if isinstance(row, dict)]
     custom_https_proxy_rows = [
         dict(row) for row in (state.get("server_custom_https_proxy") or []) if isinstance(row, dict)
@@ -474,6 +382,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         "server_ping_state",
         "server_preferences",
         "server_custom_https_proxy",
+        "subscription_server_memberships",
         "subjects",
         "servers",
         "subscription_state",
@@ -483,7 +392,9 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
     ):
         connection.execute(f"DELETE FROM {table}")
     connection.execute(
-        "DELETE FROM settings WHERE key NOT IN (?, ?, ?, ?) AND key NOT GLOB 'maintenance.import.receipt.*'",
+        """DELETE FROM settings WHERE key NOT IN (?, ?, ?, ?)
+           AND key NOT GLOB 'maintenance.import.receipt.*'
+           AND key NOT GLOB 'xray.profile_owner.v1.*'""",
         (SELECTION_PROVENANCE_KEY, SELECTION_REVISION_KEY, "core.intent_revision", "subscriptions.native_generation.v1"),
     )
 
@@ -766,6 +677,17 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
     _insert_rows(
         connection,
         """
+        INSERT INTO subscription_server_memberships (
+            source_id, server_id, source_url, entry_identity_hash, parser_format, display_name,
+            first_seen_at, last_seen_at, updated_at, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP),
+                  COALESCE(?, CURRENT_TIMESTAMP), 1)
+        """,
+        subscription_memberships_for_import(state),
+    )
+    _insert_rows(
+        connection,
+        """
         INSERT INTO server_custom_https_proxy (
             server_id,
             proxy_type,
@@ -824,7 +746,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
                 row["server_id"],
                 row.get("vpn_auto", 0),
                 row.get("vpn_auto_priority", 0),
-                row.get("vpn_auto_priority_origin") or "legacy",
+                row.get("vpn_auto_priority_origin") or "imported",
                 row.get("global_list", 1),
                 row.get("remembered_until"),
                 row.get("manually_deleted_at"),
@@ -1048,6 +970,8 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in rules_metadata_rows
         ],
     )
+    from fwrouter_api.services.system_subject_migration import migrate_subject_identities
+    migrate_subject_identities(connection)
     after_pool_signature = selection_pool_signature(connection)
     if before_pool_signature != after_pool_signature:
         if advance_selection_revision(connection, expected_revision=local_revision) is None:
@@ -1079,7 +1003,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         "selection_reconcile_status": "required" if selection_reconcile_required else "not_requested",
         "normalize_runtime_state": normalize_runtime_state,
         "summary": {
-            "subjects_count": len(subjects),
+            "subjects_count": connection.execute("SELECT COUNT(*) FROM subjects").fetchone()[0],
             "servers_count": len(servers),
             "modules_count": len(modules),
             "settings_count": len(settings_rows),

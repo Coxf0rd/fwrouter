@@ -1,17 +1,16 @@
 from __future__ import annotations
-from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
-from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
-from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import initialize_database
-
 
 from pathlib import Path
 
-from fwrouter_api.services.runtime import get_runtime_summary, get_scoped_egress_runtime_summary
+import pytest
+
+from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
+from fwrouter_api.core.config import get_settings
+from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.services.artifacts import atomic_write_json, atomic_write_text
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
+from fwrouter_api.services.runtime import get_runtime_summary, get_scoped_egress_runtime_summary
 from fwrouter_api.services.system_summary import build_system_summary
-
-
 
 
 def test_runtime_summary_contains_layout_and_modules(
@@ -64,6 +63,7 @@ def test_runtime_summary_survives_optional_adapter_failures(
 
 
 def test_runtime_summary_contains_bounded_external_probe_failure(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
     isolated_host_observations,
@@ -73,14 +73,14 @@ def test_runtime_summary_contains_bounded_external_probe_failure(
     from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
 
     upsert_external_connection_record({
-        "connection_id": "tailscale-a",
-        "system_id": "tailscale-a",
-        "label": "Tailscale A",
+        "connection_id": "mesh-a",
+        "system_id": "mesh-a",
+        "label": "Mesh A",
         "connection_type": "external_network_source",
-        "runtime_type": "tailscale",
+        "runtime_type": "mesh",
         "integration_mode": "command_probe",
         "refresh_mode": "manual",
-        "collector_config": {"script_id": "tailscale_status"},
+        "collector_config": {"script_id": "mesh_status"},
     })
 
     def _adapter_failure(*_args, **_kwargs):
@@ -91,11 +91,11 @@ def test_runtime_summary_contains_bounded_external_probe_failure(
     summary = get_runtime_summary()
 
     assert summary["backend"]["database"]["ok"] is True
-    assert summary["external_ingress"]["tailscale-a"] == {
+    assert summary["external_ingress"]["mesh-a"] == {
         "ok": False,
-        "connection_id": "tailscale-a",
+        "connection_id": "mesh-a",
         "adapter": "external_ingress",
-        "provider": "tailscale",
+        "provider": "mesh",
         "runtime_state": "degraded",
         "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
         "message": "External ingress status is unavailable.",
@@ -172,18 +172,25 @@ def test_system_summary_reports_runtime_status_instead_of_skeleton(
     assert "runtime" in summary["backend"]["message"].lower()
 
 
+@pytest.mark.parametrize("names", [(), ("mesh",), ("tunnel", "mesh")])
 def test_system_summary_uses_external_ingress_taxonomy_names(
-    monkeypatch,
-    tmp_path: Path,
-    isolated_host_observations,
+    monkeypatch, tmp_path: Path, isolated_host_observations, names: tuple[str, ...],
 ) -> None:
+    from fwrouter_api.adapters.external_services import providers
+
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    contracts = {
+        name: {"provider": name, "subject_type": "external_network_client", "identity_kind": "provider_ip"}
+        for name in names
+    }
+    monkeypatch.setattr(providers, "EXTERNAL_INGRESS_PROVIDERS", contracts)
 
     taxonomy = build_system_summary()["subject_taxonomy"]
 
-    assert taxonomy["external_ingress_subjects"] == ["external_network_client"]
-    assert taxonomy["external_ingress_providers"][0]["provider"] == "tailscale"
+    assert taxonomy["external_ingress_subjects"] == (["external_network_client"] if names else [])
+    assert ("external_network_client" in taxonomy["client_subjects"]) == bool(names)
+    assert {item["provider"]: item for item in taxonomy["external_ingress_providers"]} == contracts
     assert "managed_external_ingress_subjects" not in taxonomy
     assert "managed_external_ingress_providers" not in taxonomy
 
@@ -976,7 +983,7 @@ def test_split_runtime_summary_preserves_unsettled_state_and_external_owners(mon
     assert xray["error_code"] == "UNSETTLED" and failed["runtime_state"] == "running"
 
 
-def test_split_runtime_ingress_failure_is_scoped_and_sanitized(monkeypatch, isolated_host_observations):
+def test_split_runtime_ingress_failure_is_scoped_and_sanitized(mesh_ingress, monkeypatch, isolated_host_observations):
     from fwrouter_api.services import runtime
 
     def observe(provider, *, connection_id, collector_config):
@@ -985,13 +992,21 @@ def test_split_runtime_ingress_failure_is_scoped_and_sanitized(monkeypatch, isol
         return {"ok": True, "provider": provider, "connection_id": connection_id}
 
     connections = [
-        {"connection_type": "external_network_source", "runtime_type": "tailscale", "connection_id": item}
+        {"connection_type": "external_network_source", "runtime_type": "mesh", "connection_id": item,
+         "integration_mode": "command_probe"}
         for item in ("broken", "working")
     ]
-    monkeypatch.setattr(runtime, "list_external_connections", lambda **kwargs: connections)
+    connections.extend([
+        {**connections[0], "connection_id": "push", "integration_mode": "api_push"},
+        {**connections[0], "connection_id": "metrics", "runtime_type": "fw_metrics"},
+        {**connections[0], "connection_id": "observer", "collector_config": {"dns_events_source": True}},
+    ])
+    monkeypatch.setattr("fwrouter_api.services.external_connections_registry.list_external_connections",
+                        lambda **kwargs: connections)
     monkeypatch.setattr(runtime, "probe_external_ingress_runtime", observe)
     summary = runtime._build_runtime_summary()
     assert summary["backend"]["database"]["ok"] is True
+    assert set(summary["external_ingress"]) == {"broken", "working"}
     assert summary["external_ingress"]["broken"]["ok"] is False
     assert summary["external_ingress"]["working"]["ok"] is True
     assert "private diagnostic" not in repr(summary)

@@ -4418,7 +4418,7 @@ with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5) as db:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
-    schema = inspect_database_schema(db, allow_legacy_schema27_profiles=True)
+    schema = inspect_database_schema(db)
     if (not schema["ok"] or str(schema["actual_schema_version"]) != "27"
             or schema.get("compatibility_profile") != sys.argv[2]
             or [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]
@@ -4829,7 +4829,7 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
         script = (
             "import sys; from pathlib import Path; "
             "from fwrouter_api.services.database_admin import _validate_database_file, _hash_regular_file; "
-            "p = Path(sys.argv[1]); schema = _validate_database_file(p, allow_legacy_schema27_profiles=True); "
+            "p = Path(sys.argv[1]); schema = _validate_database_file(p); "
             "raise SystemExit(0 if schema.get('compatibility_profile') in (None, sys.argv[3]) and _hash_regular_file(p) == sys.argv[2] else 1)"
         )
         verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
@@ -4910,7 +4910,7 @@ with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connec
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise SystemExit("DATABASE_BACKUP_FOREIGN_KEY_CHECK_FAILED")
     connection.row_factory = sqlite3.Row
-    schema = inspect_database_schema(connection, allow_legacy_schema27_profiles=True)
+    schema = inspect_database_schema(connection)
     if (not schema.get("ok") or int(schema.get("actual_schema_version", -1)) != 27
             or schema.get("compatibility_profile") not in (None, sys.argv[2])):
         raise SystemExit("DATABASE_BACKUP_SCHEMA_INCOMPATIBLE")

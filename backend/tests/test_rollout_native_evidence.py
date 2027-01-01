@@ -64,11 +64,11 @@ def operation(monkeypatch):
                  xray_config_sha256='1' * 64, mihomo_config_sha256='2' * 64,
                  mihomo_fingerprint_hash='3' * 64, core_dataplane_proof=dict(
                      manifest_hash='4' * 64, apply_id='apply', enforcement_level='full', live_global_mode='auto'))
-    monkeypatch.setattr(rollout.owner, '_legacy_admission_source_fingerprint', lambda: 'source')
+    monkeypatch.setattr(rollout.owner, '_generation_admission_source_fingerprint', lambda: 'source')
     monkeypatch.setattr(rollout.owner, '_xray_adapter', lambda: None)
     monkeypatch.setattr(rollout.owner, '_xray_generation_checkpoint_path', lambda adapter: root / 'xray-pending')
-    monkeypatch.setattr(rollout.owner, '_collect_legacy_inventory_native_proof', lambda *args, **kw: proof)
-    monkeypatch.setattr(rollout.owner, '_legacy_admission_runtime_fences_match', lambda fence: True)
+    monkeypatch.setattr(rollout.owner, '_collect_inventory_native_proof', lambda *args, **kw: proof)
+    monkeypatch.setattr(rollout.owner, '_generation_admission_runtime_fences_match', lambda fence: True)
     calls = []
 
     def publish(**kw):
@@ -167,7 +167,7 @@ def test_checkpoint_changed_during_native_observation_blocks(operation, monkeypa
     def collect(*args, **kw):
         operation.path.write_text('{}')
         return operation.proof
-    monkeypatch.setattr(rollout.owner, '_collect_legacy_inventory_native_proof', collect)
+    monkeypatch.setattr(rollout.owner, '_collect_inventory_native_proof', collect)
     assert invoke(operation)['ok'] is False
     assert operation.calls == []
 
@@ -261,12 +261,12 @@ def test_api_start_admission_cannot_acquire_shared_lease_during_owner_commit(ope
         # waiting for an owner that this same thread deliberately still holds.
         return actual_flock(fd, flags | fcntl.LOCK_NB)
     monkeypatch.setattr(rollout.admission.fcntl, 'flock', nonblocking_test_flock)
-    original_collect = rollout.owner._collect_legacy_inventory_native_proof
+    original_collect = rollout.owner._collect_inventory_native_proof
     def collect(*args, **kw):
         with pytest.raises(BlockingIOError):
             rollout.admission.acquire_shared_lease_fd(operation.root)
         observations.append('startup_excluded')
         return original_collect(*args, **kw)
-    monkeypatch.setattr(rollout.owner, '_collect_legacy_inventory_native_proof', collect)
+    monkeypatch.setattr(rollout.owner, '_collect_inventory_native_proof', collect)
     assert invoke(operation)['ok'] is True
     assert observations == ['startup_excluded']

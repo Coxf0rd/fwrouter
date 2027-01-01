@@ -19,7 +19,7 @@ from fwrouter_api.services.modules import (
 
 
 
-def test_modules_schema_defaults_lifecycle_modes(monkeypatch, tmp_path: Path) -> None:
+def test_modules_schema_defaults_lifecycle_modes(mesh_ingress, monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     schema_state = initialize_database()
 
@@ -40,7 +40,7 @@ def test_modules_schema_defaults_lifecycle_modes(monkeypatch, tmp_path: Path) ->
     assert rows["vpn"] == "managed"
     assert rows["watchdog"] == "managed"
     assert "xray" not in rows
-    assert "tailscale" not in rows
+    assert "mesh" not in rows
 
 
 def test_core_explicit_requests_advance_revision_even_when_repeated(monkeypatch, tmp_path: Path) -> None:
@@ -96,7 +96,7 @@ def test_set_module_lifecycle_mode_marks_absent_integration(monkeypatch, tmp_pat
     assert module["apply_state"] == "clean"
 
 
-def test_modules_api_exposes_lifecycle_and_install_fields(monkeypatch, tmp_path: Path) -> None:
+def test_modules_api_exposes_lifecycle_and_install_fields(mesh_ingress, monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
 
@@ -106,7 +106,7 @@ def test_modules_api_exposes_lifecycle_and_install_fields(monkeypatch, tmp_path:
     payload = response.json()
     assert payload["ok"] is True
     modules = {item["module_name"]: item for item in payload["data"]["modules"]}
-    assert "tailscale" not in modules
+    assert "mesh" not in modules
     assert "xray" not in modules
     assert "installed" in modules["core"]
 
@@ -127,7 +127,7 @@ def test_lifecycle_endpoint_rejects_external_mode_for_core(monkeypatch, tmp_path
     assert get_module_state("core")["lifecycle_mode"] == "managed"
 
 
-def test_external_ingress_module_probe_requires_every_active_connection(monkeypatch) -> None:
+def test_external_ingress_module_probe_requires_every_active_connection(mesh_ingress, monkeypatch) -> None:
     from fwrouter_api.services import modules
 
     calls = []
@@ -140,7 +140,7 @@ def test_external_ingress_module_probe_requires_every_active_connection(monkeypa
 
     monkeypatch.setattr(modules, "probe_external_ingress_runtime", fake_probe)
     result = modules._probe_external_ingress_connections(
-        "tailscale",
+        "mesh",
         [
             {"connection_id": "connection-a", "collector_config": {"extra_args": ["a"]}},
             {"connection_id": "connection-b", "collector_config": {"extra_args": ["b"]}},

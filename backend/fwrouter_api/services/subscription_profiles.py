@@ -267,11 +267,8 @@ def ensure_subscription_identity(
             (account["account_id"], slug, normalized_app_type, profile_name),
         )
 
-    return resolve_subscription_client(slug, None, "auto", auto_create_legacy=False)
+    return resolve_subscription_client(slug, None, "auto")
 
-
-def _ensure_legacy_subscription_identity(token_or_slug: str) -> dict[str, Any]:
-    return ensure_subscription_identity(token_or_slug)
 
 
 def disable_subscription_identity(
@@ -509,14 +506,12 @@ def set_xray_subscription_group_mode_intent(
 
 
 def resolve_subscription_client(
-    token_or_slug: str,
+    token: str,
     user_agent: str | None,
     requested_format: str | None,
-    *,
-    auto_create_legacy: bool = False,
 ) -> dict[str, Any]:
-    normalized = str(token_or_slug or "").strip()
-    if not normalized:
+    """Only the exact registered client token authorizes a public profile."""
+    if not token:
         return {
             "ok": False,
             "error_code": "SUBSCRIPTION_TOKEN_REQUIRED",
@@ -543,48 +538,21 @@ def resolve_subscription_client(
             WHERE sc.token = ?
             LIMIT 1
             """,
-            (normalized,),
+            (token,),
         ).fetchone()
 
         if row is None:
-            row = connection.execute(
-                """
-                SELECT
-                    sc.client_id,
-                    sc.account_id,
-                    sc.token,
-                    sc.app_type,
-                    sc.enabled AS client_enabled,
-                    sc.display_name AS client_display_name,
-                    sc.last_seen_at,
-                    sc.last_user_agent,
-                    sa.slug,
-                    sa.display_name AS account_display_name,
-                    sa.enabled AS account_enabled
-                FROM subscription_accounts AS sa
-                JOIN subscription_clients AS sc ON sc.account_id = sa.account_id
-                WHERE sa.slug = ?
-                  AND sc.enabled = 1
-                ORDER BY sc.client_id
-                LIMIT 1
-                """,
-                (normalized.lower(),),
-            ).fetchone()
-
-        if row is None:
-            if auto_create_legacy:
-                return _ensure_legacy_subscription_identity(normalized)
             return {
                 "ok": False,
                 "error_code": "SUBSCRIPTION_CLIENT_NOT_FOUND",
-                "error_message": f"Subscription token is not registered: {normalized}",
+                "error_message": "Subscription token is not registered.",
             }
 
         if not bool(row["account_enabled"]) or not bool(row["client_enabled"]):
             return {
                 "ok": False,
                 "error_code": "SUBSCRIPTION_CLIENT_DISABLED",
-                "error_message": f"Subscription token is disabled: {normalized}",
+                "error_message": "Subscription token is disabled.",
             }
 
     detected_format = _detect_format(
@@ -1169,7 +1137,7 @@ def render_clash_subscription(resolved: dict[str, Any], nodes: list[dict[str, An
 
 
 def render_subscription_profile(
-    token_or_slug: str,
+    token: str,
     *,
     user_agent: str | None,
     requested_format: str | None,
@@ -1177,7 +1145,7 @@ def render_subscription_profile(
     public_port: int | None = None,
     public_path: str | None = None,
 ) -> dict[str, Any]:
-    resolved = resolve_subscription_client(token_or_slug, user_agent, requested_format)
+    resolved = resolve_subscription_client(token, user_agent, requested_format)
     if not resolved.get("ok"):
         return resolved
 

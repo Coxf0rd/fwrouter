@@ -287,6 +287,7 @@ def test_real_upstream_http_error_status_and_body_are_forwarded(upstream_and_gat
         "/not-a-subscription",
         "/s/bad%2Ftoken",
         "/api/v2/xray/clients/not-a-uuid/subscription.txt",
+        "/api/v2/xray/clients/00000000-0000-4000-8000-000000000001/subscription.txt",
     ],
 )
 def test_invalid_paths_are_rejected_without_upstream_request(upstream_and_gateway, path):
@@ -295,19 +296,6 @@ def test_invalid_paths_are_rejected_without_upstream_request(upstream_and_gatewa
     assert status == 404
     assert body == b""
     assert observed == []
-
-
-def test_legacy_uuid_path_and_query_are_forwarded(upstream_and_gateway):
-    proxy, _mode, observed = upstream_and_gateway
-    client_id = "123e4567-e89b-42d3-a456-426614174000"
-    status, body, _headers = _request(
-        proxy, "GET", f"/api/v2/xray/clients/{client_id}/subscription.txt?download=1"
-    )
-    assert status == 200
-    assert body == b"fixture subscription body"
-    assert observed[0][1] == (
-        f"/api/v2/xray/clients/{client_id}/subscription.txt?download=1"
-    )
 
 
 @pytest.mark.parametrize("mode_name", ["delay", "malformed", "disconnect"])

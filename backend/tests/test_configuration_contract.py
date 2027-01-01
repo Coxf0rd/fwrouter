@@ -30,32 +30,12 @@ def test_launcher_uses_fixed_loopback_binding(monkeypatch) -> None:
     assert observed["port"] == 5000
 
 
-def test_stealthsurf_empty_environment_values_allow_startup(monkeypatch) -> None:
-    monkeypatch.setenv("FWROUTER_STEALTHSURF_API_KEY", "")
-    monkeypatch.setenv("FWROUTER_STEALTHSURF_CONFIG_ID", "")
-
+def test_private_provider_environment_values_are_ignored(monkeypatch) -> None:
+    monkeypatch.setenv("FWROUTER_EXAMPLE_API_KEY", "must-not-be-read")
+    monkeypatch.setenv("FWROUTER_EXAMPLE_CONFIG_ID", "731")
     settings = Settings(_env_file=None)
-
-    assert settings.stealthsurf_api_key.get_secret_value() == ""
-    assert settings.stealthsurf_config_id is None
-
-
-def test_stealthsurf_values_are_configured_but_never_serialized_or_reprd(monkeypatch) -> None:
-    api_key = "synthetic-stealthsurf-key-for-config-tests"
-    monkeypatch.setenv("FWROUTER_STEALTHSURF_API_KEY", api_key)
-    monkeypatch.setenv("FWROUTER_STEALTHSURF_CONFIG_ID", "731")
-
-    settings = Settings(_env_file=None)
-
-    assert settings.stealthsurf_api_key.get_secret_value() == api_key
-    assert settings.stealthsurf_config_id == 731
-    assert "stealthsurf_api_key" not in settings.model_dump()
-    assert "stealthsurf_config_id" not in settings.model_dump()
-    assert "stealthsurf_api_key" not in settings.model_dump_json()
-    assert "stealthsurf_config_id" not in settings.model_dump_json()
-    assert api_key not in repr(settings)
-    assert "731" not in repr(settings)
-
+    assert not hasattr(settings, "example_api_key")
+    assert not hasattr(settings, "example_config_id")
 
 def test_existing_api_key_and_bearer_redaction_remains_active() -> None:
     redacted = sanitize_value({

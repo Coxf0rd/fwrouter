@@ -41,7 +41,7 @@ def _configure_env(monkeypatch, tmp_path: Path) -> None:
     get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("warning_code", [None, "DOCKER_PS_FAILED", "XRAY_DISCOVERY_ERROR"])
+@pytest.mark.parametrize("warning_code", [None, "DOCKER_INVENTORY_FAILED", "XRAY_DISCOVERY_ERROR"])
 def test_inventory_job_preserves_partial_details_and_propagates_explicit_failure(
     monkeypatch, tmp_path: Path, warning_code: str | None,
 ) -> None:

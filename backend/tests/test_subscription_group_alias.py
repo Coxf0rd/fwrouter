@@ -17,7 +17,7 @@ from fwrouter_api.services.live_probe_cache import (
 )
 from fwrouter_api.services.subjects import SubjectAliasRejected, update_subject_alias
 from fwrouter_api.services.subscription_profiles import ensure_subscription_identity
-from fwrouter_api.services.ui_state_clients import list_ui_clients
+from fwrouter_api.services.ui_state_clients import _list_ui_client_presence, list_ui_clients
 from fwrouter_api.services.ui_state_inventory import list_ui_settings_inventory
 
 
@@ -49,6 +49,16 @@ def _create_subscription_group(monkeypatch, tmp_path: Path, *, display_name: str
             ),
         )
     return f"xray-subscription:sub-{digest}", account_id, token
+
+
+def test_owned_subscription_label_with_sub_prefix_is_visible(monkeypatch, tmp_path, isolated_host_observations):
+    group_id, _, _ = _create_subscription_group(monkeypatch, tmp_path, display_name="sub-office")
+    for rows in (
+        list_ui_clients(),
+        _list_ui_client_presence(),
+        list_ui_settings_inventory(role="vless_client", live_observations=False),
+    ):
+        assert [row["display_name"] for row in rows if row["subject_id"] == group_id] == ["sub-office"]
 
 
 def test_subscription_group_alias_updates_canonical_label_and_settings_projection(monkeypatch, tmp_path: Path, isolated_host_observations) -> None:
@@ -286,3 +296,26 @@ def test_ordinary_subject_alias_still_updates_subject_alias_only(monkeypatch, tm
         ).fetchone()
         assert row["alias"] == "Office Laptop"
         assert row["display_name"] == "LAN Device"
+
+
+def test_group_preferences_only_migrate_unique_profile_owners(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services.ui_client_list_settings import SETTINGS_KEY
+
+    group_id, _, _ = _create_subscription_group(monkeypatch, tmp_path)
+    old_id = "xray-subscription:original group"
+    with db_session() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)",
+            (SETTINGS_KEY, json.dumps({"hidden_subject_ids": [old_id, group_id]})),
+        )
+        assert subject_groups.subscription_group_id_migrations(connection) == {old_id: group_id}
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                        display_name, desired_mode, runtime_state, metadata_json)
+               VALUES ('xray:other', 'explicit_external_client', 'vless_client', 'xray', 'xray:other',
+                       'Original Group', 'enabled', 'active', ?)""",
+            (json.dumps({"detail": {"email": subscription_profiles._subscription_email("other", "node")}}),),
+        )
+        assert subject_groups.subscription_group_id_migrations(connection) == {}
+    assert subject_groups.resolve_xray_subscription_group_subject_ids(old_id) == []
+    assert subject_groups.resolve_xray_subscription_group_subject_ids(group_id) == ["xray-subject:group-label-member"]

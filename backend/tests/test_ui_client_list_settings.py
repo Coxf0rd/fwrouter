@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import secrets
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import pytest
+from _test_support import presentation_test_tokens
 from fastapi.testclient import TestClient
 
 from fwrouter_api.db.connection import db_session
@@ -28,20 +26,7 @@ from fwrouter_api.services.ui_state_settings import _save_setting
 
 
 def _api(monkeypatch, tmp_path):
-    token = secrets.token_hex(32)
-    policy_dir = tmp_path / "etc" / "fwrouter"
-    policy_dir.mkdir(mode=0o700, parents=True)
-    policy = policy_dir / "presentation-client-list-verifier.json"
-    policy.write_text(json.dumps({
-        "schema_version": 1,
-        "principal": "presentation-operator",
-        "scopes": ["ui.client-list.write"],
-        "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
-        "canonical_origin": "https://router.example.test",
-    }), encoding="utf-8")
-    policy.chmod(0o600)
-    monkeypatch.setattr(admission, "VERIFIER_PATH", policy)
-    monkeypatch.setattr(admission, "_trusted_uid", os.getuid)
+    token = presentation_test_tokens(monkeypatch, tmp_path)["write"]
     return token, TestClient(
         create_app(enable_startup_tasks=False),
         client=("127.0.0.1", 45678),
@@ -145,13 +130,7 @@ def test_forged_identity_wrong_scope_and_origin_do_not_authorize(monkeypatch, tm
                      "Host": "attacker.example", "If-Match": etag},
         )
         assert wrong_host.status_code == 403
-        admission.VERIFIER_PATH.write_text(json.dumps({
-            "schema_version": 1, "principal": "presentation-operator",
-            "scopes": ["control-plane.import"],
-            "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
-            "canonical_origin": "https://router.example.test",
-        }), encoding="utf-8")
-        admission.VERIFIER_PATH.chmod(0o600)
+        token = (tmp_path / "etc" / "fwrouter" / "read.token").read_text(encoding="ascii").strip()
         wrong_scope = client.patch(
             "/api/v2/ui/settings/client-list", json={"show_inactive": True},
             headers={"Authorization": f"Bearer {token}", "Origin": "https://router.example.test",
@@ -381,7 +360,6 @@ def test_visibility_update_rejects_mixed_and_ambiguous_values(monkeypatch, tmp_p
 
 
 def test_shared_row_writers_preserve_managed_field_and_latest_siblings(monkeypatch, tmp_path):
-    import pytest
 
     from fwrouter_api.services.ui_client_list_settings import ClientListSettingsError
 
@@ -464,7 +442,6 @@ def test_import_metadata_is_foreign_and_rebased_only_inside_owner_transaction(mo
 
 def test_import_rejects_invalid_selected_field_before_rules_file_preparation():
     from fwrouter_api.services.ui_client_list_settings import ClientListSettingsError
-    import pytest
 
     with pytest.raises(ClientListSettingsError, match="CLIENT_LIST_IMPORT_BOOLEAN_INVALID"):
         validate_imported_display_settings([{
@@ -473,7 +450,6 @@ def test_import_rejects_invalid_selected_field_before_rules_file_preparation():
 
 
 def test_import_rejects_null_metadata_and_duplicate_settings_rows():
-    import pytest
 
     with pytest.raises(ClientListSettingsError, match="CLIENT_LIST_IMPORT_METADATA_INVALID"):
         validate_imported_display_settings([{

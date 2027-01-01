@@ -6,12 +6,16 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from _example_provider import provider_catalog as provider_catalog
+
 from fwrouter_api.db import provider_managed as store
 from fwrouter_api.db.connection import get_schema_path
 from fwrouter_api.services import provider_managed as service
 from fwrouter_api.services.provider_adapters import provider_adapter
 from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 from fwrouter_api.routes.subscription import ProviderConfigurationRequest, provider_configuration_endpoint
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
 
 
 @pytest.fixture
@@ -59,8 +63,8 @@ def test_write_only_key_and_replacement_are_scoped(db):
     assert store.get_binding(db, 'a')['resource_id'] == ''
     clients=[]
     factory=lambda key, **kw: clients.append((key,kw)) or SimpleNamespace()
-    provider_adapter('stealthsurf', source_ref='a', client_factory=factory)
-    provider_adapter('stealthsurf', source_ref='b', client_factory=factory)
+    provider_adapter('example', source_ref='a', client_factory=factory)
+    provider_adapter('example', source_ref='b', client_factory=factory)
     assert [key for key,_ in clients] == ['replacement-a','secret-b']
 
 
@@ -81,11 +85,11 @@ def _saved_provider(db, monkeypatch, *, enabled=True, resource_id=11):
 
 
 @pytest.mark.parametrize('enabled,resource_id,payload', [
-    (True, 11, {'provider_id': 'stealthsurf', 'resource_id': 11}),
-    (True, 11, {'provider_id': 'stealthsurf'}),
-    (True, None, {'provider_id': 'stealthsurf'}),
+    (True, 11, {'provider_id': 'example', 'resource_id': 11}),
+    (True, 11, {'provider_id': 'example'}),
+    (True, None, {'provider_id': 'example'}),
     (False, 11, {'enabled': False}),
-    (True, 11, {'enabled': True, 'provider_id': 'stealthsurf', 'resource_id': 11,
+    (True, 11, {'enabled': True, 'provider_id': 'example', 'resource_id': 11,
                 'protocol': 'hysteria2', 'allow_automatic_member_switch': False}),
 ])
 def test_repeated_configuration_is_read_only(db, monkeypatch, enabled, resource_id, payload):
@@ -106,10 +110,10 @@ def test_full_configuration_policy_change_is_local_and_repeatable(db, monkeypatc
     ref = dto['source_ref']
     before = store.get_binding(db, ref)
     selection, writes = read_selection_revision(db), db.total_changes
-    request = ProviderConfigurationRequest(enabled=True, provider_id='stealthsurf', resource_id=11,
+    request = ProviderConfigurationRequest(enabled=True, provider_id='example', resource_id=11,
         protocol='hysteria2', allow_automatic_member_switch=True, expected_revision=dto['binding_revision'])
 
-    for payload in (request, request, ProviderConfigurationRequest(provider_id='stealthsurf', resource_id=11)):
+    for payload in (request, request, ProviderConfigurationRequest(provider_id='example', resource_id=11)):
         response = provider_configuration_endpoint(ref, payload)
         assert response.ok and response.data['binding'] == {**dto, 'allow_automatic_member_switch': True}
 
@@ -123,7 +127,7 @@ def test_full_configuration_policy_change_is_local_and_repeatable(db, monkeypatc
 
 
 @pytest.mark.parametrize('payload,code', [
-    ({'provider_id': 'stealthsurf', 'resource_id': 11, 'expected_revision': 1}, 'PROVIDER_BINDING_REVISION_CONFLICT'),
+    ({'provider_id': 'example', 'resource_id': 11, 'expected_revision': 1}, 'PROVIDER_BINDING_REVISION_CONFLICT'),
     ({'resource_id': True}, 'PROVIDER_BINDING_REQUIRED'),
     ({'protocol': 'invalid'}, 'PROVIDER_PROTOCOL_UNSUPPORTED'),
     ({'provider_id': 'invalid'}, 'PROVIDER_NOT_CONFIGURED'),
@@ -329,7 +333,7 @@ def test_optional_provider_receipt_needs_its_own_uncached_member_measurement(mon
     urls = [f"https://provider.example.invalid/{label}" for label in ("old", "new")]
     refs = [subscription._source_id(url) for url in urls]
     bindings = {
-        ref: {"enabled": True, "source_ref": ref, "provider_id": "stealthsurf",
+        ref: {"enabled": True, "source_ref": ref, "provider_id": "example",
               "binding_revision": 7, "logical_server_id": f"logical-{ordinal}",
               "current_member_id": "901", "current_location_id": "6", "observed_protocol": "hysteria2"}
         for ordinal, ref in enumerate(refs)
@@ -800,9 +804,9 @@ def test_environment_credentials_do_not_replace_explicit_provider_secret(db,monk
     from pydantic import SecretStr
     from fwrouter_api.db.connection import initialize_database
 
-    store.save_binding(db,'a','stealthsurf',11,'logical-a','hysteria2',True)
+    store.save_binding(db,'a','example',11,'logical-a','hysteria2',True)
     store.set_credential(db,'a','user-replacement')
-    monkeypatch.setattr('fwrouter_api.core.config.get_settings',lambda:SimpleNamespace(stealthsurf_api_key=SecretStr('bootstrap-fixture-key'),stealthsurf_config_id=11))
+    monkeypatch.setattr('fwrouter_api.core.config.get_settings',lambda:SimpleNamespace(example_api_key=SecretStr('bootstrap-fixture-key'),example_config_id=11))
 
     assert initialize_database()['ok'] is True
 
@@ -869,7 +873,7 @@ def test_config_discovery_cannot_echo_write_only_key_in_label(db):
 @pytest.mark.parametrize("version", [True, 1.0, "1", 0, 2])
 def test_provider_version_is_checked_before_credential_lookup(version):
     with pytest.raises(LookupError):
-        provider_adapter("stealthsurf", contract_version=version,
+        provider_adapter("example", contract_version=version,
                          settings_getter=lambda: pytest.fail("unexpected credential lookup"))
 
 
@@ -882,7 +886,7 @@ def test_provider_factory_cannot_receive_another_bindings_key(db, change):
     else:
         db.execute("UPDATE provider_bindings SET provider_id='other' WHERE source_ref='a'")
     with pytest.raises(ProviderError, match="PROVIDER_NOT_CONFIGURED"):
-        provider_adapter("stealthsurf", source_ref="a",
+        provider_adapter("example", source_ref="a",
                          client_factory=lambda *a, **k: pytest.fail("unexpected client creation"))
 
 
@@ -894,10 +898,10 @@ def test_provider_factory_rejects_stale_binding_before_creation(db):
     revision = store.get_binding(db, ref)["binding_revision"]
     service.save_provider_configuration(ref, api_key="fixture-replacement")
     with pytest.raises(ProviderError, match="PROVIDER_BINDING_REVISION_CONFLICT"):
-        provider_adapter("stealthsurf", f"{ref}:{revision}", source_ref=ref,
+        provider_adapter("example", f"{ref}:{revision}", source_ref=ref,
                          client_factory=lambda *a, **k: pytest.fail("unexpected client creation"))
     calls = []
-    provider_adapter("stealthsurf", source_ref=ref, client_factory=lambda *a, **k: calls.append(k))
+    provider_adapter("example", source_ref=ref, client_factory=lambda *a, **k: calls.append(k))
     assert calls == [{"binding_revision": f"{ref}:{store.get_binding(db, ref)['binding_revision']}"}]
 
 

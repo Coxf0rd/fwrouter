@@ -30,7 +30,7 @@ from fwrouter_api.services.dataplane_nft_sets import (
     _render_set,
     _resolve_lan_ingress_interfaces,
     _resolve_rules_effective_artifact,
-    _safe_set_suffix,
+    _traffic_counter_suffix,
 )
 from fwrouter_api.services.docker_policy import (
     MAX_DOCKER_IPV4_SOURCE_ADDRESSES,
@@ -285,7 +285,7 @@ def render_owned_table_candidate(
 
     for subject in traffic_counter_subjects:
         sid = subject.get("subject_id")
-        slug = _safe_set_suffix(sid)
+        slug = _traffic_counter_suffix(sid)
         counter_declarations.append(f'    counter cnt_{slug}_direct_tx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_direct_rx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_vpn_tx {{ }}')

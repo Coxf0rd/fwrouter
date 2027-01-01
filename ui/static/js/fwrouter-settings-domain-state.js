@@ -46,10 +46,6 @@
     return t("routing.policy.reason.state_projection");
   }
 
-  function rulesSummaryFromPayload(payload) {
-    return payload?.rulesSummary || payload?.rules?.legacy?.raw || payload?.rules?.rules?.legacy?.raw || {};
-  }
-
   function formatLocaleNumber(value) {
     return Number(value || 0).toLocaleString(window.FwrouterI18n?.locale?.() || "ru-RU");
   }
@@ -327,7 +323,7 @@
     const routing = payload?.routing?.routing || payload?.routing || {};
     const policy = policyEvidence(payload, subjects);
     const routingState = presentationState(policy.state);
-    const summary = rulesSummaryFromPayload(payload);
+    const summary = payload?.rulesSummary || {};
     const ruleRows = ruleRowsFromSummary(summary);
     const rows = subjects.slice(0, 80).filter((item) => policy.subjectStates.has(item?.entity?.id)).map((subject) => {
       const entity = subject.entity || {};

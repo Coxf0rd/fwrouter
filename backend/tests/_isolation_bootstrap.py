@@ -305,6 +305,14 @@ def _qualified_docker_xray_process_allowed(args: tuple[object, ...]) -> bool:
     return False
 
 
+# Positive hosted-runner naming policy. Environment labels alone never qualify a host.
+HOSTED_NODE = re.compile(r"(?:fv-az[0-9]+-[0-9]+|runner(?:vm)?-?(?=[a-z0-9]*[0-9])[a-z0-9]{1,48})", re.ASCII)
+
+
+def hosted_node_name(value: object) -> bool:
+    return isinstance(value, str) and HOSTED_NODE.fullmatch(value.lower()) is not None
+
+
 def _load_qualified_docker_xray_profile() -> tuple[dict[str, object] | None, str | None]:
     global QUALIFIED_DOCKER_XRAY_FILE, QUALIFIED_DOCKER_XRAY_PROFILE_PATH
     raw = os.environ.get("FWROUTER_QUALIFIED_DOCKER_XRAY_PROFILE")
@@ -316,7 +324,7 @@ def _load_qualified_docker_xray_profile() -> tuple[dict[str, object] | None, str
     if (Path(raw) != expected_path or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.getuid() in (0, None)
             or not (Path("/imagegeneration").exists() or Path("/etc/runner-image").is_file())
-            or os.uname().nodename.lower().startswith("minisk")
+            or not hosted_node_name(os.uname().nodename)
             or not workspace.is_relative_to(Path("/home/runner/work"))
             or not runner_temp.is_relative_to(Path("/home/runner/work/_temp"))):
         raise RuntimeError("qualified Docker Xray profile is not running on a standard hosted runner")
@@ -327,9 +335,13 @@ def _load_qualified_docker_xray_profile() -> tuple[dict[str, object] | None, str
         Path("/opt/fwrouter-api"), Path("/opt/fwrouter-xray"), Path("/opt/fwrouter-mihomo"),
         Path("/var/lib/fwrouter-v2"), Path("/run/fwrouter-v2"),
         Path("/etc/systemd/system/fwrouter-api.service"),
+        Path("/etc/fwrouter"), Path("/opt/fw-metrics"), Path("/var/lib/fw-metrics"),
     ):
-        if marker.exists():
-            raise RuntimeError("qualified Docker Xray runner has a protected production marker")
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        raise RuntimeError("qualified Docker Xray runner has a protected production marker")
     if os.environ.get("DOCKER_HOST"):
         raise RuntimeError("qualified Docker Xray profile forbids a remote Docker daemon")
     path = Path(raw)

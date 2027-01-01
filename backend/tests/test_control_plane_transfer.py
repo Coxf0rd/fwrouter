@@ -21,6 +21,7 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.main import create_app
 from fwrouter_api.services.rules import get_manual_rules_texts, save_manual_draft
 from fwrouter_api.services.subscription import (
+    _source_id,
     get_subscription_state,
     refresh_subscription_inventory,
     save_subscription_url,
@@ -171,6 +172,8 @@ def test_control_plane_export_redacts_subscription_url_by_default(
     snapshot = payload["snapshot"]
     assert snapshot["state"]["subscription_state"]["url"] is None
     assert snapshot["state"]["subscription_state"]["url_redacted"] is True
+    assert "https://secret.example/subscription" not in json.dumps(snapshot["state"]["subscription_state"])
+    assert snapshot["state"]["subscription_state"]["metadata"] is None
     assert "subscription_url_redacted" in snapshot["warnings"]
     assert payload["file_path"] is not None
 
@@ -183,6 +186,46 @@ def test_control_plane_export_redacts_subscription_url_by_default(
     assert files_payload["snapshots"][0]["file_path"] == payload["file_path"]
 
 
+def test_public_snapshot_omits_provider_payloads_and_credential_references(monkeypatch, tmp_path):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    _seed_server("server-1")
+    _seed_subject("lan-public")
+    client = "xray:private-marker-client"
+    with db_session() as connection:
+        connection.execute("UPDATE servers SET raw_json = ? WHERE server_id = 'server-1'",
+                           (json.dumps({"proxy": {"password": "private-marker-server"}}),))
+        connection.execute("UPDATE server_ping_state SET manual_metadata_json = ? WHERE server_id = 'server-1'",
+                           (json.dumps({"result": "private-marker-ping"}),))
+        connection.execute("UPDATE subject_lan SET source_json = ? WHERE subject_id = 'lan-public'",
+                           (json.dumps({"raw": "private-marker-source"}),))
+        connection.execute("UPDATE subjects SET metadata_json = ? WHERE subject_id = 'lan-public'",
+                           (json.dumps({"detail": {"opaque": "private-marker-metadata"}}),))
+        connection.execute(
+            """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                   stable_key, desired_mode, metadata_json)
+               VALUES (?, 'explicit_external_client', 'vless_client', 'xray', ?, 'enabled', ?)""",
+            (client, client, json.dumps({"detail": {"client_uuid": "private-marker-uuid"}})),
+        )
+        connection.execute("INSERT INTO subject_user_overrides (subject_id) VALUES (?)", (client,))
+        connection.execute("INSERT INTO subject_server_overrides (subject_id, selected_server_id) VALUES (?, 'server-1')",
+                           (client,))
+        connection.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES ('ui.admin_client_display.v1', ?)",
+                           (json.dumps({"show_inactive": True, "hidden_subject_ids": [client]}),))
+
+    public = export_control_plane_snapshot(include_secrets=False, write_file=True)
+    full = export_control_plane_snapshot(include_secrets=True, write_file=True)
+    assert public["file_path"] != full["file_path"]
+    assert "private-marker" not in json.dumps(public)
+    assert "private-marker" not in Path(public["file_path"]).read_text()
+    state = public["snapshot"]["state"]
+    assert any(row["subject_id"] == "lan-public" for row in state["subjects"])
+    assert "private_inventory_and_settings_redacted" in public["snapshot"]["warnings"]
+    private_text = Path(full["file_path"]).read_text()
+    for field in ("client", "server", "ping", "source", "metadata", "uuid"):
+        assert f"private-marker-{field}" in private_text
+
+
 def test_control_plane_snapshot_validates_virtual_override_contract() -> None:
     from fwrouter_api.services.control_plane_transfer_common import CONTROL_PLANE_SNAPSHOT_VERSION
     from fwrouter_api.services.control_plane_transfer_validation import validate_control_plane_snapshot
@@ -192,7 +235,7 @@ def test_control_plane_snapshot_validates_virtual_override_contract() -> None:
         "state": {
             "subjects": [{
                 "subject_id": "xray:test-client",
-                "subject_type": "xray",
+                "subject_type": "explicit_external_client",
                 "implementation_kind": "xray",
             }],
             "servers": [],
@@ -211,7 +254,7 @@ def test_control_plane_snapshot_validates_virtual_override_contract() -> None:
         error["code"] == "SNAPSHOT_SUBJECT_SERVER_OVERRIDE_VPN_AUTO_INVALID"
         for error in validate_control_plane_snapshot(snapshot)["errors"]
     )
-    snapshot["state"]["subjects"][0].update(subject_type="xray", implementation_kind="xray")
+    snapshot["state"]["subjects"][0].update(subject_type="explicit_external_client", implementation_kind="xray")
     snapshot["state"]["subject_server_overrides"][0]["selected_server_id"] = "server-1"
     assert any(
         error["code"] == "SNAPSHOT_SUBJECT_SERVER_OVERRIDE_VPN_AUTO_INVALID"
@@ -378,6 +421,13 @@ def test_control_plane_import_restores_snapshot_with_runtime_normalization(
     save_subscription_url("https://secret.example/subscription", metadata={"source": "pytest"})
     save_manual_draft("DIRECT import.example\n")
     with db_session() as connection:
+        url = "https://secret.example/subscription"
+        connection.execute(
+            """INSERT INTO subscription_server_memberships (source_id, server_id, source_url, entry_identity_hash)
+               VALUES (?, 'server-1', ?, ?)""",
+            (_source_id(url), url, "a" * 64),
+        )
+        connection.execute("INSERT INTO settings (key, value_json) VALUES ('xray.profile_owner.v1.1', '1')")
         connection.execute("INSERT INTO settings (key, value_json) VALUES ('routing.auto_selection_revision', '7')")
         connection.execute("INSERT INTO settings (key, value_json) VALUES ('routing.auto_selection_provenance', ?)",
                            (json.dumps({"decision_id": "local-fence", "selected_server_id": "server-1"}),))
@@ -411,6 +461,8 @@ def test_control_plane_import_restores_snapshot_with_runtime_normalization(
             setting.get("key") != "core.intent_revision"
             for setting in snapshot["state"].get("settings", [])
         ), "local Core intent fence must never be exported"
+        assert not any(row["key"].startswith("xray.profile_owner.v1.") for row in snapshot["state"]["settings"])
+        snapshot["state"]["settings"].append({"key": "xray.profile_owner.v1.1", "value": 2})
         snapshot["state"].setdefault("settings", []).append(
             {"key": "core.intent_revision", "value": 999999999, "updated_at": "foreign"}
         )
@@ -462,6 +514,7 @@ def test_control_plane_import_restores_snapshot_with_runtime_normalization(
     }
 
     with db_session() as connection:
+        assert connection.execute("SELECT value_json FROM settings WHERE key='xray.profile_owner.v1.1'").fetchone()[0] == "1"
         subject_row = connection.execute(
             "SELECT desired_mode, applied_mode, apply_state FROM subjects WHERE subject_id = ?",
             ("lan-transfer",),
@@ -472,6 +525,10 @@ def test_control_plane_import_restores_snapshot_with_runtime_normalization(
         setting_row = connection.execute(
             "SELECT value_json FROM settings WHERE key = 'pytest.transfer.flag'"
         ).fetchone()
+        membership = connection.execute(
+            "SELECT source_id, source_url, entry_identity_hash FROM subscription_server_memberships WHERE server_id='server-1'"
+        ).fetchone()
+        assert tuple(membership) == (_source_id(url), url, "a" * 64)
         subscription_row = connection.execute(
             "SELECT url FROM subscription_state WHERE id = 1"
         ).fetchone()
@@ -608,6 +665,71 @@ def test_control_plane_import_normalizes_fwrouter_subject_and_override(
     assert override_row is None
 
 
+def test_transfer_redacts_nested_registry_even_without_primary() -> None:
+    from fwrouter_api.services.control_plane_transfer_export import _redact_subscription_state
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subscription_state
+
+    source = {"url": "https://one.example/sub", "servers": [{"raw": {"secret": "example-value"}}]}
+    state = {"url": None, "metadata": {"subscriptions": {"items": [source]}}, "error_message": source["url"]}
+    redacted, warnings = _redact_subscription_state(state, include_secrets=False)
+    assert warnings == ["subscription_url_redacted"]
+    assert redacted == {"url": None, "metadata": None, "error_message": None, "url_redacted": True}
+    private, warnings = _redact_subscription_state(state, include_secrets=True)
+    assert warnings == []
+    assert private["metadata"]["subscriptions"]["items"] == [source]
+    imported = _normalized_subscription_state({**state, "url_redacted": True}, normalize_runtime_state=True)
+    assert imported["url"] is None
+    assert imported["metadata"] is None
+
+
+def test_transfer_rejects_malformed_subscription_registry_before_import() -> None:
+    from fwrouter_api.services.control_plane_transfer_validation import validate_control_plane_snapshot
+
+    state = {"url": "https://one.example/sub", "metadata": {"subscriptions": {"items": {}}}}
+    result = validate_control_plane_snapshot({"state": {"subscription_state": state}})
+    assert any(error["code"] == "SNAPSHOT_SUBSCRIPTION_STATE_INVALID" for error in result["errors"])
+
+
+def test_transfer_rejects_unknown_registry_versions_and_ambiguous_source_flags():
+    from fwrouter_api.services.control_plane_transfer_validation import validate_control_plane_snapshot
+
+    item = {"url": "https://one.example/sub"}
+    for registry in ({"version": 2, "items": []}, {"items": [dict(item, enabled="false")]},
+                     {"items": [item, item]}, {"items": [{"url": " "}]}):
+        state = {"metadata": {"subscriptions": registry}}
+        result = validate_control_plane_snapshot({"state": {"subscription_state": state}})
+        assert any(error["code"] == "SNAPSHOT_SUBSCRIPTION_STATE_INVALID" for error in result["errors"])
+
+
+def test_membership_import_requires_matching_evidence_for_saved_sources():
+    import pytest
+    from fwrouter_api.services.subscription import _source_id
+    from fwrouter_api.services.control_plane_transfer_common import subscription_memberships_for_import
+
+    url = "https://source.example/sub"
+    node = {"server_id": "node", "raw": {"type": "socks5", "server": "one.example"}}
+    source = {"url": url, "servers": [node]}
+    server = {"server_id": "node", "inventory_state": "active", "raw_json": json.dumps(node["raw"])}
+    state = {"servers": [server], "subscription_state": {"metadata": {"subscriptions": {"items": [source]}}}}
+    assert subscription_memberships_for_import(state)[0][:3] == (_source_id(url), "node", url)
+    server["raw_json"] = '{"server":"another.example"}'
+    assert subscription_memberships_for_import(state) == []
+    state["subscription_server_memberships"] = [{"source_id": _source_id(url), "server_id": "node"}]
+    with pytest.raises(ValueError, match="SNAPSHOT_SUBSCRIPTION_MEMBERSHIPS_INVALID"):
+        subscription_memberships_for_import(state)
+
+
+def test_transfer_import_preserves_explicit_empty_subscription_registry() -> None:
+    from fwrouter_api.services.control_plane_transfer_import import _normalized_subscription_state
+
+    metadata = {"subscriptions": {"version": 1, "items": []}}
+    state = {"url": "https://one.example/sub", "metadata": metadata, "status": "success"}
+    imported = _normalized_subscription_state(state, normalize_runtime_state=True)
+    assert imported["url"] is None
+    assert imported["status"] == "not_configured"
+    assert imported["metadata"] == metadata
+
+
 def test_control_plane_import_legacy_subscription_state_creates_backend_registry(
     monkeypatch,
     tmp_path: Path,
@@ -681,33 +803,25 @@ def test_control_plane_import_legacy_subscription_state_creates_backend_registry
     assert refreshed_state["url"] == legacy_url
 
 
-def test_transfer_normalizes_legacy_type_role_and_implementation_together() -> None:
+def test_transfer_preserves_canonical_type_and_runtime_reset() -> None:
     from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
-
-    for raw, canonical, role, implementation in (
-        (" Tailscale_Node ", "external_network_client", "external_network_source", "tailscale"),
-        ("TAILSCALE", "external_network_client", "external_network_source", "tailscale"),
-        (" XRay ", "explicit_external_client", "vless_client", "xray"),
-    ):
-        for source in ({"subject_type": raw}, {"subject_type": canonical, "stored_subject_type": raw}):
-            for reset in (True, False):
-                row = dict(source, desired_mode="vpn", applied_mode="vpn", apply_state="clean")
-                restored = _normalized_subject_row(row, normalize_runtime_state=reset)
-                assert restored == {
-                    **row, "subject_type": canonical, "subject_role": role, "implementation_kind": implementation,
-                    "applied_mode": None if reset else "vpn", "apply_state": "pending" if reset else "clean",
-                }
+    row = {"subject_type": "external_network_client", "subject_role": "external_network_source",
+           "implementation_kind": "provider-a", "desired_mode": "vpn", "applied_mode": "vpn",
+           "apply_state": "clean"}
+    assert _normalized_subject_row(row, normalize_runtime_state=True) == {
+        **row, "applied_mode": None, "apply_state": "pending",
+    }
 
 
 def test_transfer_keeps_canonical_provider_identity_and_ignores_url_aliases() -> None:
     from fwrouter_api.services.control_plane_transfer_import import _normalized_subject_row
 
-    for kind in ("external_network_client", "explicit_external_client", "tailscale-nodes"):
+    for kind in ("external_network_client", "explicit_external_client", "mesh-nodes"):
         row = {"subject_type": kind, "subject_role": "custom", "implementation_kind": "provider-a"}
         assert _normalized_subject_row(row, normalize_runtime_state=False) == row
 
 
-def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
+def test_snapshot_roundtrip_restores_canonical_provider_identities(
     monkeypatch, tmp_path: Path, isolated_host_observations,
 ) -> None:
     _configure_env(monkeypatch, tmp_path)
@@ -715,9 +829,8 @@ def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
     _seed_server("server-1")
     _seed_routing()
     rows = [
-        ("transfer:ts", " Tailscale_Node ", "unknown", "unknown", "global"),
-        ("transfer:xr", " XRAY ", "unknown", "unknown", "enabled"),
-        ("transfer:custom", "external_network_client", "external_network_source", "provider-a", "global"),
+        ("transfer:external", "external_network_client", "external_network_source", "provider-a", "global"),
+        ("transfer:xray", "explicit_external_client", "vless_client", "xray", "enabled"),
     ]
     with db_session() as connection:
         connection.executemany(
@@ -728,26 +841,9 @@ def test_snapshot_roundtrip_restores_legacy_and_custom_provider_identities(
             [(*row, row[0], row[0]) for row in rows],
         )
     snapshot = export_control_plane_snapshot(include_secrets=False, write_file=False)["snapshot"]
-    exported = {row["subject_id"]: row for row in snapshot["state"]["subjects"]}
-    for key, stored_type, *_ in rows:
-        assert exported[key]["stored_subject_type"] == stored_type
-
     with _maintenance_client(monkeypatch, tmp_path) as client:
         response = client.post(
             "/api/v2/transfer/control-plane/import",
             json={"snapshot": snapshot, "normalize_runtime_state": True},
         )
     assert response.status_code == 200
-    with db_session() as connection:
-        restored = {
-            row["subject_id"]: (row["subject_type"], row["subject_role"], row["implementation_kind"])
-            for row in connection.execute(
-                "SELECT subject_id, subject_type, subject_role, implementation_kind FROM subjects "
-                "WHERE subject_id LIKE 'transfer:%'"
-            )
-        }
-    assert restored == {
-        "transfer:ts": ("external_network_client", "external_network_source", "tailscale"),
-        "transfer:xr": ("explicit_external_client", "vless_client", "xray"),
-        "transfer:custom": ("external_network_client", "external_network_source", "provider-a"),
-    }

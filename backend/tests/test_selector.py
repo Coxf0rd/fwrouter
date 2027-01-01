@@ -1813,7 +1813,7 @@ def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restor
 
 
 @pytest.mark.parametrize("stale_mode", [None, "selective", "vpn"])
-def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_selector(monkeypatch, tmp_path: Path, stale_mode) -> None:
+def test_restore_fixed_direct_without_target_restores_auto_selector(monkeypatch, tmp_path: Path, stale_mode) -> None:
     from fwrouter_api.services import core_intent, mihomo_runtime
 
     _configure_env(monkeypatch, tmp_path)
@@ -1835,7 +1835,7 @@ def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_sele
         "boot_id": "00000000-0000-0000-0000-000000000001",
         "network_namespace_inode": "1",
     })
-    monkeypatch.setattr(mihomo_runtime, "get_mihomo_runtime_incarnation", lambda **_kwargs: "legacy-direct-runtime")
+    monkeypatch.setattr(mihomo_runtime, "get_mihomo_runtime_incarnation", lambda **_kwargs: "fixed-direct-runtime")
 
     calls: list[tuple[str, str]] = []
     live = {"vpn-global": "REJECT"}
@@ -1869,14 +1869,15 @@ def test_restore_targetless_fixed_direct_compat_restores_legacy_auto_shaped_sele
     if stale_mode:
         with db_session() as connection:
             connection.execute("UPDATE routing_global_state SET desired_mode=?, applied_mode=? WHERE id=1", (stale_mode, stale_mode))
-    result = selector_service.restore_mihomo_selector_state(routing=supplied, requested_by="pytest-legacy-direct")
+    result = selector_service.restore_mihomo_selector_state(routing=supplied, requested_by="pytest-fixed-direct")
 
     if stale_mode:
         assert result["ok"] is False
         assert calls == []
         return
     assert result["ok"] is True, result
-    assert result["vpn_global_restore"]["compatibility_mode"] == "targetless_fixed_direct"
+    assert result["fixed_direct_mode"] is True
+    assert result["vpn_global_restore"]["compatibility_mode"] == "fixed_direct"
     assert result["vpn_global_restore"]["selected_fixed_target"] is False
     assert calls == [("vpn-global", "vpn-auto")]
     assert live["vpn-global"] == "vpn-auto"
@@ -3486,6 +3487,7 @@ def test_get_vpn_auto_state_reports_stale_traffic_signal(monkeypatch, tmp_path: 
         "fwrouter_api.services.traffic.get_traffic_accounting_state",
         lambda: {
             "last_collected_at": None,
+            "monthly_source": "local",
             "safe_for_watchdog_auto": False,
             "signal_authoritative": False,
             "signal_fresh": False,
@@ -3496,7 +3498,7 @@ def test_get_vpn_auto_state_reports_stale_traffic_signal(monkeypatch, tmp_path: 
     state = get_vpn_auto_state()
 
     assert state["traffic_signal_fresh"] is False
-    assert state["problem_code"] == "traffic_collector_timer_missing"
+    assert state["problem_code"] == "metrics_source_unconfigured"
 
 
 def test_get_vpn_auto_state_uses_server_name_for_mihomo_target_consistency(monkeypatch, tmp_path: Path) -> None:

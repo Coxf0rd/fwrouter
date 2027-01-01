@@ -528,15 +528,15 @@ assert.doesNotMatch(groupedUnknownDiagnostics, /aggregate:subject_observation_st
 const unidentifiedConfirmedDiagnostics = domainState.renderDiagnosticsHtml({ status: "warning", sections: {} }, {
   generated_at: "2026-09-29T00:00:01Z",
   problems: [
-    { entity_type: "subject", entity_id: "tailscale-node:30", severity: "warning", reason_code: "EXTERNAL_SOURCE_OFFLINE", reason: "source offline", source: "subject_state_projection", details: { overall_impact: true, role: "external_network_source", provider: "tailscale" } },
-    { entity_type: "subject", entity_id: "tailscale-node:23", severity: "warning", reason_code: "EXTERNAL_SOURCE_OFFLINE", reason: "source offline", source: "subject_state_projection", details: { overall_impact: true, role: "external_network_source", provider: "tailscale" } },
+    { entity_type: "subject", entity_id: "mesh-node:30", severity: "warning", reason_code: "EXTERNAL_SOURCE_OFFLINE", reason: "source offline", source: "subject_state_projection", details: { overall_impact: true, role: "external_network_source", provider: "mesh" } },
+    { entity_type: "subject", entity_id: "mesh-node:23", severity: "warning", reason_code: "EXTERNAL_SOURCE_OFFLINE", reason: "source offline", source: "subject_state_projection", details: { overall_impact: true, role: "external_network_source", provider: "mesh" } },
   ],
   summary: { hidden_sections: { events: { history: [] } } },
   sections: {},
 });
 assert.strictEqual((unidentifiedConfirmedDiagnostics.match(/Subject \(2\)/g) || []).length, 1);
 assert.match(unidentifiedConfirmedDiagnostics, /No affected entities were listed/);
-assert.doesNotMatch(unidentifiedConfirmedDiagnostics, /tailscale-node:30|tailscale-node:23/);
+assert.doesNotMatch(unidentifiedConfirmedDiagnostics, /mesh-node:30|mesh-node:23/);
 const emptyTechnicalDiagnostics = domainState.renderDiagnosticsHtml({ status: "healthy", sections: {} }, {
   generated_at: "2026-09-29T00:00:01Z", problems: [], sections: {},
   summary: { hidden_sections: { events: { history: [] } } },

@@ -246,7 +246,8 @@ def _split_payload(root: Path, runtimes: tuple[str, ...]) -> dict[Path, bytes]:
                          Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
                          ADAPTER_DIR / "README.md"}
                 or (path.parts[0] == "fwrouter_api" and path.suffix == ".py")
-                or (path.parent == ADAPTER_DIR / "metrics" and path.suffix == ".json")):
+                or (path.parent in {ADAPTER_DIR / "metrics", ADAPTER_DIR / "dns_events"}
+                    and path.suffix == ".json")):
             continue
         data = (root / path).read_bytes()
         if _sha256(data) != entry["sha256"]:
@@ -255,7 +256,7 @@ def _split_payload(root: Path, runtimes: tuple[str, ...]) -> dict[Path, bytes]:
     required = {Path("pyproject.toml"), Path("fwrouter_api_maintenance.py"),
                 Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
                 Path("fwrouter_api/__init__.py"), BINDING, ADAPTER_DIR / "metrics/standard_http_v1.json",
-                ADAPTER_DIR / "metrics/minis_metrics.json", *(ADAPTER_DIR / f for f in ADAPTER_FILES.values())}
+                *(ADAPTER_DIR / f for f in ADAPTER_FILES.values())}
     if not required <= files.keys() or files[BINDING].count(UNBOUND) != 1:
         raise LifecycleError("incomplete or incompatible split source")
     pins = {filename: _sha256(files[ADAPTER_DIR / filename]) for filename in ADAPTER_FILES.values()}

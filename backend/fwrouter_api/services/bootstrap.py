@@ -11,11 +11,11 @@ from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerErr
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.event_history import upgrade_event_history
 from fwrouter_api.services.jobs import cleanup_stale_running_jobs
 from fwrouter_api.services.dataplane_live import live_mode_matches_intent, probe_live_global_mode
 from fwrouter_api.services.dataplane_live import applied_nft_markers_match_live
 from fwrouter_api.services.logs import write_technical_log
-from fwrouter_api.services.subject_taxonomy import LEGACY_TAILSCALE_SUBJECT_TYPES, LEGACY_XRAY_SUBJECT_TYPES
 from fwrouter_api.services.system_subjects import ensure_builtin_system_subjects
 from fwrouter_api.services.xray_vpn_auto_pending import (
     _has_completed_staged_xray_publication,
@@ -107,110 +107,6 @@ def _startup_recovery_dedupe_key(result: dict[str, Any]) -> str:
         ensure_ascii=False,
         sort_keys=True,
     )
-
-
-def normalize_subject_taxonomy() -> dict[str, Any]:
-    """Normalize legacy subject types to current canonical taxonomy."""
-
-    aliases = LEGACY_TAILSCALE_SUBJECT_TYPES
-    placeholders = ", ".join("?" for _ in aliases)
-    with db_session() as connection:
-        # Fence candidate selection and updates against concurrent intent writers.
-        connection.execute("BEGIN IMMEDIATE")
-        legacy_rows = [
-            dict(row)
-            for row in connection.execute(
-                f"""
-                SELECT subject_id, subject_type, stable_key, display_name
-                FROM subjects
-                WHERE subject_type IN ({placeholders})
-                ORDER BY created_at, subject_id
-                """,
-                aliases,
-            ).fetchall()
-        ]
-        normalized_count = 0
-        conflicting_tailscale_count = 0
-        for row in legacy_rows:
-            changed = connection.execute(
-                f"""
-                UPDATE subjects AS legacy
-                SET subject_type = 'external_network_client',
-                    subject_role = 'external_network_source',
-                    implementation_kind = 'tailscale',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE subject_id = ?
-                  AND subject_type IN ({placeholders})
-                  AND (implementation_kind IS NULL OR implementation_kind IN ('', 'unknown', {placeholders}))
-                  AND subject_role IN ('unknown', 'external_network_source')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM subjects AS other
-                      WHERE other.stable_key = legacy.stable_key
-                        AND other.is_deleted = 0 AND legacy.is_deleted = 0
-                        AND other.subject_id != legacy.subject_id
-                        AND other.subject_type IN ('external_network_client', {placeholders})
-                  )
-                """,
-                (row["subject_id"], *aliases, *aliases, *aliases),
-            ).rowcount
-            normalized_count += changed
-            if not changed:
-                conflicting_tailscale_count += 1
-
-        xray_placeholders = ", ".join("?" for _ in LEGACY_XRAY_SUBJECT_TYPES)
-        # Preserve rows with conflicting ownership or a canonical stable-key
-        # collision for explicit reconciliation. Never merge identities or intent.
-        xray_candidates = connection.execute(
-            f"""
-            SELECT subject_id, subject_type, stable_key, display_name
-            FROM subjects AS legacy
-            WHERE subject_type IN ({xray_placeholders})
-              AND (implementation_kind IS NULL OR implementation_kind IN ('', 'unknown', 'xray'))
-              AND subject_role IN ('unknown', 'vless_client')
-            ORDER BY created_at, subject_id
-            """,
-            LEGACY_XRAY_SUBJECT_TYPES,
-        ).fetchall()
-        normalized_xray_count = 0
-        for row in xray_candidates:
-            normalized_xray_count += connection.execute(
-                """
-                UPDATE subjects AS legacy
-                SET subject_type = 'explicit_external_client',
-                    subject_role = 'vless_client',
-                    implementation_kind = 'xray',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE subject_id = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM subjects AS canonical
-                      WHERE canonical.subject_type = 'explicit_external_client'
-                        AND canonical.stable_key = legacy.stable_key
-                        AND canonical.is_deleted = 0 AND legacy.is_deleted = 0
-                        AND canonical.subject_id != legacy.subject_id
-                  )
-                """,
-                (row["subject_id"],),
-            ).rowcount
-
-    result = {
-        "legacy_xray_subjects_count": len(xray_candidates),
-        "normalized_explicit_external_client_count": normalized_xray_count,
-        "conflicting_xray_subjects_count": len(xray_candidates) - normalized_xray_count,
-        "conflicting_tailscale_subjects_count": conflicting_tailscale_count,
-        "legacy_tailscale_subjects_count": len(legacy_rows),
-        "normalized_external_network_client_count": normalized_count,
-        "subjects": legacy_rows,
-    }
-
-    if normalized_count > 0 or normalized_xray_count > 0 or conflicting_tailscale_count or result["conflicting_xray_subjects_count"]:
-        write_technical_log(
-            component="bootstrap",
-            event_type="subject_taxonomy_normalized",
-            message="Legacy subject taxonomy normalization completed.",
-            details=result,
-        )
-
-    return result
 
 
 def _read_startup_dataplane_payload() -> dict[str, Any] | None:
@@ -740,7 +636,7 @@ def _read_live_classify_chain() -> dict[str, Any]:
 def recover_startup_scoped_subject_routing() -> dict[str, Any]:
     """Re-materialize persisted scoped client rules after backend restart.
 
-    Global live mode can legitimately be `direct` while selected LAN/Tailscale
+    Global live mode can legitimately be `direct` while selected LAN or external
     clients are scoped `selective`/`vpn`. Startup drift checks that only inspect
     the global fallback therefore miss a broken live dataplane where SQLite says
     the subject is applied but `fwrouter_classify` lacks the scoped rules.
@@ -1145,7 +1041,7 @@ def bootstrap_backend() -> dict[str, Any]:
     - prepare backend-owned directories
     - initialize SQLite schema
     - clean stale jobs
-    - normalize basic persistent subject state
+    - ensure built-in system subjects without rewriting client identities
 
     Separate startup phases, both gated by `FWROUTER_STARTUP_RECOVERY_ENABLED`:
     - bounded live recovery
@@ -1159,9 +1055,18 @@ def bootstrap_backend() -> dict[str, Any]:
     # read-only checks; do not let bootstrap's ordinary writers, cleanup, or
     # native recovery touch persistent state after that admission fails.
     stale_jobs = 0
+    event_history = None
+    subscription_registry = None
+    subject_identities = None
     if schema_state["ok"]:
+        from fwrouter_api.services.subscription import upgrade_subscription_registry
+        from fwrouter_api.services.system_subject_migration import upgrade_subject_identities
+
+        event_history = upgrade_event_history()
+        subscription_registry = upgrade_subscription_registry()
+        subject_identities = upgrade_subject_identities()
         stale_jobs = cleanup_stale_running_jobs(stale_after_seconds=0)
-        subject_taxonomy = normalize_subject_taxonomy()
+        subject_taxonomy = {"status": "unchanged", "skipped": True}
         builtin_system_subjects = ensure_builtin_system_subjects()
         settings = get_settings()
         startup_recovery_enabled = bool(settings.startup_recovery_enabled)
@@ -1173,13 +1078,7 @@ def bootstrap_backend() -> dict[str, Any]:
         )
     else:
         subject_taxonomy = {
-            "legacy_xray_subjects_count": 0,
-            "normalized_explicit_external_client_count": 0,
-            "conflicting_xray_subjects_count": 0,
-            "conflicting_tailscale_subjects_count": 0,
-            "legacy_tailscale_subjects_count": 0,
-            "normalized_external_network_client_count": 0,
-            "subjects": [],
+            "status": "unavailable",
             "skipped": True,
             "reason": "database_schema_mismatch",
         }
@@ -1206,6 +1105,9 @@ def bootstrap_backend() -> dict[str, Any]:
         "stale_jobs_cleaned": stale_jobs,
         "startup_foundation": {
             "scope": "safe_startup_foundation",
+            "event_history": event_history,
+            "subscription_registry": subscription_registry,
+            "subject_identities": subject_identities,
             "directories": directories,
             "database_initialized": bool(schema_state["ok"]),
             "database_schema": schema_state,

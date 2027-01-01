@@ -23,7 +23,7 @@ from fwrouter_api.services import database_admin as database_admin_module
 
 
 
-def test_clean_database_does_not_seed_provider_specific_instances(monkeypatch, tmp_path: Path) -> None:
+def test_clean_database_does_not_seed_provider_specific_instances(mesh_ingress, monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
 
     schema_state = initialize_database()
@@ -47,7 +47,7 @@ def test_clean_database_does_not_seed_provider_specific_instances(monkeypatch, t
                 SELECT name
                 FROM sqlite_master
                 WHERE type = 'table'
-                  AND name IN ('subject_tailscale', 'subject_xray')
+                  AND name IN ('subject_mesh', 'subject_xray')
                 """
             ).fetchall()
         }
@@ -61,7 +61,7 @@ def test_clean_database_does_not_seed_provider_specific_instances(monkeypatch, t
         ).fetchone()["sql"]
 
     assert {"core", "vpn", "watchdog", "selector", "subscription"}.issubset(modules)
-    assert "tailscale" not in modules
+    assert "mesh" not in modules
     assert "xray" not in modules
     assert external_connections_count == 0
     assert generated_state_count == 0
@@ -84,6 +84,7 @@ def test_database_backup_is_private(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_initialize_database_preserves_existing_provider_user_state_and_connections(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -96,10 +97,10 @@ def test_initialize_database_preserves_existing_provider_user_state_and_connecti
             "system_id": "connection-a",
             "label": "Connection A",
             "connection_type": "external_network_source",
-            "runtime_type": "tailscale",
+            "runtime_type": "mesh",
             "integration_mode": "command_probe",
             "refresh_mode": "manual",
-            "collector_config": {"script_id": "tailscale_status"},
+            "collector_config": {"script_id": "mesh_status"},
         }
     )
     with db_session() as connection:
@@ -113,7 +114,7 @@ def test_initialize_database_preserves_existing_provider_user_state_and_connecti
             """,
             [
                 (
-                    "tailscale",
+                    "mesh",
                     "enabled",
                     "external",
                     "not_configured",
@@ -135,7 +136,7 @@ def test_initialize_database_preserves_existing_provider_user_state_and_connecti
     with db_session() as connection:
         modules = {
             row["module_name"]: dict(row)
-            for row in connection.execute("SELECT * FROM modules WHERE module_name IN ('tailscale', 'xray')").fetchall()
+            for row in connection.execute("SELECT * FROM modules WHERE module_name IN ('mesh', 'xray')").fetchall()
         }
         external_connection = connection.execute(
             "SELECT connection_id FROM external_connections WHERE connection_id = 'connection-a'"
@@ -144,7 +145,7 @@ def test_initialize_database_preserves_existing_provider_user_state_and_connecti
             "SELECT connection_id FROM external_connection_generated_state WHERE connection_id = 'connection-a'"
         ).fetchone()
 
-    assert modules["tailscale"]["lifecycle_mode"] == "external"
+    assert modules["mesh"]["lifecycle_mode"] == "external"
     assert modules["xray"]["desired_state"] == "disabled"
     assert external_connection is not None
     assert generated_state is not None
@@ -152,6 +153,7 @@ def test_initialize_database_preserves_existing_provider_user_state_and_connecti
 
 @pytest.mark.no_database_autoinit
 def test_rebuild_control_plane_database_restores_snapshot(
+    mesh_ingress,
     monkeypatch,
     tmp_path: Path,
     isolated_host_observations,
@@ -173,9 +175,9 @@ def test_rebuild_control_plane_database_restores_snapshot(
                 runtime_state,
                 is_active
             )
-            VALUES (?, 'external_network_client', 'external_network_source', 'tailscale', ?, ?, 'global', 'active', 1)
+            VALUES (?, 'external_network_client', 'external_network_source', 'mesh', ?, ?, 'global', 'active', 1)
             """,
-            ("tailscale-node:test-peer", "tailscale-node:test-peer", "test-peer"),
+            ("mesh-node:test-peer", "mesh-node:test-peer", "test-peer"),
         )
         connection.execute(
             """
@@ -186,11 +188,11 @@ def test_rebuild_control_plane_database_restores_snapshot(
             (
                 json.dumps(
                     {
-                        "provider": "tailscale",
+                        "provider": "mesh",
                         "connection_id": "connection-a",
                         "detail": {
                             "node_id": "peer-1",
-                            "tailscale_ip": "100.64.0.44",
+                            "provider_ip": "100.64.0.44",
                             "ip_address": "100.64.0.44",
                             "hostname": "test-peer",
                             "user_name": "pytest",
@@ -200,7 +202,7 @@ def test_rebuild_control_plane_database_restores_snapshot(
                     ensure_ascii=False,
                     sort_keys=True,
                 ),
-                "tailscale-node:test-peer",
+                "mesh-node:test-peer",
             ),
         )
 
@@ -241,7 +243,7 @@ def test_rebuild_control_plane_database_restores_snapshot(
     with db_session() as connection:
         subject = connection.execute(
             "SELECT subject_id, subject_type, applied_mode FROM subjects WHERE subject_id = ?",
-            ("tailscale-node:test-peer",),
+            ("mesh-node:test-peer",),
         ).fetchone()
 
     assert subject is not None

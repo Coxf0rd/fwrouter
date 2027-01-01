@@ -84,11 +84,11 @@ vm.runInThisContext(common, { filename: "static/js/fwrouter-common.js" });
   ]);
   assert.strictEqual(urls.filter((url) => url.includes("/servers?")).length, 1, "Equivalent servers requests should dedupe.");
 
-  await global.FwrouterDataStore.getServers({ include_provider_legacy: true });
+  await global.FwrouterDataStore.getServers({ include_provider_managed: true });
   assert.strictEqual(urls.filter((url) => url.includes("/servers?")).length, 2,
-    "Provider legacy inventory must use a distinct cache key from the default active server list.");
-  assert.ok(urls.some((url) => url.includes("include_provider_legacy=true")),
-    "Provider legacy inclusion must reach the servers API.");
+    "Provider-managed inventory must use a distinct cache key from the default active server list.");
+  assert.ok(urls.some((url) => url.includes("include_provider_managed=true")),
+    "Provider-managed inclusion must reach the servers API.");
 
   global.FwrouterDataStore.invalidate("servers");
   await global.FwrouterDataStore.getServers();
@@ -133,8 +133,8 @@ vm.runInThisContext(common, { filename: "static/js/fwrouter-common.js" });
   assert.match(user, /dataStore\.getServers/, "User should read servers through DataStore.");
   assert.match(user, /dataStore\.getRouterSummary/, "User should read router summary through DataStore.");
   assert.match(admin, /dataStore\.getServers/, "Admin should read servers through DataStore.");
-  assert.match(admin, /getServers\(\{ include_provider_legacy: true \}\)/,
-    "Admin inventory must request legacy provider-owned servers explicitly.");
+  assert.match(admin, /getServers\(\{ include_provider_managed: true \}\)/,
+    "Admin inventory must request provider-owned servers explicitly.");
   assert.match(admin, /filter\(\(server\) => !Boolean\(server\.provider_internal_member\)\)/,
     "Admin inventory should omit provider-internal endpoints while retaining ordinary nonselectable servers.");
   assert.match(admin, /dataStore\.getRouterSummary/, "Admin should read router summary through DataStore.");

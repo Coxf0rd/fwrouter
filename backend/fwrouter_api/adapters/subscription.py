@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 import httpx
 import yaml
 
+from fwrouter_api.core.private import setting as private_setting
+
 from fwrouter_api.adapters.registry import CONTRACT_VERSION, AdapterContractError, AdapterRegistry, check_version
 from fwrouter_api.adapters.subscriptions.catalog import registrations
 from fwrouter_api.adapters.subscriptions.formats import (
@@ -146,20 +148,18 @@ class SubscriptionAdapter:
         raise NotImplementedError
 
 
-DEVICE_HEADERS: dict[str, str] = {
-    "x-hwid": "fwrouter-v2-minis",
-    "x-device-os": "Linux",
-    "x-ver-os": "Debian 12",
-    "x-device-model": "FWRouter v2 minis",
-}
+def _private_device_headers() -> dict[str, str]:
+    value = private_setting("subscription.headers", {})
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(item)
+        for key, item in value.items()
+        if isinstance(key, str) and key and isinstance(item, str) and item
+    }
 
 
-LEGACY_FLCLASH_PROFILE = SubscriptionRequestProfile(
-    name="legacy_flclash",
-    user_agent="FlClashX/1.0.0",
-    accept="text/plain, application/yaml, application/x-yaml, application/json, */*",
-    headers=DEVICE_HEADERS,
-)
+DEVICE_HEADERS: dict[str, str] = _private_device_headers()
 
 
 CLIENT_COMPATIBLE_PROFILE = SubscriptionRequestProfile(
@@ -171,7 +171,6 @@ CLIENT_COMPATIBLE_PROFILE = SubscriptionRequestProfile(
 
 
 SUBSCRIPTION_REQUEST_PROFILES: dict[str, SubscriptionRequestProfile] = {
-    LEGACY_FLCLASH_PROFILE.name: LEGACY_FLCLASH_PROFILE,
     CLIENT_COMPATIBLE_PROFILE.name: CLIENT_COMPATIBLE_PROFILE,
 }
 
@@ -755,12 +754,9 @@ def detect_subscription_payload(text: str, *, content_type: str | None = None) -
         return SubscriptionPayloadDetection(
             detected_format=item.adapter_id,
             raw_entry_count=count,
-            parseable_by_current_parser=item.legacy_parseable and not placeholder,
+            parseable_by_current_parser=not placeholder,
             provider_placeholder=placeholder,
-            unsupported_reason=(
-                "provider_placeholder" if placeholder else
-                None if item.legacy_parseable else "format_not_supported_by_current_parser"
-            ),
+            unsupported_reason="provider_placeholder" if placeholder else None,
         )
 
     lines = _non_empty_lines(text)
@@ -791,7 +787,7 @@ class HttpMihomoSubscriptionAdapter(SubscriptionAdapter):
         request_profile: SubscriptionRequestProfile | None = None,
     ) -> SubscriptionFetchResult:
         normalized_url = url.strip()
-        profile = request_profile or LEGACY_FLCLASH_PROFILE
+        profile = request_profile or CLIENT_COMPATIBLE_PROFILE
 
         if not normalized_url:
             return SubscriptionFetchResult(
@@ -861,10 +857,7 @@ class HttpMihomoSubscriptionAdapter(SubscriptionAdapter):
     ) -> list[SubscriptionFetchResult]:
         """Fetch the selected profiles for diagnostics and normal refresh."""
 
-        profiles = request_profiles or [
-            LEGACY_FLCLASH_PROFILE,
-            CLIENT_COMPATIBLE_PROFILE,
-        ]
+        profiles = request_profiles or list(SUBSCRIPTION_REQUEST_PROFILES.values())
         return [
             self.fetch_with_profile(url, request_profile=profile)
             for profile in profiles

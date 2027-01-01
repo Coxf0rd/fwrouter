@@ -407,8 +407,9 @@ def test_source_delete_remaining_inventory_rejects_superseded_metadata_snapshot(
         )
 
     with pytest.raises(RuntimeError, match="SUBSCRIPTION_STATE_SNAPSHOT_STALE"):
+        stale = SubscriptionServer(server_id="stale", server_name="stale", provider_name="subscription", raw={})
         _upsert_subscription_servers(
-            [SubscriptionServer(server_id="stale", server_name="stale", provider_name="subscription", raw={})],
+            [stale], servers_by_url={url: [stale]},
             expected_selection_revision=expected_revision,
             expected_subscription_state_fingerprint=subscription_state_fingerprint(state_snapshot),
         )

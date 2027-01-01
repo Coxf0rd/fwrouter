@@ -3,12 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fwrouter_api.adapters.external_services.counters import client_counter, legacy_client_provider
+from fwrouter_api.adapters.external_services.counters import client_counter
 from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_XRAY
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.core_intent import read_core_intent_revision
-from fwrouter_api.services.dataplane_nft_sets import _safe_set_suffix
+from fwrouter_api.services.dataplane_nft_sets import _traffic_counter_suffix
 from fwrouter_api.services.subject_taxonomy import (
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
     explicit_external_client_contract_for_subject,
@@ -48,8 +48,6 @@ def _client_provider(subject: dict[str, Any]) -> str | None:
         return contract["provider"]
     # Old canonical rows were saved before implementation_kind was populated.
     # An explicit, unrecognized implementation must never inherit an ID prefix.
-    if stored_type == EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE and kind in ("", "unknown"):
-        return legacy_client_provider(str(subject.get("subject_id") or ""))
     return None
 
 
@@ -88,7 +86,7 @@ def active_xray_subject_ids() -> set[str] | None:
     return known
 
 
-def native_traffic_bindings() -> dict[str, Any]:
+def native_traffic_bindings(*, include_clients: bool = False) -> dict[str, Any]:
     with db_session() as connection:
         revision = read_core_intent_revision(connection)
     bindings = []
@@ -107,7 +105,7 @@ def native_traffic_bindings() -> dict[str, Any]:
         matcher = matcher if isinstance(matcher, dict) else scoped
         if not matcher.get("nft_expr") or not matcher.get("value"):
             continue
-        slug = _safe_set_suffix(subject_id)
+        slug = _traffic_counter_suffix(subject_id)
         if not slug:
             continue
         if len(bindings) + 4 > MAX_ACCOUNTING_SAMPLES:
@@ -125,6 +123,10 @@ def native_traffic_bindings() -> dict[str, Any]:
                     "path": path,
                     "direction": direction,
                 })
+    clients = active_client_counters() if include_clients else {}
+    if (clients is None or keys_seen.keys() & clients.keys()
+            or len(bindings) + len(clients) > MAX_ACCOUNTING_SAMPLES):
+        complete = False
     with db_session() as connection:
         complete = complete and read_core_intent_revision(connection) == revision
     bindings.sort(key=lambda item: (item["counter_key"], item["subject_id"]))
@@ -136,6 +138,7 @@ def native_traffic_bindings() -> dict[str, Any]:
         "accounting_scope": "fwrouter_policy_classified",
         "attribution_quality": "stable_subject_identity; not_physical_wan",
         "bindings": bindings,
+        **({"client_counters": clients} if include_clients else {}),
     }
 
 

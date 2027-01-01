@@ -13,9 +13,8 @@ from fwrouter_api.services.modules import fetch_modules
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subjects import get_subject
 from fwrouter_api.services.subscription import (
-    compact_subscription_metadata,
     get_subscription_state,
-    redact_subscription_public_value,
+    public_subscription_state,
 )
 from fwrouter_api.services.traffic import get_traffic_accounting_state
 from fwrouter_api.services.xray import get_xray_status
@@ -201,11 +200,7 @@ def _build_ui_settings_workspace(*, display_settings: dict[str, Any] | None = No
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     counts = _ui_workspace_counts(display_settings=display_settings)
     modules = fetch_modules()
-    subscription = dict(get_subscription_state() or {})
-    subscription_url = subscription.pop("url", None)
-    subscription["url_saved"] = bool(subscription_url)
-    subscription["metadata"] = compact_subscription_metadata(subscription.get("metadata"), redact_urls=True)
-    subscription = redact_subscription_public_value(subscription)
+    subscription = public_subscription_state(get_subscription_state()) or {}
     from fwrouter_api.services.provider_managed import provider_projection
     from fwrouter_api.services.runtime_adapters import runtime_replacement_choices
     subscription["provider_managed"] = provider_projection()

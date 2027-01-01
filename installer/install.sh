@@ -22,6 +22,8 @@ BACKEND_WHEELS=""
 ADAPTERS=""
 EXPECTED_BACKEND=""
 UI_RELEASE=""
+METRICS_RELEASE=""
+ROLLBACK_BUNDLE=""
 EXPECTED_BUNDLE=""
 EXPECTED_COMPOSE=""
 
@@ -33,7 +35,7 @@ Usage:
   installer/install.sh --deploy --component backend [--component ui ...]
   installer/install.sh --deploy --component host --host-plan PLAN.json [--target /]
 
-Components: backend, ui, ui-container, mihomo, xray, host, docs, homeassistant, deploy, all
+Components: backend, ui, ui-container, fw-metrics, mihomo, xray, host, docs, deploy, all
 Options:
   --split-backend                  select Core with explicit adapters, pin existing layout before migration
   --with-runtime mihomo|xray       include a managed backend adapter (repeatable, requires --split-backend)
@@ -43,7 +45,9 @@ Options:
   --expected-backend SHA256        compare installed manifest before update (required to change adapters)
   --ui-release SHA256              install the independent ui-container from the reviewed UI release
   --expected-compose SHA256        pin the old Compose file for a single mihomo or xray update
-  --expected-bundle SHA256         required installed bundle digest for a ui-container update
+  --metrics-release SHA256         pin the candidate fw-metrics source bundle
+  --rollback-bundle SHA256         repoint fw-metrics to a retained verified source bundle
+  --expected-bundle SHA256         pin installed ui-container or fw-metrics for update or rollback
   --deploy                         copy selected components to an already prepared host without apt/venv/unit/sysctl setup
   --host-plan PLAN.json            publish only the allowlisted API unit and boot helper via CAS
 Environment:
@@ -65,7 +69,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --component)
       [ "$#" -ge 2 ] || usage
-      case "$2" in backend|ui|ui-container|mihomo|xray|host|docs|homeassistant|deploy|all) ;; *) usage ;; esac
+      case "$2" in backend|ui|ui-container|fw-metrics|mihomo|xray|host|docs|deploy|all) ;; *) usage ;; esac
       COMPONENTS="$COMPONENTS $2"
       shift 2
       ;;
@@ -86,13 +90,15 @@ while [ "$#" -gt 0 ]; do
       ADAPTERS="$ADAPTERS $2"
       shift 2
       ;;
-    --rollback-backend|--backend-wheels|--expected-backend|--ui-release|--expected-bundle|--expected-compose)
+    --rollback-backend|--backend-wheels|--expected-backend|--ui-release|--metrics-release|--rollback-bundle|--expected-bundle|--expected-compose)
       [ "$#" -ge 2 ] && [ -n "$2" ] || usage
       case "$1" in
         --backend-wheels) [ -z "$BACKEND_WHEELS" ] || usage; BACKEND_WHEELS="$2" ;;
         --rollback-backend) [ -z "$ROLLBACK_BACKEND" ] || usage; ROLLBACK_BACKEND="$2" ;;
         --expected-backend) [ -z "$EXPECTED_BACKEND" ] || usage; EXPECTED_BACKEND="$2" ;;
         --ui-release) [ -z "$UI_RELEASE" ] || usage; UI_RELEASE="$2" ;;
+        --metrics-release) [ -z "$METRICS_RELEASE" ] || usage; METRICS_RELEASE="$2" ;;
+        --rollback-bundle) [ -z "$ROLLBACK_BUNDLE" ] || usage; ROLLBACK_BUNDLE="$2" ;;
         --expected-compose) [ -z "$EXPECTED_COMPOSE" ] || usage; EXPECTED_COMPOSE="$2" ;;
         --expected-bundle) [ -z "$EXPECTED_BUNDLE" ] || usage; EXPECTED_BUNDLE="$2" ;;
       esac
@@ -323,7 +329,8 @@ want_explicit_component() {
 
 needs_component_lock() {
   want_component backend || want_component ui || want_component mihomo || want_component xray \
-    || want_explicit_component ui-container || want_explicit_component deploy || [ "$SELECTIVE_HOST" = 1 ]
+    || want_explicit_component ui-container || want_explicit_component fw-metrics \
+    || want_explicit_component deploy || [ "$SELECTIVE_HOST" = 1 ]
 }
 
 if [ "$DEPENDENCIES_PREPARED" = 1 ] && { [ -z "$COMPONENT_LOCK_FD" ] || ! needs_component_lock; }; then
@@ -392,16 +399,6 @@ install_docs() {
   copy_tree "$REPO_ROOT/docs" "$(target_path docs)"
 }
 
-install_homeassistant() {
-  install_file \
-    "$REPO_ROOT/integrations/homeassistant/packages/fwrouter_control.yaml" \
-    "$(target_path app/config/homeassistant/packages/fwrouter_control.yaml)"
-  install_file \
-    "$REPO_ROOT/integrations/homeassistant/scripts/fwrouter_action.py" \
-    "$(target_path app/config/homeassistant/scripts/fwrouter_action.py)"
-  ensure_executable "$(target_path app/config/homeassistant/scripts/fwrouter_action.py)"
-}
-
 install_deploy_command() {
   module_target="$(target_path usr/local/libexec/fwrouter/local_deploy.py)"
   wrapper_target="$(target_path usr/local/sbin/fwrouter-deploy)"
@@ -462,7 +459,10 @@ fi
 if [ -n "$EXPECTED_COMPOSE" ]; then
   case "$COMPONENTS" in " mihomo"|" xray") ;; *) usage ;; esac
 fi
-if want_explicit_component ui-container || [ -n "$UI_RELEASE$EXPECTED_BUNDLE" ]; then
+if want_explicit_component fw-metrics || [ -n "$METRICS_RELEASE$ROLLBACK_BUNDLE" ]; then
+  [ "$COMPONENTS" = " fw-metrics" ] && [ -z "$UI_RELEASE" ] || usage
+  [ -z "$ROLLBACK_BUNDLE" ] || { [ -z "$METRICS_RELEASE" ] && [ -n "$EXPECTED_BUNDLE" ]; } || usage
+elif want_explicit_component ui-container || [ -n "$UI_RELEASE$EXPECTED_BUNDLE" ]; then
   [ "$COMPONENTS" = " ui-container" ] && [ -n "$UI_RELEASE" ] || usage
 fi
 
@@ -507,6 +507,8 @@ if needs_component_lock; then
     [ -z "$BACKEND_WHEELS" ] || set -- "$@" --backend-wheels "$BACKEND_WHEELS"
     [ -z "$EXPECTED_BACKEND" ] || set -- "$@" --expected-backend "$EXPECTED_BACKEND"
     [ -z "$UI_RELEASE" ] || set -- "$@" --ui-release "$UI_RELEASE"
+    [ -z "$METRICS_RELEASE" ] || set -- "$@" --metrics-release "$METRICS_RELEASE"
+    [ -z "$ROLLBACK_BUNDLE" ] || set -- "$@" --rollback-bundle "$ROLLBACK_BUNDLE"
     [ -z "$EXPECTED_COMPOSE" ] || set -- "$@" --expected-compose "$EXPECTED_COMPOSE"
     [ -z "$EXPECTED_BUNDLE" ] || set -- "$@" --expected-bundle "$EXPECTED_BUNDLE"
     set -- "$@" --_dependencies-prepared
@@ -534,6 +536,14 @@ if [ "$SELECTIVE_HOST" = "1" ]; then
     --component-lock-fd "$COMPONENT_LOCK_FD"
   echo "Installed FWRouter selective host files into $TARGET_ROOT"
   exit 0
+fi
+
+if want_explicit_component fw-metrics; then
+  set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD"
+  [ -z "$METRICS_RELEASE" ] || set -- "$@" --release "$METRICS_RELEASE"
+  [ -z "$ROLLBACK_BUNDLE" ] || set -- "$@" --rollback "$ROLLBACK_BUNDLE"
+  [ -z "$EXPECTED_BUNDLE" ] || set -- "$@" --expected "$EXPECTED_BUNDLE"
+  exec python3 -B "$REPO_ROOT/installer/fw_metrics.py" "$@"
 fi
 
 if want_explicit_component ui-container; then
@@ -570,7 +580,6 @@ want_component mihomo && install_runtime mihomo
 want_component xray && install_runtime xray
 want_component host && install_host
 want_component docs && install_docs
-want_explicit_component homeassistant && install_homeassistant
 want_explicit_component deploy && install_deploy_command
 
 if [ "$COMPONENTS" = " deploy" ]; then

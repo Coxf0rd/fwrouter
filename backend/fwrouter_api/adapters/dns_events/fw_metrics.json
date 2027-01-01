@@ -1,0 +1,1 @@
+{"schema_version":1,"source":"fw_metrics","runtime_type":"fw_metrics","events_path":"/api/v1/dns/events","events_format":"dns_events_v1"}

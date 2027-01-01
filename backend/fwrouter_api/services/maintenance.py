@@ -9,6 +9,7 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.db.connection import get_db_path
 from fwrouter_api.services.apply_versions_retention import cleanup_apply_versions_retention
+from fwrouter_api.services.event_contract import decode_journal_details
 from fwrouter_api.services.jobs import compact_oversized_job_results
 from fwrouter_api.services.jobs_retention import cleanup_jobs_retention
 from fwrouter_api.services.logs_retention import _parse_timestamp, _retention_hold, cleanup_log_retention
@@ -16,6 +17,7 @@ from fwrouter_api.services.logs import write_operational_log
 from fwrouter_api.services.servers import expire_global_fixed_server
 from fwrouter_api.services.state_retention import cleanup_state_retention
 from fwrouter_api.services.subject_policy import expire_subject_overrides
+from fwrouter_api.services.dns_events import cleanup_dns_history
 from fwrouter_api.services.traffic import cleanup_traffic_history
 
 
@@ -65,11 +67,8 @@ def _cleanup_expired_operational_logs(connection, *, cutoff: str, dry_run: bool)
         if parsed_created_at is None or parsed_created_at >= parsed_cutoff:
             held_count += 1
             continue
-        try:
-            details = json.loads(row["details_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            details = None
-        if not isinstance(details, dict) or _retention_hold({
+        details = decode_journal_details(row["details_json"])
+        if details is None or _retention_hold({
             "event_type": row["event_type"], "details": details,
         }):
             held_count += 1
@@ -200,8 +199,11 @@ def _collect_reclaimable_storage_estimate(
     }
 
 
-def cleanup_xray_legacy_subscription_shadows(*, dry_run: bool) -> dict[str, Any]:
+def cleanup_xray_subscription_shadows(*, dry_run: bool) -> dict[str, Any]:
     with db_session() as connection:
+        # No client may be reactivated or acquire traffic between selection and deletion.
+        if not dry_run:
+            connection.execute("BEGIN IMMEDIATE")
         candidates = [
             dict(row)
             for row in connection.execute(
@@ -213,21 +215,26 @@ def cleanup_xray_legacy_subscription_shadows(*, dry_run: bool) -> dict[str, Any]
                     s.is_active,
                     s.last_seen_at,
                     s.last_traffic_at,
-                    json_extract(s.metadata_json, '$.detail.client_id') AS client_id,
-                    json_extract(s.metadata_json, '$.detail.client_uuid') AS client_uuid,
-                    json_extract(s.metadata_json, '$.detail.email') AS email,
+                    json_extract(s.valid_metadata, '$.detail.client_id') AS client_id,
+                    json_extract(s.valid_metadata, '$.detail.client_uuid') AS client_uuid,
+                    json_extract(s.valid_metadata, '$.detail.email') AS email,
                     sc.token AS subscription_token,
                     sc.display_name AS subscription_display_name,
                     sc.last_seen_at AS subscription_last_seen_at
-                FROM subjects AS s
+                FROM (
+                    SELECT *, CASE WHEN json_valid(metadata_json) THEN metadata_json END AS valid_metadata
+                    FROM subjects
+                ) AS s
                 JOIN subscription_clients AS sc
-                  ON lower(sc.token) = lower(substr(json_extract(s.metadata_json, '$.detail.email'), 1, instr(json_extract(s.metadata_json, '$.detail.email'), '@') - 1))
+                  ON lower(sc.token) = lower(substr(json_extract(s.valid_metadata, '$.detail.email'), 1, instr(json_extract(s.valid_metadata, '$.detail.email'), '@') - 1))
                 WHERE s.is_deleted = 0
+                  AND s.subject_type = 'explicit_external_client'
+                  AND s.subject_role = 'vless_client'
                   AND s.implementation_kind = 'xray'
                   AND s.is_active = 0
                   AND COALESCE(s.last_traffic_at, '') = ''
-                  AND json_extract(s.metadata_json, '$.detail.email') NOT LIKE 'sub-%'
-                  AND json_extract(s.metadata_json, '$.detail.email') NOT LIKE 'vpn-auto-%'
+                  AND json_extract(s.valid_metadata, '$.detail.email') NOT LIKE 'sub-%'
+                  AND json_extract(s.valid_metadata, '$.detail.email') NOT LIKE 'vpn-auto-%'
                 ORDER BY lower(sc.token), s.subject_id
                 """
             ).fetchall()
@@ -256,7 +263,7 @@ def cleanup_xray_legacy_subscription_shadows(*, dry_run: bool) -> dict[str, Any]
                     json.dumps(
                         {
                             "source": "maintenance",
-                            "reason": "xray_legacy_subscription_shadow",
+                            "reason": "xray_subscription_shadow",
                         },
                         ensure_ascii=False,
                         sort_keys=True,
@@ -469,7 +476,7 @@ def run_control_plane_maintenance(*, dry_run: bool = True) -> dict[str, Any]:
     )
     state_retention = cleanup_state_retention(dry_run=dry_run)
     traffic_history = cleanup_traffic_history(dry_run=dry_run)
-    xray_legacy_shadows = cleanup_xray_legacy_subscription_shadows(dry_run=dry_run)
+    xray_subscription_shadows = cleanup_xray_subscription_shadows(dry_run=dry_run)
     orphan_subscription_clients = repair_orphan_subscription_clients(dry_run=dry_run)
     database_storage = _maintain_database_storage(
         dry_run=dry_run,
@@ -478,7 +485,7 @@ def run_control_plane_maintenance(*, dry_run: bool = True) -> dict[str, Any]:
                 jobs_retention["deleted_jobs_count"] > 0,
                 job_results_compaction["updated_jobs_count"] > 0,
                 apply_versions_retention["deleted_apply_versions_count"] > 0,
-                xray_legacy_shadows["soft_deleted_count"] > 0,
+                xray_subscription_shadows["soft_deleted_count"] > 0,
                 orphan_subscription_clients["repaired_accounts_count"] > 0,
                 orphan_subscription_clients["disabled_clients_count"] > 0,
             )
@@ -523,12 +530,13 @@ def run_control_plane_maintenance(*, dry_run: bool = True) -> dict[str, Any]:
             "deleted_count": deleted_server_preferences_count,
         },
         "traffic_history": traffic_history,
+        "dns_history": cleanup_dns_history(dry_run=dry_run),
         "jobs_retention": jobs_retention,
         "job_results_compaction": job_results_compaction,
         "apply_versions_retention": apply_versions_retention,
         "log_retention": log_retention,
         "state_retention": state_retention,
-        "xray_legacy_shadows": xray_legacy_shadows,
+        "xray_subscription_shadows": xray_subscription_shadows,
         "orphan_subscription_clients": orphan_subscription_clients,
         "database_storage": database_storage,
     }
@@ -571,8 +579,8 @@ def run_control_plane_maintenance(*, dry_run: bool = True) -> dict[str, Any]:
                 "debug_artifacts_deleted_count": state_retention["debug_artifacts"]["deleted_count"],
                 "generated_tmp_files_deleted_count": state_retention["generated_tmp_files"]["deleted_count"],
                 "generated_tmp_files_bytes_deleted": state_retention["generated_tmp_files"].get("deleted_bytes", 0),
-                "xray_legacy_shadow_candidates_count": xray_legacy_shadows["candidates_count"],
-                "xray_legacy_shadow_soft_deleted_count": xray_legacy_shadows["soft_deleted_count"],
+                "xray_subscription_shadow_candidates_count": xray_subscription_shadows["candidates_count"],
+                "xray_subscription_shadow_soft_deleted_count": xray_subscription_shadows["soft_deleted_count"],
                 "orphan_subscription_client_candidates_count": orphan_subscription_clients["candidates_count"],
                 "orphan_subscription_client_repaired_accounts_count": orphan_subscription_clients["repaired_accounts_count"],
                 "orphan_subscription_client_disabled_clients_count": orphan_subscription_clients["disabled_clients_count"],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Callable
 
 from fwrouter_api.core.config import get_settings
@@ -9,6 +10,14 @@ from fwrouter_api.services.network_contract import reserved_interface_role
 
 def _safe_set_suffix(value: str) -> str:
     return "".join(character.lower() if character.isalnum() else "_" for character in value).strip("_")
+
+
+def _traffic_counter_suffix(subject_id: str) -> str:
+    # Docker names and Compose separators collapse to the same nft identifier.
+    if subject_id.startswith("docker:"):
+        return "docker_id_" + hashlib.sha256(subject_id.encode("utf-8")).hexdigest()
+    return _safe_set_suffix(subject_id)
+
 
 def _chunk_elements(elements: list[str], *, chunk_size: int = 512) -> list[list[str]]:
     return [elements[index : index + chunk_size] for index in range(0, len(elements), chunk_size)]

@@ -20,7 +20,7 @@ EXTERNAL_REFRESH_MODES = {"on_change", "manual", "interval"}
 DEFAULT_EXTERNAL_COLLECTOR_INTERVAL_SECONDS = 300
 EXTERNAL_CONNECTION_TYPES = {"external_management", "external_vpn_module", "external_network_source", "display_only"}
 EXTERNAL_LOCATIONS = {"docker", "host", "ip", "manual"}
-EXTERNAL_COLLECTOR_BASE_KEYS = {"payload_adapter", "interval_seconds", "timeout_seconds", "apply_traffic", "trigger", "accounting_source"}
+EXTERNAL_COLLECTOR_BASE_KEYS = {"payload_adapter", "interval_seconds", "timeout_seconds", "apply_traffic", "trigger", "accounting_source", "dns_events_source"}
 EXTERNAL_COLLECTOR_MODE_KEYS = {
     "api_push": set(),
     "http_poll": {"url", "status_url", "data_url"},
@@ -183,8 +183,6 @@ def external_connection_identity(system: dict[str, Any]) -> dict[str, str]:
 
 def _normalize_replacement_target(value: Any) -> str:
     normalized = str(value or "").strip().lower()
-    # Preserve a stored target when its plugin is absent. Only a genuinely
-    # empty target may use the legacy transparent runtime default.
     return normalized
 
 
@@ -268,6 +266,8 @@ def _normalize_external_collector_config(
     if "payload_adapter" in source:
         result["payload_adapter"] = str(source["payload_adapter"] or "").strip().lower()
     result["accounting_source"] = source.get("accounting_source") is True
+    if source.get("dns_events_source") is True:
+        result["dns_events_source"] = True
 
     if integration_mode == "http_poll":
         url = str(source.get("url") or source.get("status_url") or source.get("data_url") or "").strip()
@@ -309,7 +309,7 @@ def _normalize_custom_external_systems(value: Any) -> list[dict[str, Any]]:
             location = "manual"
         address = str(item.get("address") or "").strip()[:160]
         runtime_type = str(item.get("runtime_type") or "").strip().lower()[:80]
-        replacement_target = _normalize_replacement_target(item.get("replacement_target") or item.get("replaces"))
+        replacement_target = _normalize_replacement_target(item.get("replacement_target"))
         capabilities = _normalize_external_capabilities(item.get("capabilities"))
         endpoints = _normalize_external_endpoints(item.get("endpoints"))
         integration_mode = _normalize_external_integration_mode(item.get("integration_mode"), connection_type)

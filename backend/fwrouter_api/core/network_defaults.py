@@ -34,11 +34,9 @@ DEFAULT_LAN_INTERFACE_DENY_PREFIXES = (
     "docker",
     "br-",
     "veth",
-    "tailscale",
     "virbr",
     "lo",
 )
 DEFAULT_LOCAL_LAN_HOSTS = {
     "fwrouter.lan": "FWRouter UI via local ingress",
-    "homes.lan": "Home Assistant via local ingress",
 }

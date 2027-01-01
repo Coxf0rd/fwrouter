@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from fwrouter_api.db.connection import db_session
-from fwrouter_api.services import state_projection
+from fwrouter_api.services import state_projection, external_source_observations
 from fwrouter_api.services.state_projection import build_subject_state_projection
 
 
@@ -60,7 +60,7 @@ def test_subject_projection_keeps_legacy_applied_mode_ambiguity_visible(monkeypa
 
     subject = build_subject_state_projection(subject_id="lan:test")["subject"]
 
-    assert subject["execution"]["legacy_apply_state"] == "clean"
+    assert subject["execution"]["apply_state"] == "clean"
     assert subject["execution"]["applied_mode"] is None
     assert subject["reconcile"]["state"] == "legacy_ambiguous"
     assert subject["projection"]["state"] == "warning"
@@ -214,7 +214,7 @@ def test_dnsmasq_lan_does_not_use_inventory_edits_as_lease_observations(monkeypa
             user_overrides=lambda subject_ids: {},
             server_overrides=lambda subject_ids: {},
         )
-        result = build_subject_state_projection(snapshot=snapshot, include_legacy=False)
+        result = build_subject_state_projection(snapshot=snapshot)
         (subject,) = result["items"]
         assert subject["intent"]["mode"] == "global"
         assert subject["effective"]["mode"] == "direct"
@@ -254,15 +254,13 @@ def _now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _generic_provider_contract(provider: str) -> dict[str, object] | None:
-    if provider != "provider_a":
-        return None
-    return {
-        "provider": "provider_a",
-        "module_concept": "provider_a",
-        "subject_type": "external_network_client",
-        "implementation_kind": "provider_a",
-    }
+def _bind_provider(monkeypatch):
+    monkeypatch.setattr(external_source_observations, "enabled_ingress_connections", lambda: {
+        "external-source": {"runtime_type": "provider_a", "integration_mode": "command_probe"},
+    })
+    monkeypatch.setattr(external_source_observations, "external_ingress_contract", lambda provider: {
+        "provider": "provider_a", "implementation_kind": "provider_a",
+    } if provider == "provider_a" else None)
 
 
 def _seed_external_source_subject(subject_id: str, *, active: bool, runtime_state: str = "active") -> None:
@@ -272,10 +270,10 @@ def _seed_external_source_subject(subject_id: str, *, active: bool, runtime_stat
             INSERT INTO subjects (
                 subject_id, subject_type, subject_role, implementation_kind, stable_key,
                 display_name, desired_mode, applied_mode, apply_state, runtime_state,
-                is_active, last_seen_at, updated_at
+                is_active, last_seen_at, updated_at, metadata_json
             )
             VALUES (?, 'external_network_client', 'external_network_source', 'provider_a',
-                    ?, ?, 'global', NULL, 'clean', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                    ?, ?, 'global', NULL, 'clean', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', json_object('connection_id', 'external-source'))
             """,
             (subject_id, subject_id, subject_id, runtime_state, 1 if active else 0),
         )
@@ -286,7 +284,7 @@ def _provider_observations(*, online: list[str], offline: list[str] | None = Non
     items = [
         {
             "provider": "provider_a",
-            "provider_connection_id": None,
+            "provider_connection_id": "external-source",
             "external_id": subject_id,
             "subject_id": subject_id,
             "presence": "online",
@@ -301,7 +299,7 @@ def _provider_observations(*, online: list[str], offline: list[str] | None = Non
     ] + [
         {
             "provider": "provider_a",
-            "provider_connection_id": None,
+            "provider_connection_id": "external-source",
             "external_id": subject_id,
             "subject_id": subject_id,
             "presence": "offline",
@@ -317,6 +315,7 @@ def _provider_observations(*, online: list[str], offline: list[str] | None = Non
     return {
         "ok": True,
         "complete": True,
+        "provider_connection_id": "external-source",
         "provider": "provider_a",
         "observed_at": observed_at,
         "items": items,
@@ -331,11 +330,8 @@ def test_external_source_active_persistent_online_is_healthy(monkeypatch) -> Non
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
         lambda **_: {"supported_modes": {"direct": True, "selective": True, "vpn": True}},
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.external_ingress_contract",
-        _generic_provider_contract,
-    )
-    monkeypatch.setattr("fwrouter_api.services.state_projection.cached_external_source_observations", lambda provider: _provider_observations(online=["external-source:18"]))
+    _bind_provider(monkeypatch)
+    monkeypatch.setattr("fwrouter_api.services.external_source_observations.cached_external_source_observations", lambda provider, **_: _provider_observations(online=["external-source:18"]))
 
     subject = build_subject_state_projection(subject_id="external-source:18")["subject"]
 
@@ -348,7 +344,7 @@ def test_external_source_active_persistent_online_is_healthy(monkeypatch) -> Non
     for status in ("online", "offline"):
         sample = _provider_observations(online=["external-source:18"])
         sample["by_subject_id"]["external-source:18"].update(presence=status, observed_at=None)
-        monkeypatch.setattr(state_projection, "cached_external_source_observations", lambda provider, value=sample: value)
+        monkeypatch.setattr(external_source_observations, "cached_external_source_observations", lambda provider, value=sample, **_: value)
         unverified = build_subject_state_projection(subject_id="external-source:18")["subject"]
         assert unverified["observation"]["state"] == "unknown"
         assert unverified["observation"]["observed_at"] is None
@@ -361,12 +357,9 @@ def test_external_source_active_persistent_missing_is_warning(monkeypatch) -> No
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
         lambda **_: {"supported_modes": {"direct": True, "selective": True, "vpn": True}},
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.external_ingress_contract",
-        _generic_provider_contract,
-    )
+    _bind_provider(monkeypatch)
     provider_state = _provider_observations(online=["external-source:18"])
-    monkeypatch.setattr(state_projection, "cached_external_source_observations", lambda _provider: provider_state)
+    monkeypatch.setattr(external_source_observations, "cached_external_source_observations", lambda _provider, **_: provider_state)
 
     subject = build_subject_state_projection(subject_id="external-source:23")["subject"]
 
@@ -387,11 +380,8 @@ def test_external_source_active_persistent_offline_is_warning(monkeypatch) -> No
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
         lambda **_: {"supported_modes": {"direct": True, "selective": True, "vpn": True}},
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.external_ingress_contract",
-        _generic_provider_contract,
-    )
-    monkeypatch.setattr("fwrouter_api.services.state_projection.cached_external_source_observations", lambda provider: _provider_observations(online=[], offline=["external-source:30"]))
+    _bind_provider(monkeypatch)
+    monkeypatch.setattr("fwrouter_api.services.external_source_observations.cached_external_source_observations", lambda provider, **_: _provider_observations(online=[], offline=["external-source:30"]))
 
     subject = build_subject_state_projection(subject_id="external-source:30")["subject"]
 
@@ -407,11 +397,8 @@ def test_external_source_inactive_persistent_online_has_no_error_health(monkeypa
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
         lambda **_: {"supported_modes": {"direct": True, "selective": True, "vpn": True}},
     )
-    monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.external_ingress_contract",
-        _generic_provider_contract,
-    )
-    monkeypatch.setattr("fwrouter_api.services.state_projection.cached_external_source_observations", lambda provider: _provider_observations(online=["external-source:22"]))
+    _bind_provider(monkeypatch)
+    monkeypatch.setattr("fwrouter_api.services.external_source_observations.cached_external_source_observations", lambda provider, **_: _provider_observations(online=["external-source:22"]))
 
     subject = build_subject_state_projection(subject_id="external-source:22")["subject"]
 
@@ -524,13 +511,10 @@ def test_external_source_projection_splits_intent_and_live_observation(monkeypat
         "fwrouter_api.services.state_projection.build_runtime_enforcement_state",
         lambda **_: {"supported_modes": {"direct": True, "selective": True, "vpn": True}},
     )
+    _bind_provider(monkeypatch)
     monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.external_ingress_contract",
-        _generic_provider_contract,
-    )
-    monkeypatch.setattr(
-        "fwrouter_api.services.state_projection.cached_external_source_observations",
-        lambda provider: _provider_observations(online=["external-source:18", "external-source:22"]),
+        "fwrouter_api.services.external_source_observations.cached_external_source_observations",
+        lambda provider, **_: _provider_observations(online=["external-source:18", "external-source:22"]),
     )
 
     projection = build_subject_state_projection(limit=100)
@@ -542,38 +526,44 @@ def test_external_source_projection_splits_intent_and_live_observation(monkeypat
     assert by_id["external-source:23"]["reconcile"]["reason_code"] == "EXTERNAL_SOURCE_MISSING"
 
 
-def test_scoped_tailscale_subject_rejects_unscoped_observation(
-    monkeypatch, isolated_host_observations,
+def test_scoped_mesh_observations_require_registered_connection_and_matching_identity(
+    mesh_ingress, monkeypatch, isolated_host_observations,
 ) -> None:
     from fwrouter_api.routes.state import get_state_subjects_endpoint
     from fwrouter_api.services import external_source_observations, state_snapshot
 
-    scoped = ("synthetic-a:shared-peer", "tailscale-node:shared-peer", "default:shared-peer")
-    legacy = "tailscale-node:legacy-peer"
+    scoped = ("synthetic-a:shared-peer", "default:shared-peer")
+    unbound = "unbound:shared-peer"
+    missing = "removed:shared-peer"
+    monkeypatch.setattr(external_source_observations, "enabled_ingress_connections", lambda: {
+        key: {"runtime_type": "mesh", "integration_mode": "command_probe", "collector_config": {"extra_args": [key]}}
+        for key in ("synthetic-a", "default")
+    })
     with db_session() as connection:
         connection.executemany(
             """
             INSERT INTO subjects (
                 subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
                 desired_mode, applied_mode, apply_state, runtime_state, is_active, last_seen_at, metadata_json
-            ) VALUES (?, 'external_network_client', 'external_network_source', 'tailscale', ?, ?,
+            ) VALUES (?, 'external_network_client', 'external_network_source', 'mesh', ?, ?,
                       'direct', 'direct', 'clean', 'active', 1, '2026-01-01T00:00:00Z',
                       json_object('connection_id', ?))
             """,
             [
                 (key, key, key, scope)
-                for key, scope in zip((*scoped, legacy), ("synthetic-a", "tailscale-node", "default", ""), strict=True)
+                for key, scope in zip((*scoped, unbound, missing), ("synthetic-a", "default", "", "removed"), strict=True)
             ],
         )
 
     calls = []
 
     def fake_run(script_id, *, extra_args):
-        assert script_id == "tailscale_status" and extra_args == []
-        calls.append(script_id)
+        assert script_id == "mesh_status" and extra_args in (["synthetic-a"], ["default"])
+        calls.append(extra_args[0])
         return SimpleNamespace(
             ok=True,
-            stdout='{"Peer":[{"ID":"shared-peer","Online":true},{"ID":"legacy-peer","Online":true}]}',
+            stdout=('{"Peer":[{"ID":"shared-peer","Online":true}]}' if extra_args == ["synthetic-a"]
+                    else '{"Peer":[{"ID":"shared-peer","Online":false}]}'),
         )
 
     monkeypatch.setattr(external_source_observations, "DEFAULT_SCRIPT_RUNNER", SimpleNamespace(run=fake_run))
@@ -582,11 +572,11 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
     monkeypatch.setattr(state_snapshot.StateSnapshot, "runtime_enforcement", lambda self: runtime)
 
     def direct():
-        response = get_state_subjects_endpoint(include_deleted=False, limit=20, include_legacy=True)
+        response = get_state_subjects_endpoint(include_deleted=False, limit=20, )
         assert response.ok is True
         return {item["entity"]["id"]: item for item in response.data["subjects"]["items"]}
 
-    def assert_unconfirmed(subject, *, with_legacy):
+    def assert_unconfirmed(subject):
         assert subject["intent"]["mode"] == "direct"
         assert subject["execution"]["applied_mode"] == "direct"
         assert subject["observation"]["state"] == "unknown"
@@ -596,35 +586,29 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
         assert subject["observation"]["evidence"]["external_source_observation"] == {"presence": "unknown"}
         assert subject["reconcile"]["reason_code"] == "EXTERNAL_SOURCE_OBSERVATION_UNCONFIRMED"
         assert subject["projection"]["state"] == "unknown"
-        if with_legacy:
-            raw = subject["legacy"]["raw"]
-            assert raw["subject_id"] == subject["entity"]["id"]
-            assert raw["last_seen_at"] == "2026-01-01T00:00:00Z"
-            assert "_external_source_observation" not in raw
-        else:
-            assert "legacy" not in subject
+        assert "legacy" not in subject
 
     direct_items = direct()
-    assert len(calls) == 1
+    assert sorted(calls) == ["default", "synthetic-a"]
     snapshot_items = {
         item["entity"]["id"]: item
         for item in build_subject_state_projection(
-            snapshot=state_snapshot.StateSnapshot(force_refresh=True), include_legacy=False,
+            snapshot=state_snapshot.StateSnapshot(force_refresh=True),
         )["items"]
     }
-    assert len(calls) == 2
+    assert sorted(calls) == ["default", "default", "synthetic-a", "synthetic-a"]
 
-    for items, with_legacy in ((direct_items, True), (snapshot_items, False)):
-        for key in scoped:
-            assert_unconfirmed(items[key], with_legacy=with_legacy)
-        assert items[legacy]["observation"]["state"] == "active"
-        assert items[legacy]["reconcile"]["state"] == "in_sync"
-    assert direct_items[legacy]["legacy"]["raw"]["_external_source_observation"]["subject_id"] == legacy
+    for items in (direct_items, snapshot_items):
+        assert_unconfirmed(items[unbound])
+        assert_unconfirmed(items[missing])
+        assert items[scoped[0]]["observation"]["state"] == "active"
+        assert items[scoped[1]]["reconcile"]["reason_code"] == "EXTERNAL_SOURCE_OFFLINE"
 
-    cached = external_source_observations.external_source_observations_from_payload("tailscale", {
-        "Peer": [{"ID": "legacy-peer", "Online": True}],
-    })
-    observation = cached["by_subject_id"][legacy]
+    target = scoped[0]
+    cached = external_source_observations.external_source_observations_from_payload("mesh", {
+        "Peer": [{"ID": "shared-peer", "Online": True}],
+    }, connection_id="synthetic-a")
+    observation = cached["by_subject_id"][target]
     invalid_states = [
         None,
         {**cached, "ok": False},
@@ -634,17 +618,17 @@ def test_scoped_tailscale_subject_rejects_unscoped_observation(
         {**cached, "provider_connection_id": "default"},
         {**cached, "ok": 1},
         {**cached, "by_subject_id": []},
-        {**cached, "by_subject_id": {legacy: None}},
+        {**cached, "by_subject_id": {target: None}},
         *[
-            {**cached, "by_subject_id": {legacy: {**observation, **changes}}}
+            {**cached, "by_subject_id": {target: {**observation, **changes}}}
             for changes in (
                 {"provider": "unrelated"},
-                {"subject_id": "tailscale-node:another-peer"},
+                {"subject_id": "mesh-node:another-peer"},
                 {"provider_connection_id": "another-connection"},
                 {"metadata": {"connection_id": "another-connection"}},
             )
         ],
     ]
     for invalid in invalid_states:
-        monkeypatch.setattr(state_projection, "cached_external_source_observations", lambda _provider, value=invalid: value)
-        assert_unconfirmed(direct()[legacy], with_legacy=True)
+        monkeypatch.setattr(external_source_observations, "cached_external_source_observations", lambda _provider, value=invalid, **_: value)
+        assert_unconfirmed(direct()[target])

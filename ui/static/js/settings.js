@@ -1053,7 +1053,14 @@
           </label>
           <label class="field">
             <span>${escapeHtml(t("settings.connections.info.replaces"))}</span>
-            <input class="input" value="${escapeHtml(replacementTargetLabel(system.replacement_target))}" disabled />
+            ${connectionType === "external_vpn_module" && !system.replacement_target
+              ? `<select class="input" name="replacement_target" required>
+                  <option value="">—</option>
+                  ${runtimeReplacementTargets().map(({ target }) =>
+                    `<option value="${escapeHtml(target)}">${escapeHtml(replacementTargetLabel(target))}</option>`
+                  ).join("")}
+                </select>`
+              : `<input class="input" value="${escapeHtml(replacementTargetLabel(system.replacement_target))}" disabled />`}
           </label>
           <label class="field">
             <span>${escapeHtml(t("settings.connections.location"))}</span>
@@ -2597,7 +2604,7 @@
       }
       [rulesState, subjectsState, routingState] = await Promise.all([
         fetchApiV2("/state/rules", { cache: "no-store" }),
-        fetchApiV2("/state/subjects?limit=500&include_legacy=false", { cache: "no-store" }),
+        fetchApiV2("/state/subjects?limit=500", { cache: "no-store" }),
         fetchApiV2("/state/routing", { cache: "no-store" }),
       ]);
       deferredReconcile = fetchJson("/api/v2/reconcile", { cache: "no-store" });
@@ -2606,11 +2613,11 @@
         new Promise((resolve) => window.setTimeout(() => resolve({}), 1200)),
       ]);
     } catch (_) {
-      rulesState = rulesSummary ? { rules: { legacy: { raw: rulesSummary } } } : {};
+      rulesState = {};
     }
     const payload = {
       rules: rulesState || {},
-      rulesSummary: rulesSummary || rulesState?.rules?.legacy?.raw || {},
+      rulesSummary: rulesSummary || {},
       subjects: subjectsState?.subjects || {},
       routing: routingState || {},
       reconcile: reconcileState || {},
@@ -4062,7 +4069,16 @@
     const endpoints = connectionType === "external_management"
       ? {}
       : parseKeyValueList(String(formData.get("endpoints") || ""));
+    const assignment = {};
+    if (connectionType === "external_vpn_module" && formData.has("replacement_target")) {
+      const target = String(formData.get("replacement_target") || "").trim().toLowerCase();
+      if (!runtimeReplacementTargets().some((item) => item.target === target)) {
+        throw new Error(t("settings.connections.target_unavailable"));
+      }
+      assignment.replacement_target = target;
+    }
     return {
+      ...assignment,
       label: String(formData.get("label") || "").trim(),
       location: String(formData.get("location") || "manual").trim().toLowerCase(),
       address: String(formData.get("address") || "").trim(),
@@ -4157,7 +4173,7 @@
       return "http_proxy_url=http://127.0.0.1:7890, socks_proxy_url=socks5://127.0.0.1:7891, tcp_redir_port=7892, udp_tproxy_port=7893, controller_url=http://127.0.0.1:9090, healthcheck_url=http://127.0.0.1:9090/version";
     }
     if (connectionType === "external_network_source") {
-      return "client_inventory_url=http://127.0.0.1:8080/clients, interface_name=wg0, client_cidr=100.64.0.0/10, healthcheck_url=http://127.0.0.1:8080/health";
+      return "client_inventory_url=http://127.0.0.1:8080/clients, interface_name=wg0, client_cidr=192.0.2.0/24, healthcheck_url=http://127.0.0.1:8080/health";
     }
     return "";
   }

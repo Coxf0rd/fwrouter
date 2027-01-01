@@ -131,7 +131,7 @@ def _active_external_vpn_module_uncached(
             continue
         if str(item.get("connection_type") or "").strip().lower() != RUNTIME_ID_EXTERNAL_VPN:
             continue
-        item_target = str(item.get("replacement_target") or "").strip().lower() or RUNTIME_ID_MIHOMO
+        item_target = str(item.get("replacement_target") or "").strip().lower()
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue

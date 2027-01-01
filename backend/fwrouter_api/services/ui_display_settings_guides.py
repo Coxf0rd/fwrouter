@@ -6,7 +6,6 @@ from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, conne
 from fwrouter_api.adapters.external_services.payloads import (
     DEFAULT_PAYLOAD_ADAPTER, PULL_ROLES, payload_choices,
 )
-from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_MIHOMO
 from fwrouter_api.services.secure_event_read_admission import LOCAL_AUTHORITY
 from fwrouter_api.services.runtime_adapters import (
     RUNTIME_ROLE_EXPLICIT_CLIENT,
@@ -96,6 +95,14 @@ def _external_connection_guide(system: dict[str, Any]) -> dict[str, Any] | None:
         guide = _external_vpn_module_guide(system, role)
     elif role == "network_source":
         guide = _external_network_source_guide(system)
+    elif role == "dns_observer":
+        guide = {
+            "connection_type": system["connection_type"],
+            "purpose": "Supply client-bound observations through the selected DNS adapter.",
+            "identity": external_connection_identity(system),
+            "configure": {"role": role, "runtime_type": system.get("runtime_type")},
+            "collection": _external_collection_guide(system),
+        }
     elif role == "traffic_accounting":
         guide = {
             "connection_type": system["connection_type"],
@@ -116,7 +123,9 @@ def _external_connection_guide(system: dict[str, Any]) -> dict[str, Any] | None:
     if not system.get("connection_id"):
         return guide  # Auto-discovered entries are not registered integration contracts.
     collection = guide.get("collection", {})
-    if role == "traffic_accounting":
+    if role == "dns_observer":
+        collection["accepted_payload"] = {"contract": "dns_events_v1"}
+    elif role == "traffic_accounting":
         collection["accepted_payload"] = {"contract": "metrics.snapshot"}
     elif collection:
         if role in PULL_ROLES and collection.get("integration_mode") != "api_push":
@@ -139,7 +148,7 @@ def _external_connection_guide(system: dict[str, Any]) -> dict[str, Any] | None:
 
 def _external_vpn_module_guide(system: dict[str, Any], target_role: str) -> dict[str, Any]:
     identity = external_connection_identity(system)
-    target = _normalize_replacement_target(system.get("replacement_target")) or RUNTIME_ID_MIHOMO
+    target = _normalize_replacement_target(system.get("replacement_target"))
     config_role = target_role if target_role == RUNTIME_ROLE_EXPLICIT_CLIENT else "vpn_egress"
     explicit_client_runtime = {
         "supported": "external_explicit_client_runtime_contract",
@@ -408,6 +417,13 @@ def _external_connection_readiness(system: dict[str, Any], *, observe_active: bo
         selected = collector_config.get("payload_adapter", DEFAULT_PAYLOAD_ADAPTER)
         if selected not in payload_choices(role):
             missing.append("compatible_payload_adapter")
+    if role == "dns_observer":
+        from fwrouter_api.adapters.dns_events import dns_endpoint
+
+        try:
+            dns_endpoint(system)
+        except (ValueError, OSError):
+            missing.append("compatible_dns_endpoint")
     if role == "traffic_accounting":
         from fwrouter_api.adapters.metrics import accounting_endpoint
 
@@ -430,7 +446,7 @@ def _external_connection_readiness(system: dict[str, Any], *, observe_active: bo
     if connection_type == "external_vpn_module":
         endpoints = system.get("endpoints") if isinstance(system.get("endpoints"), dict) else {}
         capabilities = system.get("capabilities") if isinstance(system.get("capabilities"), dict) else {}
-        replacement_target = _normalize_replacement_target(system.get("replacement_target")) or RUNTIME_ID_MIHOMO
+        replacement_target = _normalize_replacement_target(system.get("replacement_target"))
         details["replacement_target"] = replacement_target
         details["tcp_redir_port_present"] = bool(endpoints.get("tcp_redir_port"))
         details["udp_tproxy_port_present"] = bool(endpoints.get("udp_tproxy_port"))
@@ -480,7 +496,8 @@ def _external_connection_readiness(system: dict[str, Any], *, observe_active: bo
                 "redir_port": adapter_source.get("redir_port"),
                 "tproxy_port": adapter_source.get("tproxy_port"),
             }
-    if connection_type == "external_network_source" and not collector_config.get("accounting_source"):
+    if (connection_type == "external_network_source" and not collector_config.get("accounting_source")
+            and not collector_config.get("dns_events_source")):
         endpoints = system.get("endpoints") if isinstance(system.get("endpoints"), dict) else {}
         discovered_count = int(system.get("count") or 0)
         builtin_discovered = not bool(system.get("custom")) and discovered_count > 0

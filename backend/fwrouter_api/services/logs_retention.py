@@ -10,6 +10,7 @@ from typing import Any
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.artifacts import atomic_write_text as atomic_write_text
+from fwrouter_api.services.event_contract import EVENT_SCHEMA_VERSION
 from fwrouter_api.services.events import known_event_category_for_retention
 from fwrouter_api.services.jsonl_io import (
     JsonlLeaseError,
@@ -166,6 +167,11 @@ def _retention_hold(payload: dict[str, Any]) -> bool:
         return True
     if not isinstance(details, dict):
         details = {}
+    version = details.get("schema_version", 1)
+    if type(version) is not int or version not in (1, EVENT_SCHEMA_VERSION):
+        return True
+    if details.get("retention_hold") is True:
+        return True
     code = str(payload.get("event_code") or details.get("event_code") or "").strip()
     if code in _PROTECTED_SECURITY_EVENT_CODES:
         return True

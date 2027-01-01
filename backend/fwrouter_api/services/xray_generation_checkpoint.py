@@ -34,7 +34,7 @@ def generation_checkpoint_state(path: Path) -> str:
     return "present"
 
 
-def _legacy_admission_checkpoint_payload(path: Path) -> dict[str, Any] | None:
+def _generation_admission_checkpoint_payload(path: Path) -> dict[str, Any] | None:
     try:
         info = path.lstat()
         parent = path.parent.lstat()
@@ -65,7 +65,7 @@ def _legacy_admission_checkpoint_payload(path: Path) -> dict[str, Any] | None:
         or set(payload) - allowed
         or type(payload.get("schema")) is not int
         or payload.get("schema") != 1
-        or payload.get("operation_mode") != "proof_only_legacy_admission"
+        or payload.get("operation_mode") != "proof_only_generation_admission"
         or payload.get("phase") not in {"proof_started", "proof_complete", "verified"}
         or ("require_native_proof" in payload and type(payload.get("require_native_proof")) is not bool)
         or not isinstance(payload.get("operation_id"), str)
@@ -89,7 +89,7 @@ def _checkpoint_operation_mode(checkpoint: Any) -> str | None:
     mode = checkpoint.get("operation_mode")
     if mode is None:
         return None  # Historical apply/recovery checkpoints predate this field.
-    if mode != "proof_only_legacy_admission":
+    if mode != "proof_only_generation_admission":
         raise ValueError("XRAY_GENERATION_CHECKPOINT_MODE_UNSUPPORTED")
     return str(mode)
 
@@ -167,7 +167,7 @@ __all__ = [
     "_AdmissionFenceView",
     "_checkpoint_operation_mode",
     "_checkpoint_selection_for_recovery",
-    "_legacy_admission_checkpoint_payload",
+    "_generation_admission_checkpoint_payload",
     "_xray_generation_checkpoint_path",
     "build_native_validation_proof",
     "generation_checkpoint_state",

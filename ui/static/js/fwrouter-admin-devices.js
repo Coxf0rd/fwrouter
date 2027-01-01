@@ -146,7 +146,7 @@
       const lastSeenText = lastSeenValue
         ? (window.FwrouterSettingsEvents?.formatTs(lastSeenValue, { absolute: true, seconds: true }) || t("time.no_observation"))
         : t("time.no_observation");
-      const implementation = implementationLabel(client.implementation_kind || "xray");
+      const implementation = implementationLabel(client) || implementationLabel("xray");
       const aggregateControls = client.is_aggregate
         ? `<div class="muted">${escapeHtml(t("admin.devices.subscription_group"))}</div>`
         : `
@@ -289,7 +289,7 @@
       const hasMac = !!(d.mac && d.mac.length);
       const domainCategory = subjectDomainCategory(d);
       const isExternalNetwork = domainCategory === "external_network_source";
-      const subjectType = String(d.subject_type || d.implementation_kind || (isExternalNetwork ? "tailscale" : "lan")).toLowerCase();
+      const subjectType = String(d.subject_type || d.implementation_kind || domainCategory).toLowerCase();
       const isSystem = domainCategory === "service" || domainCategory === "infrastructure";
       const subjectId = String(d.id || "");
 

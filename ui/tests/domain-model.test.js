@@ -45,15 +45,19 @@ assert.strictEqual(labels.subjectDomainCategory({ inventory_role: "vless_client"
 assert.strictEqual(labels.settingsSubjectKindLabel("xray"), "External client");
 assert.strictEqual(labels.implementationLabel({ implementation_kind: "xray" }), "Xray/VLESS");
 
-assert.strictEqual(labels.subjectDomainCategory({ inventory_role: "external_network_source", implementation_kind: "tailscale" }), "external_network_source");
-assert.strictEqual(labels.settingsSubjectKindLabel("tailscale"), "Network source");
-assert.strictEqual(labels.implementationLabel({ implementation_kind: "tailscale" }), "Tailscale");
+assert.strictEqual(labels.subjectDomainCategory({ inventory_role: "external_network_source", implementation_kind: "demo_mesh" }), "external_network_source");
+assert.strictEqual(labels.settingsSubjectKindLabel("external_network_client"), "Network source");
+assert.strictEqual(labels.subjectDomainCategory({ subject_type: "external_network_client", implementation_kind: "demo_mesh" }), "external_network_source");
+assert.strictEqual(labels.implementationLabel({ implementation_kind: "demo_mesh" }), "demo_mesh");
+assert.strictEqual(labels.implementationLabel({ implementation_kind: "demo_mesh", implementation_label: "Demo Mesh" }), "Demo Mesh");
+assert.strictEqual(labels.implementationLabel({}), "");
+assert.strictEqual(labels.implementationLabel({ implementation_kind: "constructor" }), "constructor");
 
 assert.strictEqual(labels.subjectDomainCategory({ inventory_role: "docker_runtime", implementation_kind: "docker" }), "service");
 assert.strictEqual(labels.settingsSubjectKindLabel("docker_runtime"), "Service");
 assert.strictEqual(labels.settingsSubjectKindLabel("router_core"), "System");
 assert.strictEqual(global.FwrouterI18n.t("display.system.title.mihomo"), "VPN connection");
-assert.strictEqual(global.FwrouterI18n.t("display.system.title.tailscale"), "Network source");
+assert.strictEqual(global.FwrouterI18n.t("display.system.title.external_network_source"), "Network sources");
 
 const serviceRow = (inventory_role, desired_mode, supported_admin_modes) =>
   inventory.renderSettingsClientsHtml([{
@@ -115,9 +119,10 @@ const html = inventory.renderSettingsClientsHtml([
     traffic_month: {},
   },
   {
-    subject_id: "tailscale:node",
+    subject_id: "demo:node",
     inventory_role: "external_network_source",
-    implementation_kind: "tailscale",
+    implementation_kind: "demo_mesh",
+    implementation_label: "Demo Mesh",
     display_name: "Node",
     is_active: true,
     desired_mode: "global",
@@ -141,7 +146,8 @@ assert.match(html, /Network source/);
 assert.match(html, /Service/);
 assert.match(html, /Implementation/);
 assert.match(html, /Xray\/VLESS/);
-assert.match(html, /Tailscale/);
+assert.match(html, /Demo Mesh/);
+assert.doesNotMatch(html, /\[object Object\]/);
 assert.doesNotMatch(html, /Vless client/i);
 assert.doesNotMatch(html, /Xray client/i);
 assert.doesNotMatch(html, /Docker runtime/i);

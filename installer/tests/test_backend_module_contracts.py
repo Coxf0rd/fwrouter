@@ -176,10 +176,10 @@ _XRAY_LEAF_CHILD = textwrap.dedent("""\
     assert not db_path.exists()
     assert {thread.ident for thread in threading.enumerate()} == before_threads
     owner = importlib.import_module(prefix + 'xray_subscription_service')
-    for name in ('_legacy_xray_candidate_matches_active', '_legacy_mihomo_candidate_matches'):
+    for name in ('_xray_candidate_matches_active', '_mihomo_candidate_matches'):
         assert getattr(owner, name) is getattr(leaves['xray_admission_config_proof'], name)
     for name in (
-        '_xray_generation_checkpoint_path', '_legacy_admission_checkpoint_payload',
+        '_xray_generation_checkpoint_path', '_generation_admission_checkpoint_payload',
         '_checkpoint_operation_mode', '_checkpoint_selection_for_recovery',
         '_AdmissionFenceView',
     ):

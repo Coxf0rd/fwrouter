@@ -26,7 +26,7 @@ def _configure_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _admission_checkpoint(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema": 1,
-        "operation_mode": "proof_only_legacy_admission",
+        "operation_mode": "proof_only_generation_admission",
         "operation_id": "a" * 32,
         "phase": "proof_started",
         "candidate_digest": "b" * 64,
@@ -51,9 +51,9 @@ def test_checkpoint_reader_preserves_schema_allowlist_and_phase_contract(tmp_pat
     payload = _admission_checkpoint(phase="proof_complete", require_native_proof=True)
     _write_checkpoint(path, payload)
 
-    assert service._legacy_admission_checkpoint_payload(path) == payload
-    assert xray_generation_checkpoint._legacy_admission_checkpoint_payload(path) == payload
-    assert service._legacy_admission_checkpoint_payload(path.with_name("missing.json")) is None
+    assert service._generation_admission_checkpoint_payload(path) == payload
+    assert xray_generation_checkpoint._generation_admission_checkpoint_payload(path) == payload
+    assert service._generation_admission_checkpoint_payload(path.with_name("missing.json")) is None
 
     for invalid in (
         {**payload, "unapproved": "extension"},
@@ -64,7 +64,7 @@ def test_checkpoint_reader_preserves_schema_allowlist_and_phase_contract(tmp_pat
         {**payload, "candidate_revision": True},
     ):
         _write_checkpoint(path, invalid)
-        assert service._legacy_admission_checkpoint_payload(path) is None
+        assert service._generation_admission_checkpoint_payload(path) is None
 
 
 def test_checkpoint_reader_rejects_symlink_and_unsafe_file_modes(tmp_path: Path) -> None:
@@ -77,16 +77,16 @@ def test_checkpoint_reader_rejects_symlink_and_unsafe_file_modes(tmp_path: Path)
     unsafe_path = unsafe_parent / "generation-checkpoint.json"
     _write_checkpoint(unsafe_path, _admission_checkpoint())
     unsafe_parent.chmod(0o755)
-    assert service._legacy_admission_checkpoint_payload(unsafe_path) is None
+    assert service._generation_admission_checkpoint_payload(unsafe_path) is None
 
     link = private / "checkpoint-link.json"
     link.symlink_to(path)
-    assert service._legacy_admission_checkpoint_payload(link) is None
+    assert service._generation_admission_checkpoint_payload(link) is None
 
 
 def test_checkpoint_mode_selection_and_fence_dto_compatibility() -> None:
     assert service._checkpoint_operation_mode({}) is None
-    assert service._checkpoint_operation_mode({"operation_mode": "proof_only_legacy_admission"}) == "proof_only_legacy_admission"
+    assert service._checkpoint_operation_mode({"operation_mode": "proof_only_generation_admission"}) == "proof_only_generation_admission"
     with pytest.raises(ValueError, match="XRAY_GENERATION_CHECKPOINT_MODE_UNSUPPORTED"):
         service._checkpoint_operation_mode({"operation_mode": "unrecognized"})
     with pytest.raises(ValueError, match="XRAY_GENERATION_CHECKPOINT_INVALID"):
@@ -137,21 +137,21 @@ def test_config_candidate_readers_preserve_byte_identity_and_fail_closed_bounds(
     }
     active_xray.write_text(json.dumps(xray), encoding="utf-8")
     candidate_xray.write_text(json.dumps(xray), encoding="utf-8")
-    assert service._legacy_xray_candidate_matches_active(active_xray, candidate_xray) is True
-    assert xray_admission_config_proof._legacy_xray_candidate_matches_active(active_xray, candidate_xray) is True
+    assert service._xray_candidate_matches_active(active_xray, candidate_xray) is True
+    assert xray_admission_config_proof._xray_candidate_matches_active(active_xray, candidate_xray) is True
 
     xray_symlink = tmp_path / "xray-link.json"
     xray_symlink.symlink_to(active_xray)
-    assert service._legacy_xray_candidate_matches_active(xray_symlink, candidate_xray) is False
+    assert service._xray_candidate_matches_active(xray_symlink, candidate_xray) is False
 
     active_mihomo = tmp_path / "active-mihomo.yaml"
     candidate_mihomo = tmp_path / "candidate-mihomo.yaml"
     active_mihomo.write_text("mixed-port: 7890\n", encoding="utf-8")
     candidate_mihomo.write_bytes(active_mihomo.read_bytes())
-    assert service._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
-    assert xray_admission_config_proof._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
+    assert service._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
+    assert xray_admission_config_proof._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
     candidate_mihomo.write_text("mixed-port: [\n", encoding="utf-8")
-    assert service._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is False
+    assert service._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is False
 
 
 def _listener_history_yaml(history: str) -> bytes:
@@ -163,7 +163,7 @@ def _listener_history_yaml(history: str) -> bytes:
         "label: yes\n"
         "number: 0123\n"
         "fwrouter:\n"
-        "  sanitized_legacy_inbound_keys: []\n"
+        "  removed_unsupported_inbound_keys: []\n"
         f"  sanitized_managed_listeners: {history}\n"
     ).encode()
 
@@ -324,20 +324,20 @@ def test_source_fingerprint_session_boundaries_and_legacy_callback_seam(
     _configure_db(monkeypatch, tmp_path)
     with db_session() as connection:
         expected_generation = service._generation_source_fingerprint(connection)
-        expected_legacy = service._legacy_admission_source_fingerprint(connection)
+        expected_legacy = service._generation_admission_source_fingerprint(connection)
         assert expected_generation == "65c1793f3450c8a58a289a2c3e19cbdab4b3ea1015eba7b29403c806f9cf354d"
         assert expected_legacy == "1c7aee0c0c29abd443bba0c1a5820d08ae5b87eb9a60ca9be1982b8ae154a4e7"
         assert xray_generation_fingerprint.generation_source_fingerprint(connection) == expected_generation
-        assert xray_generation_fingerprint.legacy_admission_source_fingerprint(
+        assert xray_generation_fingerprint.generation_admission_source_fingerprint(
             connection, generation_fingerprint=lambda _connection: expected_generation,
         ) == expected_legacy
 
     assert service._generation_source_fingerprint() == expected_generation
-    assert service._legacy_admission_source_fingerprint() == expected_legacy
+    assert service._generation_admission_source_fingerprint() == expected_legacy
 
     with db_session() as connection:
         monkeypatch.setattr(service, "_generation_source_fingerprint", lambda _connection=None: "patched-source")
-        legacy = service._legacy_admission_source_fingerprint(connection)
+        legacy = service._generation_admission_source_fingerprint(connection)
         assert legacy != expected_legacy
 
 
@@ -403,7 +403,7 @@ def test_source_hashing_stays_outside_owned_session_after_projection_reads(
 
     monkeypatch.setattr(xray_generation_fingerprint, "source_projection_sha256", fail_on_legacy_serialization)
     with pytest.raises(ValueError, match="serialization failure"):
-        service._legacy_admission_source_fingerprint()
+        service._generation_admission_source_fingerprint()
     assert events.index("hash-in-session") < events.index("commit") < events.index("exit")
     assert events[-3:] == ["commit", "exit", "hash-after-session"]
     assert events.count("rollback") == 0
@@ -414,10 +414,10 @@ def test_core_projection_and_identity_reference_keep_baseline_golden_vectors(
 ) -> None:
     _configure_db(monkeypatch, tmp_path)
     with db_session() as connection:
-        assert xray_generation_fingerprint.legacy_admission_core_runtime_snapshot(connection) == (
-            service._legacy_admission_core_runtime_snapshot(connection)
+        assert xray_generation_fingerprint.generation_admission_core_runtime_snapshot(connection) == (
+            service._generation_admission_core_runtime_snapshot(connection)
         )
-        assert service._legacy_admission_core_runtime_snapshot(connection) == [
+        assert service._generation_admission_core_runtime_snapshot(connection) == [
             {"apply_state": "clean", "desired_state": "enabled", "lifecycle_mode": "managed",
              "module_name": "core", "runtime_state": "not_configured"},
             {"apply_state": "clean", "desired_state": "enabled", "lifecycle_mode": "managed",
@@ -428,7 +428,7 @@ def test_core_projection_and_identity_reference_keep_baseline_golden_vectors(
              "module_name": "watchdog", "runtime_state": "not_configured"},
             {"core_intent_revision": 0},
         ]
-        assert service._legacy_admission_core_runtime_fingerprint(connection) == (
+        assert service._generation_admission_core_runtime_fingerprint(connection) == (
             "70cdcf04d46eaa37fe327cbd2718c8ff2b46973c55351dc3959287cfdf91a8e2"
         )
         assert service._identity_projection_reference_sha256(connection) == (
@@ -463,6 +463,7 @@ def test_identity_projection_reference_hash_tracks_subject_and_snapshot_rows(
 
 
 @pytest.mark.parametrize("changed_name", [
+    "xray_inventory_admission.py", "xray_identity_migration.py",
     "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
     "xray_generation_fingerprint.py", "xray_profile_planning.py",
     "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",
@@ -477,6 +478,7 @@ def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
     service_dir = tmp_path / "services"
     service_dir.mkdir()
     names = (
+        "xray_inventory_admission.py", "xray_identity_migration.py",
         "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
         "xray_generation_fingerprint.py", "xray_profile_planning.py",
         "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",

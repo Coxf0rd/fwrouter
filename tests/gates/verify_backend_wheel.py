@@ -26,10 +26,10 @@ def verify(wheel_dir: Path, output: Path) -> bool:
     }
     # Discovery reads these files at runtime. A Python-only comparison would
     # accept a package with a missing, modified or extra accounting owner.
-    metrics_root = source_root / "fwrouter_api/adapters/metrics"
+    descriptor_dirs = ("fwrouter_api/adapters/metrics/", "fwrouter_api/adapters/dns_events/")
     descriptors = {
         path.relative_to(source_root).as_posix(): path.read_bytes()
-        for path in sorted(metrics_root.glob("*.json"))
+        for directory in descriptor_dirs for path in sorted((source_root / directory).glob("*.json"))
     }
     wheels = sorted(wheel_dir.glob("*.whl"))
     observed = []
@@ -56,7 +56,7 @@ def verify(wheel_dir: Path, output: Path) -> bool:
                                  if name.startswith("fwrouter_api/") and name.endswith(".py"))
                 payload_bytes = {name: archive.read(name) for name in payload}
                 metrics = sorted(name for name in archive.namelist()
-                                 if name.startswith("fwrouter_api/adapters/metrics/") and name.endswith(".json"))
+                                 if name.startswith(descriptor_dirs) and name.endswith(".json"))
                 if metrics != sorted(descriptors):
                     raise ValueError("wheel descriptor inventory differs from source")
                 for name in metrics:

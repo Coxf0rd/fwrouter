@@ -279,14 +279,14 @@ def test_split_global_default_must_be_unconditional_and_last():
 
 
 def test_split_selective_source_and_destination_sets_must_match_manifest():
-    required = {"tailscale:x": "selective"}
-    subjects = [{"subject_id": "tailscale:x", "scoped_runtime": {"matcher": {
+    required = {"mesh:x": "selective"}
+    subjects = [{"subject_id": "mesh:x", "scoped_runtime": {"matcher": {
         "family": "ipv6", "value": "2001:0db8::1", "nft_expr": "ip6 saddr",
     }}}]
     chain = (
-        'ip6 saddr 2001:db8::1 ip6 daddr @direct_ipv6 goto fwrouter_direct comment "scoped selective direct IPv6: tailscale:x"\n'
-        'ip6 saddr 2001:db8::1 ip6 daddr @vpn_ipv6 drop comment "scoped selective degraded block VPN IPv6: tailscale:x"\n'
-        'ip6 saddr 2001:db8::1 drop comment "scoped selective degraded default vpn blocked: tailscale:x"'
+        'ip6 saddr 2001:db8::1 ip6 daddr @direct_ipv6 goto fwrouter_direct comment "scoped selective direct IPv6: mesh:x"\n'
+        'ip6 saddr 2001:db8::1 ip6 daddr @vpn_ipv6 drop comment "scoped selective degraded block VPN IPv6: mesh:x"\n'
+        'ip6 saddr 2001:db8::1 drop comment "scoped selective degraded default vpn blocked: mesh:x"'
     )
     assert dataplane_live.scoped_manifest_matches(chain, subjects, required, "vpn")
     for drift in (chain.replace("::1", "::2", 1), chain.replace("@vpn_ipv6", "@direct_ipv6"),

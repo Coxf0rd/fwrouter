@@ -186,7 +186,7 @@ def test_effective_summaries_follow_emergency_direct_and_reentry(monkeypatch: py
         for key, kind, mode in (
             ("user", "lan", "global"),
             ("selective", "lan", "selective"),
-            ("forced", "xray", "enabled"),
+            ("forced", "explicit_external_client", "enabled"),
             ("direct", "lan", "direct"),
             ("disabled", "lan", "disabled"),
             ("core", "fwrouter", "direct"),
@@ -306,7 +306,7 @@ def test_virtual_override_codec_never_infers_from_legacy_null_and_requires_xray_
     assert decode_target({"selected_server_id": None, "selected_target_kind": "server"}) is None
     assert decode_target({"selected_server_id": None, "selected_target_kind": "vpn_auto"}) == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID
     assert explicit_external_client_subject_allows_virtual_vpn_auto("explicit_external_client", "xray") is True
-    assert explicit_external_client_subject_allows_virtual_vpn_auto("xray", "xray") is True
+    assert explicit_external_client_subject_allows_virtual_vpn_auto("xray", "xray") is False
     assert explicit_external_client_subject_allows_virtual_vpn_auto("explicit_external_client", "unknown") is False
     assert explicit_external_client_subject_allows_virtual_vpn_auto("lan", "xray") is False
 
@@ -334,13 +334,14 @@ def test_virtual_vpn_auto_request_rejects_unknown_explicit_xray_implementation()
     assert result["code"] == "SERVER_OVERRIDE_VPN_AUTO_XRAY_ONLY"
 
 
-def test_virtual_vpn_auto_request_retains_registered_legacy_xray_alias() -> None:
+def test_virtual_vpn_auto_request_rejects_noncanonical_subject_type() -> None:
     from fwrouter_api.services.apply_orchestrator_commits import _validate_subject_server_override_request
 
-    assert _validate_subject_server_override_request(
+    result = _validate_subject_server_override_request(
         {"subject_type": "xray", "implementation_kind": "xray"},
         VIRTUAL_XRAY_VPN_AUTO_SERVER_ID,
-    ) is None
+    )
+    assert result["code"] == "SERVER_OVERRIDE_VPN_AUTO_XRAY_ONLY"
 
 
 @pytest.mark.parametrize(
@@ -608,7 +609,7 @@ def test_expired_subject_server_override_is_ignored(monkeypatch, tmp_path: Path)
     assert state["vpn_target_source"] == "vpn_auto"
 
 
-@pytest.mark.parametrize("kind", ["lan", "external_network_client", "tailscale", "tailscale_node"])
+@pytest.mark.parametrize("kind", ["lan", "external_network_client"])
 def test_user_modes_require_global_ingress_and_preserve_validation_order(kind):
     from fwrouter_api.services.apply_orchestrator import _validate_subject_user_mode
 
@@ -621,7 +622,7 @@ def test_user_modes_require_global_ingress_and_preserve_validation_order(kind):
         assert _validate_subject_user_mode(subject, "disabled")["code"] == "SUBJECT_MODE_INVALID"
 
 
-@pytest.mark.parametrize("kind", ["xray", "explicit_external_client"])
+@pytest.mark.parametrize("kind", ["explicit_external_client"])
 def test_explicit_mode_validation_preserves_xray_and_other_provider_boundaries(kind):
     from fwrouter_api.services.apply_orchestrator import _validate_subject_admin_mode, _validate_subject_user_mode
 

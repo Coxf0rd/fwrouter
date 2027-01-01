@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const nodeTest = require("node:test");
 const { createHash } = require("node:crypto");
 const etagFor = label => `"cli1-${createHash("sha256").update(label).digest("hex")}"`;
-const { create, legacyDisplayPayload, RESOURCE_PATH } = require("../static/js/fwrouter-client-list-setting.js");
+const { create, RESOURCE_PATH } = require("../static/js/fwrouter-client-list-setting.js");
 
 // One stable file wrapper and exact child IDs satisfy the existing strict TAP
 // evidence contract; every test below still executes serially and is accounted.
@@ -59,18 +59,31 @@ test("client-list controller uses conditional API writes and applies only verifi
   assert.deepEqual(JSON.parse(calls[1].options.body), { show_inactive: true });
 });
 
-test("legacy display updates omit the protected field and its incarnation metadata", () => {
-  const siblings = { system_visibility: { docker: false }, hidden_subject_ids: ["local:one"] };
-  const result = legacyDisplayPayload({
-    ...siblings,
-    show_inactive: true,
-    _show_inactive_contract: { version: 1, incarnation: "private" },
-    show_internal_vless: false,
+test("client-list save never echoes unrelated display settings or resource metadata", async () => {
+  const calls = [];
+  const controller = create({
+    secureOrigin: true,
+    fetch: async (path, options) => {
+      calls.push({ path, options });
+      if (options.method === "PATCH") return response(200, true, etagFor("r2"));
+      const read = response(200, false, etagFor("r1"));
+      const body = await read.json();
+      Object.assign(body.data.client_list, {
+        system_visibility: { docker: false },
+        hidden_subject_ids: ["local:one"],
+        compatibility_status: "current",
+      });
+      return { ...read, json: async () => body };
+    },
   });
-  assert.deepEqual(result, { ...siblings, show_internal_vless: false });
-  assert.deepEqual(siblings.system_visibility, { docker: false });
-  assert.equal(Object.hasOwn(result, "show_inactive"), false);
-  assert.equal(Object.hasOwn(result, "_show_inactive_contract"), false);
+  await controller.observe();
+  controller.unlock("capability");
+  controller.setDesired(true);
+  await controller.save();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, RESOURCE_PATH);
+  assert.equal(calls[1].options.method, "PATCH");
+  assert.deepEqual(JSON.parse(calls[1].options.body), { show_inactive: true });
 });
 
 test("412 displays observed server value, preserves intent, and never retries without another save", async () => {

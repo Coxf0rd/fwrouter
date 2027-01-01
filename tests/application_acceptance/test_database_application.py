@@ -84,7 +84,7 @@ def test_current_schema_initialization_preserves_control_plane_and_native_state(
         connection.execute(
             "INSERT INTO provider_bindings (source_ref,provider_id,resource_id,logical_server_id,"
             "protocol,enabled,current_member_id,updated_at) VALUES (?,?,?,?,?,0,?,0)",
-            (source, "stealthsurf", "1", "current-schema-logical", "hysteria2", "member-1"),
+            (source, "example", "1", "current-schema-logical", "hysteria2", "member-1"),
         )
         connection.execute(
             "INSERT INTO provider_credentials (source_ref,api_key) VALUES (?,?)",
@@ -200,7 +200,7 @@ def test_application_database_transaction_rollback_is_visible_after_restart(acce
     try:
         with db_session() as connection:
             connection.execute("INSERT INTO provider_bindings (source_ref,provider_id,resource_id,logical_server_id,protocol,updated_at) VALUES (?,?,?,?,?,0)",
-                               (source, "stealthsurf", "2", "rollback-logical", "hysteria2"))
+                               (source, "example", "2", "rollback-logical", "hysteria2"))
             assert connection.execute("SELECT source_ref FROM provider_bindings WHERE source_ref=?", (source,)).fetchone() is not None
             raise RuntimeError("intentional isolated transaction abort")
     except RuntimeError as exc:

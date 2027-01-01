@@ -4,11 +4,6 @@ set -eu
 BASE_URL="${FWROUTER_BASE_URL:-http://127.0.0.1:5000/api/v2}"
 PYTHON_BIN="${FWROUTER_PYTHON_BIN:-/opt/fwrouter-api/.venv/bin/python}"
 REQUESTED_BY="${FWROUTER_REQUESTED_BY:-post-clean-reset-bootstrap}"
-DISCOVER_DOCKER="${FWROUTER_DISCOVER_DOCKER:-true}"
-DISCOVER_HOST="${FWROUTER_DISCOVER_HOST:-true}"
-DISCOVER_TAILSCALE="${FWROUTER_DISCOVER_TAILSCALE:-true}"
-DISCOVER_XRAY="${FWROUTER_DISCOVER_XRAY:-true}"
-INCLUDE_ALL_TAILSCALE_PEERS="${FWROUTER_INCLUDE_ALL_TAILSCALE_PEERS:-false}"
 
 if [ ! -x "$PYTHON_BIN" ]; then
     echo "Python interpreter not found: $PYTHON_BIN" >&2
@@ -17,11 +12,6 @@ fi
 
 export FWROUTER_BASE_URL="$BASE_URL"
 export FWROUTER_REQUESTED_BY="$REQUESTED_BY"
-export FWROUTER_DISCOVER_DOCKER
-export FWROUTER_DISCOVER_HOST
-export FWROUTER_DISCOVER_TAILSCALE
-export FWROUTER_DISCOVER_XRAY
-export FWROUTER_INCLUDE_ALL_TAILSCALE_PEERS
 
 "$PYTHON_BIN" - <<'PY'
 from __future__ import annotations
@@ -111,11 +101,11 @@ def main() -> int:
                 "run_now": True,
                 "discover_docker": False,
                 "discover_host": False,
-                "discover_tailscale": _as_bool("FWROUTER_DISCOVER_TAILSCALE", True),
+                "discover_external_ingress": _as_bool("FWROUTER_DISCOVER_EXTERNAL_INGRESS", True),
                 "discover_xray": _as_bool("FWROUTER_DISCOVER_XRAY", True),
-                "include_all_tailscale_peers": _as_bool("FWROUTER_INCLUDE_ALL_TAILSCALE_PEERS", False),
+                "include_all_external_ingress_peers": _as_bool("FWROUTER_INCLUDE_ALL_EXTERNAL_INGRESS_PEERS", False),
                 "lan_clients": [],
-                "tailscale_nodes": [],
+                "external_ingress_nodes": [],
                 "host_services": [],
             },
         ),

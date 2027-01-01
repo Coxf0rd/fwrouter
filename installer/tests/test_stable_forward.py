@@ -242,7 +242,7 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
             db.row_factory = sqlite3.Row
             assert [row[0] for row in db.execute("PRAGMA integrity_check")] == ["ok"]
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
-            schema = inspect_database_schema(db, allow_legacy_schema27_profiles=False)
+            schema = inspect_database_schema(db)
             assert schema["ok"] and schema["actual_schema_version"] == "27" and not schema.get("compatibility_profile")
         assert deploy._digest(backup) == backup_sha
         events.append("verified C")

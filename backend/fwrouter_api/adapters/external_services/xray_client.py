@@ -12,7 +12,6 @@ XRAY_CLIENT_PROVIDER = {
     "identity_match_prefix": "xray-client",
     "traffic_source": "runtime_api",
     "named_counter_prefixes": {"xray_": "xray:"},
-    "legacy_subject_prefix": "xray:",
     "client_counter": {
         "prefix": "xray:subject:", "source": "xray_api", "path": "vpn",
         "script_id": "xray_traffic_collect", "initial_activity_kind": "initial_xray_activity",

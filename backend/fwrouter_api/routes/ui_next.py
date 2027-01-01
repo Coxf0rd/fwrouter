@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
 from fwrouter_api.db.connection import readonly_db_session_scope
@@ -22,7 +22,7 @@ from fwrouter_api.services.server_inventory import (
 )
 from fwrouter_api.services.event_contract import sanitize_string
 from fwrouter_api.services.events import list_recent_events, safe_human_label
-from fwrouter_api.services.external_connections_registry import list_external_connections
+from fwrouter_api.services.external_connections_registry import collection_identity, list_external_connections
 from fwrouter_api.services.modules import fetch_modules
 from fwrouter_api.services.ordinary_event_read_model import project_recent_event_summary
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
@@ -43,6 +43,8 @@ from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, M
 from fwrouter_api.db.schema_state import summarize_schema_state
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
 from fwrouter_api.services.traffic import readonly_monthly_snapshot
+from fwrouter_api.adapters.dns_events_contract import DnsEventsAdapterError
+from fwrouter_api.services.dns_events import dns_owner, domain_report
 from fwrouter_api.services.subscription import (
     _safe_source_label,
     _source_id,
@@ -113,7 +115,7 @@ def _inventory_modes(row: dict[str, Any]) -> dict[str, str]:
     return result
 
 
-def _inventory_payload() -> dict[str, Any]:
+def _inventory_payload(*, clients: dict[str, str] | None = None) -> dict[str, Any]:
     # This is the established UI read model, with live probes disabled. The
     # enclosing read-only DB scope makes accidental SQL writes fail closed.
     snapshot = read_ui_settings_inventory_snapshot(
@@ -140,6 +142,8 @@ def _inventory_payload() -> dict[str, Any]:
             "category": _category(row),
             "editable": False,
         }
+        if clients is not None:
+            clients[subject_id] = item["id"]
         address = row.get("ip_address") or row.get("hostname")
         if isinstance(address, str) and address and len(address) <= 255 and re.fullmatch(r"[A-Za-z0-9_.:-]+", address):
             item["address"] = sanitize_string(address)
@@ -660,13 +664,65 @@ def ui_next_read_resource(resource: str, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Read-only data is temporarily unavailable") from exc
 
 
+@router.get("/api/traffic/domains")
+def ui_next_domains(request: Request, response: Response) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    return _domain_response(request, None)
+
+
+@router.get("/api/client/{subject_id}/traffic")
+def ui_next_client_traffic(subject_id: str, request: Request, response: Response) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    if not re.fullmatch(r"client:[0-9a-f]{24}", subject_id):
+        raise HTTPException(status_code=404, detail="Client is unavailable")
+    return _domain_response(request, subject_id)
+
+
+def _domain_response(request: Request, client_id: str | None) -> dict[str, Any]:
+    params = request.query_params
+    try:
+        if (set(params) - {"weeks", "limit", "sort", "direction"}
+                or any(len(params.getlist(key)) != 1 for key in params)):
+            raise ValueError
+        weeks = int(params.get("weeks", "1"))
+        limit = int(params.get("limit", "100"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid domain report parameters") from exc
+    try:
+        with readonly_db_session_scope():
+            clients: dict[str, str] = {}
+            inventory = _inventory_payload(clients=clients)
+            if client_id is not None and client_id not in clients.values():
+                raise HTTPException(status_code=404, detail="Client is unavailable")
+            owner = dns_owner(list_external_connections())
+            if not owner or (client_id is None and not inventory["complete"]):
+                raise HTTPException(status_code=503, detail="Domain observations are unavailable")
+            report = domain_report(
+                system=owner, clients=clients, client_id=client_id, weeks=weeks, limit=limit,
+                sort=params.get("sort", "queries"), direction=params.get("direction", "desc"),
+            )
+            if collection_identity(dns_owner(list_external_connections())) != collection_identity(owner):
+                raise HTTPException(status_code=503, detail="Domain source changed")
+            return {"ok": True, "data": report}
+    except HTTPException:
+        raise
+    except DnsEventsAdapterError as exc:
+        raise HTTPException(status_code=422, detail="Invalid domain report parameters") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Domain observations are unavailable") from exc
+
+
 @router.get("/api/client/{subject_id}")
 def ui_next_client_details(subject_id: str) -> dict[str, Any]:
     if len(subject_id) > 256:
         raise HTTPException(status_code=404, detail="Client is unavailable")
     with readonly_db_session_scope():
         match = next((item for item in _inventory_items() if item["id"] == subject_id), None)
+        supports_dns = bool(match and subject_id.startswith("client:") and dns_owner(list_external_connections()))
     if match is None:
         raise HTTPException(status_code=404, detail="Client is unavailable")
     fields = ("id", "name", "address", "category", "active", "egress", "desiredMode", "appliedMode", "applyState")
-    return {"ok": True, "data": {key: match[key] for key in fields if key in match}}
+    data = {key: match[key] for key in fields if key in match}
+    if supports_dns:
+        data["dnsAvailable"] = True
+    return {"ok": True, "data": data}

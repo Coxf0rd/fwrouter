@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import re
 import sqlite3
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -12,10 +10,10 @@ import pytest
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import (
-    connect, get_schema_path, initialize_database, inspect_existing_database_schema,
+    connect, initialize_database, inspect_existing_database_schema,
 )
 from fwrouter_api.db import connection as db_connection
-from fwrouter_api.db.schema_state import EXPECTED_SCHEMA_VERSION, inspect_database_schema
+from fwrouter_api.db.schema_state import EXPECTED_SCHEMA_VERSION
 
 
 def _retarget(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
@@ -24,149 +22,8 @@ def _retarget(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
     return get_settings().paths.db_path
 
 
-def _install_known_legacy_schema27_profile(
-    path: Path, *, origin: int | str, tables_override: tuple[str, ...] | None = None,
-) -> None:
-    """Build the reviewed baseline 7/10/11→27 DDL profile without migrations."""
-    with sqlite3.connect(path) as connection:
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=OFF")
-        tables = list(tables_override or ("routing_global_state", "server_preferences"))
-        if tables_override is None and origin == 7:
-            tables.extend(("modules", "server_custom_https_proxy"))
-        for table in tables:
-            sql = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,),
-            ).fetchone()[0]
-            if table == "routing_global_state":
-                for column in (
-                    "desired_fixed_server_id", "applied_fixed_server_id", "active_auto_server_id",
-                ):
-                    sql = re.sub(
-                        rf",\s*FOREIGN KEY\s*\(\s*{column}\s*\)"
-                        r"\s*REFERENCES\s*servers\s*\(\s*server_id\s*\)"
-                        r"\s*ON DELETE SET NULL",
-                        "", sql, flags=re.IGNORECASE,
-                    )
-            if table == "server_preferences":
-                sql = re.sub(
-                    r",\s*CHECK\s*\(\s*vpn_auto_priority_origin\s+IN\s*"
-                    r"\(\s*'auto'\s*,\s*'manual'\s*,\s*'legacy'\s*\)\s*\)",
-                    "", sql, flags=re.IGNORECASE,
-                )
-                sql = re.sub(
-                    r"(vpn_auto_priority_origin\s+TEXT\s+NOT NULL\s+DEFAULT\s+'legacy')",
-                    r"\1 CHECK (vpn_auto_priority_origin IN ('auto', 'manual', 'legacy'))",
-                    sql, flags=re.IGNORECASE,
-                )
-                if origin == 7:
-                    sql = re.sub(
-                        r",\s*CHECK\s*\(\s*vpn_auto_priority\s*>=\s*-1\s*"
-                        r"AND\s*vpn_auto_priority\s*<=\s*5\s*\)",
-                        "", sql, flags=re.IGNORECASE,
-                    )
-                    sql = re.sub(
-                        r"(vpn_auto_priority\s+INTEGER\s+NOT NULL\s+DEFAULT\s+0)",
-                        r"\1 CHECK (vpn_auto_priority >= -1 AND vpn_auto_priority <= 5)",
-                        sql, flags=re.IGNORECASE,
-                    )
-            if origin == 7 and table == "modules":
-                sql = re.sub(
-                    r",\s*CHECK\s*\(\s*lifecycle_mode\s+IN\s*"
-                    r"\(\s*'none'\s*,\s*'managed'\s*,\s*'external'\s*\)\s*\)",
-                    "", sql, flags=re.IGNORECASE,
-                )
-                sql = re.sub(
-                    r"(lifecycle_mode\s+TEXT\s+NOT NULL\s+DEFAULT\s+'none')",
-                    r"\1 CHECK (lifecycle_mode IN ('none', 'managed', 'external'))",
-                    sql, flags=re.IGNORECASE,
-                )
-            if origin == 7 and table == "server_custom_https_proxy":
-                sql = re.sub(
-                    r",\s*CHECK\s*\(\s*proxy_type\s+IN\s*"
-                    r"\(\s*'http'\s*,\s*'socks5'\s*\)\s*\)",
-                    "", sql, flags=re.IGNORECASE,
-                )
-                sql = re.sub(
-                    r"(proxy_type\s+TEXT\s+NOT NULL\s+DEFAULT\s+'http')",
-                    r"\1 CHECK (proxy_type IN ('http', 'socks5'))",
-                    sql, flags=re.IGNORECASE,
-                )
-            if origin == "deployment" and table == "server_ping_state":
-                sql = re.sub(
-                    r",\s*CHECK\s*\(\s*manual_status\s+IS\s+NULL\s+OR\s+"
-                    r"manual_status\s+IN\s*\(\s*'unknown'\s*,\s*'success'\s*,\s*"
-                    r"'failed'\s*,\s*'skipped'\s*\)\s*\)",
-                    "", sql, flags=re.IGNORECASE,
-                )
-                assert "CHECK (manual_status" not in sql
-            legacy_name = f"{table}_legacy_profile"
-            sql = re.sub(rf"^CREATE TABLE\s+{table}\b", f"CREATE TABLE {legacy_name}",
-                         sql, flags=re.IGNORECASE)
-            columns = [str(row["name"]) for row in connection.execute(f'PRAGMA table_info("{table}")')]
-            quoted_columns = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
-            connection.execute(sql)
-            connection.execute(
-                f'INSERT INTO "{legacy_name}" ({quoted_columns}) '
-                f'SELECT {quoted_columns} FROM "{table}"'
-            )
-            connection.execute(f'DROP TABLE "{table}"')
-            connection.execute(f'ALTER TABLE "{legacy_name}" RENAME TO "{table}"')
-        connection.commit()
-        connection.executescript(get_schema_path().read_text(encoding="utf-8"))
 
 
-def _install_deployment_legacy_schema27_profile(path: Path) -> None:
-    """Compose the observed 7→8 and 13→15 ALTER-addition DDL on a canonical fixture."""
-    _install_known_legacy_schema27_profile(
-        path, origin=10, tables_override=("server_preferences",),
-    )
-    _install_known_legacy_schema27_profile(
-        path, origin=7, tables_override=("modules", "server_custom_https_proxy"),
-    )
-    _install_known_legacy_schema27_profile(
-        path, origin="deployment", tables_override=("server_ping_state",),
-    )
-
-
-@pytest.mark.no_database_autoinit
-@pytest.mark.parametrize("mutation", ["isolated_check", "hybrid", "unique_index", "trigger", "foreign_key"])
-def test_additive_manual_ping_profile_rejects_unreviewed_near_misses(monkeypatch, tmp_path, mutation):
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"]
-    if mutation == "isolated_check":
-        _install_known_legacy_schema27_profile(
-            path, origin="deployment", tables_override=("server_ping_state",),
-        )
-    else:
-        _install_deployment_legacy_schema27_profile(path)
-        assert inspect_existing_database_schema()["ok"]
-        with sqlite3.connect(path) as connection:
-            connection.execute("PRAGMA foreign_keys=OFF")
-            if mutation == "unique_index":
-                connection.execute("CREATE UNIQUE INDEX extra_unique ON server_preferences(updated_at)")
-            elif mutation == "trigger":
-                connection.execute("CREATE TRIGGER extra_trigger AFTER INSERT ON server_ping_state BEGIN SELECT 1; END")
-            else:
-                with sqlite3.connect(":memory:") as canonical:
-                    canonical.executescript(get_schema_path().read_text())
-                    ddl = canonical.execute(
-                        "SELECT sql FROM sqlite_master WHERE name='modules'"
-                    ).fetchone()[0]
-                table = "modules"
-                if mutation == "foreign_key":
-                    table = "server_ping_state"
-                    ddl = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
-                    ddl = re.sub(r",\s*FOREIGN KEY\s*\(server_id\)\s*REFERENCES servers\(server_id\) ON DELETE CASCADE", "", ddl, flags=re.I)
-                connection.execute(f'DROP TABLE "{table}"')
-                connection.execute(ddl)
-    before = path.read_bytes()
-    assert inspect_existing_database_schema()["ok"] is False
-    assert initialize_database()["ok"] is False
-    with pytest.raises(sqlite3.DatabaseError, match="^FWROUTER_DATABASE_SCHEMA_UNSUPPORTED$"):
-        with connect():
-            pytest.fail("unsupported schema must not admit a writer")
-    assert path.read_bytes() == before
 
 
 @pytest.mark.no_database_autoinit
@@ -189,52 +46,6 @@ def test_explicit_initialization_publishes_complete_current_schema(monkeypatch, 
 
 
 @pytest.mark.no_database_autoinit
-@pytest.mark.parametrize("origin", ["canonical", 7, 10, "deployment"])
-def test_schema27_profile_enforces_declared_routing_and_ping_constraints(monkeypatch, tmp_path, origin):
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"] is True
-    if origin == "deployment":
-        _install_deployment_legacy_schema27_profile(path)
-    elif origin != "canonical":
-        _install_known_legacy_schema27_profile(path, origin=origin)
-
-    connection = connect()
-    try:
-        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        connection.execute("BEGIN")
-        connection.execute("INSERT INTO servers(server_id, server_name) VALUES ('target', 'Test')")
-        connection.execute(
-            "INSERT INTO routing_global_state(id, desired_fixed_server_id, applied_fixed_server_id, "
-            "active_auto_server_id) VALUES (1, 'target', 'target', 'target')"
-        )
-        read_targets = (
-            "SELECT desired_fixed_server_id, applied_fixed_server_id, active_auto_server_id "
-            "FROM routing_global_state WHERE id=1"
-        )
-        original = ("target",) * 3
-        assert tuple(connection.execute(read_targets).fetchone()) == original
-        connection.execute("INSERT INTO server_ping_state(server_id) VALUES ('target')")
-        update = "UPDATE server_ping_state SET manual_status='unrecognized' WHERE server_id='target'"
-        if origin == "deployment":
-            assert connection.execute(update).rowcount == 1
-        else:
-            with pytest.raises(sqlite3.IntegrityError, match="^CHECK constraint failed: manual_status") as exc:
-                connection.execute(update)
-            assert exc.value.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK
-
-        assert connection.execute("DELETE FROM servers WHERE server_id='target'").rowcount == 1
-        assert connection.execute("SELECT 1 FROM server_ping_state WHERE server_id='target'").fetchone() is None
-        # FK checks cannot detect references omitted from the historical 7 and 10/11 DDL.
-        expected = original if origin in (7, 10) else (None,) * 3
-        assert tuple(connection.execute(read_targets).fetchone()) == expected
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    finally:
-        connection.rollback()
-        connection.close()
-
-
-@pytest.mark.no_database_autoinit
 def test_existing_current_database_is_observed_without_reseeding_or_rewriting(monkeypatch, tmp_path: Path) -> None:
     path = _retarget(monkeypatch, tmp_path / "state")
     assert initialize_database()["ok"] is True
@@ -251,116 +62,6 @@ def test_existing_current_database_is_observed_without_reseeding_or_rewriting(mo
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT 1 FROM settings WHERE key='vpn_auto_priority'").fetchone() is None
         assert connection.execute("SELECT value_json FROM settings WHERE key='test-owned-row'").fetchone()[0] == '{"v":1}'
-
-
-@pytest.mark.no_database_autoinit
-@pytest.mark.parametrize(
-    ("origin", "profile"),
-    [
-        (7, "legacy_migrated_schema27_from_7"),
-        (10, "legacy_migrated_schema27_from_10_or_11"),
-        ("deployment", "legacy_migrated_schema27_manual_ping_additive"),
-    ],
-)
-def test_known_historical_schema27_profiles_are_existing_only_and_fail_closed_for_unknown_hybrids(
-    monkeypatch, tmp_path: Path, origin: int | str, profile: str, capsys,
-) -> None:
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"] is True
-    if origin == "deployment":
-        _install_deployment_legacy_schema27_profile(path)
-    else:
-        _install_known_legacy_schema27_profile(path, origin=origin)
-
-    compatible = inspect_existing_database_schema()
-    assert compatible["ok"] is True
-    assert compatible["status"] == "ok"
-    assert compatible["compatibility_profile"] == profile
-    assert compatible["compatibility_notes"]
-    from fwrouter_api.db.schema_state import summarize_schema_state
-    assert summarize_schema_state(compatible)["status"] == "ok"
-    assert summarize_schema_state(compatible)["compatibility_profile"] == profile
-    from fwrouter_api.routes.system import health
-    health_result = health()
-    assert health_result.ok is True
-    assert health_result.data["database"]["schema"]["status"] == "ok"
-    assert health_result.data["database"]["schema"]["compatibility_profile"] == profile
-    from fwrouter_api.services.diagnostics import _check_database
-    diagnostic_database, _diagnostic_problems = _check_database()
-    assert diagnostic_database["status"] == "healthy"
-    assert diagnostic_database["schema"]["status"] == "ok"
-    assert diagnostic_database["schema"]["compatibility_profile"] == profile
-    from fwrouter_api.services.database_admin import (
-        _require_canonical_rebuild_schema, _validate_database_file, validate_database_file,
-    )
-    assert _validate_database_file(path)["compatibility_profile"] == profile
-    from fwrouter_api.services.database_backup import create_sqlite_backup
-    backup_dir = tmp_path / "backups"
-    receipt = create_sqlite_backup(path, backup_dir, prefix="historical-profile.")
-    backup_path = Path(receipt["backup_path"])
-    assert receipt["source_snapshot"] == "sqlite_read_transaction"
-    assert _validate_database_file(backup_path)["compatibility_profile"] == profile
-    if profile == "legacy_migrated_schema27_manual_ping_additive":
-        assert validate_database_file(
-            backup_path, accepted_compatibility_profiles=(profile,),
-        )["compatibility_profile"] == profile
-        with pytest.raises(ValueError, match="DATABASE_REBUILD_DATABASE_COMPATIBILITY_PROFILE_REJECTED"):
-            validate_database_file(backup_path)
-    with pytest.raises(ValueError, match="DATABASE_REBUILD_DATABASE_VALIDATION_FAILED"):
-        _validate_database_file(path, allow_legacy_schema27_profiles=False)
-    canonical_candidate = tmp_path / "canonical-candidate.sqlite"
-    with sqlite3.connect(canonical_candidate) as candidate:
-        candidate.executescript(get_schema_path().read_text(encoding="utf-8"))
-    canonical_candidate.chmod(0o600)
-    with pytest.raises(ValueError, match="DATABASE_REBUILD_SCHEMA_OBJECTS_UNSUPPORTED"):
-        _require_canonical_rebuild_schema(path, canonical_candidate)
-    with sqlite3.connect(path) as connection:
-        connection.execute(
-            "CREATE INDEX idx_profile_nonunique_test ON server_preferences(updated_at)"
-        )
-    assert inspect_existing_database_schema()["compatibility_profile"] == profile
-    with sqlite3.connect(path) as connection:
-        connection.row_factory = sqlite3.Row
-        assert inspect_database_schema(
-            connection, allow_legacy_schema27_profiles=False,
-        )["ok"] is False
-    before = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert initialize_database()["ok"] is True
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
-    with connect() as connection:
-        assert connection.execute(
-            "SELECT value FROM schema_meta WHERE key='schema_version'"
-        ).fetchone()[0] == "27"
-    from fwrouter_api.cli import main
-    before_cli = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert main(["database", "upgrade", "--expected-schema", "27"]) == 1
-    assert "DATABASE_SCHEMA_PREFLIGHT_FAILED" in capsys.readouterr().out
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_cli
-
-    if origin == 7:
-        # Restoring only one canonical table creates a hybrid not observed in
-        # any baseline migration route; exact mismatch-set matching rejects it.
-        with sqlite3.connect(path) as connection:
-            connection.row_factory = sqlite3.Row
-            with sqlite3.connect(":memory:") as canonical_connection:
-                canonical_connection.executescript(get_schema_path().read_text(encoding="utf-8"))
-                canonical = canonical_connection.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='routing_global_state'"
-                ).fetchone()[0]
-            columns = [row["name"] for row in connection.execute(
-                'PRAGMA table_info("routing_global_state")'
-            )]
-            connection.execute("CREATE TABLE routing_global_state_replacement AS SELECT * FROM routing_global_state")
-            connection.execute("DROP TABLE routing_global_state")
-            connection.execute(canonical)
-            quoted = ", ".join('"' + name + '"' for name in columns)
-            connection.execute(
-                f"INSERT INTO routing_global_state ({quoted}) "
-                f"SELECT {quoted} FROM routing_global_state_replacement"
-            )
-            connection.execute("DROP TABLE routing_global_state_replacement")
-            connection.executescript(get_schema_path().read_text(encoding="utf-8"))
-        assert inspect_existing_database_schema()["ok"] is False
 
 
 @pytest.mark.no_database_autoinit
@@ -583,97 +284,9 @@ def test_database_upgrade_cli_verifies_current_schema_without_mutation(monkeypat
 
 
 @pytest.mark.no_database_autoinit
-def test_named_schema27_preflight_accepts_only_the_reviewed_legacy_profile(
-    monkeypatch, tmp_path: Path, capsys,
-) -> None:
-    from fwrouter_api.cli import main
-    from fwrouter_api.services.database_admin import validate_database_file
-
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"] is True
-    _install_deployment_legacy_schema27_profile(path)
-    before = hashlib.sha256(path.read_bytes()).hexdigest()
-
-    assert validate_database_file(
-        path,
-        accepted_compatibility_profiles=("legacy_migrated_schema27_manual_ping_additive",),
-    )["compatibility_profile"] == "legacy_migrated_schema27_manual_ping_additive"
-    assert main([
-        "database", "preflight", "--expected-schema", "27",
-        "--compatibility-profile", "legacy_migrated_schema27_manual_ping_additive",
-    ]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {
-        "ok": True, "status": "already_current", "current_schema": 27,
-        "target_schema": 27, "database_changed": False,
-        "compatibility_profile": "legacy_migrated_schema27_manual_ping_additive",
-        "integrity": "ok", "foreign_key_violations": 0,
-    }
-    with pytest.raises(ValueError, match="DATABASE_REBUILD_DATABASE_COMPATIBILITY_PROFILE_REJECTED"):
-        validate_database_file(path)
-    assert main([
-        "database", "preflight", "--expected-schema", "27",
-        "--compatibility-profile", "legacy_migrated_schema27_from_7",
-    ]) == 2
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
 @pytest.mark.no_database_autoinit
-def test_named_schema27_preflight_rejects_profile_near_miss(monkeypatch, tmp_path: Path, capsys) -> None:
-    from fwrouter_api.cli import main
-
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"] is True
-    _install_deployment_legacy_schema27_profile(path)
-    with sqlite3.connect(path) as connection:
-        connection.execute(
-            "CREATE UNIQUE INDEX profile_unapproved_unique ON server_preferences(updated_at)"
-        )
-    before = hashlib.sha256(path.read_bytes()).hexdigest()
-
-    assert main([
-        "database", "preflight", "--expected-schema", "27",
-        "--compatibility-profile", "legacy_migrated_schema27_manual_ping_additive",
-    ]) == 1
-    assert json.loads(capsys.readouterr().out)["error_code"] == "DATABASE_REBUILD_DATABASE_VALIDATION_FAILED"
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
-
-
-@pytest.mark.no_database_autoinit
-@pytest.mark.parametrize("failure", ["corrupt_file", "foreign_key"])
-def test_named_schema27_preflight_rejects_integrity_and_foreign_key_failures(
-    monkeypatch, tmp_path: Path, capsys, failure: str,
-) -> None:
-    from fwrouter_api.cli import main
-
-    path = _retarget(monkeypatch, tmp_path / "state")
-    assert initialize_database()["ok"] is True
-    _install_deployment_legacy_schema27_profile(path)
-    if failure == "corrupt_file":
-        path.write_bytes(path.read_bytes()[:100])
-    else:
-        connection = sqlite3.connect(path)
-        try:
-            connection.execute("PRAGMA foreign_keys=OFF")
-            connection.execute(
-                "INSERT INTO server_ping_state(server_id) VALUES ('missing-server')"
-            )
-            connection.commit()
-        finally:
-            connection.close()
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as connection:
-            assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-            assert connection.execute("PRAGMA foreign_key_check").fetchall()
-
-    assert main([
-        "database", "preflight", "--expected-schema", "27",
-        "--compatibility-profile", "legacy_migrated_schema27_manual_ping_additive",
-    ]) == 1
-    error_code = json.loads(capsys.readouterr().out)["error_code"]
-    if failure == "corrupt_file":
-        assert error_code in {"DatabaseError", "OperationalError"}
-    else:
-        assert error_code == "DATABASE_REBUILD_DATABASE_VALIDATION_FAILED"
 
 
 def test_database_upgrade_cli_rejects_retired_historical_transitions(capsys) -> None:

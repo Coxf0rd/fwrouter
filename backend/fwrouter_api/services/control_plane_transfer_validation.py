@@ -6,7 +6,9 @@ from fwrouter_api.services.control_plane_transfer_common import (
     CONTROL_PLANE_SNAPSHOT_VERSION,
     _detail_table_for_subject_type,
     _state_from_snapshot,
+    subscription_memberships_for_import,
 )
+from fwrouter_api.services.subscription import normalize_subscription_registry
 
 
 def validate_control_plane_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -21,6 +23,14 @@ def validate_control_plane_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "message": "Snapshot version is not supported by this backend.",
             }
         )
+
+    options = snapshot.get("export_options")
+    if isinstance(options, dict) and options.get("include_secrets") is False:
+        warnings.append({
+            "code": "SNAPSHOT_PRIVATE_INVENTORY_REDACTED",
+            "message": "Import replaces local state. A public snapshot cannot restore private clients, "
+                       "server configurations, provider metadata or private settings.",
+        })
 
     subjects = state.get("subjects")
     if not isinstance(subjects, list):
@@ -100,6 +110,16 @@ def validate_control_plane_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         servers = []
 
     subscription_state = state.get("subscription_state")
+    if subscription_state is not None:
+        try:
+            if not isinstance(subscription_state, dict):
+                raise ValueError("SUBSCRIPTION_STATE_INVALID")
+            normalize_subscription_registry(subscription_state)
+        except ValueError:
+            errors.append({
+                "code": "SNAPSHOT_SUBSCRIPTION_STATE_INVALID",
+                "message": "Subscription state or source registry is malformed.",
+            })
     if isinstance(subscription_state, dict) and bool(subscription_state.get("url_redacted")):
         warnings.append(
             {
@@ -107,6 +127,15 @@ def validate_control_plane_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "message": "Subscription URL is redacted; import will not restore it.",
             }
         )
+
+    if not errors:
+        try:
+            subscription_memberships_for_import(state)
+        except ValueError:
+            errors.append({
+                "code": "SNAPSHOT_SUBSCRIPTION_MEMBERSHIPS_INVALID",
+                "message": "Subscription memberships must uniquely link saved sources and active servers.",
+            })
 
     custom_https_proxy_rows = state.get("server_custom_https_proxy")
     if custom_https_proxy_rows is not None and not isinstance(custom_https_proxy_rows, list):

@@ -224,8 +224,8 @@ async function editor(rows, initialError = false) {
       getRouterSummary: async () => ({ router: { global_mode: "DIRECT" } }), getSettingsWorkspace: async () => ({}),
       getSettingsInventory: async () => ({ items: [] }), getSettingsDisplay: async () => ({}),
       invalidate: (scope) => app.invalidated.push(scope),
-      async getServers({ force, include_provider_legacy }) {
-        assert.strictEqual(include_provider_legacy, true);
+      async getServers({ force, include_provider_managed }) {
+        assert.strictEqual(include_provider_managed, true);
         app.reads.push(Boolean(force));
         if (app.initialError) throw new Error("read failed");
         const servers = structuredClone(app.rows);
@@ -289,7 +289,7 @@ for (const enabled of [false, true]) {
     }),
     server("root", {}, { provider_admin_group: true, vpn_auto_excluded: true }),
     server("provider", { vpn_auto_priority_origin: "provider_managed" }, { kind: "provider_vpn", preferences_version_supported: undefined }),
-    server("old", {}, { inventory_state: "inactive", provider_managed_legacy: true }),
+    server("old", {}, { inventory_state: "inactive", provider_managed: true }),
     server("internal", {}, { provider_internal_member: true }), server("virtual:group"),
   ]);
   assert.ok(!app.control("candidate", "internal") && !app.control("visible", "virtual:group"));

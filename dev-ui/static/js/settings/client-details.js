@@ -1,6 +1,6 @@
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj, readOnly, readDenied, recordRead } from "../core/backend.js";
+import { api, has, invalid, isObj, observationTime, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { na, stamp, text } from "../core/format.js";
@@ -11,6 +11,7 @@ import {
   weekLabel,
   granularity,
   validateReport,
+  validatePeriod,
   rangeLabel,
   metrics,
   chart,
@@ -28,9 +29,16 @@ let current = null;
 let returnToOverview = false;
 let returnToMonthly = false;
 const dialog = () => $("clientDrawer");
-const periodAvailable = () => !!current?.row.id && has("getClientTraffic");
+const periodAvailable = () => !!current?.row.id && has("getClientTraffic") &&
+  (!readOnly || current.profile?.dnsAvailable === true);
 const profileAvailable = () => !!current?.row.id && has("getClientDetails");
 const profileKey = (row) => "client/" + row.id;
+const trafficKey = (row) => profileKey(row) + "/traffic";
+function clearPeriod(entry) {
+  entry.trafficRevision++;
+  entry.trafficBusy = entry.trafficError = false;
+  entry.report = null;
+}
 const visibleRow = (row) => readDenied(profileKey(row)) ? { id: row.id } : row;
 const profileVal = (profile, row, key) =>
   profile && (readOnly || Object.hasOwn(profile, key)) ? profile[key] : row[key];
@@ -46,7 +54,8 @@ export function clientProfile(profile, id) {
   const { name, address, category, active, egress, desiredMode, appliedMode, applyState } = profile;
   if (typeof name !== "string" || !name.trim()) throw invalid();
   // A new projection replaces the old one; omitted fields stay unknown.
-  return { id, name, address, category, active, egress, desiredMode, appliedMode, applyState };
+  return { id, name, address, category, active, egress, desiredMode, appliedMode, applyState,
+    dnsAvailable: profile.dnsAvailable === true };
 }
 function readOnlyPolicy(get) {
   const unknown = l("Неизвестно", "Unknown");
@@ -81,22 +90,44 @@ const caption = {
   lastSeenAt: () => l("Последнее наблюдение", "Last observed"),
   trafficBytes: () => l("Измеренный трафик", "Measured traffic"),
 };
+const validDomain = (r) =>
+  typeof r?.domain === "string" &&
+  /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
+  r.domain.length <= 254;
+
+function dnsReport(result, id, weeks) {
+  const { period, dns, clientId, complete } = validatePeriod(result, weeks);
+  const items = dns?.items;
+  if (clientId !== id || !Array.isArray(items) || items.length > 500 ||
+      !(complete === true && !dns.truncated ||
+        complete === false && dns.truncated === true && items.length === 500))
+    throw invalid();
+  const start = observationTime(period.startAt), end = observationTime(period.endAt);
+  const rows = items.map((item) => {
+    const seen = observationTime(item?.lastSeenAt);
+    const measured = (item.trafficAttribution ?? dns.trafficAttribution) === "measured";
+    const flow = item.trafficScope === "observed_flows" && measured && count(item.trafficBytes) !== null;
+    if (!validDomain(item) || count(item.queries) === null || (!item.queries && !flow) ||
+        !(start <= seen && seen < end)) throw invalid();
+    return { domain: item.domain, queries: item.queries, lastSeenAt: item.lastSeenAt,
+      trafficBytes: measured ? count(item.trafficBytes) : null };
+  });
+  return { period, dns: {
+    items: rows, truncated: !complete, coverageLimited: dns.coverageLimited === true,
+    hasMeasuredTraffic: dns.hasMeasuredTraffic === true,
+    hasObservedFlows: dns.hasObservedFlows === true,
+  } };
+}
+
 function domainRows(report) {
   const data = report?.dns;
-  const rows = Array.isArray(data?.items)
-    ? data.items.filter(
-        (r) =>
-          typeof r?.domain === "string" &&
-          /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
-          r.domain.length <= 254,
-      )
-    : null;
-  if (!rows) return null;
+  if (!Array.isArray(data?.items)) return null;
+  const rows = readOnly ? data.items : data.items.filter(validDomain);
   return {
     rows,
-    hasTraffic:
-      data.trafficAttribution === "measured" &&
-      rows.some((r) => bytes(r.trafficBytes) !== null),
+    hasTraffic: (readOnly && data.truncated && data.hasMeasuredTraffic) ||
+      ((readOnly || data.trafficAttribution === "measured") &&
+        rows.some((r) => bytes(r.trafficBytes) !== null)),
   };
 }
 function domainView() {
@@ -139,7 +170,8 @@ function domainView() {
         : k === "queries"
           ? count(r[k])
           : bytes(r[k]);
-  const shown = [...rows]
+  // A bounded page already carries the server's global ordering.
+  const shown = (readOnly && report.dns.truncated ? rows : [...rows]
     .sort((a, b) => {
       const x = keyValue(a),
         y = keyValue(b);
@@ -147,7 +179,7 @@ function domainView() {
       return (
         (typeof x === "number" ? x - y : x.localeCompare(y, state.locale)) * dir
       );
-    })
+    }))
     .slice(0, limit);
   const host = $("clientDomainRows"),
     active = host.contains(document.activeElement)
@@ -187,8 +219,12 @@ export function renderClientDetails() {
   $("clientClose").title = l("Закрыть", "Close");
   $("clientClose").setAttribute("aria-label", $("clientClose").title);
   $("clientOverviewTitle").textContent = l("Устройство", "Device");
-  $("clientTrafficTitle").textContent = l("Трафик", "Traffic");
-  $("clientDnsTitle").textContent = l(
+  $("clientTrafficTitle").textContent = readOnly && periodAvailable()
+    ? l("Период наблюдения DNS", "DNS observation period")
+    : l("Трафик", "Traffic");
+  $("clientDnsTitle").textContent = report?.dns?.hasObservedFlows
+    ? l("Домены и трафик", "Domains and traffic")
+    : l(
     "Частые DNS-запросы",
     "Frequent DNS queries",
   );
@@ -196,6 +232,21 @@ export function renderClientDetails() {
     "DNS-запрос показывает обращение к домену, а не посещение страницы.",
     "A DNS query records a domain lookup, not a page visit.",
   );
+  if (readOnly && report?.dns?.hasObservedFlows)
+    $("clientDnsNote").textContent += l(
+      " Учитываются только байты наблюдаемых соединений с подтверждённым доменом. Короткие соединения могут пропускаться.",
+      " Only observed connections with a confirmed domain contribute bytes. Short connections may be missed.",
+    );
+  if (readOnly && report?.dns?.coverageLimited)
+    $("clientDnsNote").textContent += l(
+      " Наблюдения охватывают только часть выбранного периода.",
+      " Observations cover only part of the selected period.",
+    );
+  if (readOnly && report?.dns?.truncated)
+    $("clientDnsNote").textContent += l(
+      " Показана часть доменов. Сортировка применяется ко всему списку.",
+      " Only some domains are shown. Sorting applies to the full list.",
+    );
   $("clientMoreTitle").textContent = l(
     "Дополнительные сведения",
     "More details",
@@ -265,6 +316,10 @@ export function renderClientDetails() {
     pending: trafficBusy,
     available: periodAvailable(),
   });
+  if (periodAvailable()) {
+    $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
+    $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
+  }
   const inventoryTotals =
     api && !readOnly &&
     !periodAvailable() &&
@@ -290,6 +345,8 @@ export function renderClientDetails() {
             "Статистика за выбранный период для этого клиента недоступна.",
             "Period statistics are unavailable for this client.",
           )
+    : readDenied(trafficKey(row))
+      ? l("Нет доступа к статистике DNS.", "Access to DNS statistics denied.")
     : trafficError
       ? report
         ? l(
@@ -306,7 +363,7 @@ export function renderClientDetails() {
   const traffic = $("clientTrafficBody"),
     chartOpen = traffic.querySelector("details")?.open;
   traffic.innerHTML =
-    report?.empty === true
+    readOnly ? "" : report?.empty === true
       ? empty(
           l(
             "Нет данных о трафике за этот период.",
@@ -394,6 +451,10 @@ async function loadProfile(manual = false) {
     entry.profile = clientProfile(profile, entry.row.id);
     recordRead(key, null);
     entry.profileError = false;
+    if (readOnly) {
+      if (periodAvailable()) loadPeriod(entry.weeks);
+      else clearPeriod(entry);
+    }
     if (current === entry && manual)
       notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
   } catch (e) {
@@ -402,6 +463,7 @@ async function loadProfile(manual = false) {
       if (current?.row.id === entry.row.id) {
         current.profileRevision++;
         current.profile = null;
+        clearPeriod(current);
         current.row = visibleRow(current.row);
         current.profileError = false;
         if (current !== entry) renderClientDetails();
@@ -409,6 +471,10 @@ async function loadProfile(manual = false) {
       return;
     }
     if (revision !== entry.profileRevision) return;
+    if (readOnly) {
+      clearPeriod(entry);
+      if (entry.profile) entry.profile.dnsAvailable = false;
+    }
     if (current === entry && returnToMonthly) entry.profile = null;
     entry.profileError = true;
     if (current === entry && manual)
@@ -424,7 +490,7 @@ async function loadProfile(manual = false) {
     if (current === entry) renderClientDetails();
   }
 }
-async function loadPeriod(weeks, manual = false) {
+async function loadPeriod(weeks, manual = false, sort = current?.sort, dir = current?.dir) {
   const entry = current;
   if (
     !entry ||
@@ -433,6 +499,9 @@ async function loadPeriod(weeks, manual = false) {
     entry.trafficBusy
   )
     return;
+  const key = trafficKey(entry.row);
+  if (!manual && readDenied(key)) return;
+  const revision = entry.trafficRevision;
   entry.trafficBusy = true;
   drawPeriod({
     prefix: "client",
@@ -442,23 +511,32 @@ async function loadPeriod(weeks, manual = false) {
   });
   if (!entry.report) renderClientDetails();
   try {
-    const result = validateReport(
-      await api.getClientTraffic(entry.row.id, {
-        weeks,
-        granularity: granularity(weeks),
-      }),
-      weeks,
-    );
-    if (result.clientId !== undefined && result.clientId !== entry.row.id)
-      throw invalid();
+    const options = readOnly
+      ? { weeks, sort: { lastSeenAt: "last_seen_at", trafficBytes: "traffic_bytes" }[sort] ?? sort,
+          direction: dir === 1 ? "asc" : "desc" }
+      : { weeks, granularity: granularity(weeks) };
+    const response = await api.getClientTraffic(entry.row.id, options);
+    if (entry !== current || !dialog().open || revision !== entry.trafficRevision) return;
+    const result = readOnly ? dnsReport(response, entry.row.id, weeks) : validateReport(response, weeks);
+    if (result.clientId !== undefined && result.clientId !== entry.row.id) throw invalid();
+    recordRead(key, null);
     entry.report = result;
+    entry.sort = sort;
+    entry.dir = dir;
     entry.weeks = weeks;
     entry.trafficError = false;
-    if (current === entry && manual)
+    if (!readOnly && manual)
       notify(l("Трафик клиента обновлён", "Client traffic refreshed"));
-  } catch {
+  } catch (error) {
+    if (recordRead(key, error) && current?.row.id === entry.row.id) {
+      clearPeriod(current);
+      renderClientDetails();
+      return;
+    }
+    if (revision !== entry.trafficRevision) return;
+    if (readOnly) entry.report = null;
     entry.trafficError = true;
-    if (current === entry && manual)
+    if (!readOnly && current === entry && manual)
       notify(
         l(
           "Не удалось обновить трафик клиента",
@@ -467,7 +545,7 @@ async function loadPeriod(weeks, manual = false) {
         { kind: "error" },
       );
   } finally {
-    entry.trafficBusy = false;
+    if (revision === entry.trafficRevision) entry.trafficBusy = false;
     if (current === entry) renderClientDetails();
   }
 }
@@ -480,6 +558,7 @@ export function syncClientRow(row, stale, { confirmedAbsent = false, pending = f
   }
   if (readOnly && row !== current.row) {
     current.profileRevision++;
+    clearPeriod(current);
     current.profile = null;
     current.profileError = returnToMonthly;
   }
@@ -495,6 +574,8 @@ export function clearClientDetails() {
   $("clientOverview").innerHTML = "";
   $("clientExtras").innerHTML = "";
   $("clientProfileStatus").textContent = "";
+  $("clientDomainRows").innerHTML = "";
+  $("clientRange").textContent = "";
 }
 export function openClientDetails(row, trigger, stale, fromOverview = false, pending = false) {
   if (dialog().open || readDenied("inventory")) return;
@@ -503,6 +584,7 @@ export function openClientDetails(row, trigger, stale, fromOverview = false, pen
   current = {
     row: visibleRow(row),
     profileRevision: 0,
+    trafficRevision: 0,
     scrollY: window.scrollY,
     trigger,
     inventoryStale: stale,
@@ -520,7 +602,7 @@ export function openClientDetails(row, trigger, stale, fromOverview = false, pen
   dialog().scrollTop = 0;
   renderClientDetails();
   loadProfile();
-  loadPeriod(1);
+  if (!readOnly) loadPeriod(1);
 }
 export function openedClientId() {
   return current?.row.id;
@@ -559,10 +641,6 @@ export function setupClientDetails() {
     }
   });
   $("clientProfileRefresh").onclick = () => loadProfile(true);
-  if (!readOnly) {
-    $("clientRefresh").onclick = () => loadPeriod(current?.weeks, true);
-    $("clientPeriod").onchange = (e) => loadPeriod(Number(e.target.value), true);
-  }
   $("clientDnsLimit").onchange = (e) => {
     if (current) {
       current.limit = Number(e.target.value);
@@ -571,9 +649,11 @@ export function setupClientDetails() {
   };
   $("clientDomainRows").onclick = (e) => {
     const sort = e.target.closest("[data-dns-sort]")?.dataset.dnsSort;
-    if (!sort || !current) return;
-    current.dir =
-      sort === current.sort ? -current.dir : sort === "domain" ? 1 : -1;
+    if (!sort || !current || current.trafficBusy) return;
+    const dir = sort === current.sort ? -current.dir : sort === "domain" ? 1 : -1;
+    if (readOnly && current.report?.dns?.truncated)
+      return loadPeriod(current.weeks, true, sort, dir);
+    current.dir = dir;
     current.sort = sort;
     domainView();
   };

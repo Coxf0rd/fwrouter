@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 import json
 import subprocess
@@ -8,7 +9,7 @@ from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.services.artifacts import decode_artifact_json
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.subject_taxonomy import external_ingress_contract
 
 
@@ -16,9 +17,14 @@ def _utc_timestamp() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def external_source_observation_cache_key(provider: str, connection_id: str | None = None) -> str:
+def external_source_observation_cache_key(
+    provider: str, connection_id: str | None = None, collector_config: dict[str, Any] | None = None,
+) -> str:
     normalized_provider = str(provider or "").strip().lower()
     normalized_connection_id = str(connection_id or "").strip()
+    if collector_config:
+        scope = hashlib.sha256(json.dumps(collector_config, sort_keys=True).encode()).hexdigest()
+        normalized_provider = f"{normalized_provider}:{scope}"
     if normalized_connection_id:
         # Keep the trailing ID for per-connection invalidation, including
         # a real connection literally named "default".
@@ -42,14 +48,14 @@ def _first_mapping_value(item: dict[str, Any], fields: list[str] | tuple[str, ..
     return None
 
 
-def _first_string(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> str:
+def mapped_string(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> str:
     value = _first_mapping_value(item, fields)
     if isinstance(value, list):
         value = value[0] if value else ""
     return str(value or "").strip()
 
 
-def _first_list(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> list[str]:
+def mapped_addresses(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> list[str]:
     value = _first_mapping_value(item, fields)
     if isinstance(value, list):
         return [str(entry) for entry in value if str(entry or "").strip()]
@@ -72,13 +78,12 @@ def external_peer_collection(
     if len(fields) != 1 or not isinstance(payload[fields[0]], (dict, list)):
         return [], False
 
-    # Legacy peer-only snapshots are supported. Explicit evidence of a
-    # disconnected or ambiguous source cannot authorize inventory changes.
-    self_key = mapping.get("self_field")
+    # An explicitly disconnected source cannot authorize inventory changes.
+    self_key = mapping.get("self_field") or "self"
     local = payload.get(self_key, {})
     if not isinstance(local, dict):
         return [], False
-    online = mapping.get("self_online_field")
+    online = mapping.get("self_online_field") or "online"
     if online and online in local and local[online] is not True:
         return [], False
     state_key, running = mapping.get("self_state_field"), mapping.get("running_state")
@@ -89,13 +94,60 @@ def external_peer_collection(
     return payload[fields[0]], _peer_payload_reports_complete(payload)
 
 
-def _subject_id_from_template(template: str, *, provider: str, external_id: str) -> str | None:
-    if not template or not external_id:
-        return None
-    try:
-        return template.format(provider=provider, external_id=external_id)
-    except (KeyError, ValueError):
-        return None
+def enabled_ingress_connections() -> dict[str, dict[str, Any]]:
+    from fwrouter_api.services.external_connections_registry import list_external_connections
+
+    connections = {}
+    for item in list_external_connections(enabled_only=True):
+        if item.get("connection_type") != "external_network_source":
+            continue
+        config = item.get("collector_config") or {}
+        if config.get("accounting_source") is True or config.get("dns_events_source") is True:
+            continue
+        provider = str(item.get("runtime_type") or "").strip().lower()
+        if external_ingress_contract(provider):
+            connections[item["connection_id"]] = item
+    return connections
+
+
+def ingress_probe_enabled(connection: dict[str, Any]) -> bool:
+    """A registered source can accept pushed inventory without authorizing a command."""
+    return connection.get("integration_mode") == "command_probe"
+
+
+def external_subject_id(connection_id: str | None, stable_key: str) -> str | None:
+    scope = str(connection_id or "").strip()
+    slug = "".join(char.lower() if char.isalnum() else "-" for char in stable_key).strip("-")
+    return f"{scope}:{slug}" if scope and slug else None
+
+
+def external_subject_states(
+    bindings: Iterable[tuple[str, str | None]], *, snapshot: Any = None, live: bool = True,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Only observe a registered instance that owns the subject's implementation."""
+    requested = {(kind, key) for kind, key in bindings if isinstance(key, str) and key.strip()}
+    if not requested:
+        return {}
+    connections = enabled_ingress_connections()
+    states = {}
+    for kind, key in sorted(requested):
+        connection = connections.get(key)
+        if not connection or not ingress_probe_enabled(connection):
+            continue
+        provider = str(connection["runtime_type"]).strip().lower()
+        contract = external_ingress_contract(provider)
+        if not contract or (contract.get("implementation_kind") or provider) != kind:
+            continue
+        config = connection.get("collector_config") or {}
+        if not live:
+            state = peek_live_probe_cache(external_source_observation_cache_key(provider, key, config))
+        elif snapshot is not None:
+            state = snapshot.external_source_observations(provider, connection_id=key, collector_config=config)
+        else:
+            state = cached_external_source_observations(provider, connection_id=key, collector_config=config)
+        if isinstance(state, dict) and state.get("provider") == provider:
+            states[kind, key] = state
+    return states
 
 
 def _observation_from_item(
@@ -119,24 +171,19 @@ def _observation_from_item(
     online_field = str(
         mapping.get("self_online_field" if is_local_identity else "peer_online_field") or "online"
     )
-    external_id = _first_string(item, identity_fields)
-    addresses = _first_list(item, address_fields)
-    display_name = _first_string(item, name_fields)
+    external_id = mapped_string(item, identity_fields)
+    addresses = mapped_addresses(item, address_fields)
+    display_name = mapped_string(item, name_fields)
     if not external_id and not addresses and not display_name:
         return None
     online_value = item.get(online_field)
     presence = "online" if online_value is True else "offline" if online_value is False else "unknown"
-    legacy_subject_id = _subject_id_from_template(
-        str(mapping.get("legacy_subject_id_template") or ""),
-        provider=provider,
-        external_id=external_id,
-    )
-    subject_id = None if is_local_identity else legacy_subject_id
-    resolved_external_id = external_id or (addresses[0] if addresses else display_name)
+    stable_key = external_id or (addresses[0] if addresses else "")
+    subject_id = None if is_local_identity else external_subject_id(connection_id, stable_key)
     return {
         "provider": provider,
         "provider_connection_id": connection_id,
-        "external_id": resolved_external_id,
+        "external_id": stable_key or display_name,
         "subject_id": subject_id,
         "presence": presence,
         "runtime_state": presence,
@@ -147,7 +194,6 @@ def _observation_from_item(
         "addresses": addresses,
         "metadata": {
             "raw": item,
-            "legacy_subject_id": legacy_subject_id,
             "connection_id": connection_id,
         },
     }
@@ -171,7 +217,7 @@ def external_source_observations_from_payload(
             ),
             "complete": False,
         }
-    self_field = str(mapping.get("self_field") or "")
+    self_field = str(mapping.get("self_field") or "self")
     self_info = payload.get(self_field) if self_field and isinstance(payload.get(self_field), dict) else {}
     observations: list[dict[str, Any]] = []
     local_identity = (
@@ -230,20 +276,19 @@ def external_source_observations_from_payload(
     }
 
 
-def resolve_unscoped_subject_observation(
-    provider: str,
+def resolve_subject_observation(
     subject_id: str,
     subject_connection_id: Any,
     state: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Use a provider-wide probe only for legacy subjects without a connection binding."""
-    if subject_connection_id is not None and (
-        not isinstance(subject_connection_id, str) or subject_connection_id.strip()
-    ):
+    if not isinstance(subject_connection_id, str) or not subject_connection_id.strip():
         return None, "unconfirmed"
     if not isinstance(state, dict):
         return None, "unavailable"
-    if state.get("provider", provider) != provider or state.get("provider_connection_id") is not None:
+    provider = state.get("provider")
+    if not provider or state.get("provider_connection_id") != subject_connection_id:
+        return None, "unconfirmed"
+    if not subject_id.startswith(f"{subject_connection_id}:"):
         return None, "unconfirmed"
     if state.get("ok") is False:
         return None, "unavailable"
@@ -260,10 +305,10 @@ def resolve_unscoped_subject_observation(
         return None, "unconfirmed"
     metadata = observation.get("metadata")
     if (
-        observation.get("provider", provider) != provider
-        or observation.get("subject_id", subject_id) != subject_id
-        or observation.get("provider_connection_id") is not None
-        or (isinstance(metadata, dict) and metadata.get("connection_id") is not None)
+        observation.get("provider") != provider
+        or observation.get("subject_id") != subject_id
+        or observation.get("provider_connection_id") != subject_connection_id
+        or (isinstance(metadata, dict) and metadata.get("connection_id", subject_connection_id) != subject_connection_id)
         or observation.get("is_local_identity") is True
     ):
         return None, "unconfirmed"
@@ -354,6 +399,11 @@ def _error_payload(
     }
 
 
+def observation_ttl(provider: str) -> float:
+    contract = external_ingress_contract(provider) or {}
+    return float((contract.get("runtime_probe") or {}).get("ttl_seconds") or 5.0)
+
+
 def cached_external_source_observations(
     provider: str,
     *,
@@ -361,16 +411,10 @@ def cached_external_source_observations(
     collector_config: dict[str, Any] | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    contract = external_ingress_contract(provider) or {}
-    probe_config = dict(contract.get("runtime_probe") or {})
-    ttl_seconds = float(probe_config.get("ttl_seconds") or 5.0)
-    cache_key = external_source_observation_cache_key(provider, connection_id)
-    if collector_config:
-        scope = hashlib.sha256(json.dumps(collector_config, sort_keys=True).encode()).hexdigest()
-        cache_key = external_source_observation_cache_key(f"{provider}:{scope}", connection_id)
+    cache_key = external_source_observation_cache_key(provider, connection_id, collector_config)
     return get_live_probe_cache(
         cache_key,
-        ttl_seconds=ttl_seconds,
+        ttl_seconds=observation_ttl(provider),
         loader=lambda: read_external_source_observations(
             provider,
             connection_id=connection_id,
@@ -382,6 +426,15 @@ def cached_external_source_observations(
 
 __all__ = [
     "cached_external_source_observations",
+    "enabled_ingress_connections",
+    "external_peer_collection",
+    "external_subject_id",
+    "external_subject_states",
+    "ingress_probe_enabled",
+    "mapped_addresses",
+    "mapped_string",
+    "observation_ttl",
+    "resolve_subject_observation",
     "external_source_observation_cache_key",
     "external_source_observations_from_payload",
     "read_external_source_observations",

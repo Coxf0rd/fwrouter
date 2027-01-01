@@ -1,4 +1,4 @@
-"""Read-only checks that legacy admission candidates preserve native config."""
+"""Read-only checks that generation admission candidates preserve native config."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-def _legacy_xray_candidate_matches_active(active_path: Path, candidate_path: Path) -> bool:
+def _xray_candidate_matches_active(active_path: Path, candidate_path: Path) -> bool:
     """Prove a private Xray candidate is unchanged or only reorders disjoint per-user rules.
 
     The fallback is deliberately narrower than general Xray semantic equivalence:
@@ -163,7 +163,7 @@ def _legacy_xray_candidate_matches_active(active_path: Path, candidate_path: Pat
     return True
 
 
-def _legacy_mihomo_candidate_matches(active_path: Path, candidate_path: Path) -> bool:
+def _mihomo_candidate_matches(active_path: Path, candidate_path: Path) -> bool:
     """Compare a private admission candidate with active Mihomo without applying it.
 
     The builder records which previous FWRouter inbounds it removed from its
@@ -194,7 +194,7 @@ def _legacy_mihomo_candidate_matches(active_path: Path, candidate_path: Path) ->
     except (MihomoYamlError, OSError, ValueError, TypeError, RecursionError):
         return False
 
-    return _legacy_mihomo_documents_match(active, candidate)
+    return _mihomo_documents_match(active, candidate)
 
 
 def _fixed_listener_history_match(active_path: Path, candidate_path: Path) -> tuple[str, str, dict[str, Any]] | None:
@@ -210,7 +210,7 @@ def _fixed_listener_history_match(active_path: Path, candidate_path: Path) -> tu
         right = _parse_bounded_yaml_mapping(candidate_raw, comparison=True)
         field = "sanitized_managed_listeners"
         for meta in (left.get("fwrouter"), right.get("fwrouter")):
-            if not isinstance(meta, dict) or meta.get("sanitized_legacy_inbound_keys") != [] or field not in meta:
+            if not isinstance(meta, dict) or meta.get("removed_unsupported_inbound_keys") != [] or field not in meta:
                 return None
         # Compare every runtime tag, spelling and sequence position. The omitted
         # field is separately checked against a fresh sanitization below.
@@ -219,14 +219,14 @@ def _fixed_listener_history_match(active_path: Path, candidate_path: Path) -> tu
         del left, right, meta
         active = parse_mihomo_yaml_mapping(active_raw)
         candidate = parse_mihomo_yaml_mapping(candidate_raw)
-        if not _legacy_mihomo_documents_match(active, candidate):
+        if not _mihomo_documents_match(active, candidate):
             return None
         return hashlib.sha256(active_raw).hexdigest(), hashlib.sha256(candidate_raw).hexdigest(), active
     except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
-def _legacy_mihomo_documents_match(active: dict[str, Any], candidate: dict[str, Any]) -> bool:
+def _mihomo_documents_match(active: dict[str, Any], candidate: dict[str, Any]) -> bool:
     if not isinstance(active, dict) or not isinstance(candidate, dict):
         return False
 
@@ -241,7 +241,7 @@ def _legacy_mihomo_documents_match(active: dict[str, Any], candidate: dict[str, 
     # Existing active files may predate these provenance fields. If present,
     # require bounded string lists; never trust arbitrary YAML types here.
     provenance_fields = (
-        "sanitized_legacy_inbound_keys", "sanitized_managed_listeners",
+        "removed_unsupported_inbound_keys", "sanitized_managed_listeners",
     )
     for key in provenance_fields:
         candidate_value = candidate_meta.get(key)
@@ -264,13 +264,13 @@ def _legacy_mihomo_documents_match(active: dict[str, Any], candidate: dict[str, 
     except (TypeError, ValueError):
         return False
     provenance = {
-        "sanitized_legacy_inbound_keys": sanitization.get("removed_top_level_keys"),
+        "removed_unsupported_inbound_keys": sanitization.get("removed_top_level_keys"),
         "sanitized_managed_listeners": sanitization.get("removed_listener_names"),
     }
     # Legacy top-level inbound ports are live listeners in the active config.
     # Removing them changes runtime state, so their presence cannot be treated
     # as a provenance-only difference during proof admission.
-    if provenance["sanitized_legacy_inbound_keys"]:
+    if provenance["removed_unsupported_inbound_keys"]:
         return False
     if any(
         not isinstance(expected, list)

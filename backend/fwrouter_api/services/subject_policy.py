@@ -28,8 +28,6 @@ USER_OVERRIDE_TTL_DAYS = 7
 ADMIN_MODES_BY_SUBJECT_TYPE = {
     "lan": {"global", "direct", "selective", "vpn", "disabled"},
     "external_network_client": {"global", "direct", "selective", "vpn", "disabled"},
-    "tailscale": {"global", "direct", "selective", "vpn", "disabled"},
-    "tailscale_node": {"global", "direct", "selective", "vpn", "disabled"},
     "explicit_external_client": {"enabled", "direct", "selective", "vpn", "disabled"},
     "xray": {"enabled", "direct", "selective", "vpn", "disabled"},
     "host": {"direct", "vpn", "disabled"},
@@ -782,7 +780,7 @@ def _validate_subject_mode(
     ):
         return {
             "code": "SUBJECT_MODE_UNSUPPORTED",
-            "message": "Explicit Xray clients support only VPN or Disabled mode. Existing Direct mode remains enforced; legacy Selective mode is unsupported and blocked.",
+            "message": "Explicit Xray clients support only VPN or Disabled mode. Existing Direct mode remains enforced; Selective mode is unsupported and blocked.",
         }
     if subject_type == "fwrouter" and mode != "direct":
         return {

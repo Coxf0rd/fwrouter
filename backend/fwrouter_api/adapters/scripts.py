@@ -139,7 +139,7 @@ def default_allowlist() -> dict[str, ScriptSpec]:
     at runtime by ScriptRunner.run().
     """
 
-    return {
+    allowlist = {
         "dataplane_check": ScriptSpec(
             script_id="dataplane_check",
             argv=("/usr/local/libexec/fwrouter/dataplane-check.sh",),
@@ -175,20 +175,6 @@ def default_allowlist() -> dict[str, ScriptSpec]:
             requires_root=True,
             description="Apply generated FWRouter-owned nftables file.",
         ),
-        "tailscale_status": ScriptSpec(
-            script_id="tailscale_status",
-            argv=("/usr/bin/tailscale", "status", "--json"),
-            timeout_seconds=20,
-            requires_root=False,
-            description="Read Tailscale status JSON.",
-        ),
-        "docker_ps": ScriptSpec(
-            script_id="docker_ps",
-            argv=("/usr/bin/docker", "ps", "--format", "json"),
-            timeout_seconds=20,
-            requires_root=False,
-            description="Read Docker container inventory.",
-        ),
         "docker_inventory": ScriptSpec(
             script_id="docker_inventory",
             argv=("/usr/bin/python3", "/usr/local/libexec/fwrouter/docker-inventory.py"),
@@ -202,13 +188,6 @@ def default_allowlist() -> dict[str, ScriptSpec]:
             timeout_seconds=20,
             requires_root=False,
             description="Read running host service inventory through a restricted helper.",
-        ),
-        "traffic_collect": ScriptSpec(
-            script_id="traffic_collect",
-            argv=("/usr/local/libexec/fwrouter/traffic-collect.sh",),
-            timeout_seconds=20,
-            requires_root=True,
-            description="Collect FWRouter traffic counters as structured JSON.",
         ),
         "xray_traffic_collect": ScriptSpec(
             script_id="xray_traffic_collect",
@@ -225,6 +204,12 @@ def default_allowlist() -> dict[str, ScriptSpec]:
             description="Read systemd unit status.",
         ),
     }
+    from fwrouter_api.core.private import load_family
+    for private_spec in load_family("script"):
+        if not isinstance(private_spec, ScriptSpec) or private_spec.script_id in allowlist:
+            raise ScriptRunnerError("Invalid or duplicate private script specification.")
+        allowlist[private_spec.script_id] = private_spec
+    return allowlist
 
 
 DEFAULT_SCRIPT_RUNNER = ScriptRunner()
