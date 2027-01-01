@@ -2759,6 +2759,7 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
         "negotiation", "response", "unexpected", "timeout", "timed_out", "certificate", "resolver",
         "quic_response", "connection", "empty_response", "tls", "cert", "ssl", "ech", "http",
         "blocked", "aborted", "network", "tcp_missing", "udp_missing", "tcp_wrong_peer",
+        "ssl_protocol_error", "ssl_version", "ssl_bad_record",
         "udp_wrong_peer", "redir", "tproxy", "no_tcp", "no_udp", "no_reply",
     }
     for prop in case.findall("./properties/property[@name='browser_path_failures']"):

@@ -148,7 +148,8 @@ def _probe(root: Path, endpoint: dict, server: http.server.ThreadingHTTPServer, 
             except Error as exc:
                 reason = "tls"
                 for code in ("NAME_NOT_RESOLVED", "DNS", "ADDRESS_UNREACHABLE", "CONNECTION", "EMPTY_RESPONSE",
-                             "TIMED_OUT", "CERT", "SSL", "ECH", "HTTP", "BLOCKED", "ABORTED", "NETWORK"):
+                             "TIMED_OUT", "CERT", "SSL_PROTOCOL_ERROR", "SSL_VERSION", "SSL_BAD_RECORD",
+                             "SSL", "ECH", "HTTP", "BLOCKED", "ABORTED", "NETWORK"):
                     if "ERR_" + code in str(exc):
                         reason = code.lower()
                         break

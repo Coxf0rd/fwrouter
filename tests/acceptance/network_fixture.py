@@ -1289,6 +1289,30 @@ class _TLSStream(socketserver.BaseRequestHandler):
             return
 
 
+class _QuicRelay(_BoundedUDPServer):
+    """Keep a single browser flow's datagrams on the same client-side NAT mapping."""
+    peer: tuple[str, int] | None = None
+    sender: socket.socket | None = None
+
+    def forward(self, peer: tuple[str, int], packet: bytes) -> None:
+        # UDPServer dispatches serially. A new browser must get a fresh mapping
+        # after policy changes, even when the previous mapping is still alive.
+        if self.peer != peer:
+            current = self.sender
+            self.sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sender.bind((CLIENT_IP, 0))
+            self.peer = peer
+            if current is not None:
+                current.close()
+        self.sender.sendto(packet, (SERVICE_VIP, 8443))
+        _BROWSER_RELAY["udp"] += 1
+
+    def server_close(self) -> None:
+        if self.sender is not None:
+            self.sender.close()
+        super().server_close()
+
+
 class _QuicInitial(socketserver.BaseRequestHandler):
     """Check only the public QUIC v1 Initial header. Never retain datagrams."""
     def handle(self) -> None:
@@ -1297,9 +1321,7 @@ class _QuicInitial(socketserver.BaseRequestHandler):
             return
         peer = self.client_address[0]
         if self.server.server_address[0] == CLIENT_IP and peer == ROUTER_LAN_IP:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                sender.sendto(packet, (SERVICE_VIP, 8443))
-                _BROWSER_RELAY["udp"] += 1
+            self.server.forward(self.client_address, packet)
         elif self.server.server_address[0] == SERVICE_VIP and peer in _QUIC_PEERS:
             _QUIC_PEERS[peer] += 1
 
@@ -1890,10 +1912,12 @@ def _start_xray(profile: dict[str, Any]) -> _XrayRuntime:
     if checked.returncode:
         raise FixtureError("pinned endpoint Xray config test failed: " + _redact(checked.stderr))
     try:
+        # The fixture terminates TLS before forwarding HTTP. Raw downlink
+        # splice would bypass the inbound TLS writer on this test endpoint.
         process = subprocess.Popen((str(XRAY_PATH), "run", "-config", str(xray_config)),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.PIPE, close_fds=True, start_new_session=True,
-                                   env=FIXED_ENV, cwd=OWNED_ROOT)
+                                   env={**FIXED_ENV, "xray.buf.splice": "disable"}, cwd=OWNED_ROOT)
         return _XrayRuntime(process, xray["sha256"])
     except OSError as exc:
         raise FixtureError("pinned endpoint Xray process could not start") from exc
@@ -2017,7 +2041,7 @@ def _serve(role: str, profile: dict[str, Any]) -> None:
     elif role == "client":
         server = _BoundedHTTPServer((CLIENT_IP, CLIENT_CONTROL_PORT), _ClientHandler)
         secure = _BoundedHTTPServer((CLIENT_IP, 443), _TLSStream)
-        initial = _BoundedUDPServer((CLIENT_IP, 8443), _QuicInitial)
+        initial = _QuicRelay((CLIENT_IP, 8443), _QuicInitial)
         for listener in (secure, initial):
             threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:
