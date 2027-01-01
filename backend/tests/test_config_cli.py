@@ -613,11 +613,8 @@ def test_clients_summary_reads_serialized_subject_sample(monkeypatch, capsys, tm
     monkeypatch.setattr(state_projection, "build_runtime_enforcement_state", lambda: {
         "supported_modes": {"direct": True, "vpn": False, "selective": False},
     })
-    monkeypatch.setattr(
-        state_projection, "cached_external_source_observations",
-        lambda provider: {"ok": True, "provider": provider, "provider_connection_id": None, "by_subject_id": {}},
-    )
-
+    # The sample references an absent connection. Exercise the normal
+    # per-connection lookup against the empty test database.
     fixtures = [
         # Highest priority but deleted, therefore not part of the ten-row window.
         ("lan", "lan_client", "native", "direct", "clean", 1, 1),

@@ -414,7 +414,11 @@ def test_secondary_ui_does_not_attribute_default_health_to_a_possible_replacemen
         assert servers["activeServerId"] is None
         assert "vpnState" not in servers["routing"]
 
+    # An unassigned connection cannot claim either runtime.
     connections.append({"connection_type": "external_vpn_module", "replacement_target": ""})
+    health = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
+    assert health["vpn"]["state"] == "ok" and health["clients"]["state"] == "ok"
+    connections[0]["replacement_target"] = "mihomo"
     health = client.get("/api/v2/ui-next/api/health").json()["data"]["components"]
     assert health["vpn"]["state"] == "unknown" and health["clients"]["state"] == "ok"
     connections.append({"connection_type": "external_vpn_module", "replacement_target": "xray"})
@@ -695,6 +699,13 @@ def test_rules_default_requires_consistent_saved_evidence(
 
 
 def test_audit_window_is_independent_bounded_and_projected() -> None:
+    import json
+    from fwrouter_api.services.events import EVENT_SCHEMA_VERSION
+
+    def details(category, **fields):
+        return json.dumps({"schema_version": EVENT_SCHEMA_VERSION, "event_category": category,
+                           "event_code": f"fixture.{category}", **fields})
+
     from _test_support import database_table_snapshot
     from fwrouter_api.db.connection import db_session
 
@@ -708,11 +719,10 @@ def test_audit_window_is_independent_bounded_and_projected() -> None:
             "VALUES (?, ?, ?, ?, ?)",
             [
                 (audit_id, private_fixture, private_fixture,
-                 '{"event_category":"audit","actor":"fixture-private-audit-value",'
-                 '"action":"fixture-private-audit-value","result":"fixture-private-audit-value"}', audit_time),
-                *((f"fixture-routine-{i}", "routine", "Routine", '{"event_category":"operational"}',
+                 details("audit", actor=private_fixture, action=private_fixture, result=private_fixture), audit_time),
+                *((f"fixture-routine-{i}", "routine", "Routine", details("operational"),
                    "2024-01-02 10:00:00") for i in range(101)),
-                *((f"fixture-earlier-audit-{i}", "audit", "Audit", '{"event_category":"audit"}',
+                *((f"fixture-earlier-audit-{i}", "audit", "Audit", details("audit"),
                    "2024-01-01 09:00:00") for i in range(100)),
             ],
         )
@@ -731,6 +741,7 @@ def test_audit_window_is_independent_bounded_and_projected() -> None:
     general_data = general.json()["data"]
     assert set(general_data) == {"items", "complete"}
     assert general_data["complete"] is True
+    assert len(general_data["items"]) == 100
     assert all(row["id"] != audit_row["id"] for row in general_data["items"])
     scoped_data = audit.json()["data"]
     assert set(scoped_data) == {"items", "complete", "window"}

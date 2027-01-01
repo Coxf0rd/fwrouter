@@ -3,10 +3,10 @@ from fwrouter_api.services.external_provider_registry import (
 )
 
 
-def test_external_ingress_contracts_are_registered_generically() -> None:
+def test_external_ingress_contracts_are_registered_generically(mesh_ingress) -> None:
     from fwrouter_api.services.external_provider_registry import external_ingress_provider_contracts
     contracts = external_ingress_provider_contracts()
-    assert contracts
+    assert contracts == [mesh_ingress]
     for contract in contracts:
         assert contract["subject_type"] == "external_network_client"
         assert isinstance(contract["provider"], str) and contract["provider"]

@@ -526,6 +526,13 @@ def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path
         reasons.append("known hosted-runner image marker is missing")
     if env.get("DOCKER_HOST"):
         reasons.append("remote Docker daemon endpoint is forbidden")
+    # Diagnose new hosted VM naming patterns without exposing a machine name.
+    name = facts.get("hostname")
+    if (reasons == ["unrecognized hosted runner identity"] and isinstance(name, str)
+            and re.fullmatch(r"[a-zA-Z0-9-]{1,63}", name)):
+        prefix = next((p for p in ("runnervm", "runner", "fv-az") if name.lower().startswith(p)), "")
+        shape = re.sub("[a-z]", "a", re.sub("[0-9]", "0", name[len(prefix):].lower()))
+        reasons[0] += f" (shape={prefix}{shape})"
     return reasons
 
 
@@ -2689,6 +2696,25 @@ def _admin_autolist_sample(case: ET.Element) -> dict[str, int] | None:
     return dict(zip(("click_to_candidate_visible_ms", "api_gets", "dom_rows"), values, strict=True))
 
 
+def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
+    """Publish only known test locations and fixed categories, never assertion values."""
+    text = "\n".join(child.text or "" for child in case if child.tag in {"failure", "error"})
+    matches = re.findall(r"(?m)^(?:/workspace/)?tests/application_acceptance/([a-zA-Z0-9_]+\.py):([1-9][0-9]{0,4}):", text)
+    known = {p.name for p in (ROOT / "tests/application_acceptance").glob("*.py")}
+    categories = {
+        "AssertionError", "AttributeError", "KeyError", "TypeError", "ValueError", "TimeoutError",
+        "PermissionError", "RuntimeError", "FileNotFoundError", "ConnectionRefusedError", "OperationalError",
+        "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME", "XRAY_GENERATION_CHECKPOINT_FAILED",
+        "XRAY_GENERATION_RECOVERY_FAILED", "XRAY_GENERATION_APPLY_FAILED", "XRAY_GENERATION_FINAL_APPLY_FAILED",
+        "XRAY_GENERATION_STALE_BEFORE_PUBLICATION", "XRAY_GENERATION_RUNTIME_READBACK_FAILED",
+        "XRAY_GENERATION_TRANSITION_APPLY_FAILED", "SUBSCRIPTION_INVENTORY_GENERATION_UNVERIFIED",
+    }
+    return {
+        "frames": [f"{file}:{line}" for file, line in matches if file in known][-5:],
+        "categories": sorted(categories.intersection(re.findall(r"\b[A-Za-z_]+\b", text))),
+    }
+
+
 def validate_junit(path: Path, suite: str) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_RECEIPT_BYTES:
         raise NotRun("acceptance JUnit receipt is missing or exceeds its bound")
@@ -2728,6 +2754,9 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
         raise NotRun("JUnit acceptance node IDs do not match the selected suite contract")
     result = {"tests": len(cases), "failures": failures, "errors": errors,
               "skipped": skipped, "nodeids": sorted(nodeids), "node_status": statuses}
+    if failures or errors:
+        result["failure_sites"] = {key: _failure_sites(case) for key, case in zip(nodeids, cases, strict=True)
+                                   if statuses[key] == "failed"}
     if browser_resources:
         result["browser_resource_diagnostics"] = browser_resources
     if admin_sample is not None:

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_commit": "cde94d7dcc23516fff4f1471550bf0307ef88849",
+  "source_commit": "6eaf6845c991f788a3f535dbafdeb90f71277b40",
   "inventory_method": "Base commit plus reviewed dev changes identified by the source digests. Expanded FastAPI effective route table in app registration order, recursively resolving deferred APIRouter includes; compared to OpenAPI operations while retaining schema-hidden framework routes. Effective FastAPI dependency graphs and app/router/include/route declarations are recorded where exposed.",
   "counts": {
     "router_includes": 26,
@@ -1687,7 +1687,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/subscription.py",
-      "sha256": "f715356eca9945c717e7889271f4c65dcd1ca5cb03d8f50284b85bd35124420f"
+      "sha256": "d2fbc8fffa9291151a495e65d41a7f32d70569848c04d62e5635217d5a3b584f"
     },
     {
       "path": "backend/fwrouter_api/routes/system.py",
@@ -1719,7 +1719,7 @@
     },
     {
       "path": "backend/fwrouter_api/routes/xray.py",
-      "sha256": "6c87d6bd0c31ce33b268ca66e24dbafc8663aa272d864f308f63177067b7c529"
+      "sha256": "46e4c4fec7d0ddbea2e43e1fd55706a5838c19de0037a3af3fbe1d24d3236a2f"
     }
   ],
   "admission_contracts": [
@@ -1776,11 +1776,11 @@
       "files": [
         {
           "path": "backend/fwrouter_api/routes/xray.py",
-          "sha256": "6c87d6bd0c31ce33b268ca66e24dbafc8663aa272d864f308f63177067b7c529"
+          "sha256": "46e4c4fec7d0ddbea2e43e1fd55706a5838c19de0037a3af3fbe1d24d3236a2f"
         },
         {
           "path": "backend/fwrouter_api/services/xray_subscription_service.py",
-          "sha256": "e06dc0046392eeafa265f34b8d304e60e6d8c7c2cd48c41d69582eb1b6ace1e4"
+          "sha256": "32e5dc973a335187e4c7602e565a3470470356101ac37f49b822be0769ed2df1"
         },
         {
           "path": "backend/fwrouter_api/services/subscription_profiles.py",

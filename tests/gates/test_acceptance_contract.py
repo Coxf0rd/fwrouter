@@ -7165,6 +7165,18 @@ class AcceptanceContractTests(unittest.TestCase):
         launcher.mark_cleanup_unconfirmed(receipt, "synthetic")
         self.assertEqual("NOTRUN", receipt["status"])
 
+    def test_failure_sites_are_bounded_and_exclude_free_text(self):
+        case = ET.Element("testcase")
+        ET.SubElement(case, "failure").text = (
+            "tests/application_acceptance/unknown.py:8: AssertionError: private value\n"
+            + "/workspace/tests/application_acceptance/conftest.py:12: in setup\n" * 7
+            + "XRAY_GENERATION_CHECKPOINT_FAILED: synthetic-private-value"
+        )
+        self.assertEqual(launcher._failure_sites(case), {
+            "frames": ["conftest.py:12"] * 5,
+            "categories": ["AssertionError", "XRAY_GENERATION_CHECKPOINT_FAILED"],
+        })
+
     def test_junit_requires_exact_suite_node_ids_without_skips_or_duplicates(self):
         suites = ("functional-ordinary", "recovery", "reentry-diagnostic",
                   "identity-diagnostic", "runtime-scale-diagnostic")
