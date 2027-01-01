@@ -213,13 +213,34 @@
       ]
     },
     {
-      "glob": "backend/scripts/bootstrap-state.sh",
+      "glob": "backend/scripts/*.sh",
       "domains": [
         "installer",
         "core",
         "runtime",
+        "maintenance",
+        "rules",
+        "network",
         "mihomo",
         "xray"
+      ]
+    },
+    {
+      "glob": "backend/scripts/linux-live-acceptance.sh",
+      "domains": [
+        "application-acceptance"
+      ],
+      "required_native": [
+        "tests/application_acceptance/test_packet_dataplane.py"
+      ]
+    },
+    {
+      "glob": "integrations/**",
+      "domains": [
+        "core",
+        "installer",
+        "api-contract",
+        "ui"
       ]
     },
     {
