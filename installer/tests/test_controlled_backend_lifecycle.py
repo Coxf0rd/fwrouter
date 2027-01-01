@@ -1211,6 +1211,16 @@ def test_stale_backend_export_entry_blocks_resume_before_dependents_start(
     assert gateway not in systemd.active
 
 
+def test_nested_private_adapters_block_backend_exchange_before_copy(tmp_path: Path) -> None:
+    source, _ = _paths(tmp_path)
+    local = source / "fwrouter_api/.private/site.py"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"LOCAL = True")
+    with pytest.raises(lifecycle.LifecycleError, match="private adapters"):
+        lifecycle._backend_manifest(source)
+    assert local.read_bytes() == b"LOCAL = True"
+
+
 def test_installer_exclusions_do_not_count_as_stale_backend_export(tmp_path: Path) -> None:
     gateway = "fwrouter-xray-sub-gateway.service"
     systemd = FakeSystemd({"fwrouter-api.service", gateway})

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptResult, ScriptRunnerError
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
+from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.artifacts import decode_artifact_json
@@ -342,6 +344,7 @@ def _external_ingress_records(
                     "collected_at": _utc_timestamp(),
                 },
                 detail={
+                    "stable_key": stable,
                     "node_id": node_id or None,
                     "provider_node_id": node_id or None,
                     "provider_ip": provider_ip or None,
@@ -461,8 +464,114 @@ def _xray_records() -> list[SubjectInventoryRecord]:
     return records
 
 
-def _upsert_subject(record: SubjectInventoryRecord) -> None:
+class ExternalSubjectConnectionAssignmentError(ValueError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@xray_writer_guarded
+def assign_external_subject_connection(
+    subject_id: str, connection_id: str, stable_key: str | None = None,
+) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import _get_external_connection, ingress_owner_kind
+    from fwrouter_api.services.ui_display_settings_common import _slugify_system_id
+    from fwrouter_api.services.system_subject_migration import move_external_subject_identity
+    from fwrouter_api.services.subscription import _subscription_inventory_checkpoint_write_gate
+
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
+        raise ExternalSubjectConnectionAssignmentError("EXTERNAL_CONNECTION_ID_INVALID")
+    gate = _subscription_inventory_checkpoint_write_gate()
+    if gate.get("ok") is not True:
+        raise ExternalSubjectConnectionAssignmentError(str(gate.get("error_code") or "XRAY_GENERATION_RECOVERY_REQUIRED"))
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        owner = _get_external_connection(connection, connection_id)
+        if not owner or owner.get("connection_type") != "external_network_source":
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_NETWORK_SOURCE_NOT_FOUND")
+        row = connection.execute(
+            """SELECT subject_type, implementation_kind, stable_key, metadata_json FROM subjects
+               WHERE subject_id=? AND is_deleted=0""", (subject_id,),
+        ).fetchone()
+        if row is None:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_NOT_FOUND")
+        if row["subject_type"] != EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_TYPE_UNSUPPORTED")
+        if ingress_owner_kind(owner) != row["implementation_kind"]:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_IMPLEMENTATION_MISMATCH")
+        try:
+            metadata = decode_artifact_json(row["metadata_json"] or "{}")
+        except ValueError as exc:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_METADATA_INVALID") from exc
+        if not isinstance(metadata, dict):
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_METADATA_INVALID")
+        current = _slugify_system_id(metadata.get("connection_id"))
+        if current and current != connection_id:
+            previous = _get_external_connection(connection, current)
+            if ingress_owner_kind(previous) == row["implementation_kind"]:
+                raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_CONNECTION_CONFLICT")
+        provider = str(owner["runtime_type"]).strip().lower()
+        detail = metadata.get("detail") if isinstance(metadata.get("detail"), dict) else {}
+        source = detail.get("source") if isinstance(detail.get("source"), dict) else {}
+        previous_provider = str(metadata.get("provider") or source.get("provider") or "").strip().lower()
+        if previous_provider and previous_provider != provider:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_PROVIDER_MISMATCH")
+        known = str(detail.get("stable_key") or source.get("stable_key")
+                    or detail.get("provider_node_id") or detail.get("node_id") or "").strip()
+        if not known and row["stable_key"] != subject_id:
+            known = row["stable_key"]
+        if stable_key and known and stable_key.strip() != known:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_CONFLICT")
+        key = known or (stable_key or "").strip()
+        new_id = external_subject_id(connection_id, key)
+        if not new_id:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_REQUIRED")
+        if current == connection_id and subject_id.startswith(connection_id + ":") and subject_id != new_id:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_CONFLICT")
+        metadata.update(connection_id=connection_id, provider=provider, detail={**detail, "stable_key": key})
+        try:
+            move_external_subject_identity(connection, subject_id, new_id)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_IDENTITY_CONFLICT") from exc
+        connection.execute(
+            "UPDATE subjects SET metadata_json=json(?), updated_at=CURRENT_TIMESTAMP WHERE subject_id=?",
+            (_json_dumps(metadata), new_id),
+        )
+    from fwrouter_api.services.subjects import get_subject
+
+    return get_subject(new_id) or {}
+
+
+def _upsert_subject(record: SubjectInventoryRecord) -> bool:
+    with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT subject_type, implementation_kind, metadata_json FROM subjects WHERE subject_id = ?",
+            (record.subject_id,),
+        ).fetchone()
+        if existing is not None:
+            incoming_kind = record.implementation_kind or record.subject_type
+            if (
+                str(existing["subject_type"] or "") != record.subject_type
+                or str(existing["implementation_kind"] or "") != incoming_kind
+            ):
+                return False
+            if record.subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES:
+                try:
+                    existing_metadata = decode_artifact_json(existing["metadata_json"] or "{}")
+                except ValueError:
+                    return False
+                if not isinstance(existing_metadata, dict):
+                    return False
+                existing_connection_id = str(existing_metadata.get("connection_id") or "").strip()
+                # Two raw node IDs can normalize to the same subject ID.
+                detail = existing_metadata.get("detail")
+                prior = detail.get("stable_key") if isinstance(detail, dict) else None
+                if prior and prior != record.detail.get("stable_key"):
+                    return False
+                incoming_connection_id = str(record.metadata.get("connection_id") or "").strip()
+                if not incoming_connection_id or existing_connection_id != incoming_connection_id:
+                    return False
         connection.execute(
             """
             INSERT INTO subjects (
@@ -526,7 +635,7 @@ def _upsert_subject(record: SubjectInventoryRecord) -> None:
 
         table_name = DETAIL_TABLE_BY_TYPE.get(record.subject_type)
         if table_name is None:
-            return
+            return True
         detail = dict(record.detail)
         detail["subject_id"] = record.subject_id
         columns = ", ".join(detail.keys())
@@ -544,6 +653,7 @@ def _upsert_subject(record: SubjectInventoryRecord) -> None:
             """,
             tuple(_sql_value(value) for value in detail.values()),
         )
+    return True
 
 
 def _mark_missing_subjects(
@@ -914,8 +1024,16 @@ def sync_subject_inventory(
     for subject_type, records in records_by_type.items():
         seen_subject_ids: set[str] = set()
         seen_by_connection_id: dict[str, set[str]] = {}
+        accepted_count = 0
         for record in records:
-            _upsert_subject(record)
+            if not _upsert_subject(record):
+                warnings.append({
+                    "source": "subject_inventory",
+                    "error_code": "SUBJECT_IDENTITY_CONFLICT",
+                    "message": "A subject identity collides with an existing subject owner.",
+                })
+                continue
+            accepted_count += 1
             seen_subject_ids.add(record.subject_id)
             record_connection_id = str(record.metadata.get("connection_id") or "").strip()
             if record_connection_id:
@@ -940,11 +1058,14 @@ def sync_subject_inventory(
                 )
                 if tombstoned:
                     tombstoned_counts[subject_type] = tombstoned
-        synced_counts[subject_type] = len(records)
+        synced_counts[subject_type] = accepted_count
         seen_by_type[subject_type] = seen_subject_ids
 
     result = {
-        "ok": not any(item["error_code"].endswith("_ERROR") for item in warnings if "error_code" in item),
+        "ok": not any(
+            str(item["error_code"]).endswith(("_ERROR", "_CONFLICT"))
+            for item in warnings if "error_code" in item
+        ),
         "requested_by": requested_by,
         "synced_counts": synced_counts,
         "stale_counts": stale_counts,

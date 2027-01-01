@@ -215,8 +215,31 @@ def connect() -> sqlite3.Connection:
         raise
 
 
+_READ_SNAPSHOT: ContextVar[sqlite3.Connection | None] = ContextVar("fwrouter_read_snapshot", default=None)
+
+
+@contextmanager
+def readonly_db_snapshot() -> Iterator[None]:
+    """Pin nested synchronous db_session reads to the same SQLite snapshot."""
+    with readonly_db_session_scope():
+        if _READ_SNAPSHOT.get() is not None:
+            yield
+            return
+        with db_session() as connection:
+            connection.execute("BEGIN")
+            token = _READ_SNAPSHOT.set(connection)
+            try:
+                yield
+            finally:
+                _READ_SNAPSHOT.reset(token)
+
+
 @contextmanager
 def db_session() -> Iterator[sqlite3.Connection]:
+    snapshot = _READ_SNAPSHOT.get()
+    if snapshot is not None:
+        yield snapshot
+        return
     connection = connect()
     try:
         yield connection

@@ -18,6 +18,10 @@ from fwrouter_api.services.subject_policy import (
     get_subject_with_effective_state,
     list_subjects_with_effective_state,
 )
+from fwrouter_api.services.subject_inventory import (
+    ExternalSubjectConnectionAssignmentError,
+    assign_external_subject_connection,
+)
 from fwrouter_api.services.subjects import SubjectAliasRejected, find_subject_by_ip, update_subject_alias
 from fwrouter_api.services.subject_proxy_get import check_subject_proxy_get
 
@@ -67,6 +71,11 @@ class SubjectProxyGetRequest(BaseModel):
     timeout_ms: int = Field(default=10000, ge=1000, le=30000)
 
 
+class ExternalSubjectConnectionAssignmentRequest(BaseModel):
+    connection_id: str
+    stable_key: str | None = None
+
+
 def _client_ip_from_request(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip") or ""
     if forwarded:
@@ -105,6 +114,21 @@ def get_subject_endpoint(subject_id: str) -> ApiResponse:
             },
         )
 
+    return ApiResponse(ok=True, data={"subject": subject})
+
+
+@router.put("/subjects/{subject_id}/external-connection", response_model=ApiResponse, summary='Assign External Subject Connection')
+def assign_external_subject_connection_endpoint(
+    subject_id: str,
+    request: ExternalSubjectConnectionAssignmentRequest,
+) -> ApiResponse:
+    try:
+        subject = assign_external_subject_connection(subject_id, request.connection_id, request.stable_key)
+    except ExternalSubjectConnectionAssignmentError as exc:
+        return ApiResponse(ok=False, data={}, error={
+            "code": exc.code,
+            "message": "External client connection assignment was not accepted.",
+        })
     return ApiResponse(ok=True, data={"subject": subject})
 
 

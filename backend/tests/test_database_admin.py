@@ -206,8 +206,8 @@ def test_rebuild_control_plane_database_restores_snapshot(
             ),
         )
 
-    exported = export_control_plane_snapshot(include_secrets=False, write_file=True)
-    snapshot_path = exported["file_path"]
+    public = export_control_plane_snapshot(include_secrets=False, write_file=True)
+    snapshot_path = export_control_plane_snapshot(include_secrets=True, write_file=True)["file_path"]
 
     monkeypatch.setattr(
         "fwrouter_api.services.subject_inventory._run_script",
@@ -230,6 +230,9 @@ def test_rebuild_control_plane_database_restores_snapshot(
     )
 
     with offline_maintenance_test_lease(monkeypatch):
+        blocked = rebuild_control_plane_database(file_path=public["file_path"], requested_by="pytest")
+        assert blocked["error"]["code"] == "IMPORT_EXTERNAL_OWNER_CONFLICT"
+        assert not list((get_settings().paths.state_dir / "backups").glob("*.bak"))
         result = rebuild_control_plane_database(
             file_path=snapshot_path,
             normalize_runtime_state=True,
@@ -242,12 +245,13 @@ def test_rebuild_control_plane_database_restores_snapshot(
 
     with db_session() as connection:
         subject = connection.execute(
-            "SELECT subject_id, subject_type, applied_mode FROM subjects WHERE subject_id = ?",
+            "SELECT subject_id, subject_type, applied_mode, metadata_json FROM subjects WHERE subject_id = ?",
             ("mesh-node:test-peer",),
         ).fetchone()
 
     assert subject is not None
     assert subject["subject_type"] == "external_network_client"
+    assert json.loads(subject["metadata_json"])["connection_id"] == "connection-a"
     assert subject["applied_mode"] is None
 
 

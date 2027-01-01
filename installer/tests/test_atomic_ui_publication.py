@@ -147,6 +147,12 @@ class AtomicUiPublicationTests(unittest.TestCase):
         protected = target / "var/lib/fwrouter-v2/operator-data"
         protected.parent.mkdir(parents=True)
         protected.write_bytes(b"user data must survive source cleanup")
+        local = source / ".private/adapters/demo/__init__.py"
+        retained = target / "etc/fwrouter/private/adapters/demo/__init__.py"
+        for path in (local, retained):
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_bytes(b"LOCAL = True")
+            path.chmod(0o600)
         with self.assertRaisesRegex(ui_publication.PublicationError, "installed backend does not match"):
             ui_publication.publish(source / "ui", active, source / "backend", target / "opt/fwrouter-api")
         result = subprocess.run(
@@ -158,6 +164,10 @@ class AtomicUiPublicationTests(unittest.TestCase):
         self.assertFalse(retired.exists())
         self.assertEqual((active / "index.html").read_text(), "new immutable ui\n")
         self.assertEqual(protected.read_bytes(), b"user data must survive source cleanup")
+        for path in (local, retained):
+            self.assertEqual(path.read_bytes(), b"LOCAL = True")
+            self.assertEqual(stat_mode(path), 0o600)
+        self.assertFalse((target / "opt/fwrouter-api/.private").exists())
 
     def test_ui_only_installer_avoids_backend_post_actions(self) -> None:
         source, target, active = self._actual_installer_fixture()

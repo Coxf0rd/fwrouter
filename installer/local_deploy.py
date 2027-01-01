@@ -4403,9 +4403,14 @@ def _stable_service_state(paths: Paths, lifecycle) -> None:
 
 
 DEPLOYMENT_LEGACY_SCHEMA27 = "legacy_migrated_schema27_manual_ping_additive"
+DEPLOYMENT_LEGACY_SCHEMA27_PROFILES = (
+    "legacy_migrated_schema27_from_7",
+    "legacy_migrated_schema27_from_10_or_11",
+    DEPLOYMENT_LEGACY_SCHEMA27,
+)
 
 _READ_INSTALLED_SCHEMA27 = """
-import json, sqlite3, sys
+import inspect, json, sqlite3, sys
 from pathlib import Path
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.cli import _validate_database_path
@@ -4418,7 +4423,9 @@ with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5) as db:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
-    schema = inspect_database_schema(db)
+    kwargs = ({"allow_legacy_schema27_profiles": True}
+              if "allow_legacy_schema27_profiles" in inspect.signature(inspect_database_schema).parameters else {})
+    schema = inspect_database_schema(db, **kwargs)
     if (not schema["ok"] or str(schema["actual_schema_version"]) != "27"
             or schema.get("compatibility_profile") != sys.argv[2]
             or [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]
@@ -4444,27 +4451,31 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
     base = [python, "-I", "-B"]
     installed = [*base, "-m", "fwrouter_api.cli"]
     candidate = [*base, "-c", source_cli, str(source / "backend"), database]
-    legacy = False
+    legacy_profile = None
     for label, entry in (("installed", installed), ("selected", candidate)):
         result = _run([*entry, *canonical], timeout=120, host_environment=True)
         payload = _json_object(result.stdout)
-        if not result.returncode and payload == expected and not legacy:
+        if not result.returncode and payload == expected and legacy_profile is None:
             continue
-        if label == "installed" and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}:
-            # D1 has the exact profile inspector but predates the explicit
-            # compatibility command. Keep this independent installed-side test.
-            readback = _run([*base, "-c", _READ_INSTALLED_SCHEMA27, database, DEPLOYMENT_LEGACY_SCHEMA27],
-                            timeout=120, host_environment=True)
-            legacy = not readback.returncode and _json_object(readback.stdout) == {
-                "ok": True, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27}
-            if legacy:
+        if (legacy_rollback and label == "installed"
+                and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}):
+            # Keep an independent read-only installed-side check for supported
+            # historical schema-27 DDL, including rollback from old backend code.
+            for profile in DEPLOYMENT_LEGACY_SCHEMA27_PROFILES:
+                readback = _run([*base, "-c", _READ_INSTALLED_SCHEMA27, database, profile],
+                                timeout=120, host_environment=True)
+                if not readback.returncode and _json_object(readback.stdout) == {
+                        "ok": True, "compatibility_profile": profile}:
+                    legacy_profile = profile
+                    break
+            if legacy_profile is not None:
                 continue
-        if label == "selected" and legacy:
+        if label == "selected" and legacy_profile is not None:
             compatibility = _run([*entry, "database", "preflight", "--expected-schema", "27",
-                                  "--compatibility-profile", DEPLOYMENT_LEGACY_SCHEMA27],
+                                  "--compatibility-profile", legacy_profile],
                                  timeout=120, host_environment=True)
             if not compatibility.returncode and _json_object(compatibility.stdout) == {
-                    **expected, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27,
+                    **expected, "compatibility_profile": legacy_profile,
                     "integrity": "ok", "foreign_key_violations": 0}:
                 continue
             # A pinned historical rollback can predate the CLI subcommand.
@@ -4473,16 +4484,16 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
                 historical_reader = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                                      + _READ_INSTALLED_SCHEMA27)
                 historical = _run([*base, "-c", historical_reader, str(source / "backend"),
-                                   database, DEPLOYMENT_LEGACY_SCHEMA27], timeout=120, host_environment=True)
+                                   database, legacy_profile], timeout=120, host_environment=True)
                 if not historical.returncode and _json_object(historical.stdout) == {
-                        "ok": True, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27}:
+                        "ok": True, "compatibility_profile": legacy_profile}:
                     continue
         reason = payload.get("error_code")
         if (not isinstance(reason, str) or not reason.startswith("DATABASE_")
                 or len(reason) > 100 or not reason.replace("_", "").isalnum()):
             reason = "DATABASE_SCHEMA_PREFLIGHT_UNVERIFIED"
         raise DeploymentError(f"Database preflight ({label}) {reason}. The schema or compatibility profile could not be verified.")
-    return DEPLOYMENT_LEGACY_SCHEMA27 if legacy else "canonical"
+    return legacy_profile or "canonical"
 
 
 def _verify_layout_ownership(paths: Paths, source: Path, lifecycle) -> None:
@@ -4826,13 +4837,8 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
     path = Path(recovery["backup_path"])
     try:
         python = lifecycle._verified_backend_interpreter()
-        script = (
-            "import sys; from pathlib import Path; "
-            "from fwrouter_api.services.database_admin import _validate_database_file, _hash_regular_file; "
-            "p = Path(sys.argv[1]); schema = _validate_database_file(p); "
-            "raise SystemExit(0 if schema.get('compatibility_profile') in (None, sys.argv[3]) and _hash_regular_file(p) == sys.argv[2] else 1)"
-        )
-        verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
+        verified = _run([str(python), "-I", "-B", "-c", _READ_BACKUP_SNAPSHOT, str(path),
+                         DEPLOYMENT_LEGACY_SCHEMA27, recovery["backup_sha256"]],
                         timeout=180, host_environment=True)
         after = _recovery_backup_stamp(paths, policy, old_manifest)
         if verified.returncode or after != before:
@@ -4898,10 +4904,9 @@ def _sqlite_backup_command(lifecycle, script: str, *args: str) -> dict:
 
 
 _READ_BACKUP_SNAPSHOT = """
-import json, sqlite3, sys
+import inspect, json, sqlite3, sys
 from pathlib import Path
 from fwrouter_api.db.schema_state import inspect_database_schema
-from fwrouter_api.services.database_backup import _logical_digest
 path = Path(sys.argv[1])
 with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connection:
     connection.execute("PRAGMA query_only=ON")
@@ -4910,11 +4915,19 @@ with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connec
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise SystemExit("DATABASE_BACKUP_FOREIGN_KEY_CHECK_FAILED")
     connection.row_factory = sqlite3.Row
-    schema = inspect_database_schema(connection)
+    kwargs = ({"allow_legacy_schema27_profiles": True}
+              if "allow_legacy_schema27_profiles" in inspect.signature(inspect_database_schema).parameters else {})
+    schema = inspect_database_schema(connection, **kwargs)
     if (not schema.get("ok") or int(schema.get("actual_schema_version", -1)) != 27
             or schema.get("compatibility_profile") not in (None, sys.argv[2])):
         raise SystemExit("DATABASE_BACKUP_SCHEMA_INCOMPATIBLE")
-    print(json.dumps({"schema": int(schema["actual_schema_version"]), "snapshot_sha256": _logical_digest(connection)}))
+    if len(sys.argv) == 4:
+        from fwrouter_api.services.database_admin import _hash_regular_file
+        if _hash_regular_file(path) != sys.argv[3]:
+            raise SystemExit("DATABASE_BACKUP_CONTENT_MISMATCH")
+    else:
+        from fwrouter_api.services.database_backup import _logical_digest
+        print(json.dumps({"schema": 27, "snapshot_sha256": _logical_digest(connection)}))
 """
 
 

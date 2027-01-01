@@ -333,6 +333,30 @@ def _validate_database_path(path: Path) -> None:
         raise ValueError("DATABASE_PATH_INVALID")
 
 
+def _run_schema27_normalization(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    from fwrouter_api.db.schema27_normalization import Schema27NormalizationError, normalize_schema27_copy
+
+    if not args.confirm_offline:
+        print(json.dumps({"ok": False, "error_code": "DATABASE_NORMALIZATION_OFFLINE_CONFIRMATION_REQUIRED"}))
+        return 2
+    try:
+        result = normalize_schema27_copy(
+            args.source, args.output, expected_profile=args.compatibility_profile,
+        )
+    except Schema27NormalizationError as exc:
+        result = {"ok": False, "error_code": str(exc)}
+    except sqlite3.IntegrityError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_CANONICAL_CONSTRAINT_FAILED"}
+    except sqlite3.DatabaseError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_SQLITE_FAILED"}
+    except OSError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_IO_FAILED"}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["ok"] else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(argv) if argv is not None else None
     if arguments is None:
@@ -347,8 +371,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         upgrade_parser.add_argument("--expected-schema", required=True, type=int)
         upgrade_parser.add_argument("--apply", action="store_true")
         upgrade_parser.add_argument("--confirm-offline", action="store_true")
+        preflight_parser = database_subparsers.add_parser("preflight")
+        preflight_parser.add_argument("--expected-schema", required=True, type=int)
+        compatibility_profiles = (
+            "legacy_migrated_schema27_from_7",
+            "legacy_migrated_schema27_from_10_or_11",
+            "legacy_migrated_schema27_manual_ping_additive",
+        )
+        preflight_parser.add_argument("--compatibility-profile", choices=compatibility_profiles)
+        normalize_parser = database_subparsers.add_parser(
+            "normalize-schema27", help="Normalize a private offline copy into a new file",
+        )
+        normalize_parser.add_argument("--source", required=True, type=Path, help="Standalone SQLite copy")
+        normalize_parser.add_argument("--output", required=True, type=Path, help="New canonical SQLite file")
+        normalize_parser.add_argument("--confirm-offline", action="store_true")
+        normalize_parser.add_argument("--compatibility-profile", choices=compatibility_profiles)
         upgrade_args = database_parser.parse_args(arguments[1:])
-        if upgrade_args.database_command != "upgrade":
+        if upgrade_args.database_command == "normalize-schema27":
+            return _run_schema27_normalization(upgrade_args)
+        if upgrade_args.database_command not in {"upgrade", "preflight"}:
             database_parser.print_help()
             return 2
         if upgrade_args.expected_schema == 27:
@@ -362,15 +403,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
                 connection.row_factory = sqlite3.Row
                 try:
-                    state = inspect_database_schema(connection)
+                    connection.execute("PRAGMA query_only=ON")
+                    connection.execute("BEGIN")
+                    state = inspect_database_schema(
+                        connection,
+                        allow_legacy_schema27_profiles=bool(getattr(upgrade_args, "compatibility_profile", None)),
+                    )
                     integrity = [str(row[0]) for row in connection.execute("PRAGMA integrity_check")]
                     foreign_keys = list(connection.execute("PRAGMA foreign_key_check"))
                 finally:
                     connection.close()
                 if not state["ok"] or integrity != ["ok"] or foreign_keys:
                     raise ValueError("DATABASE_SCHEMA_PREFLIGHT_FAILED")
-                print(json.dumps({"ok": True, "status": "already_current", "current_schema": 27,
-                                  "target_schema": 27, "database_changed": False}, sort_keys=True))
+                profile = state.get("compatibility_profile")
+                if upgrade_args.database_command == "preflight":
+                    requested = getattr(upgrade_args, "compatibility_profile", None)
+                    if requested is not None and profile != requested:
+                        raise ValueError("DATABASE_SCHEMA_COMPATIBILITY_PROFILE_MISMATCH")
+                elif profile is not None:
+                    raise ValueError("DATABASE_SCHEMA_PREFLIGHT_FAILED")
+                output = {"ok": True, "status": "already_current", "current_schema": 27,
+                          "target_schema": 27, "database_changed": False}
+                if profile is not None:
+                    output.update({"compatibility_profile": profile, "integrity": "ok",
+                                   "foreign_key_violations": 0})
+                print(json.dumps(output, sort_keys=True))
                 return 0
             except Exception as exc:
                 code = str(exc) if str(exc).startswith("DATABASE_") else type(exc).__name__

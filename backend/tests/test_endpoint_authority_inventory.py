@@ -24,7 +24,7 @@ HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRA
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
 # The gateway serves only /s/{token}. No remaining management route changed
 # its authority, scope or dependency graph when the client text route was removed.
-REVIEWED_AUTHORITY_SHA256 = "02316aceded484b9752caf45438d2cd155338b406ccef2a27e16c45833e3780e"
+REVIEWED_AUTHORITY_SHA256 = "4acd161a0f7e8d05d8657698d810d29e469df1e6166ad59a46a1dff43a62c843"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",

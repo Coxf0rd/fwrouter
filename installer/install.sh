@@ -218,6 +218,7 @@ copy_tree() {
         --exclude='*.sqlite3' \
         --exclude='*.bak' \
         --exclude='*.bak-*' \
+        --exclude='.private' \
         --exclude='.git' \
         -cf - .
     ) > "$copy_fifo" &

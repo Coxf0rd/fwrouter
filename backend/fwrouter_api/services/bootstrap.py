@@ -1068,7 +1068,10 @@ def bootstrap_backend() -> dict[str, Any]:
         subject_identities = upgrade_subject_identities()
         stale_jobs = cleanup_stale_running_jobs(stale_after_seconds=0)
         subject_taxonomy = {"status": "unchanged", "skipped": True}
-        builtin_system_subjects = ensure_builtin_system_subjects()
+        # Creating canonical subjects beside their old, possibly active owners
+        # can make a deferred migration ambiguous on the very next attempt.
+        deferred = subject_identities.get("deferred")
+        builtin_system_subjects = [] if deferred else ensure_builtin_system_subjects()
         settings = get_settings()
         startup_recovery_enabled = bool(settings.startup_recovery_enabled)
         startup_live_recovery_steps = _run_startup_live_recovery_steps(
@@ -1077,6 +1080,14 @@ def bootstrap_backend() -> dict[str, Any]:
         startup_apply_reconcile_steps = _run_startup_apply_reconcile_steps(
             enabled=startup_recovery_enabled
         )
+        if startup_recovery_enabled and deferred == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED":
+            recovery = startup_apply_reconcile_steps["xray_subscription_profiles"]
+            if recovery.get("ok") is True and recovery.get("status") == "success":
+                # Reacquire the writer guard and recheck the checkpoint. Another
+                # generation may have started since startup recovery released it.
+                subject_identities = upgrade_subject_identities()
+                if not subject_identities.get("deferred"):
+                    builtin_system_subjects = ensure_builtin_system_subjects()
     else:
         subject_taxonomy = {
             "status": "unavailable",

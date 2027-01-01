@@ -13,7 +13,7 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.adapters.xray import XrayClient
 from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
-from fwrouter_api.services.subject_inventory import sync_subject_inventory
+from fwrouter_api.services.subject_inventory import SubjectInventoryRecord, _upsert_subject, sync_subject_inventory
 from fwrouter_api.services.system_subject_migration import upgrade_subject_identities
 from fwrouter_api.services.subjects import find_subject_by_ip, list_subjects, update_subject_alias
 
@@ -75,6 +75,27 @@ def test_subject_inventory_sync_imports_docker_and_lan(monkeypatch, tmp_path: Pa
     assert len(docker_subjects) == 1
     assert any(subject["display_name"] == "phone" for subject in lan_subjects)
     assert docker_subjects[0]["display_name"] == "automation-hub"
+
+
+def test_external_subject_identity_cannot_overwrite_another_client_type(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    built_in = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="xray", stable_key="xray:peer-a",
+        display_name="Built-in client", desired_mode="enabled", runtime_state="active",
+        is_active=True, alias=None, metadata={}, detail={}, implementation_kind="xray",
+    )
+    external = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="external_network_client", stable_key="xray:peer-a",
+        display_name="External peer", desired_mode="global", runtime_state="active",
+        is_active=True, alias=None, metadata={"connection_id": "xray"}, detail={},
+        implementation_kind="mesh",
+    )
+    assert _upsert_subject(built_in) is True
+    assert _upsert_subject(external) is False
+    saved = next(subject for subject in list_subjects() if subject["subject_id"] == "xray:peer-a")
+    assert saved["subject_type"] == "xray"
+    assert saved["display_name"] == "Built-in client"
 
 
 def test_subject_inventory_sync_preserves_manual_lan_alias(monkeypatch, tmp_path: Path) -> None:
@@ -1392,3 +1413,140 @@ def test_subject_type_filter_uses_canonical_rows_only(monkeypatch, tmp_path: Pat
         )
     rows = list_subjects(subject_type="external_network_client", limit=10)
     assert [item["subject_id"] for item in rows] == ["external:canonical"]
+
+
+def test_explicit_external_connection_assignment_is_scoped_and_persists(mesh_ingress, monkeypatch, tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from fwrouter_api.main import create_app
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    upsert_external_connection_record({
+        "connection_id": "mesh-a", "system_id": "mesh-a", "label": "Mesh A",
+        "connection_type": "external_network_source", "runtime_type": "mesh",
+        "enabled": True, "value_json": "{}",
+    })
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name, desired_mode, runtime_state, is_active, metadata_json) "
+            "VALUES ('external:mesh:peer-a', 'external_network_client', 'external_network_source', 'mesh', 'peer-a', 'Peer A', 'global', 'inactive', 0, ?)",
+            ('{"connection_id":"retired-connection"}',),
+        )
+        connection.execute("""INSERT INTO traffic_monthly(subject_id,period_month,direct_rx_bytes)
+                              VALUES ('external:mesh:peer-a','2026-10',313)""")
+        connection.execute("""INSERT INTO traffic_counter_snapshots(counter_key,subject_id,path)
+                              VALUES ('fixture','external:mesh:peer-a','direct')""")
+        connection.execute("""INSERT INTO subject_user_overrides(subject_id,override_mode)
+                              VALUES ('external:mesh:peer-a','direct')""")
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.put(
+        "/api/v2/subjects/external:mesh:peer-a/external-connection",
+        json={"connection_id": "mesh-a"},
+    ).json()
+    assert response["ok"] is True
+    assert response["data"]["subject"]["subject_id"] == "mesh-a:peer-a"
+    sync_subject_inventory(discover_docker=False, discover_external_ingress=False,
+                           external_ingress_nodes=[{"connection_id": "mesh-a", "node_id": "peer-a"}])
+    saved = list_subjects(subject_type="external_network_client")
+    assert [item["subject_id"] for item in saved] == ["mesh-a:peer-a"]
+    assert saved[0]["metadata"]["connection_id"] == "mesh-a"
+    assert saved[0]["stable_key"] == "mesh-a:peer-a" and saved[0]["is_active"]
+    collision = sync_subject_inventory(
+        discover_docker=False, discover_external_ingress=False,
+        external_ingress_nodes=[{"connection_id": "mesh-a", "node_id": "peer.a"}],
+    )
+    assert collision["ok"] is False and collision["synced_counts"]["external_network_client"] == 0
+    assert list_subjects(subject_type="external_network_client")[0]["detail"]["node_id"] == "peer-a"
+    with db_session() as connection:
+        for table in ("traffic_monthly", "traffic_counter_snapshots", "subject_user_overrides"):
+            assert connection.execute(f"SELECT subject_id FROM {table}").fetchone()[0] == "mesh-a:peer-a"
+        assert connection.execute("SELECT direct_rx_bytes FROM traffic_monthly").fetchone()[0] == 313
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+    assert client.get("/api/v2/ui/external-connections/preflight").json()["ok"]
+    upsert_external_connection_record({
+        "connection_id": "mesh-b", "system_id": "mesh-b", "label": "Mesh B",
+        "connection_type": "external_network_source", "runtime_type": "mesh",
+        "enabled": True, "value_json": "{}",
+    })
+    owner_conflict = client.put(
+        "/api/v2/subjects/mesh-a:peer-a/external-connection",
+        json={"connection_id": "mesh-b"},
+    ).json()
+    assert owner_conflict["ok"] is False
+    assert owner_conflict["error"]["code"] == "EXTERNAL_SUBJECT_CONNECTION_CONFLICT"
+    rejected = client.put(
+        "/api/v2/subjects/mesh-a:peer-a/external-connection",
+        json={"connection_id": "missing"},
+    ).json()
+    assert rejected["ok"] is False
+    assert rejected["error"]["code"] == "EXTERNAL_NETWORK_SOURCE_NOT_FOUND"
+
+
+def test_builtin_and_external_subject_identity_conflicts_are_rejected_both_ways(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    built_in = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="xray", stable_key="xray:peer-a",
+        display_name="Built-in", desired_mode="enabled", runtime_state="active",
+        is_active=True, alias=None, metadata={}, detail={}, implementation_kind="xray",
+    )
+    external = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="external_network_client", stable_key="xray:peer-a",
+        display_name="External", desired_mode="global", runtime_state="active",
+        is_active=True, alias=None, metadata={"connection_id": "mesh-a"}, detail={},
+        implementation_kind="mesh",
+    )
+    assert _upsert_subject(built_in) is True
+    assert _upsert_subject(external) is False
+    assert _upsert_subject(external) is False
+    saved = next(item for item in list_subjects() if item["subject_id"] == "xray:peer-a")
+    assert saved["subject_type"] == "xray"
+    assert saved["display_name"] == "Built-in"
+
+
+def test_sync_identity_collision_is_not_counted_and_stales_only_exact_external_owner(monkeypatch, tmp_path: Path) -> None:
+    from fwrouter_api.services import subject_inventory as inventory
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    built_in = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="xray", stable_key="xray:peer-a",
+        display_name="Built-in", desired_mode="enabled", runtime_state="active",
+        is_active=True, alias=None, metadata={}, detail={}, implementation_kind="xray",
+    )
+    scoped_existing = SubjectInventoryRecord(
+        subject_id="external:mesh:stale", subject_type="external_network_client", stable_key="external:mesh:stale",
+        display_name="Stale peer", desired_mode="global", runtime_state="active",
+        is_active=True, alias=None, metadata={"connection_id": "mesh-a"}, detail={}, implementation_kind="mesh",
+    )
+    collision = SubjectInventoryRecord(
+        subject_id="xray:peer-a", subject_type="external_network_client", stable_key="xray:peer-a",
+        display_name="Collision", desired_mode="global", runtime_state="active",
+        is_active=True, alias=None, metadata={"connection_id": "mesh-a"}, detail={}, implementation_kind="mesh",
+    )
+    assert _upsert_subject(built_in) is True
+    assert _upsert_subject(scoped_existing) is True
+    upsert_external_connection_record({
+        "connection_id": "mesh-a", "system_id": "mesh-a", "label": "Mesh A",
+        "connection_type": "external_network_source", "runtime_type": "mesh",
+        "enabled": True, "collector_config": {"script_id": "mesh_probe"}, "value_json": "{}",
+    })
+    contract = {"subject_type": "external_network_client", "implementation_kind": "mesh", "collector_config": {"script_id": "mesh_probe"}}
+    monkeypatch.setattr(inventory, "enabled_ingress_connections", lambda: {"mesh-a": {
+        "connection_id": "mesh-a", "runtime_type": "mesh", "enabled": True,
+        "collector_config": {"script_id": "mesh_probe"},
+    }})
+    monkeypatch.setattr(inventory, "ingress_probe_enabled", lambda item: True)
+    monkeypatch.setattr(inventory, "external_ingress_contract", lambda provider: contract if provider == "mesh" else None)
+    monkeypatch.setattr(inventory, "_run_script", lambda *args, **kwargs: _FakeScriptResult("mesh_probe", "{}"))
+    monkeypatch.setattr(inventory, "external_ingress_clients_from_script_result", lambda *args, **kwargs: ([], {}))
+    monkeypatch.setattr(inventory, "_verified_external_inventory_records", lambda *args, **kwargs: ([collision], True))
+
+    result = sync_subject_inventory(discover_external_ingress=True, discover_docker=False)
+    assert result["ok"] is False
+    assert result["synced_counts"]["external_network_client"] == 0
+    assert result["stale_counts"]["external_network_client"] == 1
+    saved = {item["subject_id"]: item for item in list_subjects()}
+    assert saved["xray:peer-a"]["subject_type"] == "xray"
+    assert saved["xray:peer-a"]["is_active"] is True
+    assert saved["external:mesh:stale"]["is_active"] is False

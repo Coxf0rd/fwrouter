@@ -101,6 +101,71 @@ def get_external_connection(connection_id: str) -> dict[str, Any] | None:
         return _get_external_connection(connection, normalized)
 
 
+def ingress_owner_kind(item: dict[str, Any] | None) -> str | None:
+    from fwrouter_api.services.subject_taxonomy import external_ingress_contract
+
+    if not item or item.get("connection_type") != "external_network_source":
+        return None
+    config = item.get("collector_config") or {}
+    if config.get("accounting_source") or config.get("dns_events_source"):
+        return None
+    provider = str(item.get("runtime_type") or "").strip().lower()
+    contract = external_ingress_contract(provider)
+    return str(contract.get("implementation_kind") or provider) if contract else None
+
+
+def external_connection_preflight() -> dict[str, Any]:
+    """Report identity assignments that need operator review before runtime use."""
+    from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
+    from fwrouter_api.services.subject_taxonomy import EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
+
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        connections = _list_external_connections(connection, enabled_only=False)
+        rows = connection.execute(
+            """SELECT subject_id, implementation_kind, metadata_json FROM subjects
+               WHERE subject_type = ? AND is_deleted = 0 ORDER BY subject_id""",
+            (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,),
+        ).fetchall()
+    owners = {item["connection_id"]: ingress_owner_kind(item) for item in connections}
+    issues: list[dict[str, str]] = []
+    for item in connections:
+        connection_id = str(item.get("connection_id") or "").strip()
+        normalized_id = _slugify_system_id(connection_id)
+        if not normalized_id or normalized_id != connection_id:
+            issues.append({
+                "code": "EXTERNAL_CONNECTION_ID_INVALID",
+                "connection_id": normalized_id or "",
+                "resolution": "repair_connection_id",
+            })
+        if str(item.get("connection_type") or "").strip().lower() == RUNTIME_ID_EXTERNAL_VPN:
+            target = str(item.get("replacement_target") or "").strip().lower()
+            role = runtime_role_for_replacement_target(target) if target else None
+            if role not in {RUNTIME_ROLE_VPN_DATAPLANE, RUNTIME_ROLE_EXPLICIT_CLIENT}:
+                issues.append({
+                    "code": "EXTERNAL_VPN_TARGET_REQUIRED" if not target else "EXTERNAL_VPN_TARGET_INVALID",
+                    "connection_id": normalized_id or "",
+                    "resolution": "assign_replacement_target",
+                })
+
+    for row in rows:
+        try:
+            metadata = _json_loads(row["metadata_json"]) or {}
+        except (TypeError, ValueError):
+            metadata = {}
+        connection_id = str(metadata.get("connection_id") or "").strip()
+        normalized_id = _slugify_system_id(connection_id)
+        if (not normalized_id or normalized_id != connection_id
+                or owners.get(connection_id) != row["implementation_kind"]
+                or not row["subject_id"].startswith(connection_id + ":")):
+            issues.append({
+                "code": "EXTERNAL_CLIENT_CONNECTION_INVALID",
+                "subject_id": str(row["subject_id"]),
+                "resolution": "assign_registered_connection",
+            })
+    return {"ok": not issues, "issues": issues}
+
+
 def _selection_cache_binding(item: dict[str, Any] | None) -> tuple[str, str] | None:
     from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
 

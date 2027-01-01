@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.subject_taxonomy import EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
 
 
 CONTROL_PLANE_SNAPSHOT_VERSION = "2026-05-14.control-plane-transfer.v2"
@@ -34,6 +35,63 @@ CONTROL_PLANE_TABLES = (
     "rules_state",
     "rules_metadata",
 )
+
+
+TRAFFIC_FIELDS = (
+    "direct_rx_bytes", "direct_tx_bytes", "vpn_rx_bytes",
+    "vpn_tx_bytes", "blocked_rx_bytes", "blocked_tx_bytes",
+)
+
+
+def local_owner_conflict(connection: Any, snapshot: dict[str, Any]) -> str | None:
+    """Refuse to detach local counters or discard private inventory via a redacted export."""
+    state = snapshot["state"]
+    options = snapshot.get("export_options")
+    if isinstance(options, dict) and options.get("include_secrets") is False:
+        if connection.execute(
+            """SELECT 1 FROM subjects WHERE subject_type = 'explicit_external_client'
+               UNION ALL SELECT 1 FROM servers WHERE COALESCE(trim(raw_json), '') NOT IN ('', '{}')
+               UNION ALL SELECT 1 FROM server_custom_https_proxy
+                         WHERE COALESCE(username,'') || COALESCE(password,'') || COALESCE(path,'') != ''
+               UNION ALL SELECT 1 FROM subscription_state
+                         WHERE COALESCE(url,'') != '' OR COALESCE(metadata_json,'') NOT IN ('','{}')
+               LIMIT 1"""
+        ).fetchone():
+            return "IMPORT_PRIVATE_INVENTORY_REQUIRES_FULL_SNAPSHOT"
+    subjects = {row["subject_id"]: row for row in state["subjects"]}
+    for local in connection.execute(
+        """SELECT subject_id, subject_type, stable_key, implementation_kind, metadata_json,
+                  subject_id IN (SELECT subject_id FROM traffic_monthly
+                                 UNION SELECT subject_id FROM traffic_counter_snapshots
+                                 WHERE subject_id IS NOT NULL) AS has_history
+           FROM subjects"""
+    ):
+        incoming = subjects.get(local["subject_id"])
+        if local["has_history"] and (not incoming or any(
+            incoming.get(key) != local[key] for key in ("subject_type", "stable_key", "implementation_kind")
+        )):
+            return "IMPORT_TRAFFIC_OWNER_CONFLICT"
+        if incoming and EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE in (local["subject_type"], incoming.get("subject_type")):
+            # Import cannot replace an explicit assignment, even if a public
+            # snapshot omitted the binding or the local client has no counters.
+            try:
+                metadata = _json_loads_or_none(local["metadata_json"])
+            except (TypeError, ValueError, RecursionError):
+                return "IMPORT_EXTERNAL_OWNER_CONFLICT"
+            owner = metadata.get("connection_id") if isinstance(metadata, dict) else None
+            supplied = incoming.get("metadata")
+            new_owner = supplied.get("connection_id") if isinstance(supplied, dict) else None
+            if (incoming.get("subject_type") != local["subject_type"] or owner != new_owner
+                    or incoming.get("stable_key") != local["stable_key"]
+                    or incoming.get("implementation_kind") != local["implementation_kind"]):
+                return "IMPORT_EXTERNAL_OWNER_CONFLICT"
+    incoming_months = {(r["subject_id"], r["period_month"]): r for r in state.get("traffic_monthly", [])}
+    if incoming_months:
+        for local in connection.execute("SELECT * FROM traffic_monthly"):
+            incoming = incoming_months.get((local["subject_id"], local["period_month"]))
+            if incoming and any(incoming[key] != local[key] for key in TRAFFIC_FIELDS):
+                return "IMPORT_TRAFFIC_MONTH_CONFLICT"
+    return None
 
 
 def subscription_memberships_for_import(state: dict[str, Any]) -> list[tuple[Any, ...]]:
@@ -133,7 +191,13 @@ def _detail_table_for_subject_type(subject_type: str) -> str | None:
 
 def _transfer_dir() -> Path:
     path = get_settings().paths.state_dir / TRANSFER_DIRNAME
-    path.mkdir(parents=True, exist_ok=True)
+    from fwrouter_api.services.database_backup import _check_directory_chain
+
+    _check_directory_chain(path.parent)
+    path.mkdir(mode=0o700, exist_ok=True)
+    _check_directory_chain(path)
+    if path.stat().st_mode & 0o077:
+        path.chmod(0o700)
     return path
 
 
@@ -148,7 +212,8 @@ def _parse_datetime(value: Any) -> datetime | None:
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     except ValueError:
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):

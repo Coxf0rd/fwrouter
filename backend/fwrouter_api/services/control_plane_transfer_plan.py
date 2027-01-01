@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from fwrouter_api.db.connection import readonly_db_session_scope
+from fwrouter_api.db.connection import db_session, readonly_db_session_scope
 from fwrouter_api.services.core_bypass import BYPASS_SETTINGS_KEY
 from fwrouter_api.services.control_plane_transfer_common import (
     CONTROL_PLANE_TABLES,
+    local_owner_conflict,
     _parse_datetime,
     _state_from_snapshot,
 )
@@ -149,6 +150,15 @@ def _plan_control_plane_import(
 ) -> dict[str, Any]:
     validation = validate_control_plane_snapshot(snapshot)
     state = _state_from_snapshot(snapshot)
+    if validation["ok"]:
+        with db_session() as connection:
+            conflict = local_owner_conflict(connection, snapshot)
+        if conflict:
+            validation["ok"] = False
+            validation["errors"].append({"code": conflict, "message": "Local ownership or traffic history conflicts with the snapshot."})
+    if not validation["ok"]:
+        return {"ok": False, "validation": validation, "normalize_runtime_state": normalize_runtime_state,
+                "import_actions": {}, "warnings": validation["warnings"]}
     simulated = _enriched_subjects_from_snapshot(state)
     modules = [dict(row) for row in (state.get("modules") or []) if isinstance(row, dict)]
     subject_server_overrides = [
@@ -185,6 +195,7 @@ def _plan_control_plane_import(
         "normalize_runtime_state": normalize_runtime_state,
         "import_actions": {
             "replace_tables": list(CONTROL_PLANE_TABLES),
+            "merge_traffic_months": len(state.get("traffic_monthly", [])),
             "restore_rules_files": [
                 {
                     "name": "manual_draft_text",

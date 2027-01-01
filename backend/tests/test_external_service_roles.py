@@ -87,6 +87,36 @@ def test_unassigned_runtime_cannot_claim_an_implicit_target(monkeypatch, tmp_pat
     assert get_external_connection("sample")["replacement_target"] == "mihomo"
 
 
+def test_preflight_reports_legacy_target_and_unbound_external_client(monkeypatch, tmp_path):
+    from fwrouter_api.db.connection import db_session
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO external_connections
+               (connection_id, system_id, label, connection_type, replacement_target, value_json)
+               VALUES ('legacy-vpn', 'legacy-vpn', 'Legacy VPN', 'external_vpn_module', 'missing', '{}')"""
+        )
+        connection.execute(
+            """INSERT INTO subjects
+               (subject_id, subject_type, subject_role, implementation_kind, stable_key, display_name,
+                desired_mode, runtime_state, is_active, metadata_json)
+               VALUES ('legacy-peer', 'external_network_client', 'external_network_source', 'mesh',
+                       'legacy-peer', 'Legacy peer', 'global', 'inactive', 0, '{}')"""
+        )
+    client = TestClient(create_app(enable_startup_tasks=False))
+    response = client.get(f"{BASE}/preflight").json()
+    assert response["ok"] is False
+    assert response["data"]["ok"] is False
+    assert {issue["code"] for issue in response["data"]["issues"]} == {
+        "EXTERNAL_VPN_TARGET_INVALID", "EXTERNAL_CLIENT_CONNECTION_INVALID",
+    }
+    repaired = client.patch(f"{BASE}/legacy-vpn", json={"replacement_target": "mihomo"}).json()
+    assert repaired["ok"]
+    assert get_external_connection("legacy-vpn")["replacement_target"] == "mihomo"
+
+
 def test_runtime_role_follows_registered_target_without_resolving_runtime(monkeypatch):
     monkeypatch.setattr(runtime_adapters, "_RUNTIME_ADAPTER_REGISTRY", [])
     runtime_adapters.register_runtime_adapter(runtime_adapters.RuntimeAdapterRegistration(

@@ -114,6 +114,10 @@ def _sha256(data: bytes) -> str:
 
 
 def _excluded(path: PurePosixPath) -> bool:
+    # Split publication exchanges entire package directories. Ignoring a
+    # misplaced local adapter here would allow that exchange to discard it.
+    if ".private" in path.parts:
+        raise LifecycleError("private adapters must be stored outside the backend export")
     return any(
         part in {".env", ".venv", ".pytest_cache", "__pycache__", ".git"}
         or part.startswith(".env.")

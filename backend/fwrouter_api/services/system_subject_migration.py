@@ -71,6 +71,26 @@ def _merge_duplicate(connection: sqlite3.Connection, source: sqlite3.Row, target
         raise ValueError("SYSTEM_SUBJECT_RETIRED_OVERRIDE_CONFLICT")
 
 
+def move_external_subject_identity(connection: sqlite3.Connection, old: str, new: str) -> None:
+    """Keep the original policy and accounting rows when an ingress owner is assigned."""
+    if not connection.in_transaction:
+        raise RuntimeError("SUBJECT_MIGRATION_REQUIRES_TRANSACTION")
+    if old != new:
+        if connection.execute("SELECT 1 FROM subjects WHERE subject_id=?", (new,)).fetchone():
+            raise ValueError("SUBJECT_IDENTITY_MIGRATION_CONFLICT")
+        _move_display_keys(connection, {old: new})
+        connection.execute("PRAGMA defer_foreign_keys = ON")
+    connection.execute("UPDATE subjects SET subject_id=?, stable_key=? WHERE subject_id=?", (new, new, old))
+    if old != new:
+        _move_owned_rows(connection, old, new)
+
+
+def _move_owned_rows(connection: sqlite3.Connection, old: str, new: str) -> None:
+    for table in ("traffic_monthly", "traffic_counter_snapshots",
+                  "subject_user_overrides", "subject_server_overrides"):
+        connection.execute(f"UPDATE {table} SET subject_id=? WHERE subject_id=?", (new, old))
+
+
 def migrate_subject_identities(connection: sqlite3.Connection) -> dict[str, int]:
     from fwrouter_api.services.subject_groups import subscription_group_id_migrations
     from fwrouter_api.services.xray_identity_migration import migrate_xray_subject_credentials
@@ -113,9 +133,7 @@ def migrate_subject_identities(connection: sqlite3.Connection) -> dict[str, int]
             connection.execute(f"UPDATE subject_{kind} SET subject_id=? WHERE subject_id=?", (new, old))
         # Uniqueness conflicts (including a duplicated accounting month) abort the
         # whole migration. Never sum potentially overlapping measurements.
-        for table in ("traffic_monthly", "traffic_counter_snapshots",
-                      "subject_user_overrides", "subject_server_overrides"):
-            connection.execute(f"UPDATE {table} SET subject_id=? WHERE subject_id=?", (new, old))
+        _move_owned_rows(connection, old, new)
         if new in by_id:
             connection.execute("DELETE FROM subjects WHERE subject_id=?", (old,))
     return {

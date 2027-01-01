@@ -9,6 +9,8 @@ from fwrouter_api.db.connection import db_session, validate_existing_database_fo
 from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.services.control_plane_import_files import prepare_rules_files, RECEIPT_PREFIX
 from fwrouter_api.services.control_plane_transfer_common import (
+    TRAFFIC_FIELDS,
+    local_owner_conflict,
     _detail_table_for_subject_type,
     _insert_rows,
     _state_from_snapshot,
@@ -280,6 +282,10 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             "error_code": "VPN_AUTO_SELECTION_IMPORT_REQUIRES_RECONCILE",
             "error_message": "Snapshot omits the locally selected vpn-auto server; import was not applied.",
         }
+    conflict = local_owner_conflict(connection, snapshot)
+    if conflict:
+        return {"ok": False, "validation": validation, "imported": False, "error_code": conflict,
+                "error_message": "Import conflicts with local client ownership or traffic history."}
     rules_snapshot = state.get("rules") if isinstance(state.get("rules"), dict) else {}
     rules_file_paths = _write_rules_files_from_snapshot(rules_snapshot)
 
@@ -383,7 +389,6 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         "server_preferences",
         "server_custom_https_proxy",
         "subscription_server_memberships",
-        "subjects",
         "servers",
         "subscription_state",
         "rules_metadata",
@@ -448,6 +453,14 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in modules
         ],
     )
+    # Retain accounted parent rows in place. DELETE would cascade monthly
+    # totals and SET NULL on the installation's live counter baselines.
+    connection.execute(
+        """DELETE FROM subjects WHERE subject_id NOT IN (
+               SELECT subject_id FROM traffic_monthly
+               UNION SELECT subject_id FROM traffic_counter_snapshots WHERE subject_id IS NOT NULL
+           )"""
+    )
     _insert_rows(
         connection,
         """
@@ -475,6 +488,24 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             updated_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        ON CONFLICT(subject_id) DO UPDATE SET
+            subject_role=excluded.subject_role,
+            display_name=excluded.display_name,
+            alias=excluded.alias,
+            desired_mode=excluded.desired_mode,
+            applied_mode=excluded.applied_mode,
+            apply_state=excluded.apply_state,
+            runtime_state=excluded.runtime_state,
+            is_active=excluded.is_active,
+            is_deleted=excluded.is_deleted,
+            first_seen_at=excluded.first_seen_at,
+            last_seen_at=excluded.last_seen_at,
+            last_traffic_at=excluded.last_traffic_at,
+            inactive_since=excluded.inactive_since,
+            deleted_at=excluded.deleted_at,
+            metadata_json=excluded.metadata_json,
+            created_at=excluded.created_at,
+            updated_at=excluded.updated_at
         """,
         [
             (
@@ -506,6 +537,17 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         ],
     )
 
+    _insert_rows(
+        connection,
+        """INSERT INTO traffic_monthly (
+               subject_id, period_month, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes, vpn_tx_bytes,
+               blocked_rx_bytes, blocked_tx_bytes, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(subject_id, period_month) DO NOTHING""",
+        [(row["subject_id"], row["period_month"], *(row[key] for key in TRAFFIC_FIELDS), row["updated_at"])
+         for row in state.get("traffic_monthly", [])],
+    )
+
     subject_detail_rows: dict[str, list[dict[str, Any]]] = {
         "subject_lan": [],
         "subject_docker": [],
@@ -519,7 +561,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         table = _detail_table_for_subject_type(str(subject["subject_type"]))
         if table is None:
             continue
-        subject_detail_rows[table].append({"subject_id": subject["subject_id"], **detail})
+        subject_detail_rows[table].append({**detail, "subject_id": subject["subject_id"]})
 
     _insert_rows(
         connection,
@@ -674,6 +716,20 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in servers
         ],
     )
+    # Rebuild derived member rows from the same material used on refresh.
+    # Health observations and active selection are not portable proof.
+    from fwrouter_api.services.logical_topology import sync_logical_topology
+
+    membership_rows = subscription_memberships_for_import(state)
+    linked_ids = {row[1] for row in membership_rows}
+    material = []
+    for server in servers:
+        if server["server_id"] not in linked_ids or not server.get("raw_json"):
+            continue
+        raw = json.loads(server["raw_json"])
+        if isinstance(raw, dict) and raw:
+            material.append({"server_id": server["server_id"], "raw": raw})
+    sync_logical_topology(connection, material)
     _insert_rows(
         connection,
         """
@@ -683,7 +739,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP),
                   COALESCE(?, CURRENT_TIMESTAMP), 1)
         """,
-        subscription_memberships_for_import(state),
+        membership_rows,
     )
     _insert_rows(
         connection,

@@ -465,8 +465,9 @@ def test_backup_failure_aborts_rebuild_before_source_unlink_or_import(
         connection.commit()
     finally:
         connection.close()
-    source = {"ok": True, "snapshot": {"fixture": True}, "source": {"kind": "test"}}
-    monkeypatch.setattr(database_admin, "resolve_control_plane_snapshot_source", lambda **_kwargs: source)
+    from fwrouter_api.services.control_plane_transfer import export_control_plane_snapshot
+
+    snapshot = export_control_plane_snapshot(include_secrets=True, write_file=False)["snapshot"]
 
     def fail_backup(**_kwargs) -> dict[str, object]:
         raise OSError("injected backup I/O failure")
@@ -476,7 +477,7 @@ def test_backup_failure_aborts_rebuild_before_source_unlink_or_import(
     monkeypatch.setattr(database_admin, "import_control_plane_snapshot", lambda *_args, **_kwargs: pytest.fail("snapshot imported"))
     with offline_maintenance_test_lease(monkeypatch):
         with pytest.raises(OSError, match="injected backup I/O failure"):
-            database_admin.rebuild_control_plane_database()
+            database_admin.rebuild_control_plane_database(snapshot=snapshot)
     assert db_path.exists()
     connection = sqlite3.connect(db_path)
     try:

@@ -3710,41 +3710,71 @@ def test_dev_source_noop_ignores_only_incomplete_history_metadata(deployment_fix
 
 
 
-@pytest.mark.parametrize("candidate_profile", [
-    "legacy_migrated_schema27_manual_ping_additive",
-    "legacy_migrated_schema27_from_7",
+@pytest.fixture
+def schema_deploy(monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("test_database_schema_deploy", MODULE)
+    deploy = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, deploy)
+    spec.loader.exec_module(deploy)
+    return deploy
+
+
+@pytest.mark.parametrize(("mode", "installed_profile", "selected_profile"), [
+    ("forward", None, None),
+    ("forward", "legacy_migrated_schema27_manual_ping_additive", "legacy_migrated_schema27_manual_ping_additive"),
+    ("rollback", "legacy_migrated_schema27_manual_ping_additive", "legacy_migrated_schema27_manual_ping_additive"),
+    ("rollback", "legacy_migrated_schema27_manual_ping_additive", "legacy_migrated_schema27_from_7"),
+    ("historical_rollback", "legacy_migrated_schema27_from_7", "legacy_migrated_schema27_from_7"),
+    ("historical_rollback", "legacy_migrated_schema27_from_10_or_11", "legacy_migrated_schema27_manual_ping_additive"),
 ])
-def test_legacy_database_admission_requires_both_owner_readbacks(
-        deployment_fixture, monkeypatch, candidate_profile) -> None:
-    deploy, paths, source, *_ = deployment_fixture
-    paths = deploy.replace(paths, test_driver=False)
+def test_database_schema_preflight_requires_canonical_forward_and_exact_rollback_readbacks(
+        tmp_path, monkeypatch, schema_deploy, mode, installed_profile, selected_profile) -> None:
+    deploy = schema_deploy
+    paths = deploy.Paths(target_root=tmp_path, stable_source=object() if mode == "historical_rollback" else None)
     owner = SimpleNamespace(_verified_backend_interpreter=lambda: Path(sys.executable))
-    profile = deploy.DEPLOYMENT_LEGACY_SCHEMA27
     calls = []
+    canonical = {"ok": True, "status": "already_current", "current_schema": 27,
+                 "target_schema": 27, "database_changed": False}
+    rejected = {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}
     monkeypatch.setattr(deploy, "_stable_service_state", lambda *_: None)
 
     def run(argv, **kwargs):
         assert kwargs["host_environment"]
         calls.append(argv)
         if deploy._READ_INSTALLED_SCHEMA27 in argv:
+            if argv[-1] == installed_profile:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "ok": True, "compatibility_profile": installed_profile}), "")
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if any(deploy._READ_INSTALLED_SCHEMA27 in argument for argument in argv):
+            assert mode == "historical_rollback" and argv[-1] == installed_profile
             return subprocess.CompletedProcess(argv, 0, json.dumps({
-                "ok": True, "compatibility_profile": profile}), "")
+                "ok": True, "compatibility_profile": selected_profile}), "")
         if "preflight" in argv:
-            assert argv[-1] == profile
+            assert argv[-1] == installed_profile
+            if mode == "historical_rollback":
+                return subprocess.CompletedProcess(argv, 2, "", "")
             return subprocess.CompletedProcess(argv, 0, json.dumps({
-                "ok": True, "status": "already_current", "current_schema": 27,
-                "target_schema": 27, "database_changed": False, "compatibility_profile": candidate_profile,
-                "integrity": "ok", "foreign_key_violations": 0}), "")
-        return subprocess.CompletedProcess(argv, 1, json.dumps({
-            "ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}), "")
+                **canonical, "compatibility_profile": selected_profile, "integrity": "ok",
+                "foreign_key_violations": 0}), "")
+        if installed_profile is None:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(canonical), "")
+        return subprocess.CompletedProcess(argv, 1, json.dumps(rejected), "")
 
     monkeypatch.setattr(deploy, "_run", run)
-    if candidate_profile == profile:
-        assert deploy._strict_database_preflight(paths, owner, source) == profile
-    else:
+    if mode == "forward" and installed_profile is not None:
+        with pytest.raises(deploy.DeploymentError, match=r"Database preflight \(installed\)"):
+            deploy._strict_database_preflight(paths, owner, ROOT)
+        assert len(calls) == 1
+    elif installed_profile != selected_profile:
         with pytest.raises(deploy.DeploymentError, match=r"Database preflight \(selected\)"):
-            deploy._strict_database_preflight(paths, owner, source)
-    assert len(calls) == 4
+            deploy._strict_database_preflight(paths, owner, ROOT, legacy_rollback=True)
+    else:
+        assert deploy._strict_database_preflight(
+            paths, owner, ROOT, legacy_rollback=mode != "forward",
+        ) == (installed_profile or "canonical")
 
 
 def test_runtime_image_consistency_does_not_require_external_approval(
@@ -4011,10 +4041,9 @@ def test_identity_reader_accepts_only_the_verified_historical_stable_pin(deploym
 
 
 def test_legacy_rollback_can_use_its_verified_historical_schema_inspector(
-        deployment_fixture, monkeypatch) -> None:
-    deploy, paths, source, *_ = deployment_fixture
-    paths = deploy.replace(paths, test_driver=False,
-                           stable_source=deploy.StableSource(source, _qualification("a" * 40)))
+        tmp_path, schema_deploy, monkeypatch) -> None:
+    deploy, source = schema_deploy, ROOT
+    paths = deploy.Paths(target_root=tmp_path, stable_source=deploy.StableSource(source, _qualification("a" * 40)))
     owner = SimpleNamespace(_verified_backend_interpreter=lambda: Path(sys.executable))
     profile = deploy.DEPLOYMENT_LEGACY_SCHEMA27
     monkeypatch.setattr(deploy, "_stable_service_state", lambda *_: None)
@@ -4023,6 +4052,8 @@ def test_legacy_rollback_can_use_its_verified_historical_schema_inspector(
     def run(argv, **_kwargs):
         code = argv[4] if "-c" in argv else ""
         if code.endswith(deploy._READ_INSTALLED_SCHEMA27):
+            if argv[-1] != profile:
+                return subprocess.CompletedProcess(argv, 1, "", "")
             if code != deploy._READ_INSTALLED_SCHEMA27:
                 assert argv[5] == str(source / "backend")
                 fallback.append(True)
@@ -4034,7 +4065,7 @@ def test_legacy_rollback_can_use_its_verified_historical_schema_inspector(
             "ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}), "")
 
     monkeypatch.setattr(deploy, "_run", run)
-    with pytest.raises(deploy.DeploymentError, match=r"Database preflight \(selected\)"):
+    with pytest.raises(deploy.DeploymentError, match=r"Database preflight \(installed\)"):
         deploy._strict_database_preflight(paths, owner, source)
     assert not fallback
     assert deploy._strict_database_preflight(paths, owner, source, legacy_rollback=True) == profile

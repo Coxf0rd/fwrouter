@@ -315,6 +315,54 @@ def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_
     return adapter, checkpoint
 
 
+def test_bootstrap_recovers_generation_before_retrying_subject_migration(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import bootstrap
+
+    _, checkpoint = _seed_current_generation_for_recovery(monkeypatch, tmp_path)
+    with db_session() as db:
+        db.execute("""INSERT INTO subjects(subject_id,subject_type,stable_key,desired_mode,is_active)
+                      VALUES ('host:ssh-service','host','host:ssh-service','direct',1)""")
+        db.execute("INSERT INTO subject_host(subject_id,systemd_unit) VALUES ('host:ssh-service','ssh.service')")
+        db.execute("""INSERT INTO traffic_monthly(subject_id,period_month,direct_rx_bytes)
+                      VALUES ('host:ssh-service','2026-10',913)""")
+        db.execute("""INSERT INTO traffic_counter_snapshots(counter_key,subject_id,path)
+                      VALUES ('ssh-local','host:ssh-service','direct')""")
+
+    for name in ("recover_startup_live_routing_from_persisted_mode", "recover_startup_mihomo_selector",
+                 "recover_startup_intended_routing", "recover_startup_scoped_subject_routing",
+                 "_run_startup_dnsmasq_reconcile_step"):
+        monkeypatch.setattr(bootstrap, name, lambda: {"skipped": True})
+    monkeypatch.setattr(bootstrap, "managed_component_available", lambda name: name == "xray")
+    monkeypatch.setenv("FWROUTER_STARTUP_RECOVERY_ENABLED", "false")
+    get_settings.cache_clear()
+    blocked = bootstrap.bootstrap_backend()["startup_foundation"]["subject_identities"]
+    assert blocked["deferred"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+    assert checkpoint.is_file()
+    with db_session() as db:
+        assert not db.execute("SELECT 1 FROM subjects WHERE subject_id='host:ssh'").fetchone()
+
+    monkeypatch.setenv("FWROUTER_STARTUP_RECOVERY_ENABLED", "true")
+    get_settings.cache_clear()
+    for expected in (1, 0):
+        result = bootstrap.bootstrap_backend()
+        assert result["startup_xray_subscription_profiles"]["ok"] is True, result["startup_xray_subscription_profiles"]
+        assert not checkpoint.exists()
+        assert result["startup_foundation"]["subject_identities"]["system"] == expected
+        with TestClient(create_app(enable_startup_tasks=False)) as client:
+            response = client.get("/s/recovery-real")
+            assert response.status_code == 200 and response.content
+            assert client.get("/s/recovery-real-other").status_code == 404
+        with db_session() as db:
+            assert not db.execute("SELECT 1 FROM subjects WHERE subject_id='host:ssh-service'").fetchone()
+            assert [tuple(row) for row in db.execute(
+                "SELECT subject_id,direct_rx_bytes FROM traffic_monthly WHERE period_month='2026-10'"
+            )] == [("host:ssh", 913)]
+            assert db.execute(
+                "SELECT subject_id FROM traffic_counter_snapshots WHERE counter_key='ssh-local'"
+            ).fetchone()[0] == "host:ssh"
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def test_current_recovery_uses_real_sql_bindings_modes_and_virtual_public_alias(monkeypatch, tmp_path: Path) -> None:
     adapter, checkpoint = _seed_current_generation_for_recovery(monkeypatch, tmp_path)
     projection = xray_subscription_service._current_xray_projection_snapshot()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from hashlib import sha256
 from collections import Counter
 from collections.abc import Iterable as Iterable
 from functools import lru_cache
@@ -283,6 +284,50 @@ _TABLE_EXPECTATIONS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Exact full-schema exceptions observed from the baseline's supported
+# migration-produced schema-27 fixtures.  The canonical inspector still
+# validates every other object; only these complete mismatch sets can match.
+# Fingerprints are SHA-256(repr(_table_semantics(...))) from disposable
+# f7847a39 schema-7/10/11 -> 27 fixtures.  They retain known historical
+# constraint omissions without permitting arbitrary missing constraints.
+_LEGACY_SCHEMA27_PROFILES: tuple[tuple[str, dict[str, str]], ...] = (
+    ("legacy_migrated_schema27_from_7", {
+        "modules": "9394895782232a6655c0c13a88d9cb10c1f10e55eb9ead6422786323ce0bd4f9",
+        "routing_global_state": "5ac8a8c06df945a1eb7ab0b45adcd23e1357569d512bd4bfbd7a59eb8ca219e8",
+        "server_custom_https_proxy": "fdc6c4c6f5f04d5df60e46d34316b510724c433aae350e6dd638a49a9ad685aa",
+        "server_preferences": "f5ac5c1db04b6858c11e86c69861099b0b07588185f453bb361165929b303fd8",
+    }),
+    ("legacy_migrated_schema27_from_10_or_11", {
+        "routing_global_state": "5ac8a8c06df945a1eb7ab0b45adcd23e1357569d512bd4bfbd7a59eb8ca219e8",
+        "server_preferences": "8c0085efdc69f58e2c8d948b2cb6bc01e4aa3b52a9cb0b327cc7aa0118f3a49a",
+    }),
+    ("legacy_migrated_schema27_manual_ping_additive", {
+        "modules": "9394895782232a6655c0c13a88d9cb10c1f10e55eb9ead6422786323ce0bd4f9",
+        "server_custom_https_proxy": "fdc6c4c6f5f04d5df60e46d34316b510724c433aae350e6dd638a49a9ad685aa",
+        "server_ping_state": "a7491aacb34318c02893ed967abb7cb031d93007b9bb53934c0f6f6b238416f4",
+        "server_preferences": "8c0085efdc69f58e2c8d948b2cb6bc01e4aa3b52a9cb0b327cc7aa0118f3a49a",
+    }),
+)
+_LEGACY_SCHEMA27_PROFILE_TABLES = {
+    name: frozenset(fingerprints) for name, fingerprints in _LEGACY_SCHEMA27_PROFILES
+}
+_LEGACY_SCHEMA27_PROFILE_NOTES = {
+    "legacy_migrated_schema27_from_7": (
+        "Preserves the baseline 7-to-27 table declarations, including three absent "
+        "routing_global_state server foreign keys and historical inline CHECK placement."
+    ),
+    "legacy_migrated_schema27_from_10_or_11": (
+        "Preserves the baseline 10/11-to-27 table declarations, including three absent "
+        "routing_global_state server foreign keys and historical inline CHECK placement."
+    ),
+    "legacy_migrated_schema27_manual_ping_additive": (
+        "Preserves historical ALTER-added module/proxy/preference columns and schema-15 "
+        "manual ping fields; the latter intentionally lack the manual_status CHECK. "
+        "Canonical foreign keys and all other schema contracts remain present."
+    ),
+}
+
+
 def _normalize_sql(value: str | None) -> str:
     if not value:
         return ""
@@ -513,7 +558,50 @@ def _table_sql(connection: sqlite3.Connection, table_name: str) -> str:
     return str(row["sql"] or "")
 
 
-def inspect_database_schema(connection: sqlite3.Connection) -> dict[str, Any]:
+def _known_legacy_schema27_profile(
+    connection: sqlite3.Connection,
+    problems: list[dict[str, Any]],
+    expected_tables: dict[str, tuple[Any, ...]],
+    actual_objects: dict[str, dict[str, str | None]],
+    actual_table_options: dict[str, tuple[int, int]],
+) -> str | None:
+    if not problems or any(problem.get("code") != "SCHEMA_TABLE_CONTRACT_MISMATCH"
+                            for problem in problems):
+        return None
+    mismatched_tables = {str(problem.get("table")) for problem in problems}
+    if not mismatched_tables or any(table not in expected_tables for table in mismatched_tables):
+        return None
+
+    fingerprints: dict[str, str] = {}
+    for table in mismatched_tables:
+        actual = _table_semantics(
+            connection, table, sql=actual_objects["table"].get(table),
+            table_options=actual_table_options.get(table),
+        )
+        # Preserve the historical additive non-unique performance-index
+        # contract while keeping every canonical index definition required.
+        expected_indexes = Counter(expected_tables[table][4])
+        actual_indexes = Counter(actual[4])
+        missing_indexes = expected_indexes - actual_indexes
+        extra_indexes = actual_indexes - expected_indexes
+        if missing_indexes or any(index[0] for index in extra_indexes):
+            return None
+        filtered_indexes = tuple(sorted(
+            (actual_indexes - extra_indexes).elements(), key=repr,
+        ))
+        normalized = (*actual[:4], filtered_indexes)
+        fingerprints[table] = sha256(repr(normalized).encode("utf-8")).hexdigest()
+
+    for profile_name, profile_fingerprints in _LEGACY_SCHEMA27_PROFILES:
+        if fingerprints == profile_fingerprints:
+            return profile_name
+    return None
+
+
+
+def inspect_database_schema(
+    connection: sqlite3.Connection, *, allow_legacy_schema27_profiles: bool = False,
+) -> dict[str, Any]:
     schema_version = _load_schema_version(connection)
     tables: dict[str, Any] = {}
     problems: list[dict[str, Any]] = []
@@ -627,6 +715,17 @@ def inspect_database_schema(connection: sqlite3.Connection) -> dict[str, Any]:
                 }
             )
 
+    legacy_profile = None
+    if allow_legacy_schema27_profiles and schema_version == EXPECTED_SCHEMA_VERSION:
+        legacy_profile = _known_legacy_schema27_profile(
+            connection, problems, expected_tables, actual_objects, actual_table_options,
+        )
+        if legacy_profile is not None:
+            for table_name in _LEGACY_SCHEMA27_PROFILE_TABLES[legacy_profile]:
+                if table_name in tables:
+                    tables[table_name] = {**tables[table_name], "ok": True}
+            problems = []
+
     version_ok = schema_version == EXPECTED_SCHEMA_VERSION
     if not version_ok:
         problems.append(
@@ -647,6 +746,9 @@ def inspect_database_schema(connection: sqlite3.Connection) -> dict[str, Any]:
         "problems": problems,
         "tables": tables,
     }
+    if legacy_profile is not None:
+        result["compatibility_profile"] = legacy_profile
+        result["compatibility_notes"] = [_LEGACY_SCHEMA27_PROFILE_NOTES[legacy_profile]]
     return result
 
 

@@ -5,7 +5,7 @@ from typing import Any
 from fwrouter_api.adapters.xray_common import xray_writer_guarded
 
 from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import readonly_db_session_scope
+from fwrouter_api.db.connection import readonly_db_snapshot
 from fwrouter_api.services.artifacts import atomic_write_json
 from fwrouter_api.services.control_plane_transfer_common import (
     CONTROL_PLANE_SNAPSHOT_VERSION,
@@ -17,18 +17,26 @@ from fwrouter_api.services.control_plane_transfer_common import (
     _snapshot_file_path,
     _utc_now_iso,
 )
-from fwrouter_api.services.rules import get_effective_rules, get_manual_rules_texts, get_rules_state, list_rules_metadata
+from fwrouter_api.services.rules import get_manual_rules_texts, list_rules_metadata
 from fwrouter_api.services.subscription import _source_id, _subscription_sources, get_subscription_state
 from fwrouter_api.services.subject_taxonomy import EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
-from fwrouter_api.services.subjects import get_subject, list_subjects
+from fwrouter_api.services.subjects import SUBJECT_PAGE_LIMIT, list_subjects_page
 
 
 def _export_subjects() -> list[dict[str, Any]]:
     exported: list[dict[str, Any]] = []
-    for summary in list_subjects(include_deleted=True, limit=1000):
-        subject = get_subject(str(summary["subject_id"])) or summary
-        exported.append(subject)
-    return exported
+    cursor = ""  # None selects UI ordering, which is not a stable paging key.
+    while True:
+        page, complete = list_subjects_page(
+            include_deleted=True, include_detail=True, limit=SUBJECT_PAGE_LIMIT, after_subject_id=cursor,
+        )
+        exported.extend(page)
+        if complete:
+            count = _fetch_one("SELECT COUNT(*) AS total FROM subjects")
+            if count is None or count["total"] != len(exported):
+                raise ValueError("SNAPSHOT_SUBJECT_INVENTORY_INCOMPLETE")
+            return exported
+        cursor = page[-1]["subject_id"]
 
 
 def _redact_subscription_state(
@@ -46,6 +54,7 @@ def _redact_subscription_state(
             redacted["url_redacted"] = True
             warnings.append("subscription_url_redacted")
         redacted.update(url=None, metadata=None, error_message=None)
+        redacted.pop("vpn_auto_exclusive", None)
     return redacted, warnings
 
 
@@ -95,9 +104,8 @@ def _export_settings_rows() -> list[dict[str, Any]]:
 
 def _export_rules_bundle() -> dict[str, Any]:
     texts = get_manual_rules_texts()
-    effective = get_effective_rules()
     return {
-        "state": get_rules_state(),
+        "state": texts["state"],
         "metadata_rows": list_rules_metadata(),
         "content": {
             "manual_draft_text": texts["draft_text"],
@@ -105,9 +113,9 @@ def _export_rules_bundle() -> dict[str, Any]:
             "static_direct_text": texts["static_direct_text"],
             "big_direct_text": texts["big_direct_text"],
             "big_vpn_text": texts["big_vpn_text"],
-            "effective_json": effective["effective"],
-            "effective_text": effective["effective_text"],
-            "metadata_json": effective["metadata"],
+            "effective_json": texts["effective"],
+            "effective_text": texts["effective_text"],
+            "metadata_json": texts["metadata"],
         },
     }
 
@@ -156,19 +164,24 @@ def _redact_inventory(state: dict[str, Any]) -> None:
     state["settings"] = settings
 
     rules = state["rules"]
+    rules["state"] = {key: value for key, value in rules["state"].items() if not key.endswith("_path")}
     rules["state"]["error_message"] = None
     rules["content"]["metadata_json"] = {}
     for row in rules["metadata_rows"]:
-        row.update(source_url=None, last_error_message=None, metadata_json=None)
+        row.update(source_url=None, active_path=None, last_error_message=None, metadata_json=None)
 
 
 @xray_writer_guarded
 def export_control_plane_snapshot(*, include_secrets: bool = False, write_file: bool = True) -> dict[str, Any]:
-    with readonly_db_session_scope():
-        return _export_control_plane_snapshot(include_secrets=include_secrets, write_file=write_file)
+    with readonly_db_snapshot():
+        snapshot = _export_control_plane_snapshot(include_secrets=include_secrets)
+    path = _snapshot_file_path() if write_file else None
+    if path is not None:
+        atomic_write_json(path, snapshot)
+    return {"snapshot": snapshot, "file_path": str(path) if path else None}
 
 
-def _export_control_plane_snapshot(*, include_secrets: bool, write_file: bool) -> dict[str, Any]:
+def _export_control_plane_snapshot(*, include_secrets: bool) -> dict[str, Any]:
     subscription_state, redaction_warnings = _redact_subscription_state(
         get_subscription_state(),
         include_secrets=include_secrets,
@@ -350,13 +363,11 @@ def _export_control_plane_snapshot(*, include_secrets: bool, write_file: bool) -
     if not include_secrets:
         _redact_inventory(snapshot["state"])
         snapshot["warnings"].append("private_inventory_and_settings_redacted")
-
-    file_path = None
-    if write_file:
-        file_path = _snapshot_file_path()
-        atomic_write_json(file_path, snapshot)
-
-    return {
-        "snapshot": snapshot,
-        "file_path": str(file_path) if file_path else None,
-    }
+    else:
+        snapshot["state"]["traffic_monthly"] = _fetch_rows(
+            """SELECT subject_id, period_month, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes,
+                      vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes, updated_at
+               FROM traffic_monthly ORDER BY subject_id, period_month"""
+        )
+        snapshot["tables"].append("traffic_monthly")
+    return snapshot

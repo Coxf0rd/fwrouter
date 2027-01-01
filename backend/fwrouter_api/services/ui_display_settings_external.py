@@ -200,13 +200,14 @@ def _normalize_external_connection_input(
     previous_target = _normalize_replacement_target((existing or {}).get("replacement_target"))
     if "replaces" in payload:
         field_errors["replaces"] = "unsupported"
+    previous_role = runtime_role_for_replacement_target(previous_target) if previous_target else None
+    replacement_role = runtime_role_for_replacement_target(replacement_target) if replacement_target else None
+    valid_roles = {RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE}
     if connection_type == "external_vpn_module" and not replacement_target:
         field_errors["replacement_target"] = "required"
-    elif previous_target and replacement_target != previous_target:
+    elif previous_target and replacement_target != previous_target and previous_role in valid_roles:
         field_errors["replacement_target"] = "immutable"
-    elif replacement_target and not previous_target and runtime_role_for_replacement_target(replacement_target) not in {
-        RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE,
-    }:
+    elif replacement_target and replacement_role not in valid_roles:
         field_errors["replacement_target"] = "unsupported"
 
     location = str(source.get("location") or "manual").strip().lower()

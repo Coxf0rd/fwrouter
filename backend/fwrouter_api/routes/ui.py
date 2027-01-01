@@ -495,6 +495,14 @@ def get_ui_settings_inventory_endpoint(
     )
 
 
+@router.get("/ui/external-connections/preflight", response_model=ApiResponse, summary='Preflight UI External Connections')
+def ui_external_connections_preflight_endpoint() -> ApiResponse:
+    from fwrouter_api.services.external_connections_registry import external_connection_preflight
+
+    result = external_connection_preflight()
+    return ApiResponse(ok=bool(result["ok"]), data=result)
+
+
 @router.post("/ui/external-connections/preview", response_model=ApiResponse, summary='Preview UI External Connection')
 def preview_ui_external_connection_endpoint(request: ExternalConnectionSettingsRequest) -> ApiResponse:
     try:

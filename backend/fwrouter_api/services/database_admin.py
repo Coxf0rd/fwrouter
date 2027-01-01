@@ -859,6 +859,23 @@ def rebuild_control_plane_database(
         if not db_path.exists():
             return {"ok": False, "stage": "source_database",
                     "error": {"code": "DATABASE_REBUILD_SOURCE_DATABASE_MISSING"}}
+        # Import runs against an empty candidate. Check the original owners
+        # first, while still holding the lifecycle lease and writer guard.
+        from fwrouter_api.services.control_plane_transfer import validate_control_plane_snapshot
+        from fwrouter_api.services.control_plane_transfer_common import local_owner_conflict
+
+        validation = validate_control_plane_snapshot(source["snapshot"])
+        if not validation["ok"]:
+            return {"ok": False, "stage": "restore_eligibility",
+                    "error": {"code": "DATABASE_REBUILD_SNAPSHOT_INVALID"}}
+        original = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        try:
+            original.row_factory = sqlite3.Row
+            conflict = local_owner_conflict(original, source["snapshot"])
+        finally:
+            original.close()
+        if conflict:
+            return {"ok": False, "stage": "restore_eligibility", "error": {"code": conflict}}
         backup = _operation_backup(operation_id, db_path, admitted_root)
         imported, backup = _finish_candidate_rebuild(
             source_snapshot=source["snapshot"], db_path=db_path,
