@@ -96,19 +96,24 @@ def _provider_material(proxy: dict, format_name: str) -> dict:
             "AllowedIPs = 0.0.0.0/0", "PersistentKeepalive = 25"]
     return {"awg_config": "\n".join(interface + peer)}
 
+# Keep the four historical CI node IDs stable across changes to the synthetic provider labels.
 @pytest.mark.parametrize(
     "fixture_name,expected_type,provider_variant,material_format",
     [
         ("fixture-vless-reality", "vless", "vless", "yaml"),
-        ("fixture-vless-reality", "vless", "vless_variant_a", "yaml"),
+        pytest.param("fixture-vless-reality", "vless", "vless_variant_a", "yaml",
+                     id="fixture-vless-reality-vless-vless_variant_2410-yaml"),
         ("fixture-trojan-tls", "trojan", "trojan", "yaml"),
-        ("fixture-trojan-tls", "trojan", "trojan_variant_b", "yaml"),
+        pytest.param("fixture-trojan-tls", "trojan", "trojan_variant_b", "yaml",
+                     id="fixture-trojan-tls-trojan-trojan_variant_2901-yaml"),
         ("fixture-hysteria2", "hysteria2", "hysteria2", "yaml"),
         ("fixture-shadowsocks-2022", "ss", "shadowsocks2022", "yaml"),
         ("fixture-wireguard", "wireguard", "wireguard", "yaml"),
         ("fixture-amneziawg-v2", "wireguard", "amneziawg2", "yaml"),
-        ("fixture-vless-reality", "vless", "vless_variant_a", "json"),
-        ("fixture-trojan-tls", "trojan", "trojan_variant_b", "json"),
+        pytest.param("fixture-vless-reality", "vless", "vless_variant_a", "json",
+                     id="fixture-vless-reality-vless-vless_variant_2410-json"),
+        pytest.param("fixture-trojan-tls", "trojan", "trojan_variant_b", "json",
+                     id="fixture-trojan-tls-trojan-trojan_variant_2901-json"),
         ("fixture-hysteria2", "hysteria2", "hysteria2", "uri"),
         ("fixture-shadowsocks-2022", "ss", "shadowsocks2022", "uri"),
         ("fixture-wireguard", "wireguard", "wireguard", "ini"),

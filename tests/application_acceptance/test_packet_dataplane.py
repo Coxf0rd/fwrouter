@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -4440,6 +4441,40 @@ def _probe_vpn_tcp_regression(stack: dict[str, Any], label: str,
     return diagnostic
 
 
+def _probe_secure_browser(mode: str) -> None:
+    """Match Chromium's TLS result with the actual WAN peer and Core handoff."""
+    assert mode in {"direct", "vpn", "blocked"}
+    for hidden in (False, True):
+        _probe_browser_origin(mode, hidden)
+
+
+def _probe_browser_origin(mode: str, hidden: bool) -> None:
+    before = _role_json(f"{ENDPOINT_CONTROL}/secure")
+    counters = _core_counter_snapshot()
+    request = {"config": before["config"], "pin": before["pin"], "blocked": mode == "blocked", "hidden": hidden}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(Path(__file__).with_name("secure_browser.py"))],
+            input=json.dumps(request).encode("ascii"), capture_output=True, timeout=35,
+            env={"PATH": "/usr/bin:/bin", "FWROUTER_ENVIRONMENT": os.environ["FWROUTER_ENVIRONMENT"]},
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"ech={mode} ech=timeout", pytrace=False)
+    report = result.stdout.strip()
+    if result.returncode or report != b"ok":
+        category = report.decode("ascii") if re.fullmatch(rb"ech=[a-z_]{1,16}(?: ech=[a-z_]{1,16})?", report) else "ech=launch"
+        pytest.fail(f"ech={mode} {category}", pytrace=False)
+    after = _role_json(f"{ENDPOINT_CONTROL}/secure")
+    delta = _core_counter_delta(counters, _core_counter_snapshot())
+    label = "ech=hidden" if hidden else "ech=plain"
+    for proto in ("tcp", "udp"):
+        counts = [end - start for start, end in zip(before[proto], after[proto], strict=True)]
+        assert len(counts) == 3 and all(value >= 0 for value in counts), f"ech={mode} {label} ech={proto}"
+        assert [value > 0 for value in counts] == [mode == "direct", mode == "vpn", False], f"ech={mode} {label} ech={proto}"
+    if mode != "direct":
+        assert delta["vpn_tcp_classified"] > 0 and delta["vpn_udp_handoff_packets"] > 0, f"ech={mode} {label} ech=handoff"
+
+
 def _probe_vpn_tcp_empty_pool(stack: dict[str, Any], record_property: Any) -> dict[str, Any]:
     """Full-VPN TCP remains classified but has no target or DIRECT escape."""
     _assert_packet_runtime(stack, mode="vpn", policy_required=True)
@@ -5623,6 +5658,7 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
     }
     assert all(count > 0 for count in direct_flows.values()), {"phase": "direct-before-vpn", "flows": direct_flows}
 
+    _probe_secure_browser("direct")
     _apply_global_mode(api, "vpn", stack=stack, record_property=record_property)
     _assert_packet_runtime(stack, mode="vpn", policy_required=True)
     supported_capability = _packet_capability_state(stack, source_ref, logical_id, "supported", True)
@@ -5648,6 +5684,7 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
         "phase": "vpn", "vless_endpoint_packets": vpn_flow, "direct_client_leaks": vpn_direct_leaks,
     }
 
+    _probe_secure_browser("vpn")
     unknown_capability = _refresh_packet_capability(
         stack, api, bridge, source_ref, None, "unknown", logical_id, original_member_id, record_property,
     )
@@ -5700,6 +5737,7 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
         expect_success=False, expect_active_server=False,
     )
     empty_pool_tcp_phase = _probe_vpn_tcp_empty_pool(stack, record_property)
+    _probe_secure_browser("blocked")
     fence_after_empty_probe = _read_packet_selection_fence()
     assert (fence_before_empty_probe.get("active_server_id") == fence_after_empty_probe.get("active_server_id")
             and fence_before_empty_probe.get("provenance_server_id") == fence_after_empty_probe.get("provenance_server_id")

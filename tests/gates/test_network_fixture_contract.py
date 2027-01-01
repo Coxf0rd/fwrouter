@@ -2154,7 +2154,7 @@ class NetworkFixtureContractTests(unittest.TestCase):
         tree = _tree()
         config_node = next(node for node in tree.body
                            if isinstance(node, ast.FunctionDef) and node.name == "_expected_xray_config")
-        namespace = {"Any": object, "ENDPOINT_WAN_IP": "198.18.240.2",
+        namespace = {"Any": object, "_ECH_KEYS": "", "ENDPOINT_WAN_IP": "198.18.240.2",
                      "ENDPOINT_XRAY_PORT": 5301, "ENDPOINT_XRAY_SELECTOR_PORT": 5302, "ENDPOINT_XRAY_REALITY_PORT": 5303,
                      "XRAY_ID": "88c7ce2a-465e-4e72-9c56-2a9e2fc84a51",
                      "XRAY_SELECTOR_ID": "e27bc911-23fb-4d12-8d51-bb1b9cb2cd08",
@@ -2168,6 +2168,14 @@ class NetworkFixtureContractTests(unittest.TestCase):
                          ["fixture-vless-a", "fixture-vless-b", "fixture-vless-reality"])
         self.assertEqual([row["settings"]["clients"][0]["id"] for row in observed["inbounds"]],
                          [namespace["XRAY_ID"], namespace["XRAY_SELECTOR_ID"], namespace["XRAY_REALITY_ID"]])
+        namespace.update(_ECH_KEYS="fixture-only", OWNED_ROOT=fixture.OWNED_ROOT, HTTP_PORT=fixture.HTTP_PORT)
+        secure = namespace["_expected_xray_config"]()
+        tls = secure["inbounds"].pop()
+        self.assertEqual(secure, observed)
+        self.assertEqual((tls["listen"], tls["port"], tls["protocol"]),
+                         (fixture.SERVICE_VIP, 443, "dokodemo-door"))
+        self.assertEqual(tls["settings"], {"address": fixture.SERVICE_VIP, "port": fixture.HTTP_PORT, "network": "tcp"})
+        self.assertEqual(tls["streamSettings"]["tlsSettings"]["echServerKeys"], "fixture-only")
         self.assertEqual([row["tag"] for row in observed["outbounds"]],
                          ["fixture-egress-a", "fixture-egress-b"])
         self.assertEqual([row["sendThrough"] for row in observed["outbounds"]],

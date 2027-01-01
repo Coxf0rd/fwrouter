@@ -7,6 +7,7 @@ mount.  This module accepts no network destinations or commands from callers.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.server
 import json
@@ -145,6 +146,9 @@ class DNS53FlowProbeFailure(FixtureError):
 
 def _redact(value: bytes | str, limit: int = MAX_OUTPUT) -> str:
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+    if _ECH_KEYS:
+        text = text.replace(_ECH_KEYS, "[REDACTED]")
+        text = re.sub(r"[A-Za-z0-9+/]{40,}={0,2}", "[REDACTED]", text)
     text = re.sub(r"(?i)(password|secret|token|authorization|credential)(\s*[:=]\s*)[^\s,;]+",
                   r"\1\2[REDACTED]", text)
     text = re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\b",
@@ -553,6 +557,10 @@ def _install_guard(role: str) -> None:
     ]
     output_rules = [f'add rule inet {TABLE_NAME} output meta nfproto ipv6 oifname != "lo" drop']
     if role == "client":
+        input_rules.extend((
+            f'add rule inet {TABLE_NAME} input ip saddr {ROUTER_LAN_IP} ip daddr {CLIENT_IP} tcp dport 443 accept',
+            f'add rule inet {TABLE_NAME} input ip saddr {ROUTER_LAN_IP} ip daddr {CLIENT_IP} udp dport 8443 accept',
+        ))
         input_rules.append(
             f'add rule inet {TABLE_NAME} input ip saddr {ROUTER_LAN_IP} ip daddr {CLIENT_IP} '
             f'tcp dport {CLIENT_CONTROL_PORT} accept')
@@ -582,6 +590,8 @@ def _install_guard(role: str) -> None:
             f'add rule inet {TABLE_NAME} output ip daddr {ENDPOINT_WAN_IP} tcp dport 22 accept',
             f'add rule inet {TABLE_NAME} output ip daddr {CLIENT_IP} tcp dport {CLIENT_CONTROL_PORT} accept',
             f'add rule inet {TABLE_NAME} output ip daddr {ENDPOINT_WAN_IP} tcp dport {ENDPOINT_XRAY_PORT} accept',
+            f'add rule inet {TABLE_NAME} output ip daddr {SERVICE_VIP} tcp dport 443 accept',
+            f'add rule inet {TABLE_NAME} output ip daddr {SERVICE_VIP} udp dport 8443 accept',
             f'add rule inet {TABLE_NAME} output ip daddr {SERVICE_VIP} tcp dport {HTTP_PORT} accept',
             f'add rule inet {TABLE_NAME} output ip daddr {SERVICE_VIP} '
             f'udp dport {{ {UDP_ECHO_PORT}, {DNS_PORT} }} accept',
@@ -593,6 +603,12 @@ def _install_guard(role: str) -> None:
             f'add rule inet {TABLE_NAME} output ip daddr {DNS_BYPASS_NEGATIVE_IP} tcp dport 53 accept',
         ))
     else:
+        for peer, label in ((CLIENT_IP, "direct"), (SERVICE_VIP, "vpn"), (ROUTER_WAN_IP, "router")):
+            input_rules.insert(1,
+                f'add rule inet {TABLE_NAME} input ip saddr {peer} ip daddr {SERVICE_VIP} '
+                f'tcp dport 443 tcp flags & (syn | ack) == syn counter name tls_{label} accept')
+            input_rules.append(
+                f'add rule inet {TABLE_NAME} input ip saddr {peer} ip daddr {SERVICE_VIP} udp dport 8443 accept')
         allowed_sources = f"{{ {CLIENT_IP}, {CLIENT_SECONDARY_IP}, {ROUTER_WAN_IP}, {ENDPOINT_WAN_IP}, {SERVICE_VIP}, {DNS_VPN_SERVICE_VIP}, {PROTECTED_VIP} }}"
         input_rules.append(
             f'add rule inet {TABLE_NAME} input ip saddr {allowed_sources} ct state established,related accept')
@@ -628,6 +644,8 @@ def _install_guard(role: str) -> None:
     if role == "client":
         definitions.extend((f"add counter inet {TABLE_NAME} leak_dns_stub",
                             f"add counter inet {TABLE_NAME} leak_reserved"))
+    if role == "endpoint":
+        definitions.extend(f"add counter inet {TABLE_NAME} tls_{label}" for label in ("direct", "vpn", "router"))
     script = "\n".join((*definitions, *(
         f"add chain inet {TABLE_NAME} input {{ type filter hook input priority 0; policy drop; }}",
         f"add chain inet {TABLE_NAME} output {{ type filter hook output priority 0; policy drop; }}",
@@ -647,7 +665,7 @@ def _remove_guard() -> None:
 
 
 def _guard_counter(name: str) -> int:
-    if name not in {"leak_dns_stub", "leak_reserved"}:
+    if name not in {"leak_dns_stub", "leak_reserved", "tls_direct", "tls_vpn", "tls_router"}:
         raise FixtureError("unknown fixed fixture counter")
     result = _run_fixed(("nft", "-j", "list", "counter", "inet", TABLE_NAME, name))
     if result.returncode:
@@ -664,8 +682,31 @@ def _guard_counter(name: str) -> int:
         raise FixtureError("fixture egress guard counter output is invalid") from exc
 
 
+_ECH_PUBLIC: dict[str, str] = {}
+_ECH_KEYS = ""
+_QUIC_PEERS = {CLIENT_IP: 0, SERVICE_VIP: 0, ROUTER_WAN_IP: 0}
+
+
+def _prepare_ech(cert: Path) -> None:
+    global _ECH_KEYS
+    generated = _run_fixed((str(XRAY_PATH), "tls", "ech", "--serverName", "cover.example.test"))
+    rows = generated.stdout.splitlines()
+    if generated.returncode or len(rows) != 4:
+        raise FixtureError("endpoint ECH key generation failed")
+    public = _run_fixed(("/usr/bin/openssl", "x509", "-in", str(cert), "-pubkey", "-noout"))
+    der = _run_fixed(("/usr/bin/openssl", "pkey", "-pubin", "-outform", "DER"), input_bytes=public.stdout)
+    if public.returncode or der.returncode or not der.stdout:
+        raise FixtureError("endpoint TLS identity unavailable")
+    for value in (rows[1], rows[3]):
+        if not 16 < len(base64.b64decode(value, validate=True)) < 1024:
+            raise FixtureError("endpoint ECH material invalid")
+    _ECH_KEYS = rows[3].decode("ascii")
+    _ECH_PUBLIC.update(config=rows[1].decode("ascii"),
+                       pin=base64.b64encode(hashlib.sha256(der.stdout).digest()).decode("ascii"))
+
+
 def _expected_xray_config() -> dict[str, Any]:
-    return {
+    config = {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
@@ -704,6 +745,18 @@ def _expected_xray_config() -> dict[str, Any]:
         ]},
     }
 
+    if _ECH_KEYS:
+        config["inbounds"].append({
+            "listen": SERVICE_VIP, "port": 443, "protocol": "dokodemo-door", "tag": "fixture-tls",
+            "settings": {"address": SERVICE_VIP, "port": HTTP_PORT, "network": "tcp"},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {
+                "alpn": ["http/1.1"], "echServerKeys": _ECH_KEYS,
+                "certificates": [{"certificateFile": str(OWNED_ROOT / "reality-decoy-cert.pem"),
+                                  "keyFile": str(OWNED_ROOT / "reality-decoy-key.pem")}],
+            }},
+        })
+    return config
+
 
 def _assert_xray_config(config: dict[str, Any]) -> None:
     """Reject config drift that could add listeners, users, or external egress."""
@@ -723,7 +776,7 @@ def _create_tls_decoy_material() -> tuple[Path, Path]:
         "/usr/bin/openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
         "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-keyout", str(key_path),
         "-out", str(cert_path), "-subj", "/CN=reality.test", "-addext",
-        "subjectAltName=DNS:reality.test", "-addext", "extendedKeyUsage=serverAuth",
+        "subjectAltName=DNS:reality.test,DNS:plain.example.test,DNS:hidden.example.test", "-addext", "extendedKeyUsage=serverAuth",
     ), timeout=10.0)
     if result.returncode != 0:
         raise FixtureError("bounded OpenSSL command could not create the local Reality TLS decoy")
@@ -942,6 +995,13 @@ class _EndpointHandler(_QuietHandler):
         if is_control and self.path == "/ready":
             runtime = getattr(self.server, "xray_runtime", None)
             self._send_json(200, _endpoint_status(self.server, runtime))
+        elif is_control and self.path == "/secure":
+            self._send_json(200, {
+                **_ECH_PUBLIC, "tcp": [_guard_counter("tls_" + name) for name in ("direct", "vpn", "router")],
+                "udp": [_QUIC_PEERS[ip] for ip in (CLIENT_IP, SERVICE_VIP, ROUTER_WAN_IP)],
+            })
+        elif self.path == "/secure" and self.server.server_address == (SERVICE_VIP, HTTP_PORT):
+            self._send_json(200, {"origin": "owned-tls"})
         elif is_control and self.path == "/observations":
             self._send_json(200, _OBS.snapshot())
         elif is_control and self.path == "/dns-negative-observations":
@@ -1199,6 +1259,42 @@ class _BoundedDnsTCPServer(socketserver.TCPServer):
         request, address = super().get_request()
         request.settimeout(CONTROL_TIMEOUT)
         return request, address
+
+
+class _TLSStream(socketserver.BaseRequestHandler):
+    """Forward only owned browser TLS bytes to the fixed isolated WAN listener."""
+    def handle(self) -> None:
+        if self.client_address[0] != ROUTER_LAN_IP:
+            return
+        try:
+            with socket.create_connection((SERVICE_VIP, 443), timeout=3) as target, selectors.DefaultSelector() as mux:
+                mux.register(self.request, selectors.EVENT_READ, target)
+                mux.register(target, selectors.EVENT_READ, self.request)
+                for _ in range(32):
+                    ready = mux.select(3)
+                    if not ready:
+                        return
+                    for event, _mask in ready:
+                        chunk = event.fileobj.recv(8192)
+                        if not chunk:
+                            return
+                        event.data.sendall(chunk)
+        except OSError:
+            return
+
+
+class _QuicInitial(socketserver.BaseRequestHandler):
+    """Check only the public QUIC v1 Initial header. Never retain datagrams."""
+    def handle(self) -> None:
+        packet = self.request[0]
+        if len(packet) < 1200 or packet[0] & 0xf0 != 0xc0 or packet[1:5] != b"\x00\x00\x00\x01":
+            return
+        peer = self.client_address[0]
+        if self.server.server_address[0] == CLIENT_IP and peer == ROUTER_LAN_IP:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(packet, (SERVICE_VIP, 8443))
+        elif self.server.server_address[0] == SERVICE_VIP and peer in _QUIC_PEERS:
+            _QUIC_PEERS[peer] += 1
 
 
 class _UDPEchoHandler(socketserver.BaseRequestHandler):
@@ -1763,6 +1859,8 @@ def _start_xray(profile: dict[str, Any]) -> _XrayRuntime:
             or _sha256(XRAY_PATH) != xray["sha256"]):
         raise FixtureError("endpoint Xray binary does not match its parent profile pin")
     global _XRAY_CONFIG_CREATED
+    if not _ECH_KEYS:
+        _prepare_ech(OWNED_ROOT / "reality-decoy-cert.pem")
     xray_config = OWNED_ROOT / "xray-endpoint.json"
     config = _expected_xray_config()
     _assert_xray_config(config)
@@ -1869,6 +1967,7 @@ def _serve(role: str, profile: dict[str, Any]) -> None:
             servers.append(_BoundedTLSHTTPServer(
                 ("127.0.0.1", ENDPOINT_TLS_DECOY_PORT), _EndpointHandler, tls_context,
             ))
+            servers.append(_BoundedUDPServer((SERVICE_VIP, 8443), _QuicInitial))
             servers[1].xray_runtime = runtime
             servers[1].role_servers = tuple(servers)
             servers[1].xray_lock = threading.Lock()
@@ -1910,13 +2009,18 @@ def _serve(role: str, profile: dict[str, Any]) -> None:
                 runtime.terminate()
     elif role == "client":
         server = _BoundedHTTPServer((CLIENT_IP, CLIENT_CONTROL_PORT), _ClientHandler)
+        secure = _BoundedHTTPServer((CLIENT_IP, 443), _TLSStream)
+        initial = _BoundedUDPServer((CLIENT_IP, 8443), _QuicInitial)
+        for listener in (secure, initial):
+            threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             thread.start()
             _ROLE_STOP.wait()
         finally:
-            server.shutdown()
-            server.server_close()
+            for listener in (server, secure, initial):
+                listener.shutdown()
+                listener.server_close()
     else:
         raise FixtureError("only the fixed client and endpoint roles are implemented")
 

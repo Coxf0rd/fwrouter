@@ -2379,6 +2379,8 @@ rules=[
  'add rule inet fwrouter_packet_guard output meta nfproto ipv6 oifname != "lo" counter name router_ipv6_output_drop drop comment "fwrouter packet guard ipv6 output deny v1"',
  'add rule inet fwrouter_packet_guard output oifname "lo" accept comment "fwrouter packet guard loopback allow v1"',
  'add rule inet fwrouter_packet_guard output ct state {{ established, related }} accept comment "fwrouter packet guard established output allow v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 tcp dport 8081 accept comment "fwrouter packet guard client control allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.18.240.2 tcp dport 8082 accept comment "fwrouter packet guard endpoint control allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.18.240.2 tcp dport 5301 accept comment "fwrouter packet guard vless allow v1"',
@@ -2388,6 +2390,8 @@ rules=[
  'add rule inet fwrouter_packet_guard output ip daddr 1.1.1.1 udp dport 53 counter name router_dns_udp_output accept comment "fwrouter packet guard owned dns udp upstream allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.51.100.77 tcp dport 9080 counter name router_dns_vpn_direct_output accept comment "fwrouter packet guard dns-selected vpn direct-route observation v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.51.100.77 udp dport 9081 counter name router_dns_vpn_direct_output accept comment "fwrouter packet guard dns-selected vpn direct-route observation v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard vip tcp allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 udp dport {{ 9081, 5353 }} accept comment "fwrouter packet guard vip udp allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 10.250.240.2 tcp dport 9080 counter name router_protected_tcp_output accept comment "fwrouter packet guard protected tcp exact allow v1"',
@@ -2396,6 +2400,8 @@ rules=[
  'add rule inet fwrouter_packet_guard input iifname "lo" accept comment "fwrouter packet guard loopback input allow v1"',
  'add rule inet fwrouter_packet_guard input meta nfproto ipv6 iifname != "lo" counter name router_ipv6_input_drop drop comment "fwrouter packet guard ipv6 input deny v1"',
  'add rule inet fwrouter_packet_guard input ct state {{ established, related }} accept comment "fwrouter packet guard established input allow v1"',
+ f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan vip tcp input allow v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport {{{{ 9081, 5353 }}}} accept comment "fwrouter packet guard lan vip udp input allow v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 10.240.0.1 tcp dport {{{{ 5202, 5204 }}}} accept comment "fwrouter packet guard lan tproxy tcp input allow v1"',
@@ -2406,6 +2412,8 @@ rules=[
  'add rule inet fwrouter_packet_guard input counter name router_input_drop drop comment "fwrouter packet guard input deny v1"',
  'add rule inet fwrouter_packet_guard forward meta nfproto ipv6 counter name router_ipv6_forward_drop drop comment "fwrouter packet guard ipv6 forward deny v1"',
  'add rule inet fwrouter_packet_guard forward ct state {{ established, related }} accept comment "fwrouter packet guard established forward allow v1"',
+ f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan vip tcp forward allow v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport {{{{ 9081, 5353 }}}} accept comment "fwrouter packet guard lan vip udp forward allow v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.3 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan secondary vip tcp forward allow v1"',
@@ -2746,6 +2754,11 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
                  "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready"):
         if f"startup={name}" in text:
             categories.add(f"startup={name}")
+    for label in ("direct", "vpn", "blocked", "profile", "launch", "dns", "https_rr", "plain",
+                  "hidden", "negotiation", "response", "unexpected", "tcp", "udp", "handoff",
+                  "timeout", "capabilities", "certificate", "resolver", "quic", "connection", "tls"):
+        if f"ech={label}" in text:
+            categories.add(f"ech={label}")
     if modes:
         categories.update(f"{key}={value}" for key, value in modes)
     if "'live_global_mode': None" in text:
