@@ -2538,3 +2538,35 @@ def test_split_native_receipt_rejects_ambiguous_schema(monkeypatch, tmp_path):
                 json.dumps({**receipt, "apply_id": " "})):
         path.write_text(raw)
         assert native_proof._read_core_native_receipt() is None
+
+
+def test_direct_proof_checks_absence_on_both_families(tmp_path, monkeypatch):
+    manifest = {
+        "summary": {"requires_vpn_policy_routing": False},
+        "routing_global_state": {"desired_mode": "direct", "applied_mode": "direct"},
+    }
+    monkeypatch.setattr(native_proof, "core_native_proof_path", lambda: tmp_path / "receipt.json")
+    nft = tmp_path / "applied.nft"
+    nft.write_text("table inet fwrouter_v2 {}")
+    monkeypatch.setattr(native_proof, "_ipv6_host_facts", lambda: {"mode": "active"})
+    routes = [{"table": 254}]
+    rules = [{"priority": 0, "table": 255}]
+    def read(command):
+        if "-6" in command:
+            return rules if "rule" in command else routes
+        return [{"table": 254}]
+    monkeypatch.setattr(native_proof, "_run_bounded_ip_json", read)
+    proof = native_proof._manifest_ip_facts(manifest)
+    assert proof["checks"] == {"-4_vpn_policy_absent": True, "-6_vpn_policy_absent": True}
+    for rows, value in ((rules, {"table": 100}), (rules, {"fwmark": "0x102", "table": 99}),
+                        (routes, {"table": "100"}), (routes, {})):
+        rows.append(value)
+        with pytest.raises(ValueError):
+            native_proof._manifest_ip_facts(manifest)
+        rows.pop()
+    nft.write_text("fwrouter vpn policy contract required v1")
+    with pytest.raises(ValueError, match="CORE_IP_POLICY_MISMATCH"):
+        native_proof._manifest_ip_facts(manifest)
+    monkeypatch.setattr(native_proof, "_core_ip_facts", lambda: {"required": True})
+    for summary in ({}, {"requires_vpn_policy_routing": True}, {"requires_vpn_policy_routing": 0}):
+        assert native_proof._manifest_ip_facts({**manifest, "summary": summary}) == {"required": True}

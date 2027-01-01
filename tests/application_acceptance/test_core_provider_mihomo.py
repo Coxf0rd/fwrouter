@@ -665,7 +665,11 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
     assert baseline_fence.get("provenance_server_id") == logical_id, baseline_fence
     assert isinstance(baseline_fence.get("decision_id"), str) and baseline_fence["decision_id"], baseline_fence
 
-    bridge.hold_probe()
+    # Mihomo also sends background health checks to this URL during reload.
+    # Hold the actual controller result, not an arbitrary HTTP request.
+    native = stack["native"]
+    response_count = len(bridge.snapshot_probe_responses())
+    native.hold_action("mihomo_probe_result")
 
     try:
         code, accepted = http_json(
@@ -676,7 +680,10 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         from fwrouter_api.db.connection import db_session
 
-        assert bridge.probe_entered.wait(timeout=30), "real provider handoff did not reach the HTTP probe barrier"
+        assert native.action_entered.wait(timeout=30), "provider handoff did not complete its native probe"
+        probe = native.last_mihomo_probe_result
+        assert probe and probe["logical_runtime_target"] == provider_runtime_name and probe["probe_ok"] is True
+        assert 204 in bridge.snapshot_probe_responses()[response_count:]
         active = urllib.request.urlopen("http://127.0.0.1:5200/proxies/vpn-auto", timeout=3)
         with active:
             active_at_barrier = json.loads(active.read(256 * 1024))
@@ -707,8 +714,8 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
         assert busy.get("error", {}).get("code") == "SUBSCRIPTION_OPERATION_IN_PROGRESS", busy
         assert bridge.snapshot_calls() == provider_calls_at_barrier
 
-        # This is a public Core selector request. The one held health request
-        # stays at the external HTTP boundary. exclude_active removes the
+        # Keep the older provider result pending while the public Core
+        # selector commits a new decision. exclude_active removes the
         # verified active provider root, leaving the ordinary DB/runtime
         # candidate to be checked and applied through the real Core path.
         code, switched = http_json(
@@ -730,7 +737,7 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
             fence_after = read_selection_fence(connection)
         assert fence_after["revision"] > fence_before["revision"], {"before": fence_before, "after": fence_after}
     finally:
-        bridge.release_probe()
+        native.release_action()
 
     stale_job = await_core_job(api, accepted)
     assert stale_job.get("status") == "failed", stale_job

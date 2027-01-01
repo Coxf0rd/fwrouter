@@ -228,7 +228,7 @@ def write_core_native_apply_receipt(
         if candidate_sha != applied_sha:
             return False
         semantic_sha = read_live_nft_semantic_sha256()
-        ip_semantic_sha = _core_ip_facts()["semantic_sha256"]
+        ip_semantic_sha = _manifest_ip_facts(manifest)["semantic_sha256"]
         # Re-read after native capture so an artifact replacement cannot be
         # mistaken for the owner input that was just applied.
         if (_hash_regular_file(candidate_path, maximum_bytes=_MAX_BACKEND_BYTES) != candidate_sha
@@ -236,7 +236,7 @@ def write_core_native_apply_receipt(
                 or _hash_core_applied_manifest(applied_manifest_path) != manifest_sha):
             return False
         if (read_live_nft_semantic_sha256() != semantic_sha
-                or _core_ip_facts()["semantic_sha256"] != ip_semantic_sha):
+                or _manifest_ip_facts(manifest)["semantic_sha256"] != ip_semantic_sha):
             return False
         receipt = {
             "schema": 1,
@@ -1153,6 +1153,47 @@ def _ipv6_host_facts() -> dict[str, Any]:
     }
 
 
+def _manifest_ip_facts(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Mirror the host apply contract. Only an explicit opt-out proves absence."""
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict) or summary.get("requires_vpn_policy_routing") is not False:
+        return _core_ip_facts()
+
+    routing = manifest.get("routing_global_state")
+    contour = manifest.get("vpn_contour")
+    mode = routing.get("applied_mode") if isinstance(routing, dict) else None
+    if (mode not in ("direct", "selective") or routing.get("desired_mode") != mode
+            or (mode == "selective" and routing.get("selective_default") != "direct")
+            or (contour is not None and (not isinstance(contour, dict) or contour.get("required") is not False))):
+        raise ValueError("CORE_IP_POLICY_MISMATCH")
+    nft = _read_regular_file(core_native_proof_path().with_name("applied.nft"))
+    if b"fwrouter vpn policy contract required v1" in nft:
+        raise ValueError("CORE_IP_POLICY_MISMATCH")
+
+    ipv6_host = _ipv6_host_facts()
+    observed = {}
+    checks = {}
+    for family in ("-4", "-6"):
+        # An absent routing table returns an error on direct lookup. Enumerate
+        # tables so a failed read can never be treated as an empty table.
+        rules = _run_bounded_ip_json(["ip", "-N", "-j", family, "rule", "show"])
+        routes = _run_bounded_ip_json(["ip", "-N", "-j", "-details", family, "route", "show", "table", "all"])
+        if (not rules or any(not isinstance(row, dict) or not row for row in (*rules, *routes))
+                or any(not str(row.get("table", "")).isdigit() for row in routes)):
+            raise ValueError("CORE_IP_READBACK_INVALID")
+        if (any(str(row.get("table")) == "100" for row in (*rules, *routes))
+                or any(str(row.get("fwmark")).lower() in {"0x100", "0x102", "256", "258"} for row in rules)):
+            raise ValueError("CORE_IP_POLICY_MISMATCH")
+        checks[f"{family}_vpn_policy_absent"] = True
+        observed[family] = {"rules": rules, "table_100_routes": []}
+    semantics = {"mode": "disabled"} if ipv6_host["mode"] == "disabled" else ipv6_host
+    return {
+        "checks": checks,
+        "semantic_sha256": hashlib.sha256(_canonical_json({"ip": observed, "ipv6_host": semantics})).hexdigest(),
+        "observed": {"ip": observed, "ipv6_host": ipv6_host},
+    }
+
+
 def _core_ip_facts() -> dict[str, Any]:
     ipv6_host = _ipv6_host_facts()
     required: dict[str, bool] = {}
@@ -1296,7 +1337,7 @@ def _core_readback(
     semantic_sha_before = read_live_nft_semantic_sha256()
     if semantic_sha_before != receipt.get("native_semantics_sha256"):
         raise ValueError("CORE_NATIVE_RULES_MISMATCH")
-    ip_facts_before = _core_ip_facts()
+    ip_facts_before = _manifest_ip_facts(manifest)
     if (ip_facts_before["semantic_sha256"] != receipt.get("native_ip_semantics_sha256")
             and receipt_sha256 != _expected_stale_receipt_sha256):
         raise ValueError("CORE_IP_POLICY_MISMATCH")
@@ -1306,7 +1347,7 @@ def _core_readback(
         raise RuntimeError("CORE_RUNTIME_CONTEXT_CHANGED") from exc
     live_payload_after = dataplane_status._read_live_dataplane_payload()
     live_mode_after = dataplane_live._probe_live_global_mode_uncached()
-    ip_facts_after = _core_ip_facts()
+    ip_facts_after = _manifest_ip_facts(manifest_after)
     semantic_sha_after = read_live_nft_semantic_sha256()
     if (read_core_runtime_context() != context_before or manifest_after != manifest
             or manifest_sha_after != manifest_sha
