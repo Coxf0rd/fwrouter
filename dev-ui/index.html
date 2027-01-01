@@ -1008,6 +1008,23 @@
               <p class="note" id="monthlyTrafficStatus" role="status"></p>
               <div class="table-scroll" id="monthlyTrafficTable"></div>
             </section>
+            <section class="card report-panel" id="domainsPanel" hidden>
+              <div class="split report-panel-head">
+                <h3 id="domainsTitle"></h3>
+                <button class="btn" type="button" id="domainsToggle" aria-expanded="false" aria-controls="domainsContent"></button>
+              </div>
+              <div id="domainsContent" hidden>
+                <div class="report-controls">
+                  <label class="field report-period">
+                    <span id="domainsPeriodLabel"></span>
+                    <select class="input" id="domainsPeriod"></select>
+                  </label>
+                  <button class="btn" type="button" id="domainsRefresh"></button>
+                </div>
+                <p class="note" role="status" id="domainsStatus"></p>
+                <div class="table-scroll" id="domainsTable"></div>
+              </div>
+            </section>
           </section>
         </main>
         <dialog

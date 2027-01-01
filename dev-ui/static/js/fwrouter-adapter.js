@@ -49,6 +49,15 @@
     return `client/${encodeURIComponent(id)}`;
   }
 
+  function dnsQuery({ weeks = 1, sort = "queries", direction = "desc" } = {}, global = false) {
+    const keys = ["queries", "domain", "traffic_bytes", "last_seen_at"];
+    if (global) keys.push("client");
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 12 ||
+        !keys.includes(sort) || !["asc", "desc"].includes(direction))
+      throw new Error("FWRouter DNS options were invalid.");
+    return "?" + new URLSearchParams({ weeks, limit: 500, sort, direction });
+  }
+
   window.FWRouterBackend = Object.freeze({
     readOnly: true,
     getServerInventory: () => read("servers"),
@@ -60,14 +69,8 @@
     getHealth: () => read("health"),
     getRules: () => read("rules"),
     getClientDetails: async (id) => read(clientPath(id)),
-    getClientTraffic: async (id, { weeks = 1, sort = "queries", direction = "desc" } = {}) => {
-      if (!Number.isInteger(weeks) || weeks < 1 || weeks > 12 ||
-          !["queries", "domain", "traffic_bytes", "last_seen_at"].includes(sort) ||
-          !["asc", "desc"].includes(direction))
-        throw new Error("FWRouter DNS options were invalid.");
-      const query = new URLSearchParams({ weeks, limit: 500, sort, direction });
-      return read(clientPath(id) + "/traffic", "?" + query);
-    },
+    getClientTraffic: async (id, options) => read(clientPath(id) + "/traffic", dnsQuery(options)),
+    getDomainTraffic: async (options) => read("traffic/domains", dnsQuery(options, true)),
     getMonthlyTraffic: () => read("traffic-monthly"),
   });
 })();

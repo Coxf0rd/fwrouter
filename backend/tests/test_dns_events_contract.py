@@ -167,7 +167,7 @@ def test_dns_poll_to_readonly_client_ranking(monkeypatch, tmp_path):
         payload[field] = previous
     assert path.read_bytes() == original
     monkeypatch.setattr(ui_next, "read_ui_settings_inventory_snapshot", lambda **kw: InventorySnapshot(
-        [{"subject_id": "lan-a"}, {"subject_id": "lan-b"}], complete=True))
+        [{"subject_id": "lan-a", "alias": "Alice"}, {"subject_id": "lan-b", "alias": "Bob"}], complete=True))
     monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
     client = TestClient(create_app(enable_startup_tasks=False))
     root = "/api/v2/ui-next/api"
@@ -190,6 +190,11 @@ def test_dns_poll_to_readonly_client_ranking(monkeypatch, tmp_path):
     page = client.get(root + "/traffic/domains?limit=1").json()["data"]
     assert not page["complete"] and page["dns"]["truncated"]
     assert page["dns"]["items"][0]["clientId"] == ui_next._opaque_id("client", "lan-b")
+    assert "clientName" not in zero
+    for direction, name in (("asc", "Alice"), ("desc", "Bob")):
+        result = client.get(root + "/traffic/domains?limit=1&sort=client&direction=" + direction)
+        assert result.json()["data"]["dns"]["items"][0]["clientName"] == name
+        assert "lan-a" not in result.text and "lan-b" not in result.text
     draft["collector_config"]["url"] = "http://127.0.0.1:9394"
     upsert_external_connection_record(draft)
     assert client.get(url).status_code == 503

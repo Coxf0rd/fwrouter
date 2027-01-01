@@ -1819,6 +1819,25 @@ async function manualEditorCases() {
   invalid.type("fix");
   assert.strictEqual(invalid.el("rulesSave").disabled, false);
 
+  for (const [result, owner, expected] of [
+    [{ stage: "commit", changed: true, reconcile_complete: true }, "full", "result.updated"],
+    [{ stage: "commit", changed: true, reconcile_complete: false }, "full", "result.saved_unconfirmed"],
+    [{ stage: "version_noop", changed: false }, "full", "result.already_current"],
+    [{ stage: "commit", changed: true, reconcile_complete: true }, "other", "editor.unverified"],
+    [{ stage: "noop" }, "full", "editor.unverified"],
+    [{ stage: "noop", changed: false }, null, "editor.unverified"],
+  ]) {
+    const full = manualHarness();
+    const snapshot = structuredClone(existing);
+    snapshot.rules.state = { status: "success", last_update_job_id: owner };
+    full.replies.push(existing, { job: { job_id: "full", status: "success",
+      result: { job_id: "full", status: "success", job_status: "success", ...result } } },
+      owner ? snapshot : new Error("readback failed"));
+    await full.loadRules();
+    await full.updateAllRules();
+    assert.strictEqual(full.el("rulesState").value, "settings.rules." + expected);
+  }
+
   const concurrent = manualHarness();
   let finishSave;
   const saved = new Promise((resolve) => { finishSave = resolve; });

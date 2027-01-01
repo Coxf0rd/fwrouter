@@ -190,7 +190,8 @@ function pingCell(r) {
   const previous = cached && c.state === "available" ? rawLatency(c) : null;
   const measurement = readOnly && status === "available"
     ? val === null ? na() : milliseconds(val)
-    : previous === null ? "" : l("Ранее: ", "Previously: ") + milliseconds(previous);
+    : cached ? l("Ранее: ", "Previously: ") +
+      (previous === null ? l(...checks[c.state]) : milliseconds(previous)) : "";
   const caption = [
     processing
       ? pingJob && !pingRunning

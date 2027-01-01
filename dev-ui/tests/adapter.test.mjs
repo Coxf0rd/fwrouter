@@ -53,6 +53,7 @@ test("adapter exposes only same-origin GET projections", async () => {
   assert.deepEqual(Object.keys(api).sort(), [
     "getClientDetails",
     "getClientTraffic",
+    "getDomainTraffic",
     "getEvents",
     "getHealth",
     "getInventory",
@@ -73,6 +74,9 @@ test("adapter exposes only same-origin GET projections", async () => {
   await api.getRules();
   await api.getClientDetails("id/with space");
   await api.getClientTraffic("client:abc", { weeks: 2, sort: "traffic_bytes", direction: "asc" });
+  await api.getDomainTraffic({ weeks: 12, sort: "client", direction: "asc" });
+  await assert.rejects(api.getClientTraffic("client:abc", { sort: "client" }), /invalid/);
+  await assert.rejects(api.getDomainTraffic({ direction: "foo" }), /invalid/);
   await assert.rejects(api.getClientTraffic(".."), /invalid/);
   await assert.rejects(api.getClientTraffic("client:abc", { weeks: 13 }), /invalid/);
   await assert.rejects(api.getClientTraffic("client:abc", { sort: "domain&x" }), /invalid/);
@@ -90,6 +94,7 @@ test("adapter exposes only same-origin GET projections", async () => {
       "/api/v2/ui-next/api/rules",
       "/api/v2/ui-next/api/client/id%2Fwith%20space",
       "/api/v2/ui-next/api/client/client%3Aabc/traffic?weeks=2&limit=500&sort=traffic_bytes&direction=asc",
+      "/api/v2/ui-next/api/traffic/domains?weeks=12&limit=500&sort=client&direction=asc",
       "/api/v2/ui-next/api/traffic-monthly",
     ],
   );
@@ -1002,6 +1007,14 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await loadPolicy(), true);
       unconfirmed();
       unknownOperation();
+      replies.push(ok({ groups: {}, refilter: { lastUpdate: "saved" } }), json(null, 503),
+        policyWith("unknown", "unknown", "VPN"));
+      await loadPolicy();
+      assert.match(operation.innerHTML, /Сохранено, применение не подтверждено/);
+      await loadPolicy();
+      unknownOperation();
+      assert.equal(await loadPolicy(), true);
+      unknownOperation();
       filter("");
       for (const [id, name, status, configured] of [
         ["p", "Module-P", "Частично работает", "Включён"],
@@ -1766,7 +1779,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(6 + 9 + 3).fill("/api/v2/ui-next/api/servers"),
       // Access lifecycle, restricted sources, counted sources and empty sources.
       ...Array(6 + 5 + 3 + 3).fill("/api/v2/ui-next/api/subscriptions"),
-      ...Array(13).fill("/api/v2/ui-next/api/rules"),
+      ...Array(16).fill("/api/v2/ui-next/api/rules"),
       ...Array(6).fill("/api/v2/ui-next/api/modules"),
       "/api/v2/ui-next/api/traffic-monthly",
       "/api/v2/ui-next/api/inventory?includeInactive=true",
@@ -1785,6 +1798,38 @@ test("read-only views interpret the actual facade projections", async (t) => {
       "/api/v2/ui-next/api/events",
       "/api/v2/ui-next/api/events?window=audit",
     ]);
+    await t.test("domain history is opt-in, sorted at source and cleared on close or denial", async () => {
+      const { setupTraffic, closeDomains } = await import("../static/js/core/traffic.js");
+      const elements = {};
+      const el = (id) => elements[id] ??= { setAttribute() {}, querySelector() { return null; } };
+      document.getElementById = el;
+      const before = reads.length;
+      setupTraffic();
+      assert.equal(reads.length, before);
+      const period = { weeks: 1, startAt: "2026-04-01T00:00:00Z", endAt: "2026-04-08T00:00:00Z" };
+      const row = { clientId: "client:" + "a".repeat(24), clientName: "<device>", domain: "a.test",
+        queries: 0, lastSeenAt: period.startAt, trafficAttribution: "measured",
+        trafficScope: "observed_flows", trafficBytes: 0 };
+      const page = (item) => json({ ok: true, data: { period, complete: true, dns: { items: [item] } } });
+      const table = el("domainsTable");
+      replies.push(page(row), page(row), page({ ...row, clientId: "raw" }), json(null, 403));
+      await el("domainsToggle").onclick();
+      assert.match(table.innerHTML, /&lt;device&gt;.*a\.test.*>0 B</);
+      await table.onclick({ target: { closest: () => ({ dataset: { domainSort: "client" } }) } });
+      assert.match(reads.at(-1), /traffic\/domains\?weeks=1&limit=500&sort=client&direction=asc$/);
+      await el("domainsRefresh").onclick();
+      assert.equal(table.innerHTML, "");
+      await el("domainsRefresh").onclick();
+      assert.equal(table.innerHTML, "");
+      let resolve;
+      replies.push(new Promise((done) => { resolve = done; }));
+      const pending = el("domainsRefresh").onclick();
+      closeDomains();
+      resolve(page(row));
+      await pending;
+      assert.equal(table.innerHTML, "");
+      assert.equal(el("domainsContent").hidden, true);
+    });
   } finally {
     delete globalThis.document;
     delete globalThis.window;

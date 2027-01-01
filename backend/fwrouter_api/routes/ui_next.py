@@ -23,7 +23,9 @@ from fwrouter_api.services.server_inventory import (
 from fwrouter_api.services.event_contract import sanitize_string
 from fwrouter_api.services.events import list_recent_events, safe_human_label
 from fwrouter_api.services.external_connections_registry import collection_identity, list_external_connections
+from fwrouter_api.services.jobs import get_job_without_cleanup
 from fwrouter_api.services.modules import fetch_modules
+from fwrouter_api.services.rules_compile import JOB_TYPE_RULES_FULL_UPDATE, LOCK_RULES_APPLY
 from fwrouter_api.services.ordinary_event_read_model import project_recent_event_summary
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
@@ -123,11 +125,14 @@ def _inventory_payload(*, clients: dict[str, str] | None = None) -> dict[str, An
         include_traffic=False,
     )
     projected: list[dict[str, Any]] = []
+    complete = snapshot.complete
     for row in snapshot.items:
         if not isinstance(row, dict):
+            complete = False
             continue
         subject_id = row.get("subject_id")
         if not isinstance(subject_id, str) or not subject_id or len(subject_id) > 256:
+            complete = False
             continue
         if str(row.get("inventory_role") or row.get("kind") or "").lower() == "vless_client":
             # Group labels, including alias, can be generated from the subscription token.
@@ -173,7 +178,7 @@ def _inventory_payload(*, clients: dict[str, str] | None = None) -> dict[str, An
                 "category": "connections",
                 "editable": False,
             })
-    return {"items": projected, "complete": snapshot.complete}
+    return {"items": projected, "complete": complete}
 
 
 def _inventory_items() -> list[dict[str, Any]]:
@@ -330,7 +335,9 @@ def _modules() -> dict[str, Any]:
             "typeId": module_id,
             "typeName": _safe_name(module_id),
             "name": _safe_name(module_id, "Module"),
-            "status": "active" if runtime == "running" else "disabled" if runtime == "stopped" else "partial" if runtime == "degraded" else "unknown",
+            "status": {
+                "running": "active", "stopped": "disabled", "degraded": "partial", "failed": "unavailable",
+            }.get(runtime, "unknown"),
             "enabled": desired == "enabled" if desired in {"enabled", "disabled"} else None,
             "connected": runtime == "running" if runtime in {"running", "failed", "degraded"} else None,
             "configState": str(module.get("apply_state") or "unknown"),
@@ -500,6 +507,32 @@ def _database_component(schema: dict[str, Any]) -> dict[str, Any]:
     return {"state": "ok" if ok else "failed", "summary": "SQLite schema is compatible" if ok else "SQLite schema check failed"}
 
 
+def _last_rules_update(job_id: Any) -> str | None:
+    # Historical result only. A successful job does not prove current enforcement.
+    if not isinstance(job_id, str) or not job_id.strip():
+        return None
+    try:
+        job = get_job_without_cleanup(job_id)
+    except (ValueError, RecursionError):
+        # A corrupt archived result must not hide the current rules snapshot.
+        return None
+    if (not job or job["job_type"] != JOB_TYPE_RULES_FULL_UPDATE
+            or job["lock_key"] != LOCK_RULES_APPLY or job["job_id"] != job_id):
+        return None
+    if job["status"] in ("failed", "cancelled"):
+        return job["status"]
+    result = job["result"]
+    if (job["status"] != "success" or not job["finished_at"] or not isinstance(result, dict)
+            or result.get("__truncated__", False) is not False or result.get("job_id") != job_id
+            or result.get("status") != "success" or result.get("job_status") != "success"):
+        return None
+    if result.get("stage") in ("noop", "version_noop") and result.get("changed") is False:
+        return "unchanged"
+    if result.get("stage") == "commit" and result.get("changed") is True:
+        return "reconciled" if result.get("reconcile_complete") is True else "saved"
+    return None
+
+
 def _rules() -> dict[str, Any]:
     state = get_rules_state()
     metadata = list_rules_metadata()
@@ -551,7 +584,11 @@ def _rules() -> dict[str, Any]:
         "runtime": "unknown",
     }
     # Rules job status is not evidence of Refilter configuration.
-    return {"groups": groups, "refilter": {"configuration": "unknown", "runtime": "unknown"}}
+    refilter = {"configuration": "unknown", "runtime": "unknown"}
+    outcome = _last_rules_update(state.get("last_update_job_id"))
+    if outcome is not None:
+        refilter["lastUpdate"] = outcome
+    return {"groups": groups, "refilter": refilter}
 
 
 def _monthly_updated_at(value: Any) -> str | None:
@@ -699,6 +736,7 @@ def _domain_response(request: Request, client_id: str | None) -> dict[str, Any]:
                 raise HTTPException(status_code=503, detail="Domain observations are unavailable")
             report = domain_report(
                 system=owner, clients=clients, client_id=client_id, weeks=weeks, limit=limit,
+                client_names={row["id"]: row["name"] for row in inventory["items"]} if client_id is None else None,
                 sort=params.get("sort", "queries"), direction=params.get("direction", "desc"),
             )
             if collection_identity(dns_owner(list_external_connections())) != collection_identity(owner):

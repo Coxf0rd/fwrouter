@@ -22,6 +22,8 @@ function pageApi() {
     // Older read-only bridges can still serve the rest of the dashboard.
     if (typeof bridge.getClientTraffic === "function")
       result.getClientTraffic = bridge.getClientTraffic.bind(bridge);
+    if (typeof bridge.getDomainTraffic === "function")
+      result.getDomainTraffic = bridge.getDomainTraffic.bind(bridge);
     return Object.freeze(result);
   } catch {
     return unavailable;

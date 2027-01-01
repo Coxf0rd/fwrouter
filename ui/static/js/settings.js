@@ -3104,19 +3104,24 @@
         }
       },
       refresh: async (j) => {
-        const changed = Boolean((j.job || {}).result?.changed ?? j.changed);
-        const stage = String((j.job || {}).result?.stage || j.stage || "");
-
+        const job = j?.job;
+        const result = job?.result;
         invalidateSettingsCaches(["rules", "health", "inventory"]);
-        await loadRules({ force: true });
+        const snapshot = await loadRules({ force: true });
         await loadSettingsWorkspace();
 
-        if (stage === "noop" || !changed) {
+        const state = snapshot?.rules?.state;
+        const verified = job?.status === "success" && typeof job.job_id === "string" && job.job_id.trim() &&
+          result?.job_id === job.job_id && result.job_status === "success" && result.status === "success" &&
+          !result.__truncated__ && state?.status === "success" && state.last_update_job_id === job.job_id;
+        if (verified && result.changed === false && ["noop", "version_noop"].includes(result.stage)) {
           setText("rulesState", t("settings.rules.result.already_current"));
-          return;
+        } else if (verified && result.changed === true && result.stage === "commit") {
+          setText("rulesState", t(result.reconcile_complete === true
+            ? "settings.rules.result.updated" : "settings.rules.result.saved_unconfirmed"));
+        } else {
+          setText("rulesState", t("settings.rules.editor.unverified"));
         }
-
-        setText("rulesState", t("settings.rules.result.updated"));
       },
     }).catch(async (e) => {
       await loadRulesUpstreamStatus();

@@ -1,5 +1,5 @@
 import { tr as l } from "./i18n.js";
-import { api, has, isObj, observationTime, readOnly } from "./backend.js";
+import { api, has, isObj, observationTime, readOnly, recordRead, readDenied } from "./backend.js";
 import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
 import { $, esc } from "./dom.js";
@@ -8,6 +8,8 @@ import { loadCurrentClientRow } from "../inventory.js";
 import { openClientDetails } from "../settings/client-details.js";
 import {
   drawPeriod,
+  dnsReport,
+  byteText,
   weekOptions,
   weekLabel,
   granularity,
@@ -33,6 +35,7 @@ const monthlyAvailable = () => has("getMonthlyTraffic");
 const panel = (id, title, body) =>
   `<section class="card report-panel" id="${id}"><h3>${title}</h3>${body}</section>`;
 export function renderTraffic() {
+  renderDomains();
   drawPeriod({
     prefix: "traffic",
     weeks,
@@ -379,6 +382,7 @@ export function enterTraffic() {
 export function setupTraffic() {
   $("monthlyTrafficRefresh").onclick = () => loadMonthlyTraffic({ manual: true });
   if (readOnly) {
+    setupDomains();
     $("monthlyTrafficMonth").onchange = renderMonthlyTraffic;
     return;
   }
@@ -387,4 +391,118 @@ export function setupTraffic() {
     if (next !== weeks) loadReport(next, { manual: true });
   };
   $("trafficRefresh").onclick = () => loadReport(weeks, { manual: true });
+}
+
+// DNS history is sensitive. Request it only on explicit expansion, and
+// invalidate pending reads whenever the panel or the statistics view closes.
+let domains = null;
+export function closeDomains() {
+  domains = null;
+  renderDomains();
+}
+
+function renderDomains() {
+  const panel = $("domainsPanel");
+  if (!panel || !readOnly || !has("getDomainTraffic")) return;
+  panel.hidden = false;
+  const toggle = $("domainsToggle"), table = $("domainsTable"),
+    status = $("domainsStatus"), select = $("domainsPeriod");
+  $("domainsTitle").textContent = l("Домены по клиентам", "Domains by client");
+  toggle.textContent = domains ? l("Скрыть", "Hide") : l("Показать домены", "Show domains");
+  toggle.setAttribute("aria-expanded", String(!!domains));
+  $("domainsContent").hidden = !domains;
+  table.innerHTML = "";
+  status.textContent = "";
+  if (!domains) return;
+  const { weeks, sort, direction, report, busy } = domains;
+  $("domainsPeriodLabel").textContent = l("Период", "Period");
+  $("domainsRefresh").textContent = l("Обновить", "Refresh");
+  select.disabled = $("domainsRefresh").disabled = busy;
+  const options = weekOptions.map((n) => `<option value="${n}">${weekLabel(n)}</option>`).join("");
+  if (select.innerHTML !== options) select.innerHTML = options;
+  select.value = String(weeks);
+  if (!report) {
+    status.textContent = busy ? l("Загрузка…", "Loading…")
+      : readDenied("domains") ? l("Нет доступа к доменам.", "Access to domains denied.")
+      : l("Не удалось загрузить домены. Повторите запрос.", "Could not load domains. Try again.");
+    return;
+  }
+  const { items, truncated, coverageLimited, hasObservedFlows } = report.dns;
+  status.textContent = [
+    rangeLabel(report),
+    !items.length && l("Нет наблюдений.", "No observations."),
+    truncated && l("Показаны первые 500 строк после сортировки.", "Showing the first 500 rows after sorting."),
+    coverageLimited && l("История охватывает часть периода.", "History covers part of this period."),
+    l("Запрос DNS не подтверждает посещение сайта.", "A DNS query does not confirm a visit."),
+    hasObservedFlows && l("Учтены только наблюдаемые потоки.", "Only observed flows are counted."),
+    l("Прочерк означает отсутствие измерения.", "A dash indicates no measurement."),
+  ].filter(Boolean).join(" ");
+  if (!items.length) return;
+  const columns = [
+    ["client", l("Клиент", "Client")],
+    ["domain", l("Домен", "Domain")],
+    ["queries", l("Запросы DNS", "DNS queries")],
+    ["last_seen_at", l("Последнее наблюдение", "Last observed")],
+    ["traffic_bytes", l("Измеренный трафик", "Measured traffic")],
+  ];
+  const head = columns.map(([key, label]) => {
+    const active = sort === key, asc = direction === "asc";
+    const order = active ? ` aria-sort="${asc ? "ascending" : "descending"}"` : "";
+    return `<th scope="col"${order}><button type="button" class="sort-header" data-domain-sort="${key}">${label} <span aria-hidden="true">${active ? (asc ? "↑" : "↓") : "↕"}</span></button></th>`;
+  }).join("");
+  // Different clients can share a label, including the unnamed-device fallback.
+  const owners = new Map();
+  for (const { clientName, clientId } of items) {
+    if (!owners.has(clientName)) owners.set(clientName, clientId);
+    else if (owners.get(clientName) !== clientId) owners.set(clientName, null);
+  }
+  const rows = items.map((item) => {
+    const name = owners.get(item.clientName) ? item.clientName
+      : item.clientName + " · " + item.clientId.slice(-8);
+    const cells = [name, item.domain, showCount(item.queries),
+      stamp(item.lastSeenAt), item.trafficBytes === null ? "—" : byteText(item.trafficBytes)];
+    return `<tr>${cells.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`;
+  }).join("");
+  table.innerHTML = `<table class="device-table dns-table" aria-labelledby="domainsTitle"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function loadDomains({ weeks = 1, sort = "queries", direction = "desc" } = {}) {
+  const entry = domains = { weeks, sort, direction, busy: true };
+  renderDomains();
+  try {
+    const result = await api.getDomainTraffic({ weeks, sort, direction });
+    if (domains !== entry) return;
+    entry.report = dnsReport(result, null, weeks);
+    recordRead("domains", null);
+  } catch (error) {
+    if (domains === entry) recordRead("domains", error);
+  } finally {
+    if (domains === entry) {
+      entry.busy = false;
+      renderDomains();
+    }
+  }
+}
+
+function setupDomains() {
+  if (!$("domainsPanel") || !has("getDomainTraffic")) return;
+  $("domainsToggle").onclick = () => domains ? closeDomains() : loadDomains();
+  $("domainsRefresh").onclick = () => loadDomains(domains);
+  $("domainsPeriod").onchange = (e) => loadDomains({ ...domains, weeks: Number(e.target.value) });
+  $("domainsTable").onclick = async (e) => {
+    const sort = e.target.closest("[data-domain-sort]")?.dataset.domainSort;
+    if (!sort || !domains || domains.busy) return;
+    const direction = domains.sort === sort
+      ? (domains.direction === "asc" ? "desc" : "asc")
+      : (["client", "domain"].includes(sort) ? "asc" : "desc");
+    const table = $("domainsTable"), left = table.scrollLeft;
+    const pending = loadDomains({ ...domains, sort, direction });
+    const request = domains;
+    await pending;
+    if (domains !== request) return;
+    table.scrollLeft = left;
+    if (document.activeElement === document.body)
+      table.querySelector("[aria-sort] button")?.focus({ preventScroll: true });
+  };
+  renderDomains();
 }

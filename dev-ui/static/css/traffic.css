@@ -278,6 +278,14 @@ tr[data-client-row] {
   max-height: 238px;
   margin: 7px 0 0;
 }
+#domainsTable {
+  max-height: 60vh;
+}
+#domainsTable td:nth-child(-n+2) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 10rem;
+}
 .dns-table .sort-header {
   white-space: nowrap;
 }

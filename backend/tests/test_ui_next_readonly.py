@@ -207,6 +207,9 @@ def test_modules_and_subscriptions_drop_urls_secrets_and_actions(monkeypatch) ->
     monkeypatch.setattr(ui_next, "fetch_modules", lambda: [{
         "module_name": "vpn", "desired_state": "enabled", "runtime_state": "running",
         "apply_state": "clean", "installed": True,
+    }, {
+        "module_name": "client", "desired_state": "enabled", "runtime_state": "failed",
+        "apply_state": "applying", "installed": True,
     }])
     monkeypatch.setattr(ui_next, "list_external_connections", lambda: [{
         "connection_id": "provider-one", "connection_type": "external_vpn_module",
@@ -226,8 +229,9 @@ def test_modules_and_subscriptions_drop_urls_secrets_and_actions(monkeypatch) ->
     subscriptions = client.get("/api/v2/ui-next/api/subscriptions")
     assert modules.status_code == subscriptions.status_code == 200
     assert modules.json()["data"]["items"][0]["status"] == "active"
-    assert modules.json()["data"]["items"][1]["connected"] is None
-    assert modules.json()["data"]["items"][1]["actions"] == {}
+    failed, external = modules.json()["data"]["items"][1:]
+    assert failed["status"] == "unavailable" and failed["configState"] == "applying"
+    assert external["connected"] is None and external["actions"] == {}
     assert subscriptions.json()["data"]["sources"][0]["serverCount"] == 3
     assert "url" not in subscriptions.json()["data"]["sources"][0]
     for body in (modules.text, subscriptions.text):
@@ -696,6 +700,35 @@ def test_rules_default_requires_consistent_saved_evidence(
     assert data["refilter"] == {"configuration": "unknown", "runtime": "unknown"}
 
 
+
+
+@pytest.mark.parametrize(("patch", "expected"), [
+    ({}, "reconciled"), ({"reconcile_complete": False}, "saved"),
+    ({"stage": "version_noop", "changed": False}, "unchanged"),
+    ({"job_id": "different"}, None), ({"__truncated__": True}, None), ({"changed": None}, None),
+])
+def test_rules_history_is_bound_to_full_update_without_exposing_job(patch, expected) -> None:
+    import json
+
+    from _test_support import database_table_snapshot
+    from fwrouter_api.db.connection import db_session
+
+    client = _client()
+    result = {"job_id": "private-job", "job_status": "success", "status": "success",
+              "stage": "commit", "changed": True, "reconcile_complete": True, **patch}
+    with db_session() as connection:
+        connection.execute(
+            "INSERT INTO jobs (job_id, job_type, status, lock_key, finished_at, result_json) "
+            "VALUES ('private-job', 'rules_full_update', 'success', 'apply+rules', CURRENT_TIMESTAMP, ?)",
+            (json.dumps(result),),
+        )
+        connection.execute("INSERT INTO rules_state (id, last_update_job_id) VALUES (1, 'private-job')")
+    before = database_table_snapshot()
+    response = client.get("/api/v2/ui-next/api/rules")
+    assert database_table_snapshot() == before and "private-job" not in response.text
+    data = response.json()["data"]["refilter"]
+    assert data.get("lastUpdate") == expected
+    assert data["runtime"] == "unknown" and data["configuration"] == "unknown"
 
 
 def test_audit_window_is_independent_bounded_and_projected() -> None:

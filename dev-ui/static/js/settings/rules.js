@@ -30,6 +30,14 @@ const outcomes = {
   skipped: ["Не выполнялось", "Not run", "neutral"],
   unknown: ["Нет данных", "No data", "neutral"],
 };
+const updateResults = {
+  reconciled: ["Применение подтверждено при обновлении", "Application confirmed at update time", "green"],
+  saved: ["Сохранено, применение не подтверждено", "Saved, application unconfirmed", "warn"],
+  unchanged: ["Без изменений", "No changes", "neutral"],
+  failed: outcomes.failed,
+  cancelled: ["Отменено", "Cancelled", "neutral"],
+  unknown: outcomes.unknown,
+};
 const cfgStates = {
   saved: ["Сохранена", "Saved", "green"],
   missing: ["Отсутствует", "Missing", "neutral"],
@@ -73,14 +81,14 @@ export function renderPolicy() {
   )
     ? absent()
     : readOnly
-      ? l("Снимок не подтверждает применение правил.", "The snapshot does not confirm that rules were applied.")
+      ? l("Результат последнего полного обновления. Текущее применение правил не проверялось.", "Last full update result. Current enforcement was not checked.")
       : l(
         "Источник, этапы и фактическое применение.",
         "Source, phases and runtime application.",
       );
   $("refilterFacts").innerHTML = readOnly ? facts([
-    // This facade does not expose a separate verified Rules operation.
-    [l("Результат обновления правил", "Rule update outcome"), badgeOf(outcomes, "unknown")],
+    [l("Результат обновления правил", "Rule update outcome"),
+      badgeOf(updateResults, !policyError && typeof r?.lastUpdate === "string" ? r.lastUpdate : "unknown")],
   ]) : facts([
     [l("Источник правил", "Rule source"), text(r?.source)],
     [l("Последняя попытка", "Last attempt"), esc(stamp(r?.lastAttemptAt))],

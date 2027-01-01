@@ -1,6 +1,6 @@
 import { $, esc } from "../core/dom.js";
 import { tr as l } from "../core/i18n.js";
-import { api, has, invalid, isObj, observationTime, readOnly, readDenied, recordRead } from "../core/backend.js";
+import { api, has, invalid, isObj, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
 import { na, stamp, text } from "../core/format.js";
@@ -11,7 +11,8 @@ import {
   weekLabel,
   granularity,
   validateReport,
-  validatePeriod,
+  validDomain,
+  dnsReport,
   rangeLabel,
   metrics,
   chart,
@@ -90,35 +91,6 @@ const caption = {
   lastSeenAt: () => l("Последнее наблюдение", "Last observed"),
   trafficBytes: () => l("Измеренный трафик", "Measured traffic"),
 };
-const validDomain = (r) =>
-  typeof r?.domain === "string" &&
-  /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
-  r.domain.length <= 254;
-
-function dnsReport(result, id, weeks) {
-  const { period, dns, clientId, complete } = validatePeriod(result, weeks);
-  const items = dns?.items;
-  if (clientId !== id || !Array.isArray(items) || items.length > 500 ||
-      !(complete === true && !dns.truncated ||
-        complete === false && dns.truncated === true && items.length === 500))
-    throw invalid();
-  const start = observationTime(period.startAt), end = observationTime(period.endAt);
-  const rows = items.map((item) => {
-    const seen = observationTime(item?.lastSeenAt);
-    const measured = (item.trafficAttribution ?? dns.trafficAttribution) === "measured";
-    const flow = item.trafficScope === "observed_flows" && measured && count(item.trafficBytes) !== null;
-    if (!validDomain(item) || count(item.queries) === null || (!item.queries && !flow) ||
-        !(start <= seen && seen < end)) throw invalid();
-    return { domain: item.domain, queries: item.queries, lastSeenAt: item.lastSeenAt,
-      trafficBytes: measured ? count(item.trafficBytes) : null };
-  });
-  return { period, dns: {
-    items: rows, truncated: !complete, coverageLimited: dns.coverageLimited === true,
-    hasMeasuredTraffic: dns.hasMeasuredTraffic === true,
-    hasObservedFlows: dns.hasObservedFlows === true,
-  } };
-}
-
 function domainRows(report) {
   const data = report?.dns;
   if (!Array.isArray(data?.items)) return null;

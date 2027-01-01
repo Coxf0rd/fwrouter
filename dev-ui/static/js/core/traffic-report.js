@@ -1,6 +1,6 @@
 import { $, esc } from "./dom.js";
 import { tr as l } from "./i18n.js";
-import { invalid, isObj, readOnly } from "./backend.js";
+import { invalid, isObj, observationTime, readOnly } from "./backend.js";
 import { formatBytes, na, stamp, text } from "./format.js";
 import { showPending } from "./interaction.js";
 import { state } from "./state.js";
@@ -34,6 +34,47 @@ export function validatePeriod(result, weeks) {
     throw invalid();
   return result;
 }
+export const validDomain = (r) =>
+  typeof r?.domain === "string" &&
+  /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
+  r.domain.length <= 254;
+
+export function dnsReport(result, id, weeks) {
+  const { period, dns, clientId, complete } = validatePeriod(result, weeks);
+  const items = dns?.items;
+  const global = id === null;
+  if ((global ? clientId !== undefined : clientId !== id) || !Array.isArray(items) || items.length > 500 ||
+      !(complete === true && (dns.truncated === false || dns.truncated === undefined) ||
+        complete === false && dns.truncated === true && items.length === 500))
+    throw invalid();
+  const start = observationTime(period.startAt), end = observationTime(period.endAt);
+  if (!(start < end)) throw invalid();
+  const keys = new Set();
+  const rows = items.map((item) => {
+    if (!isObj(item)) throw invalid();
+    if (global) {
+      if (typeof item.clientId !== "string" || !/^client:[0-9a-f]{24}$/.test(item.clientId) ||
+          typeof item.clientName !== "string" || !item.clientName.trim()) throw invalid();
+    } else if (item.clientId !== undefined && item.clientId !== id) throw invalid();
+    const key = (global ? item.clientId : id) + "/" + item.domain;
+    if (keys.has(key)) throw invalid();
+    keys.add(key);
+    const seen = observationTime(item?.lastSeenAt);
+    const measured = (item.trafficAttribution ?? dns.trafficAttribution) === "measured";
+    const flow = item.trafficScope === "observed_flows" && measured && count(item.trafficBytes) !== null;
+    if ((measured && count(item.trafficBytes) === null) || !validDomain(item) || count(item.queries) === null || (!item.queries && !flow) ||
+        !(start <= seen && seen < end)) throw invalid();
+    return { ...(global ? { clientId: item.clientId, clientName: item.clientName } : {}),
+      domain: item.domain, queries: item.queries, lastSeenAt: item.lastSeenAt,
+      trafficBytes: measured ? count(item.trafficBytes) : null };
+  });
+  return { period, dns: {
+    items: rows, truncated: !complete, coverageLimited: dns.coverageLimited === true,
+    hasMeasuredTraffic: dns.hasMeasuredTraffic === true,
+    hasObservedFlows: dns.hasObservedFlows === true,
+  } };
+}
+
 export function drawPeriod({ prefix, weeks, pending = false, available }) {
   if (readOnly) {
     const enabled = prefix === "client" && available;

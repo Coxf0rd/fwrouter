@@ -15,7 +15,7 @@ import {
   loadModules,
 } from "./settings/modules.js";
 import { renderLanguage, setupLanguage } from "./core/language.js";
-import { renderTraffic, setupTraffic, enterTraffic } from "./core/traffic.js";
+import { closeDomains, renderTraffic, setupTraffic, enterTraffic } from "./core/traffic.js";
 import {
   renderSubscriptions,
   loadSubscriptions,
@@ -128,8 +128,8 @@ function renderTools() {
       );
     });
     document.querySelector("[data-t=trafficIntro]").textContent = l(
-      "Доступны только данные по календарным месяцам.",
-      "Only calendar-month data is supported.",
+      "Итоги трафика доступны по календарным месяцам. Для произвольного периода итогов нет.",
+      "Traffic totals are available by calendar month only.",
     );
   }
   if (api) {
@@ -152,6 +152,7 @@ function enterView() {
   const previous = section,
     next = route();
   if (previous !== next) viewScroll[previous] = window.scrollY;
+  if (previous === "statistics" && next !== previous) closeDomains();
   switchView();
   if (previous !== next)
     window.scrollTo({ top: viewScroll[next], behavior: "instant" });

@@ -159,6 +159,7 @@ def ingest_dns_events(payload: dict, *, system: dict, expected_source: str,
 
 def domain_report(*, system: dict, clients: dict[str, str], client_id: str | None,
                   weeks: int = 1, limit: int = 100, sort: str = "queries", direction: str = "desc",
+                  client_names: dict[str, str] | None = None,
                   now: datetime | None = None) -> dict[str, Any]:
     fields = {"domain": "domain", "queries": "queries", "traffic_bytes": "trafficBytes",
               "last_seen_at": "lastSeenAt"}
@@ -199,6 +200,8 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
     for item in items:
         # Flow observations are independent of DNS query counts. Never add
         # per-query attribution to flows that may represent the same bytes.
+        if client_id is None and client_names is not None:
+            item["clientName"] = client_names[item["clientId"]]
         if "_flow_bytes" in item:
             total = item.pop("_flow_bytes")
             item.pop("trafficBytes", None)
@@ -208,8 +211,14 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
         if "trafficBytes" in item:
             item["trafficAttribution"] = "measured"
     field = fields[sort]
+
+    def sort_key(item: dict) -> Any:
+        if sort == "client" and "clientName" in item:
+            return item["clientName"].casefold(), item["clientId"]
+        return item[field]
+
     ranked = sorted((item for item in items if field in item),
-                    key=lambda item: item[field], reverse=direction == "desc")
+                    key=sort_key, reverse=direction == "desc")
     ranked.extend(item for item in items if field not in item)
     coverage_start = max(header["first_sample"], header.get("clipped_at") or "")
     measured = sum("trafficBytes" in item for item in items)

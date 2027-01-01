@@ -30,6 +30,8 @@ const statuses = {
   unknown: ["Неизвестно", "Unknown", "neutral"],
 };
 const configStates = {
+  clean: ["Нет ожидающих изменений", "No pending changes", "neutral"],
+  applying: ["Применяется", "Applying", "warn"],
   saved: ["Сохранена", "Saved", "neutral"],
   pending: ["Ожидает применения", "Pending application", "warn"],
   applied: ["Применена", "Applied", "green"],
