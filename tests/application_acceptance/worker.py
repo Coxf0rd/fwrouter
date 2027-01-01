@@ -23,7 +23,7 @@ def _clean_environment() -> None:
     keep = {
         "PATH", "LANG", "LC_ALL", "TZ", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE",
         "FWROUTER_STATE_DIR", "FWROUTER_ENVIRONMENT", "FWROUTER_STARTUP_TASKS_ENABLED",
-        "FWROUTER_STARTUP_RECOVERY_ENABLED",
+        "FWROUTER_STARTUP_RECOVERY_ENABLED", "FWROUTER_ACCEPTANCE_RESCUE_INDEX",
         "FWROUTER_ACCEPTANCE_RPC_SOCKET", "FWROUTER_ACCEPTANCE_PROFILE",
         "FWROUTER_ACCEPTANCE_PROVIDER_BASE_URL",
         "FWROUTER_ACCEPTANCE_MIHOMO_PROBE_URL", "FWROUTER_ACCEPTANCE_MIHOMO_PROBE_PORT",
@@ -187,8 +187,7 @@ def _dnsmasq_diagnostic_tail(runtime: Any) -> str | None:
     return text.encode("utf-8", "replace")[-512:].decode("utf-8", "replace")
 
 
-def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool = False) -> dict[str, Any]:
-    """Use production DNS generation with owned paths and the pinned real daemon."""
+def _require_packet_router(profile: dict[str, Any]) -> None:
     if (os.environ.get("FWROUTER_ENVIRONMENT") != "test"
             or os.environ.get("FWROUTER_APPLICATION_ACCEPTANCE_ROOT") != "/tmp/fwrouter-application-acceptance"
             or profile.get("profile") != "hosted-kernel-packet" or os.geteuid() != 0):
@@ -201,6 +200,67 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
             or hashlib.sha256(str(os.stat("/proc/self/ns/net").st_ino).encode("ascii")).hexdigest() == host_hash):
         raise RuntimeError("packet DNS fixture refused outside the owned network namespace")
 
+def _rescue_ip(*args: str) -> bytes:
+    import subprocess
+
+    result = subprocess.run(
+        ["/usr/sbin/ip", *args], check=False, capture_output=True, timeout=3,
+        stdin=subprocess.DEVNULL, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+    )
+    if result.returncode or len(result.stdout) > 8192 or len(result.stderr) > 1024:
+        raise RuntimeError("packet rescue0 operation failed or exceeded its bounds")
+    return result.stdout
+
+
+def _rescue_index() -> int | None:
+    links = json.loads(_rescue_ip("-j", "link", "show"))
+    if not isinstance(links, list) or not all(isinstance(row, dict) for row in links):
+        raise RuntimeError("invalid packet link readback")
+    indexes = [row.get("ifindex") for row in links if row.get("ifname") == "rescue0"]
+    if not indexes:
+        return None
+    if len(indexes) != 1 or type(indexes[0]) is not int or indexes[0] <= 0:
+        raise RuntimeError("invalid packet rescue0 identity")
+    return indexes[0]
+
+
+def _verify_rescue_interface(index: int) -> None:
+    rows = json.loads(_rescue_ip("-j", "-4", "address", "show", "dev", "rescue0"))
+    if (len(rows) != 1 or rows[0].get("ifname") != "rescue0" or rows[0].get("ifindex") != index
+            or [(item.get("local"), item.get("prefixlen")) for item in rows[0]["addr_info"]]
+            != [("10.254.254.1", 32)]):
+        raise RuntimeError("packet rescue0 address or owner changed")
+
+
+def _release_packet_rescue(profile: dict[str, Any], index: int) -> None:
+    _require_packet_router(profile)
+    if _rescue_index() != index:
+        raise RuntimeError("refusing to delete a replaced packet rescue0")
+    _rescue_ip("link", "del", "dev", "rescue0")
+    if _rescue_index() is not None:
+        raise RuntimeError("owned rescue0 remained after teardown")
+
+
+def _create_packet_rescue(profile: dict[str, Any]) -> int:
+    _require_packet_router(profile)
+    if _rescue_index() is not None:
+        raise RuntimeError("refusing to adopt an existing packet rescue0")
+    _rescue_ip("link", "add", "rescue0", "type", "dummy")
+    index = _rescue_index()
+    if index is None:
+        raise RuntimeError("missing packet rescue0 after creation")
+    try:
+        _rescue_ip("address", "add", "10.254.254.1/32", "dev", "rescue0")
+        _verify_rescue_interface(index)
+    except BaseException:
+        _release_packet_rescue(profile, index)
+        raise
+    return index
+
+
+def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool = False) -> dict[str, Any]:
+    """Use production DNS generation with owned paths and the pinned real daemon."""
+    _require_packet_router(profile)
     with _PACKET_DNSMASQ_LOCK:
         current = _PACKET_DNSMASQ_STATE
         if stop:
@@ -228,37 +288,8 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
             if settings is not None:
                 settings.lan_interface_allowlist = current.get("lan_allowlist", [])
             rescue_interface_cleaned = False
-            if current.get("rescue0_owned") is True:
-                import subprocess
-
-                env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
-
-                def read_links() -> list[dict[str, Any]]:
-                    inspected = subprocess.run(
-                        ["/usr/sbin/ip", "-j", "link", "show"], check=False,
-                        capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=env,
-                    )
-                    if (inspected.returncode != 0 or len(inspected.stdout) > 8192
-                            or len(inspected.stderr) > 1024):
-                        raise RuntimeError("bounded rescue0 teardown inspection failed")
-                    try:
-                        value = json.loads(inspected.stdout)
-                    except (UnicodeError, json.JSONDecodeError) as exc:
-                        raise RuntimeError("rescue0 teardown inspection was not valid JSON") from exc
-                    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-                        raise RuntimeError("rescue0 teardown inspection returned an invalid link list")
-                    return value
-
-                if any(item.get("ifname") == "rescue0" for item in read_links()):
-                    deleted = subprocess.run(
-                        ["/usr/sbin/ip", "link", "del", "dev", "rescue0"], check=False,
-                        capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=env,
-                    )
-                    if (deleted.returncode != 0 or len(deleted.stdout) > 1024
-                            or len(deleted.stderr) > 1024):
-                        raise RuntimeError("bounded owned rescue0 teardown failed")
-                if any(item.get("ifname") == "rescue0" for item in read_links()):
-                    raise RuntimeError("owned rescue0 remained after teardown")
+            if "rescue0_owned_index" in current:
+                _release_packet_rescue(profile, current["rescue0_owned_index"])
                 rescue_interface_cleaned = True
             root = current.get("root")
             cleaned = False
@@ -336,65 +367,11 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
         config_dir = root / "dnsmasq.d"
         config_dir.mkdir(mode=0o700)
 
-        fixed_ip_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
-
-        def inspect_links() -> list[dict[str, Any]]:
-            inspected = subprocess.run(
-                ["/usr/sbin/ip", "-j", "link", "show"], check=False,
-                capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-            )
-            if (inspected.returncode != 0 or len(inspected.stdout) > 8192
-                    or len(inspected.stderr) > 1024):
-                raise RuntimeError("bounded packet rescue0 link inspection failed")
-            try:
-                value = json.loads(inspected.stdout)
-            except (UnicodeError, json.JSONDecodeError) as exc:
-                raise RuntimeError("packet rescue0 link inspection was not valid JSON") from exc
-            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-                raise RuntimeError("packet rescue0 link inspection returned an invalid link list")
-            return value
-
-        if any(item.get("ifname") == "rescue0" for item in inspect_links()):
-            raise RuntimeError("packet rescue0 already exists; refusing to adopt an unowned interface")
-        # The qualified packet namespace is exclusively owned by this fixture.
-        # Register teardown ownership before either bounded create command can fail.
-        current["rescue0_owned"] = True
-        rescue_link = subprocess.run(
-            ["/usr/sbin/ip", "link", "add", "rescue0", "type", "dummy"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_link.returncode != 0 or len(rescue_link.stdout) > 1024
-                or len(rescue_link.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 dummy creation failed")
-        rescue_address = subprocess.run(
-            ["/usr/sbin/ip", "address", "add", "10.254.254.1/32", "dev", "rescue0"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_address.returncode != 0 or len(rescue_address.stdout) > 1024
-                or len(rescue_address.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 address creation failed")
-        rescue_readback = subprocess.run(
-            ["/usr/sbin/ip", "-j", "-4", "address", "show", "dev", "rescue0"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_readback.returncode != 0 or len(rescue_readback.stdout) > 4096
-                or len(rescue_readback.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 address readback failed")
-        try:
-            rescue_rows = json.loads(rescue_readback.stdout)
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("packet rescue0 address readback was not valid JSON") from exc
-        rescue_bindings = []
-        for interface in rescue_rows if isinstance(rescue_rows, list) else []:
-            if not isinstance(interface, dict):
-                continue
-            for item in interface.get("addr_info") or []:
-                if isinstance(item, dict):
-                    rescue_bindings.append(
-                        (interface.get("ifname"), item.get("local"), item.get("prefixlen"))
-                    )
-        if rescue_bindings != [("rescue0", "10.254.254.1", 32)]:
-            raise RuntimeError("packet rescue0 address readback did not match its owned /32")
+        parent_index = os.environ.get("FWROUTER_ACCEPTANCE_RESCUE_INDEX")
+        if parent_index is None:
+            current["rescue0_owned_index"] = _create_packet_rescue(profile)
+        else:
+            _verify_rescue_interface(int(parent_index))
 
         ip_result = subprocess.run(["/usr/sbin/ip", "-j", "-4", "address", "show"],
                                    check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,

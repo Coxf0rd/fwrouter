@@ -538,7 +538,17 @@ def acceptance_stack(request):
     request.config._fwrouter_startup_failures = startup_failures
     provider_bridge: ProviderHttpTestBridge | None = None
     setup_complete = False
+    rescue_index = None
     try:
+        # The router survives an API restart. Recreating the LAN fixture in
+        # each worker changes its kernel identity and invalidates Core proof.
+        if profile.get("profile") == "hosted-kernel-packet" and request.node.nodeid in {
+            _MIHOMO_PREWARM_NODEID,
+            "tests/application_acceptance/test_packet_dataplane.py::"
+            "test_fixed_legacy_admission_survives_two_normal_startups",
+        }:
+            from .worker import _create_packet_rescue
+            rescue_index = _create_packet_rescue(profile)
         native.start()
         _register_native_owners(native, db_session)
         packet_endpoint = profile.get("profile") == "hosted-kernel-packet"
@@ -577,6 +587,8 @@ def acceptance_stack(request):
                 "FWROUTER_CHROMIUM_BINARY": profile["chromium"]["path"],
                 "HOME": str(suite_root), "TMPDIR": str(suite_root),
             }
+            if rescue_index is not None:
+                env["FWROUTER_ACCEPTANCE_RESCUE_INDEX"] = str(rescue_index)
             if (not owned_workers and request.node.nodeid == _MIHOMO_PREWARM_NODEID
                     and profile.get("profile") == "hosted-kernel-packet"):
                 env["FWROUTER_ACCEPTANCE_MIHOMO_PREWARM_PROBE"] = "1"
@@ -842,6 +854,12 @@ def acceptance_stack(request):
             for failure in startup_failures:
                 if failure.get("worker_pid") == owned_worker.pid:
                     failure["fixture_cleanup"] = cleanup_outcome
+        if rescue_index is not None:
+            from .worker import _release_packet_rescue
+            try:
+                _release_packet_rescue(profile, rescue_index)
+            except Exception:
+                cleanup_errors.append("owned rescue0 teardown could not be verified")
         # Snapshot bounded diagnostics before the isolated per-test tree is removed.
         worker_logs = []
         for log_path in sorted(suite_root.glob("uvicorn-*.log")):
