@@ -1857,7 +1857,7 @@ class AcceptanceContractTests(unittest.TestCase):
                     "suite_root": root, "state": root / "state", "rpc_socket": root / "state" / "rpc.sock",
                     "parent_root": root, "provider_bridge": provider_bridge, "request": request,
                     "worker_path": "/opt/fwrouter-test/bin:/usr/sbin:/sbin:/usr/bin:/bin",
-                    "owned_workers": [],
+                    "owned_workers": [], "rescue_index": 7, "re": re,
                     "startup_failures": failures, "_free_loopback_port": lambda: 5000,
                     "subprocess": SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=PopenFactory,
                                                    TimeoutExpired=subprocess.TimeoutExpired),
