@@ -182,14 +182,15 @@ def _validate_accounting_snapshot(system: dict[str, Any], payload: dict[str, Any
     interval = max(30, int(config.get("interval_seconds") or 300))
     if inventory_revision < 0 or age > max(120, interval * 2) or age < -15:
         raise ValueError("Accounting source snapshot is stale or future-dated.")
-    from fwrouter_api.services.native_traffic_export import active_client_counters, native_traffic_bindings
+    from fwrouter_api.services.native_traffic_export import native_traffic_bindings
 
-    bindings_payload = native_traffic_bindings()
+    bindings_payload = native_traffic_bindings(include_clients=True)
     if bindings_payload.get("complete") is not True or inventory_revision != bindings_payload.get("inventory_revision"):
         raise ValueError("Accounting source inventory is partial or changed during collection.")
-    expected = {item["counter_key"]: item for item in bindings_payload.get("bindings", [])}
-    client_counters = active_client_counters()
-    if client_counters is None or expected.keys() & client_counters.keys():
+    bindings = bindings_payload["bindings"]
+    expected = {item["counter_key"]: item for item in bindings}
+    client_counters = bindings_payload.get("client_counters")
+    if len(expected) != len(bindings) or not isinstance(client_counters, dict) or expected.keys() & client_counters.keys():
         raise ValueError("Client counter inventory is incomplete or ambiguous.")
     samples = payload.get("traffic_samples")
     if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:

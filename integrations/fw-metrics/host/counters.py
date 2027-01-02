@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import UTC, datetime
+import hashlib
+from ipaddress import ip_address
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -37,7 +39,7 @@ def _core(resource: str) -> dict:
 
 
 def _nft(*selector: str) -> list:
-    argv = ["/usr/sbin/nft", "-j", "-a", "-t", "list", *(selector or ("table", "inet", _TABLE))]
+    argv = ["/usr/sbin/nft", "-j", "-a", "-n", "-t", "list", *(selector or ("table", "inet", _TABLE))]
     deadline = time.monotonic() + 5
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, bufsize=0) as process:
@@ -83,14 +85,37 @@ def _number(value: int, *, minimum: int = 0) -> int:
     return value
 
 
-def wan_forwarded(family: str, table: str, name: str) -> int:
+def wan_forwarded(family: str, table: str, name: str, *, iface: str | None = None) -> int:
     """Only an explicitly provisioned named WAN counter qualifies."""
     if family not in ("inet", "ip", "ip6") or not all(
             re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", field) for field in (table, name)):
         raise ValueError("Invalid WAN counter selector")
-    rows = [item["counter"] for item in _nft("counter", family, table, name) if "counter" in item]
+    entries = _nft("table", family, table)
+    rows = [item["counter"] for item in entries if "counter" in item and item["counter"]["name"] == name]
     if len(rows) != 1 or (rows[0]["family"], rows[0]["table"], rows[0]["name"]) != (family, table, name):
         raise ValueError("Missing or ambiguous WAN counter")
+    hooks = {chain["name"] for entry in entries if (chain := entry.get("chain"))
+             and chain["family"] == family and chain["table"] == table and chain.get("hook") == "forward"}
+    interfaces = {"iifname": set(), "oifname": set()}
+    for entry in entries:
+        rule = entry.get("rule")
+        if not rule or rule["family"] != family or rule["table"] != table:
+            continue
+        for ref, conditions in _references(rule):
+            if ref != name:
+                continue
+            if rule["chain"] not in hooks or len(conditions) != 1:
+                raise ValueError("Invalid WAN forwarding rule")
+            key = conditions[0]["match"]["left"]["meta"]["key"]
+            if key not in interfaces:
+                raise ValueError("Ambiguous WAN direction")
+            for value in _members(_match(conditions[0], {"meta": {"key": key}})):
+                if not isinstance(value, str) or not value or "*" in value or value in interfaces[key]:
+                    raise ValueError("Ambiguous WAN interface")
+                interfaces[key].add(value)
+    observed = interfaces["iifname"]
+    if (not observed or interfaces["oifname"] != observed or iface is not None and observed != {iface}):
+        raise ValueError("Incomplete WAN forwarding coverage")
     return _number(rows[0]["bytes"])
 
 
@@ -109,8 +134,6 @@ def create_wan_counter(iface: str, selector: tuple[str, str, str] = DEFAULT_WAN)
     tables = {item["table"]["name"] for item in _nft("tables", "inet") if "table" in item}
     if table in tables:
         return
-    if "fw_metrics" in tables:
-        raise ValueError("Check existing WAN table before provisioning another")
     script = (f"create table inet {table}\n"
               f"add counter inet {table} mm_fwd_wan\n"
               f"add chain inet {table} forward {{ type filter hook forward priority 0; policy accept; }}\n"
@@ -122,16 +145,100 @@ def create_wan_counter(iface: str, selector: tuple[str, str, str] = DEFAULT_WAN)
         raise ValueError("WAN counter creation failed")
 
 
+_CHAINS = {
+    ("direct", "tx"): {"fwrouter_direct"},
+    ("direct", "rx"): {"forward"},
+    ("vpn", "tx"): {"fwrouter_vpn", "fwrouter_vpn_full"},
+    ("vpn", "rx"): {"output"},
+}
+
+
+def _references(rule: dict):
+    for index, expr in enumerate(rule["expr"]):
+        ref = expr.get("counter")
+        if isinstance(ref, dict):
+            ref = ref.get("name")
+        if isinstance(ref, str):
+            yield ref, rule["expr"][:index]
+
+
+def _match(expr: dict, left: dict, op: str = "=="):
+    match = expr["match"]
+    right = match["right"]
+    if match["left"] != left or (match["op"] != op and not (
+            op == "==" and match["op"] == "in" and isinstance(right, dict) and "set" in right)):
+        raise ValueError("Unexpected counter condition")
+    return right
+
+
+def _members(value):
+    return value["set"] if isinstance(value, dict) else [value]
+
+
+def _check_reference(binding: dict, chain: str, conditions: list) -> tuple[str, int | None]:
+    path, direction = binding["path"], binding["direction"]
+    if chain not in _CHAINS[path, direction] or not conditions:
+        raise ValueError("Counter in wrong chain or without matcher")
+    field = "saddr" if direction == "tx" else "daddr"
+    protocol = conditions[-1]["match"]["left"]["payload"]["protocol"]
+    version = {"ip": 4, "ip6": 6}[protocol]
+    addresses = set()
+    for raw in _members(_match(conditions[-1], {"payload": {"protocol": protocol, "field": field}})):
+        if not isinstance(raw, str) or "%" in raw or ip_address(raw).version != version:
+            raise ValueError("Wrong address family")
+        addresses.add(str(ip_address(raw)))
+    digest = hashlib.sha256(",".join(sorted(addresses)).encode("ascii")).hexdigest()
+    if not addresses or digest != binding["address_digest"]:
+        raise ValueError("Counter address coverage changed")
+    guards = conditions[:-1]
+    if chain != "output":
+        if guards:
+            raise ValueError("Restricted counter coverage")
+        return chain, None
+    if len(guards) not in (1, 2, 3):
+        raise ValueError("Invalid VPN return path")
+    marked = len(guards) == 1
+    mark = _match(guards[0], {"meta": {"key": "mark"}}, "==" if marked else "!=")
+    if isinstance(mark, str):
+        mark = int(mark, 0)
+    _number(mark, minimum=1)
+    if marked:
+        return "marked", mark
+    # nft may omit the redundant l4proto test before a typed sport test.
+    transport = guards[-1]["match"]["left"]["payload"]["protocol"]
+    if transport not in ("tcp", "udp"):
+        raise ValueError("Unexpected return protocol")
+    if len(guards) == 3 and _match(guards[1], {"meta": {"key": "l4proto"}}) not in (
+            transport, 6 if transport == "tcp" else 17):
+        raise ValueError("Conflicting return protocol")
+    ports = _members(_match(guards[-1], {"payload": {"protocol": transport, "field": "sport"}}))
+    if not ports or any(type(port) is not int or not 1 <= port <= 65535 for port in ports):
+        raise ValueError("Invalid return ports")
+    return transport, mark
+
+
 def _nft_samples(bindings: list) -> dict:
     expected = {item["counter_key"]: item for item in bindings}
     if len(expected) != len(bindings):
         raise ValueError("Duplicate counter binding")
     if not expected:
         return {}
+    identities = {}
+    for key, binding in expected.items():
+        path, direction = binding["path"], binding["direction"]
+        suffix = f"_{path}_{direction}"
+        if (path, direction) not in _CHAINS or not key.startswith("nft:counter:cnt_") or not key.endswith(suffix):
+            raise ValueError("Invalid counter identity")
+        identity = key.removesuffix(suffix), binding["address_digest"]
+        if identities.setdefault(binding["subject_id"], identity) != identity:
+            raise ValueError("Inconsistent subject bindings")
+    if len(expected) != len(identities) * len(_CHAINS):
+        raise ValueError("Missing subject counters")
     epoch = _network_epoch()
     tables = []
     counters = {}
-    references = set()
+    references = {key: set() for key in expected}
+    marks = set()
     for entry in _nft():
         if "table" in entry:
             table = entry["table"]
@@ -140,12 +247,16 @@ def _nft_samples(bindings: list) -> dict:
         if "rule" in entry:
             rule = entry["rule"]
             if rule["family"] == "inet" and rule["table"] == _TABLE:
-                for expr in rule["expr"]:
-                    ref = expr.get("counter")
-                    if isinstance(ref, dict):
-                        ref = ref.get("name")
-                    if isinstance(ref, str):
-                        references.add(ref)
+                for ref, conditions in _references(rule):
+                    key = "nft:counter:" + ref
+                    if key not in expected:
+                        continue
+                    branch, mark = _check_reference(expected[key], rule["chain"], conditions)
+                    if branch in references[key]:
+                        raise ValueError("Duplicate counter rule")
+                    references[key].add(branch)
+                    if mark is not None:
+                        marks.add(mark)
         if "counter" in entry:
             counter = entry["counter"]
             if counter["family"] != "inet" or counter["table"] != _TABLE:
@@ -155,14 +266,16 @@ def _nft_samples(bindings: list) -> dict:
                 if key in counters:
                     raise ValueError("Duplicate named counter")
                 counters[key] = counter
-    if len(tables) != 1 or counters.keys() != expected.keys():
+    if len(tables) != 1 or counters.keys() != expected.keys() or len(marks) != 1:
         raise ValueError("Incomplete counter table")
     samples = {}
     for key, binding in expected.items():
         counter = counters[key]
         direction = binding["direction"]
-        if (counter["name"] not in references or direction not in ("rx", "tx")
-                or not key.endswith(f"_{binding['path']}_{direction}")):
+        required = _CHAINS[binding["path"], direction]
+        if "output" in required:
+            required = {"marked", "tcp", "udp"}
+        if references[key] != required:
             raise ValueError("Unbound or mismatched counter")
         value = _number(counter["bytes"])
         handle = _number(counter["handle"], minimum=1)
@@ -182,8 +295,9 @@ def _collect() -> dict:
     sampled = datetime.now(UTC)
     samples = _nft_samples(bindings)
     if clients:
+        runtime_start = datetime.now(UTC)
         native = _core("native-xray")
-        if (_identity(native, sampled, "collected_at") != revision or native["enabled"] is not True
+        if (_identity(native, runtime_start, "collected_at") != revision or native["enabled"] is not True
                 or not isinstance(native["traffic_samples"], list) or len(native["traffic_samples"]) != len(clients)):
             raise ValueError("Incomplete client inventory")
         for row in native["traffic_samples"]:
@@ -200,8 +314,9 @@ def _collect() -> dict:
                 or any(not isinstance(value, str) or not value.isprintable() or not value.strip() or len(value) > size
                        for value, size in ((key, 512), (row["subject_id"], 256), (row["metadata"]["counter_epoch"], 256)))):
             raise ValueError("Invalid counter identity")
+    closing_start = datetime.now(UTC)
     closing_inventory = _core("native-bindings")
-    if (_identity(closing_inventory, sampled, "sampled_at") != revision
+    if (_identity(closing_inventory, closing_start, "sampled_at") != revision
             or closing_inventory["bindings"] != bindings or closing_inventory["client_counters"] != clients
             or (datetime.now(UTC) - start).total_seconds() > 40):
         raise ValueError("Inventory changed during collection")

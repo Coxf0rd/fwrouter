@@ -2350,6 +2350,41 @@ def test_render_owned_table_candidate_keeps_direct_and_vpn_terminal_chains_separ
     assert 'skip mihomo outbound recapture' in vpn_chain
 
 
+def test_render_counts_every_scoped_address_in_both_directions(isolated_host_observations):
+    from fwrouter_api.services.dataplane_nft_sets import _traffic_counter_suffix
+
+    addresses = ["172.18.0.2", "172.20.0.2"]
+    manifest = {
+        "summary": {"global_mode": "selective"},
+        "global_preflight": {},
+        "subjects": [{
+            "subject_id": "lan:v6", "subject_type": "lan", "is_active": True, "dataplane_path": "direct",
+            "scoped_runtime": {"matcher": {
+                "family": "ipv6", "nft_expr": "ip6 saddr", "value": "2001:db8::2",
+            }},
+        }, {
+            "subject_id": "docker:dual", "subject_type": "docker", "is_active": True, "dataplane_path": "direct",
+            "observed_docker_source": {
+                "available": True, "valid": True, "primary_ipv4": addresses[0],
+                "ipv4_addresses": addresses, "ipv4_inventory_complete": True,
+                "ipv6_inventory_status": "complete_no_global_ipv6", "host_network": False,
+            },
+            "scoped_runtime": {"matcher": {
+                "family": "ipv4", "nft_expr": "ip saddr", "value": addresses[0], "values": addresses,
+            }},
+        }],
+        "extra": {"rules_effective": {"rules": []}},
+    }
+    candidate = render_owned_table_candidate(manifest)
+    for chain, field, suffix in (("fwrouter_direct", "saddr", "direct_tx"), ("forward", "daddr", "direct_rx"),
+                                 ("fwrouter_vpn", "saddr", "vpn_tx"), ("fwrouter_vpn_full", "saddr", "vpn_tx"),
+                                 ("output", "daddr", "vpn_rx")):
+        block = _chain_block(candidate, chain)
+        slug = _traffic_counter_suffix("docker:dual")
+        assert f'ip {field} {{ 172.18.0.2, 172.20.0.2 }} counter name "cnt_{slug}_{suffix}"' in block
+        assert f'ip6 {field} 2001:db8::2 counter name "cnt_lan_v6_{suffix}"' in block
+
+
 def test_render_owned_table_candidate_counts_vpn_rx_only_for_proxy_marked_output(
     isolated_host_observations,
 ) -> None:

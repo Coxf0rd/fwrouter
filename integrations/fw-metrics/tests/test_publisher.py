@@ -86,15 +86,24 @@ class PublisherTests(TestCase):
         from host import counters
         args = Namespace(counters=True, dnsmasq=True, mihomo_port=9090, mihomo_totals_port=None, mihomo_config=None, bindings=str(self.bindings),
                          create_wan_counter=None, wan_counter=["inet", "fw_metrics", "mm_fwd_wan"])
-        row = {"family": "inet", "table": "fw_metrics", "name": "mm_fwd_wan", "bytes": 42}
-        with patch.object(counters, "_nft", return_value=[{"counter": row}]) as nft, \
+        with patch.object(counters, "wan_forwarded", return_value=42) as wan, \
                 patch.object(counters, "collect", return_value={"snapshot_id": "one"}):
             self.assertEqual(publish.run(args, self.root), 0)
-            nft.assert_called_once_with("counter", *args.wan_counter)
+            wan.assert_called_once_with(*args.wan_counter, iface=None)
         totals = json.loads((self.root / "inputs/counters.json").read_bytes())
         self.assertEqual(totals, {"direct_forwarded_bytes": 42, "vpn_download_bytes": 1000, "vpn_upload_bytes": 120})
         self.assertEqual(json.loads((self.root / "inputs/traffic.json").read_bytes()), {"snapshot_id": "one"})
         self.assertEqual(len(json.loads(dns_payload())["dns_events"]), 1)
+
+        args.mihomo_port = None
+        args.dnsmasq = False
+        with patch.object(counters, "wan_forwarded", side_effect=ValueError), \
+                patch.object(counters, "collect", side_effect=ValueError):
+            self.assertEqual(publish.run(args, self.root), 1)
+        self.assertEqual(json.loads((self.root / "inputs/counters.json").read_bytes()), {})
+        current = json.loads((self.root / "inputs/traffic.json").read_bytes())
+        self.assertFalse(current["source_complete"])
+        self.assertNotIn("traffic_samples", current)
 
     def test_totals_only_does_not_read_bindings_or_publish_events(self):
         args = Namespace(counters=False, dnsmasq=False, mihomo_port=None, mihomo_totals_port=9090,

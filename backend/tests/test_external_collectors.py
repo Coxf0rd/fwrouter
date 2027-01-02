@@ -376,6 +376,47 @@ def test_selected_external_owner_blocks_native_commit_without_fallback(monkeypat
         assert connection.execute("SELECT COUNT(*) FROM traffic_monthly").fetchone()[0] == 0
 
 
+def test_native_inventory_uses_effective_state_and_requires_every_client(monkeypatch, tmp_path):
+    from fwrouter_api.services import native_traffic_export as native
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr("fwrouter_api.services.subject_policy.build_global_preflight",
+                        lambda **kw: pytest.fail("counter inventory must not probe host services"))
+    _seed_subject("lan:one")
+    _seed_subject("lan:two")
+    with db_session() as connection:
+        connection.execute("INSERT INTO subject_lan(subject_id, ip_address) VALUES ('lan:one', '192.0.2.1')")
+    assert not native.native_traffic_bindings(include_clients=True)["complete"]
+    with db_session() as connection:
+        connection.execute("INSERT INTO subject_lan(subject_id, ip_address) VALUES ('lan:two', '2001:db8::1')")
+    data = native.native_traffic_bindings(include_clients=True)
+    assert data["complete"] and len(data["bindings"]) == 8
+    assert len({row["address_digest"] for row in data["bindings"]}) == 2
+    revisions = iter([1, 2])
+    monkeypatch.setattr(native, "read_core_intent_revision", lambda db: next(revisions))
+    assert not native.native_traffic_bindings(include_clients=True)["complete"]
+
+
+def test_native_inventory_rejects_overlapping_or_irreversible_matchers(monkeypatch, tmp_path):
+    from fwrouter_api.services import native_traffic_export as native
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    matcher = {"nft_expr": "ip saddr", "family": "ipv4", "value": "192.0.2.1",
+               "values": ["192.0.2.2", "192.0.2.1"]}
+    other = {"nft_expr": "ip saddr", "value": "192.0.2.2"}
+    subjects = [{"subject_id": f"lan:{i}", "subject_type": "lan", "scoped_runtime": {"matcher": m}}
+                for i, m in enumerate((matcher, other))]
+    monkeypatch.setattr(native, "_active_subjects", lambda: subjects)
+    assert not native.native_traffic_bindings()["complete"]
+    other["value"] = "192.0.2.3"
+    assert native.native_traffic_bindings()["complete"]
+    for expression in ("ip6 saddr", "ether saddr", "ip daddr"):
+        other["nft_expr"] = expression
+        assert not native.native_traffic_bindings()["complete"]
+
+
 def test_native_vpn_binding_retains_existing_watchdog_dataplane_classification(monkeypatch, tmp_path) -> None:
     configure_test_state_dir(monkeypatch, tmp_path)
     initialize_database()
@@ -463,12 +504,12 @@ def test_accounting_snapshot_rejects_foreign_counter_bindings(monkeypatch) -> No
     from fwrouter_api.services import external_collectors
     from fwrouter_api.services import native_traffic_export
 
-    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda *, include_clients: {
+        "client_counters": {} if include_clients else None,
         "complete": True,
         "inventory_revision": 7,
         "bindings": [{"counter_key": "cnt_lan_1_direct_rx", "subject_id": "lan-1", "path": "direct", "direction": "rx"}],
     })
-    monkeypatch.setattr(native_traffic_export, "active_client_counters", dict)
     system = {"runtime_type": "fw_metrics",
               "collector_config": {"url": "http://127.0.0.1:9393/api/v1/fwrouter/traffic", "interval_seconds": 30}}
     payload = {
@@ -554,7 +595,7 @@ def test_native_export_routes_serialize_flat_data(monkeypatch, tmp_path):
     assert bindings["data"]["schema_version"] == 1
     assert len(bindings["data"]["bindings"]) == 4
     assert bindings["data"]["client_counters"] == {}
-    monkeypatch.setattr(native_traffic_export, "active_client_counters", lambda: None)
+    monkeypatch.setattr(native_traffic_export, "active_client_counters", lambda subjects: None)
     assert native_traffic_export.native_traffic_bindings(include_clients=True)["complete"] is False
     assert all(row["counter_key"].startswith("nft:counter:cnt_") for row in bindings["data"]["bindings"])
     assert xray["data"]["enabled"] is False
@@ -922,7 +963,8 @@ def test_subject_deactivated_after_validation_is_not_reactivated_by_metrics(monk
     with db_session() as connection:
         revision = read_core_intent_revision(connection)
     key = "nft:counter:cnt_fixture_direct_rx"
-    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda *, include_clients: {
+        "client_counters": {} if include_clients else None,
         "complete": True, "inventory_revision": revision, "bindings": [
             {"counter_key": key, "subject_id": "lan-1", "path": "direct", "direction": "rx"}]})
     payload = {"schema_version": 1, "source": "fw_metrics", "snapshot_id": "fixture", "inventory_revision": revision,
@@ -985,7 +1027,6 @@ def test_xray_lazy_pairs_and_partial_reads_preserve_existing_baselines(monkeypat
                 "snapshot_id": "fixture", "sampled_at": exported["collected_at"]}
 
     monkeypatch.setattr(reader, "_command_output", command)
-    monkeypatch.setattr(native, "list_subjects_with_effective_state", lambda **kwargs: [])  # No transparent bindings.
     monkeypatch.setattr(native, "DEFAULT_SCRIPT_RUNNER", SimpleNamespace(run=run))
     monkeypatch.setattr(external_collectors, "_read_local_accounting_json", snapshot)
 
@@ -1049,6 +1090,9 @@ def test_xray_reader_uses_canonical_binding_and_read_only_fixed_commands(monkeyp
     assert "--reset=false" in calls[1]
     assert "fixture-credential" not in json.dumps(result)
     assert "fixture@example.test" not in json.dumps(result)
+    counters.append({"name": "user>>>other>>>traffic>>>uplink", "value": 2})
+    assert not reader._read_runtime()["complete"]
+    counters.pop()
     del counters[1]["value"]
     assert reader._read_runtime()["traffic_samples"][0]["tx_bytes"] == 0
     counters.pop()
@@ -1164,7 +1208,7 @@ def test_native_inventory_pages_do_not_drop_boundary_subjects(count, monkeypatch
         )
     assert native.active_xray_subject_ids() == {f"xray:{i:04d}" for i in range(count)}
     subjects = [{"subject_id": f"lan-{i:04d}", "subject_type": "lan",
-                 "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": "192.0.2.1"}}}
+                 "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "value": f"10.0.{i // 256}.{i % 256}"}}}
                 for i in range(count)]
 
     def page(*, after_subject_id, limit, **kwargs):
@@ -1321,12 +1365,12 @@ def test_external_producer_works_with_only_standalone_contract(monkeypatch, tmp_
 
     monkeypatch.setattr(traffic, "read_metrics_response", transport)
     monkeypatch.setattr(external_collectors, "read_metrics_response", transport)
-    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda: {
+    monkeypatch.setattr(native_traffic_export, "native_traffic_bindings", lambda *, include_clients: {
+        "client_counters": {} if include_clients else None,
         "complete": True, "inventory_revision": 7, "bindings": [
             {"counter_key": "rx1", "subject_id": "sample-lan", "path": "direct", "direction": "rx"},
         ],
     })
-    monkeypatch.setattr(native_traffic_export, "active_client_counters", dict)
     descriptor, origin, timeout = metrics.accounting_endpoint(owner["runtime_type"], owner["collector_config"])
     url = origin._replace(path=descriptor["snapshot_path"]).geturl()
     snapshot = external_collectors._read_local_accounting_json(url, timeout)

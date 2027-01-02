@@ -43,7 +43,7 @@ LOCAL_TZ = ZoneInfo(os.environ.get("METRICS_TZ", "UTC"))
 _lock = Lock()
 _samples: deque[dict[str, Any]] = deque(maxlen=max(2, int(SMOOTHING_SECONDS / SAMPLE_INTERVAL) + 2))
 _previous_cpu: tuple[int, int] | None = None
-_previous_net: tuple[float, int, int] | None = None
+_previous_net: tuple[float, dict[str, tuple[int, int]]] | None = None
 _last_save = -STATE_SAVE_INTERVAL
 _history_lock = Lock()
 _pending_history: deque[dict[str, Any]] = deque(maxlen=24)
@@ -234,10 +234,17 @@ def _interfaces() -> dict[str, tuple[int, int]] | None:
         for line in _read_text(os.path.join(HOST_PROC, "net/dev")).splitlines()[2:]:
             if ":" not in line:
                 continue
-            name, counters = line.split(":", 1)
+            name, counters = line.rsplit(":", 1)
+            name = name.strip()
+            if name not in WAN_IFACES:
+                continue
             fields = counters.split()
-            if len(fields) >= 16:
-                result[name.strip()] = (int(fields[0]), int(fields[8]))
+            if len(fields) < 16 or name in result:
+                return None
+            rx, tx = int(fields[0]), int(fields[8])
+            if not (0 <= rx < 2**64 and 0 <= tx < 2**64):
+                return None
+            result[name] = (rx, tx)
         if not WAN_IFACES or not all(name in result for name in WAN_IFACES):
             return None
         return result
@@ -250,17 +257,20 @@ def _wan_rates(now: float, interfaces: dict[str, tuple[int, int]] | None) -> dic
     if interfaces is None:
         _previous_net = None
         return {"down_mbps": None, "up_mbps": None}
-    rx = sum(interfaces[name][0] for name in WAN_IFACES)
-    tx = sum(interfaces[name][1] for name in WAN_IFACES)
+    current = {name: interfaces[name] for name in WAN_IFACES}
     previous = _previous_net
-    _previous_net = (now, rx, tx)
-    if previous is None:
+    _previous_net = (now, current)
+    if previous is None or now <= previous[0] or previous[1].keys() != current.keys():
         return {"down_mbps": None, "up_mbps": None}
     elapsed = now - previous[0]
-    rx_delta = rx - previous[1]
-    tx_delta = tx - previous[2]
-    if elapsed <= 0 or rx_delta < 0 or tx_delta < 0:
-        return {"down_mbps": None, "up_mbps": None}
+    rx_delta = tx_delta = 0
+    for name, (rx, tx) in current.items():
+        prior_rx, prior_tx = previous[1][name]
+        if rx < prior_rx or tx < prior_tx:
+            # Growth on a second uplink cannot compensate for a reset.
+            return {"down_mbps": None, "up_mbps": None}
+        rx_delta += rx - prior_rx
+        tx_delta += tx - prior_tx
     return {
         "down_mbps": round(rx_delta * 8 / elapsed / 1_000_000, 3),
         "up_mbps": round(tx_delta * 8 / elapsed / 1_000_000, 3),
@@ -657,7 +667,7 @@ def _sample_once() -> None:
             "cpu": {key: _mean(active, "cpu", key) for key in sample["cpu"]},
             "mem": {},
             "disk": {},
-            "net": {key: _mean(active, "net", key) for key in rates},
+            "net": {key: _mean(active, "net", key) if value is not None else None for key, value in rates.items()},
             "temp_c": _mean(
                 [{"temperature": {"temp_c": entry.get("temp_c")}} for entry in active],
                 "temperature", "temp_c",

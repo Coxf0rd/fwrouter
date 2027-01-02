@@ -10,6 +10,26 @@ from dns_inputs import dns_payload
 from observations import runtime_counters
 
 
+class InterfaceTests(unittest.TestCase):
+    def test_one_uplink_cannot_hide_a_reset_on_another(self):
+        import app
+
+        with patch.object(app, "WAN_IFACES", ["first", "second"]), patch.object(app, "_previous_net", None):
+            missing = {"down_mbps": None, "up_mbps": None}
+            self.assertEqual(app._wan_rates(0, {"first": (200, 300), "second": (0, 0)}), missing)
+            self.assertEqual(app._wan_rates(1, {"first": (10, 300), "second": (500, 300)}), missing)
+            self.assertEqual(app._wan_rates(2, {"first": (125010, 300), "second": (500, 250300)}),
+                             {"down_mbps": 1.0, "up_mbps": 2.0})
+            self.assertEqual(app._wan_rates(3, None), missing)
+            row = "  first: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0\n"
+            with patch.object(app, "_read_text", return_value="header\nheader\n" + row) as read:
+                self.assertIsNone(app._interfaces())
+                read.return_value += row.replace("first", "second")
+                self.assertEqual(app._interfaces(), {"first": (1, 2), "second": (1, 2)})
+                read.return_value += row
+                self.assertIsNone(app._interfaces())
+
+
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

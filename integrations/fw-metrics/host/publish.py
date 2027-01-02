@@ -138,11 +138,11 @@ def run(args: argparse.Namespace, root: Path) -> int:
                 selector = tuple(args.wan_counter or counters.DEFAULT_WAN)
                 if args.create_wan_counter:
                     counters.create_wan_counter(args.create_wan_counter, selector)
-                totals["direct_forwarded_bytes"] = counters.wan_forwarded(*selector)
+                totals["direct_forwarded_bytes"] = counters.wan_forwarded(*selector, iface=args.create_wan_counter)
             except Exception:
                 print("WAN counter unavailable", file=sys.stderr)
                 failed = True
-        if totals:
+        if port is not None or args.wan_counter or args.create_wan_counter:
             try:
                 atomic(target / "counters.json", encode(totals), shared=True)
             except OSError:
@@ -150,8 +150,16 @@ def run(args: argparse.Namespace, root: Path) -> int:
                 failed = True
         if args.counters:
             try:
-                atomic(target / "traffic.json", encode(counters.collect()), shared=True)
+                observation = counters.collect()
             except Exception:
+                # Invalidate the previous positive feed without resetting the saved baseline.
+                observation = {"schema_version": 1, "source": "fw_metrics",
+                               "source_complete": False, "status": "unavailable"}
+                print("Counter collection failed", file=sys.stderr)
+                failed = True
+            try:
+                atomic(target / "traffic.json", encode(observation), shared=True)
+            except OSError:
                 print("Counter publication failed", file=sys.stderr)
                 failed = True
         return int(failed)

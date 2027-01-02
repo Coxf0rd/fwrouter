@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 from typing import Any
 
@@ -8,7 +9,7 @@ from fwrouter_api.adapters.runtimes.base import RUNTIME_ID_XRAY
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.core_intent import read_core_intent_revision
-from fwrouter_api.services.dataplane_nft_sets import _traffic_counter_suffix
+from fwrouter_api.services.dataplane_nft_sets import _traffic_counter_suffix, traffic_addresses
 from fwrouter_api.services.subject_taxonomy import (
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
     explicit_external_client_contract_for_subject,
@@ -28,7 +29,9 @@ def _active_subjects(*, explicit_clients: bool = False) -> list[dict[str, Any]] 
         if explicit_clients:
             page = list_subjects(subject_type=EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE, include_detail=False, **params)
         else:
-            page = list_subjects_with_effective_state(**params)
+            # Only identity and scoped matchers are consumed here. Do not probe
+            # runtime services for each page of a read-only counter inventory.
+            page = list_subjects_with_effective_state(runtime_enforcement={}, **params)
         result.extend(page)
         if len(result) > MAX_ACCOUNTING_SAMPLES:
             return None
@@ -51,17 +54,16 @@ def _client_provider(subject: dict[str, Any]) -> str | None:
     return None
 
 
-def active_client_counters() -> dict[str, dict[str, str]] | None:
-    """Return all required client counters, or None for an incomplete inventory."""
-    subjects = _active_subjects(explicit_clients=True)
-    if subjects is None:
-        return None
+def active_client_counters(subjects: list[dict[str, Any]]) -> dict[str, dict[str, str]] | None:
+    """Bind explicit clients from the same inventory as transparent clients."""
     expected: dict[str, dict[str, str]] = {}
     seen: set[str] = set()
     for subject in subjects:
+        if subject.get("subject_type") != EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE:
+            continue
         subject_id = str(subject.get("subject_id") or "")
         counter = client_counter(_client_provider(subject) or "")
-        if not counter or not subject_id or subject_id in seen:
+        if not counter or not subject_id or subject_id in seen or counter.key(subject_id) in expected:
             return None
         seen.add(subject_id)
         expected[counter.key(subject_id)] = {
@@ -90,41 +92,46 @@ def native_traffic_bindings(*, include_clients: bool = False) -> dict[str, Any]:
     with db_session() as connection:
         revision = read_core_intent_revision(connection)
     bindings = []
-    keys_seen: dict[str, str] = {}
+    keys_seen: set[str] = set()
+    assigned: set[str] = set()
     subjects = _active_subjects()
     complete = subjects is not None
     for subject in subjects or []:
         subject_id = str(subject.get("subject_id") or "")
         subject_type = str(subject.get("subject_type") or "")
-        if not subject_id or not subject_needs_transparent_policy(subject_type):
+        if subject_type in {"host", "fwrouter"} or not subject_needs_transparent_policy(subject_type):
             continue
-        scoped = subject.get("scoped_runtime")
-        if not isinstance(scoped, dict):
-            continue
-        matcher = scoped.get("matcher")
-        matcher = matcher if isinstance(matcher, dict) else scoped
-        if not matcher.get("nft_expr") or not matcher.get("value"):
-            continue
+        if subject_type == "docker":
+            detail = subject.get("detail")
+            source = (detail.get("source") or detail.get("source_json")) if isinstance(detail, dict) else None
+            if isinstance(source, dict) and source.get("NetworkMode") in ("host", "none"):
+                # No distinct per-container source exists in this accounting scope.
+                continue
+        addresses = traffic_addresses(subject)
         slug = _traffic_counter_suffix(subject_id)
-        if not slug:
-            continue
+        if not subject_id or not subject_type or not slug or not addresses or assigned.intersection(addresses):
+            complete = False
+            break
+        assigned.update(addresses)
+        address_digest = hashlib.sha256(",".join(addresses).encode("ascii")).hexdigest()
         if len(bindings) + 4 > MAX_ACCOUNTING_SAMPLES:
             complete = False
             break
         for path in ("direct", "vpn"):
             for direction in ("rx", "tx"):
                 key = f"nft:counter:cnt_{slug}_{path}_{direction}"
-                if key in keys_seen and keys_seen[key] != subject_id:
+                if key in keys_seen:
                     complete = False
-                keys_seen[key] = subject_id
+                keys_seen.add(key)
                 bindings.append({
                     "counter_key": key,
                     "subject_id": subject_id,
                     "path": path,
                     "direction": direction,
+                    "address_digest": address_digest,
                 })
-    clients = active_client_counters() if include_clients else {}
-    if (clients is None or keys_seen.keys() & clients.keys()
+    clients = active_client_counters(subjects or []) if include_clients else {}
+    if (clients is None or keys_seen & clients.keys()
             or len(bindings) + len(clients) > MAX_ACCOUNTING_SAMPLES):
         complete = False
     with db_session() as connection:
@@ -145,7 +152,6 @@ def native_traffic_bindings(*, include_clients: bool = False) -> dict[str, Any]:
 def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
     import json
 
-    known = active_xray_subject_ids()
     empty = {
         "schema_version": 1,
         "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -154,13 +160,21 @@ def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
         "inventory_revision": inventory_revision,
         "traffic_samples": [],
     }
+    with db_session() as connection:
+        if read_core_intent_revision(connection) != inventory_revision:
+            return empty
+    known = active_xray_subject_ids()
     if known is None:
         return empty
     if not known:
+        with db_session() as connection:
+            if read_core_intent_revision(connection) != inventory_revision:
+                return empty
         return {**empty, "complete": True, "enabled": False}
     counter = client_counter(RUNTIME_ID_XRAY)
     if counter is None or counter.script_id is None:
         return empty
+    started = datetime.now(timezone.utc)
     result = DEFAULT_SCRIPT_RUNNER.run(counter.script_id, timeout_seconds=15)
     if not result.ok:
         return empty
@@ -171,6 +185,17 @@ def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
     if (not isinstance(payload, dict) or type(payload.get("schema_version")) is not int
             or payload["schema_version"] != 1):
         return empty
+    try:
+        collected = datetime.fromisoformat(payload.get("collected_at"))
+        if collected.tzinfo is None or not started <= collected <= datetime.now(timezone.utc):
+            return empty
+    except (ValueError, TypeError):
+        return empty
+    if active_xray_subject_ids() != known:
+        return empty
+    with db_session() as connection:
+        if read_core_intent_revision(connection) != inventory_revision:
+            return empty
     samples = payload.get("traffic_samples")
     if not isinstance(samples, list) or len(samples) > MAX_ACCOUNTING_SAMPLES:
         payload["complete"] = False
@@ -203,11 +228,11 @@ def native_xray_traffic(*, inventory_revision: int) -> dict[str, Any]:
             "tx_bytes": tx_bytes,
             "metadata": {"source": counter.source, "counter_epoch": counter_epoch},
         })
-    if known - seen_subjects:
+    if known - seen_subjects or payload.get("enabled") is not True:
         payload["complete"] = False
     return {
         "schema_version": 1,
-        "collected_at": str(payload.get("collected_at") or datetime.now(timezone.utc).isoformat()),
+        "collected_at": collected.isoformat(),
         "complete": payload.get("complete") is True,
         "enabled": payload.get("enabled") is True,
         "inventory_revision": inventory_revision,
