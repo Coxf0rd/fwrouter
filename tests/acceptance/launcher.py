@@ -43,7 +43,7 @@ DOCKER_ROOT_AFTER_RUN_MIN_FREE_BYTES = 512 * 1024 ** 2
 DOCKER_ROOT_AFTER_CLEANUP_MIN_FREE_BYTES = 256 * 1024 ** 2
 KERNEL_PACKET_TOOL_PACKAGE_VERSIONS = {
     "nftables": "1.0.6-2+deb12u2", "iproute2": "6.1.0-3", "tcpdump": "4.99.3-1",
-    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.90-4~deb12u2", "iptables": "1.8.9-2",
+    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.93-0+fwrouter1~deb12u1", "iptables": "1.8.9-2",
     "bind9-dnsutils": "1:9.18.49-1~deb12u1",
 }
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024
@@ -212,7 +212,7 @@ PACKET_DNS_UPSTREAM = "1.1.1.1/32"
 PACKET_DNS_VPN_VIP = "198.51.100.77/32"
 PACKET_LIBPCAP_PACKAGE_VERSION = "1.10.3-1"
 PACKET_LIBPCAP_API_VERSION_PREFIX = "libpcap version 1.10.3"
-PACKET_DNSMASQ_BASE_VERSION = "2.90-4~deb12u2"
+PACKET_DNSMASQ_BASE_VERSION = "2.93-0+fwrouter1~deb12u1"
 PACKET_BIND9_DNSUTILS_VERSION = "1:9.18.49-1~deb12u1"
 PACKET_IPTABLES_VERSION = "1.8.9-2"
 PACKET_CAPTURE_LIMIT = 2048
@@ -2895,7 +2895,7 @@ if kernel_mode:
     assert set(k) == {"host_netns_inode_sha256", "dataplane_scripts", "tool_package_versions"}
     assert k["tool_package_versions"] == {
       "nftables":"1.0.6-2+deb12u2", "iproute2":"6.1.0-3", "tcpdump":"4.99.3-1",
-      "libpcap0.8":"1.10.3-1", "dnsmasq-base":"2.90-4~deb12u2", "iptables":"1.8.9-2",
+      "libpcap0.8":"1.10.3-1", "dnsmasq-base":"2.93-0+fwrouter1~deb12u1", "iptables":"1.8.9-2",
       "bind9-dnsutils":"1:9.18.49-1~deb12u1"}
     own_ns_hash = hashlib.sha256(str(os.stat("/proc/self/ns/net").st_ino).encode()).hexdigest()
     assert own_ns_hash != k["host_netns_inode_sha256"]
@@ -2945,10 +2945,10 @@ if kernel_mode:
         assert len(api_version) == len(capture["libpcap_api_version_prefix"]) or api_version[len(capture["libpcap_api_version_prefix"])].isspace()
         dns=p["dns_runtime"]
         assert set(dns)=={"dnsmasq_base_package_version","bind9_dnsutils_package_version","iptables_package_version","dnsmasq_version_prefix","dnsmasq_nftset_required"}
-        assert dns["dnsmasq_base_package_version"]=="2.90-4~deb12u2"
+        assert dns["dnsmasq_base_package_version"]=="2.93-0+fwrouter1~deb12u1"
         assert dns["bind9_dnsutils_package_version"]=="1:9.18.49-1~deb12u1"
         assert dns["iptables_package_version"]=="1.8.9-2"
-        assert dns["dnsmasq_version_prefix"]=="Dnsmasq version 2.90" and dns["dnsmasq_nftset_required"] is True
+        assert dns["dnsmasq_version_prefix"]=="Dnsmasq version 2.93-fwrouter1" and dns["dnsmasq_nftset_required"] is True
         for package,version in (("dnsmasq-base",dns["dnsmasq_base_package_version"]),
                                 ("bind9-dnsutils",dns["bind9_dnsutils_package_version"]),
                                 ("iptables",dns["iptables_package_version"])):
@@ -2958,7 +2958,7 @@ if kernel_mode:
         dnsmasq=subprocess.run(["/usr/sbin/dnsmasq","--version"],capture_output=True,timeout=5,
             stdin=subprocess.DEVNULL,env={"PATH":"/usr/sbin:/usr/bin:/bin","LANG":"C.UTF-8","TZ":"UTC"})
         dnsmasq_text=dnsmasq.stdout.decode("ascii")
-        assert dnsmasq.returncode==0 and dnsmasq_text.startswith(dns["dnsmasq_version_prefix"])
+        assert dnsmasq.returncode==0 and dnsmasq_text.startswith(dns["dnsmasq_version_prefix"] + " ")
         assert "nftset" in dnsmasq_text.splitlines()[1].split()
         dig=subprocess.run(["/usr/bin/dig","-v"],capture_output=True,timeout=5,stdin=subprocess.DEVNULL,
             env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","TZ":"UTC"})
@@ -3987,7 +3987,7 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
                 "dnsmasq_base_package_version": PACKET_DNSMASQ_BASE_VERSION,
                 "bind9_dnsutils_package_version": PACKET_BIND9_DNSUTILS_VERSION,
                 "iptables_package_version": PACKET_IPTABLES_VERSION,
-                "dnsmasq_version_prefix": "Dnsmasq version 2.90",
+                "dnsmasq_version_prefix": "Dnsmasq version 2.93-fwrouter1",
                 "dnsmasq_nftset_required": True,
             }
         required_versions = [profile["xray"]["version"], profile["mihomo"]["version"],

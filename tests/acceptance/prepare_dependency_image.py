@@ -25,7 +25,7 @@ KERNEL_PACKET_TOOL_VERSIONS = {
     "iproute2": "6.1.0-3",
     "tcpdump": "4.99.3-1",
     "libpcap0.8": "1.10.3-1",
-    "dnsmasq-base": "2.90-4~deb12u2",
+    "dnsmasq-base": "2.93-0+fwrouter1~deb12u1",
     "iptables": "1.8.9-2",
     "bind9-dnsutils": "1:9.18.49-1~deb12u1",
 }
@@ -93,7 +93,7 @@ def installed_packages_match_lock(installed_packages: Any, apt_packages: list[st
 def validate_lock(lock: Any, *, root: Path = ROOT) -> dict[str, Any]:
     required = {
         "schema", "platform", "base_image", "debian_snapshot", "apt_packages",
-        "requirements", "assets", "playwright_version", "dockerfile_sha256",
+        "requirements", "assets", "playwright_version", "dockerfile_sha256", "dnsmasq",
     }
     if not isinstance(lock, dict) or set(lock) != required or lock.get("schema") != LOCK_SCHEMA:
         raise PreparationError("dependency lock has an unexpected schema or fields")
@@ -122,6 +122,15 @@ def validate_lock(lock: Any, *, root: Path = ROOT) -> dict[str, Any]:
         raise PreparationError("dependency lock apt package list is invalid")
     if locked_package_versions(packages) != KERNEL_PACKET_TOOL_VERSIONS:
         raise PreparationError("dependency lock kernel/packet tool package versions are incomplete or changed")
+    package = lock.get("dnsmasq")
+    if (not isinstance(package, dict)
+            or set(package) != {"recipe_sha256", "patch_sha256", "package_sha256", "binary_sha256"}
+            or any(not isinstance(value, str) or not SHA256_RE.fullmatch(value) for value in package.values())):
+        raise PreparationError("invalid dnsmasq backport lock")
+    for name, key in (("build.sh", "recipe_sha256"), ("nftset-sigchld.patch", "patch_sha256")):
+        path = root / "tests/acceptance/dnsmasq" / name
+        if path.parent.is_symlink() or _file_digest(path)[0] != package[key]:
+            raise PreparationError("dnsmasq build input differs from reviewed lock")
     expected_requirements = {
         "tests/gates/requirements-ci.txt",
         "tests/acceptance/requirements-browser.txt",
@@ -246,6 +255,9 @@ def prepare(*, runner_temp: Path, input_dir: Path, context: Path, receipt_path: 
     validate_provision_manifest(lock, provision)
 
     sources = {
+        "dnsmasq/build.sh": (ROOT / "tests/acceptance/dnsmasq/build.sh", lock["dnsmasq"]["recipe_sha256"], 0o644),
+        "dnsmasq/nftset-sigchld.patch": (
+            ROOT / "tests/acceptance/dnsmasq/nftset-sigchld.patch", lock["dnsmasq"]["patch_sha256"], 0o644),
         "native/xray": (inputs_root / "xray", lock["assets"]["xray"]["binary_sha256"], 0o755),
         "native/mihomo": (inputs_root / "mihomo", lock["assets"]["mihomo"]["binary_sha256"], 0o755),
         "native/chromium.tar": (inputs_root / "chromium.tar", lock["assets"]["chromium"]["bundle_sha256"], 0o644),

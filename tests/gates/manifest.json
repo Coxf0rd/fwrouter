@@ -6877,7 +6877,7 @@
         "Docker Compose v2",
         "pinned Xray/Mihomo binaries",
         "pinned libpcap0.8 package 1.10.3-1",
-        "pinned dnsmasq-base 2.90-4~deb12u2, bind9-dnsutils 1:9.18.49-1~deb12u1 and iptables 1.8.9-2"
+        "pinned dnsmasq-base 2.93-0+fwrouter1~deb12u1, bind9-dnsutils 1:9.18.49-1~deb12u1 and iptables 1.8.9-2"
       ],
       "slow": true,
       "timeout_seconds": 900,

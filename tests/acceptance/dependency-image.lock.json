@@ -13,7 +13,7 @@
   },
   "apt_packages": [
     "bind9-dnsutils=1:9.18.49-1~deb12u1",
-    "dnsmasq-base=2.90-4~deb12u2",
+    "dnsmasq-base=2.93-0+fwrouter1~deb12u1",
     "fonts-liberation",
     "iproute2=6.1.0-3",
     "iptables=1.8.9-2",
@@ -75,5 +75,11 @@
     }
   },
   "playwright_version": "1.55.0",
-  "dockerfile_sha256": "1581ec4921905e493ebad5be11be7bd14ee77d0b866792418b18b5932ef4dc24"
+  "dockerfile_sha256": "401bbea3032065236faa85089281e409b16478cc1364749b15b1b8d41a45f17a",
+  "dnsmasq": {
+    "recipe_sha256": "1e982fb70bbaf2e90ace9b4c01981df9b3b43e4e284212682456d492042cf956",
+    "patch_sha256": "c5649fd49654c7853dc66be3921141eadb2678c249f089229ca83e55fc2831fe",
+    "package_sha256": "9021c18556640506fbccc722762c9c26cb670e759cba03a34cda7dacc7e3e3c3",
+    "binary_sha256": "b88ca4a95278bcfd7b94a74303c83caa850225a921de0df6c8d9c3303d0913e6"
+  }
 }

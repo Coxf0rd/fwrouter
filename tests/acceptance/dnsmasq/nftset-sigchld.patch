@@ -1,0 +1,26 @@
+--- a/src/nftset.c
++++ b/src/nftset.c
+@@ -42,6 +42,7 @@
+ {
+   const char *cmd = remove ? cmd_del : cmd_add;
+   int ret, af = (flags & F_IPV4) ? AF_INET : AF_INET6;
++  sigset_t chld, saved;
+   size_t new_sz;
+   char *err_str, *new, *nl;
+   const char *err;
+@@ -81,2 +82,15 @@
++  /* TCP workers notify the parent on exit. Defer SIGCHLD only while
++     libnftables is waiting for its netlink response. A transaction can
++     already be committed when recvmsg returns EINTR, so do not replay it. */
++  sigemptyset(&chld);
++  sigaddset(&chld, SIGCHLD);
++  if (sigprocmask(SIG_BLOCK, &chld, &saved) != 0)
++    {
++      my_syslog(LOG_ERR, "nftset: cannot block SIGCHLD: %s", strerror(errno));
++      return -1;
++    }
++
+   ret = nft_run_cmd_from_buffer(ctx, cmd_buf);
++  if (sigprocmask(SIG_SETMASK, &saved, NULL) != 0)
++    my_syslog(LOG_ERR, "nftset: cannot restore signal mask: %s", strerror(errno));
+   err = nft_ctx_get_error_buffer(ctx);

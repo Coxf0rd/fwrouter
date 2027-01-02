@@ -83,6 +83,8 @@ def validate(base_image: str, source_revision: str) -> None:
         expected = match.group("version")
         if expected and installed_versions.get(match.group("name")) != {expected}:
             raise ValueError("installed dpkg package version differs from the dependency lock")
+    if file_digest(Path("/usr/sbin/dnsmasq")) != dependency_lock["dnsmasq"]["binary_sha256"]:
+        raise ValueError("dnsmasq executable differs from the approved Bookworm build")
     requirements = dependency_lock["requirements"]
     for relative, expected in requirements.items():
         if not SHA256_RE.fullmatch(expected):

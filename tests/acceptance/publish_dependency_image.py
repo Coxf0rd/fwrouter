@@ -29,6 +29,8 @@ DEPENDENCY_INPUT_PATHS = frozenset({
     "tests/acceptance/prepare_dependency_image.py",
     "tests/acceptance/provision.py",
     "tests/acceptance/Dependencies.Dockerfile",
+    "tests/acceptance/dnsmasq/build.sh",
+    "tests/acceptance/dnsmasq/nftset-sigchld.patch",
     "tests/acceptance/dependency-image.lock.json",
     "tests/acceptance/requirements-browser.txt",
     "tests/gates/requirements-ci.txt",
@@ -363,12 +365,22 @@ def validate_dependency_manifest(manifest: Any, *, lock: dict[str, Any],
     return manifest
 
 
+# Read the installed executable as well as the package inventory before
+# publishing, reusing a reviewed tag, or qualifying an anonymous pull.
+IMAGE_READBACK = (
+    "import hashlib,sys; from pathlib import Path; "
+    "actual=hashlib.sha256(Path('/usr/sbin/dnsmasq').read_bytes()).hexdigest(); "
+    "actual==sys.argv[1] or sys.exit('unexpected dnsmasq executable'); "
+    "print(Path('/opt/fwrouter-test/dependency-manifest.json').read_text())"
+)
+
+
 def _read_image_manifest(image_tag: str, *, lock: dict[str, Any], lock_digest: str) -> dict[str, Any]:
     argv = [
         "docker", "run", "--rm", "--network=none", "--read-only", "--user", "10001:10001",
         "--memory=256m", "--memory-swap=256m", "--cpus=0.5", "--pids-limit=32",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--entrypoint", "python", image_tag,
-        "-c", "from pathlib import Path; print(Path('/opt/fwrouter-test/dependency-manifest.json').read_text())",
+        "-c", IMAGE_READBACK, lock["dnsmasq"]["binary_sha256"],
     ]
     try:
         result = subprocess.run(argv, capture_output=True, timeout=20, check=False)
@@ -442,12 +454,13 @@ def publish(*, context: Path, input_receipt_path: Path, receipt_path: Path) -> d
         raise PublishError("prepared input receipt does not match the locked dependency build")
     expected_members = {
         "Dockerfile", "dependency-image.lock.json", "requirements-ci.txt",
-        "requirements-browser.txt", "native",
+        "requirements-browser.txt", "native", "dnsmasq",
     }
     members = {path.name for path in context.iterdir()}
     if members != expected_members or any(path.is_symlink() for path in context.rglob("*")):
         raise PublishError("dependency build context contains missing, extra, or symlinked inputs")
     expected_files = {
+        "dnsmasq/build.sh", "dnsmasq/nftset-sigchld.patch",
         "Dockerfile", "dependency-image.lock.json", "requirements-ci.txt",
         "requirements-browser.txt", "native/xray", "native/mihomo", "native/chromium.tar",
     }
@@ -474,6 +487,11 @@ def publish(*, context: Path, input_receipt_path: Path, receipt_path: Path) -> d
     context_size = sum(item["bytes"] for item in receipt_members)
     if input_receipt.get("context_bytes") != context_size:
         raise PublishError("prepared context byte count differs from its member receipts")
+    if {path.name for path in (context / "dnsmasq").iterdir()} != {"build.sh", "nftset-sigchld.patch"}:
+        raise PublishError("unexpected dnsmasq build inputs")
+    for name, key in (("build.sh", "recipe_sha256"), ("nftset-sigchld.patch", "patch_sha256")):
+        if _file_digest(context / "dnsmasq" / name)[0] != lock["dnsmasq"][key]:
+            raise PublishError("dnsmasq recipe differs from the checked-in dependency lock")
     native_members = {path.name for path in (context / "native").iterdir()}
     if native_members != {"xray", "mihomo", "chromium.tar"} or any(
             path.is_symlink() or not path.is_file() for path in (context / "native").iterdir()):
@@ -555,6 +573,15 @@ def publish(*, context: Path, input_receipt_path: Path, receipt_path: Path) -> d
                    or not math.isfinite(float(receipt[field])) or receipt[field] < 0
                    for field in ("build_seconds", "push_seconds", "reused_pull_seconds"))):
         raise PublishError("published image measurements are invalid")
+    if anonymous_pull_ok:
+        # Only a successfully published and anonymously readable digest can
+        # supply the next consumer lock. Updating the checkout is separate.
+        receipt["consumer_reference"] = {
+            "schema": "fwrouter-acceptance-dependency-consumer-ref/v1",
+            "image_ref": immutable_ref,
+            "lock_sha256": lock_digest,
+            "platform": lock["platform"],
+        }
     _write_runner_receipt(receipt_path, receipt, runner_temp)
     return receipt
 

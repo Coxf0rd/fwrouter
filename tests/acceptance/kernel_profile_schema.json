@@ -39,7 +39,7 @@
           "properties": {
             "nftables": {"const": "1.0.6-2+deb12u2"}, "iproute2": {"const": "6.1.0-3"},
             "tcpdump": {"const": "4.99.3-1"}, "libpcap0.8": {"const": "1.10.3-1"},
-            "dnsmasq-base": {"const": "2.90-4~deb12u2"}, "iptables": {"const": "1.8.9-2"},
+            "dnsmasq-base": {"const": "2.93-0+fwrouter1~deb12u1"}, "iptables": {"const": "1.8.9-2"},
             "bind9-dnsutils": {"const": "1:9.18.49-1~deb12u1"}
           }
         },

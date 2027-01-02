@@ -499,7 +499,7 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
                                         timeout=5, stdin=subprocess.DEVNULL,
                                         env={"PATH": "/usr/sbin:/usr/bin:/bin", "LANG": "C", "TZ": "UTC"})
         version_text = version_result.stdout.decode("ascii", "strict") if len(version_result.stdout) <= 4096 else ""
-        if version_result.returncode != 0 or not version_text.startswith("Dnsmasq version 2.90"):
+        if version_result.returncode != 0 or not version_text.startswith("Dnsmasq version 2.93-fwrouter1 "):
             raise RuntimeError("packet DNS daemon version differs from its pinned package")
         version_lines = version_text.splitlines()
         if len(version_lines) < 2 or "nftset" not in version_lines[1].split():

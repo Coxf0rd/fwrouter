@@ -119,7 +119,7 @@ class ConsumeDependencyImageContractTests(unittest.TestCase):
             "debian_snapshot": lock["debian_snapshot"],
             "installed_packages": sorted([
                 "base-files=1", "python3=3", "nftables=1.0.6-2+deb12u2", "iproute2=6.1.0-3",
-                "tcpdump=4.99.3-1", "libpcap0.8=1.10.3-1", "dnsmasq-base=2.90-4~deb12u2",
+                "tcpdump=4.99.3-1", "libpcap0.8=1.10.3-1", "dnsmasq-base=2.93-0+fwrouter1~deb12u1",
                 "iptables=1.8.9-2", "bind9-dnsutils=1:9.18.49-1~deb12u1",
             ]),
             "requirements": lock["requirements"],
@@ -186,6 +186,8 @@ class ConsumeDependencyImageContractTests(unittest.TestCase):
                              "--pids-limit=32", "--cap-drop=ALL", "--security-opt=no-new-privileges"):
                 self.assertIn(required, run_call)
             self.assertNotIn("--network=host", run_call)
+            self.assertIn(publisher.IMAGE_READBACK, run_call)
+            self.assertEqual(lock["dnsmasq"]["binary_sha256"], run_call[-1])
             self.assertNotIn("--privileged", run_call)
             self.assertNotIn("must-not-enter", json.dumps(receipt))
 

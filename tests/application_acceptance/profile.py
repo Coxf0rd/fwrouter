@@ -20,12 +20,12 @@ PROFILE_SCHEMA = "fwrouter-acceptance-profile/v2"
 KERNEL_DATAPLANE_PROFILE = "hosted-kernel-dataplane"
 KERNEL_PACKET_PROFILE = "hosted-kernel-packet"
 MIHOMO_HANDOFF = {"address": "172.18.0.1", "subnet": "172.18.0.0/24", "gateway": "172.18.0.254"}
-PACKET_DNSMASQ_BASE_VERSION = "2.90-4~deb12u2"
+PACKET_DNSMASQ_BASE_VERSION = "2.93-0+fwrouter1~deb12u1"
 PACKET_BIND9_DNSUTILS_VERSION = "1:9.18.49-1~deb12u1"
 PACKET_IPTABLES_VERSION = "1.8.9-2"
 KERNEL_PACKET_TOOL_PACKAGE_VERSIONS = {
     "nftables": "1.0.6-2+deb12u2", "iproute2": "6.1.0-3", "tcpdump": "4.99.3-1",
-    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.90-4~deb12u2",
+    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.93-0+fwrouter1~deb12u1",
     "iptables": "1.8.9-2", "bind9-dnsutils": "1:9.18.49-1~deb12u1",
 }
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -203,7 +203,7 @@ def _verify_packet_router_profile(profile: dict[str, Any], facts: dict[str, Any]
             or dns.get("dnsmasq_base_package_version") != PACKET_DNSMASQ_BASE_VERSION
             or dns.get("bind9_dnsutils_package_version") != PACKET_BIND9_DNSUTILS_VERSION
             or dns.get("iptables_package_version") != PACKET_IPTABLES_VERSION
-            or dns.get("dnsmasq_version_prefix") != "Dnsmasq version 2.90"
+            or dns.get("dnsmasq_version_prefix") != "Dnsmasq version 2.93-fwrouter1"
             or dns.get("dnsmasq_nftset_required") is not True):
         raise ProfileError("DNS native package/runtime pin differs from the fixed packet profile")
     worker = Path("/workspace/tests/acceptance/packet_capture_worker.py")
@@ -249,7 +249,7 @@ def _verify_packet_router_profile(profile: dict[str, Any], facts: dict[str, Any]
     if (dns_packages != {"dnsmasq-base": PACKET_DNSMASQ_BASE_VERSION,
                          "bind9-dnsutils": PACKET_BIND9_DNSUTILS_VERSION,
                          "iptables": PACKET_IPTABLES_VERSION}
-            or dnsmasq.returncode != 0 or not dnsmasq_text.startswith(dns["dnsmasq_version_prefix"])
+            or dnsmasq.returncode != 0 or not dnsmasq_text.startswith(dns["dnsmasq_version_prefix"] + " ")
             or len(dnsmasq_text.splitlines()) < 2 or "nftset" not in dnsmasq_text.splitlines()[1].split()
             or not _dig_version_matches(dig.returncode, dig.stdout, dig.stderr)):
         raise ProfileError("pinned real dnsmasq/dig native runtime is unavailable or lacks nftset support")

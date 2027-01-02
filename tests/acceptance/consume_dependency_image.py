@@ -18,6 +18,7 @@ from typing import Any
 
 from prepare_dependency_image import LOCK_PATH, PreparationError, _canonical_digest, validate_lock
 from publish_dependency_image import (
+    IMAGE_READBACK,
     REGISTRY_IMAGE,
     PublishError,
     validate_dependency_image_metadata,
@@ -214,7 +215,7 @@ def _read_image_manifest(docker: str, config: Path, image_ref: str, *, env: dict
                "--read-only", "--user", "10001:10001", "--memory=256m", "--memory-swap=256m",
                "--cpus=0.5", "--pids-limit=32", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                "--entrypoint", "python", image_ref, "-c",
-               "from pathlib import Path; print(Path('/opt/fwrouter-test/dependency-manifest.json').read_text())"]
+               IMAGE_READBACK, lock["dnsmasq"]["binary_sha256"]]
     stdout, _stderr, elapsed = _run_bounded(command, env=env, timeout=20)
     manifest = _read_json_output(stdout, label="dependency manifest")
     try:

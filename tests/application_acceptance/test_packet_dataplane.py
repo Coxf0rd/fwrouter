@@ -1448,7 +1448,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
                 and dns_fixture.get("daemon_running") is False
                 and dns_fixture.get("nftset_support") is True
                 and isinstance(dns_fixture.get("dnsmasq_version"), str)
-                and dns_fixture["dnsmasq_version"].startswith("Dnsmasq version 2.90")), dns_fixture
+                and dns_fixture["dnsmasq_version"].startswith("Dnsmasq version 2.93-fwrouter1 ")), dns_fixture
 
         # Capture Xray state only after the real managed lifecycle established
         # its bindings. Seed the rules artifact through its owner; these
