@@ -43,6 +43,7 @@ check_file runtimes/xray/docker-compose.yml
 
 echo "== host files =="
 for unit in \
+  fwrouter-docker-subject-events.service \
   fwrouter-api.service \
   fwrouter-mihomo.service \
   fwrouter-xray.service \
@@ -61,6 +62,7 @@ done
 check_file host/systemd/dnsmasq.service.d/fwrouter-restart.conf
 
 for helper in \
+  dataplane-snapshot-state.py \
   dataplane-common.sh dataplane-check.sh dataplane-apply.sh dataplane-rollback.sh \
   fwrouter-boot-preflight.sh fwrouter-wait-port.sh fwrouter-xray-sub-gateway.py \
   docker-inventory.py docker-subject-events.sh host-services.py \

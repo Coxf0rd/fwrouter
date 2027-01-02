@@ -54,7 +54,7 @@ Environment:
   FWROUTER_INSTALL_HOST_DEPS=0  skip apt dependency install
   FWROUTER_SETUP_PYTHON_ENV=0   skip backend venv setup
   FWROUTER_ENABLE_UNITS=0       skip systemd enable/daemon-reload
-  FWROUTER_APPLY_SYSCTL=0       skip sysctl --system
+  FWROUTER_APPLY_SYSCTL=0       skip FWRouter routing sysctl settings
   FWROUTER_CREATE_DOCKER_NETWORK=0 skip managed runtime Docker network creation
   FWROUTER_DOCKER_PROXY_NETWORK network for managed Docker runtimes (default: fwrouter_proxy)
 EOF
@@ -331,7 +331,7 @@ want_explicit_component() {
 needs_component_lock() {
   want_component backend || want_component ui || want_component mihomo || want_component xray \
     || want_explicit_component ui-container || want_explicit_component fw-metrics \
-    || want_explicit_component deploy || [ "$SELECTIVE_HOST" = 1 ]
+    || want_explicit_component deploy || want_component host
 }
 
 if [ "$DEPENDENCIES_PREPARED" = 1 ] && { [ -z "$COMPONENT_LOCK_FD" ] || ! needs_component_lock; }; then
@@ -467,6 +467,16 @@ elif want_explicit_component ui-container || [ -n "$UI_RELEASE$EXPECTED_BUNDLE" 
   [ "$COMPONENTS" = " ui-container" ] && [ -n "$UI_RELEASE" ] || usage
 fi
 
+if want_component host && [ "$SELECTIVE_HOST" = 0 ]; then
+  # A previous installation must not mask an incomplete source bundle.
+  for asset in libexec/fwrouter/dataplane-snapshot-state.py systemd/fwrouter-docker-subject-events.service sysctl.d/99-fwrouter-routing.conf; do
+    if [ ! -f "$REPO_ROOT/host/$asset" ] || [ -L "$REPO_ROOT/host/$asset" ]; then
+      echo "install.sh: missing or invalid host asset: $asset" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [ "$DEPENDENCIES_PREPARED" = "0" ] && [ "$TARGET_ROOT" = "/" ] && [ "$INSTALL_HOST_DEPS" != "0" ]; then
   dep_args="--yes"
   for component in $(selected_components); do
@@ -482,13 +492,10 @@ if [ "$DEPENDENCIES_PREPARED" = "0" ] && [ "$TARGET_ROOT" = "/" ] && [ "$INSTALL
   fi
 fi
 
-# Backend/UI source operations and selective host publication use the common
-# component lock. Selective host deploy also holds the exclusive maintenance
-# lease and exits before any generic installer post-actions.
+# Both host paths publish the API unit and boot helper. Serialize them
+# with the same component lock and exclusive maintenance lease.
 if needs_component_lock; then
-  if want_component backend; then
-    REQUIRED_MAINTENANCE_LOCK_MODE="exclusive"
-  elif [ "$SELECTIVE_HOST" = "1" ]; then
+  if want_component backend || want_component host; then
     REQUIRED_MAINTENANCE_LOCK_MODE="exclusive"
   else
     REQUIRED_MAINTENANCE_LOCK_MODE="shared"
@@ -638,7 +645,7 @@ if [ "$TARGET_ROOT" = "/" ] && [ "$ENABLE_UNITS" != "0" ] && command -v systemct
 fi
 
 if want_component host && [ "$TARGET_ROOT" = "/" ] && [ "$APPLY_SYSCTL" != "0" ] && [ -x /usr/sbin/sysctl ] && [ -f /etc/sysctl.d/99-fwrouter-routing.conf ]; then
-  /usr/sbin/sysctl --system >/dev/null
+  /usr/sbin/sysctl -p /etc/sysctl.d/99-fwrouter-routing.conf >/dev/null
 fi
 
 echo "Installed FWRouter components into $TARGET_ROOT:"

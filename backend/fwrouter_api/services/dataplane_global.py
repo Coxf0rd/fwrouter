@@ -20,7 +20,12 @@ from fwrouter_api.services.network_contract import (
     protected_ipv4_networks,
     protected_ipv6_networks,
 )
-from fwrouter_api.services.runtime_adapters import active_vpn_dataplane_adapter
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_ROLE_VPN_DATAPLANE,
+    active_runtime_adapter_selection,
+    is_external_vpn_registration,
+    is_managed_mihomo_health_registration,
+)
 
 
 DATAPLANE_PROFILE_NAME = "global_v1"
@@ -276,15 +281,11 @@ def _mihomo_health() -> MihomoHealth:
 def _mihomo_health_uncached() -> MihomoHealth:
     try:
         return DEFAULT_MIHOMO_ADAPTER.health()
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError):
         return MihomoHealth(
-            runtime_state=MihomoRuntimeState.FAILED,
+            runtime_state=MihomoRuntimeState.UNKNOWN,
             message="Mihomo health probe failed.",
-            details={
-                "adapter": "http",
-                "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
-                "error_message": str(exc),
-            },
+            details={"adapter": "http", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
         )
 
 
@@ -428,7 +429,9 @@ def build_global_preflight(
     mode = _routing_mode_from_manifest(normalized_routing)
     rules_artifact = effective_rules_artifact if effective_rules_artifact is not None else read_effective_rules_artifact()
     vpn_module = _module_state("vpn")
-    if vpn_module and vpn_module.get("lifecycle_mode") in {"none", "external"}:
+    vpn_runtime_adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    managed = is_managed_mihomo_health_registration(registration)
+    if not managed or (vpn_module and vpn_module.get("lifecycle_mode") in {"none", "external"}):
         # A previous managed controller may still be reachable after handoff.
         # Only the selected external contour can establish readiness now.
         resolved_mihomo_health = MihomoHealth(
@@ -493,10 +496,9 @@ def build_global_preflight(
         and domain_selective.get("explicit_proxy_preserved", True)
         and transparent_vpn.get("isolated_from_explicit_proxy", True)
     )
-    vpn_runtime_adapter = active_vpn_dataplane_adapter()
     external_vpn_contour = (
         _details_dict(vpn_runtime_adapter.get("contour"))
-        if vpn_runtime_adapter.get("adapter_id") == "external_vpn_module"
+        if is_external_vpn_registration(registration)
         and bool(vpn_runtime_adapter.get("ready"))
         else None
     )
@@ -513,7 +515,11 @@ def build_global_preflight(
         explicit_proxy_preserved = True
     transparent_contour_invalid = transparent_contour_required and not transparent_contour_complete
     vpn_adapter_name = str(vpn_runtime_adapter.get("adapter_id") or "mihomo")
-    vpn_adapter_source = external_vpn_contour or _details_dict(vpn_runtime_adapter.get("source")) or {"kind": "managed", "module": "mihomo"}
+    # A custom descriptor can contain private endpoints. Do not copy its
+    # raw source into preflight, the generated manifest, or diagnostics.
+    vpn_adapter_source = external_vpn_contour or (
+        {"kind": "managed", "module": "mihomo"} if managed else {"kind": "runtime_adapter"}
+    )
     profile = build_dataplane_profile(
         redir_port=redir_port,
         tproxy_port=tproxy_port,

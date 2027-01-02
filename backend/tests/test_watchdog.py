@@ -801,6 +801,33 @@ def test_detect_recent_vpn_traffic_attempts_treats_global_vpn_mark_as_outbound(
     assert signal["traffic_stalled"] is True
 
 
+@pytest.mark.parametrize("handoff", ["disable", "bypass", "unchanged"])
+def test_late_watchdog_failure_respects_current_owner(monkeypatch, tmp_path, handoff):
+    _configure_env(monkeypatch, tmp_path)
+    _enable_watchdog_runtime_projection(monkeypatch)
+    initialize_database()
+    set_module_desired_state("watchdog", "enabled", run_now=False)
+    logs = []
+
+    def interrupted_check(**kwargs):
+        if handoff == "disable":
+            set_module_desired_state("watchdog", "disabled", run_now=False)
+        elif handoff == "bypass":
+            with db_session() as db:
+                db.execute("UPDATE modules SET runtime_state='paused' WHERE module_name IN ('core','watchdog')")
+        raise RuntimeError("private.example.invalid")
+
+    monkeypatch.setattr(watchdog_service, "run_vpn_watchdog_auto_check", interrupted_check)
+    monkeypatch.setattr(watchdog_service, "_should_write_watchdog_issue_log", lambda _: True)
+    monkeypatch.setattr(watchdog_service, "write_technical_log", lambda **row: logs.append(row))
+    result = watchdog_service.run_watchdog_scheduler_tick()
+    module = get_module_state("watchdog")
+    assert result["error_code"] == "WATCHDOG_SCHEDULER_FAILED"
+    assert module["runtime_state"] == {"disable": "stopped", "bypass": "paused", "unchanged": "failed"}[handoff]
+    assert module["error_code"] == (result["error_code"] if handoff == "unchanged" else None)
+    assert logs and "private.example.invalid" not in repr((logs, result, module))
+
+
 def test_watchdog_auto_check_pauses_when_global_mode_is_not_vpn(
     monkeypatch, tmp_path: Path, isolated_host_observations,
 ) -> None:

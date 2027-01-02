@@ -1045,6 +1045,24 @@
     },
     {
       "domains": [
+        "installer"
+      ],
+      "glob": "host/libexec/fwrouter/dataplane-snapshot-state.py"
+    },
+    {
+      "domains": [
+        "installer"
+      ],
+      "glob": "host/systemd/fwrouter-docker-subject-events.service"
+    },
+    {
+      "domains": [
+        "installer"
+      ],
+      "glob": "host/sysctl.d/99-fwrouter-routing.conf"
+    },
+    {
+      "domains": [
         "mihomo"
       ],
       "glob": "runtimes/mihomo/**",

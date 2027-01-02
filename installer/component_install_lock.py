@@ -357,7 +357,7 @@ def _run(parent: Path, command: list[str]) -> int:
 
 
 def _maintenance_mode(command: list[str]) -> str:
-    """Backend and selective host publication are exclusive; UI is shared."""
+    """Backend and host publication require exclusive maintenance access."""
     if not any(Path(value).name == "install.sh" for value in command):
         raise ComponentInstallLockError("host maintenance lease supports only install.sh")
     components = {
@@ -369,7 +369,7 @@ def _maintenance_mode(command: list[str]) -> str:
         if "--all" in command or components != {"host"}:
             raise ComponentInstallLockError("selective host publication requires host-only install")
         return "exclusive"
-    return "exclusive" if "--all" in command or {"all", "backend"} & components else "shared"
+    return "exclusive" if "--all" in command or {"all", "backend", "host"} & components else "shared"
 
 
 def _verify_maintenance_lock_owner(fd: int, mode: str) -> None:

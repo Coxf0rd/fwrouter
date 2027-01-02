@@ -195,7 +195,6 @@ def test_generic_core_status_skips_mihomo_only_when_absence_is_confirmed(
     monkeypatch.setattr(dataplane_status, "probe_live_global_mode", probe_mode)
     monkeypatch.setattr(dataplane_status, "vpn_runtime_not_configured", classify)
     monkeypatch.setattr(dataplane_status, "build_global_preflight", capture_preflight)
-    monkeypatch.setattr(dataplane_global, "active_vpn_dataplane_adapter", lambda: {})
     monkeypatch.setattr(dataplane_global, "DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(health=adapter_health))
     monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
 

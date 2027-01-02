@@ -242,6 +242,29 @@ def test_custom_vpn_health_uses_selected_operations_without_bundled_probe(monkey
     assert "secret.example" not in str(observation)
 
 
+@pytest.mark.parametrize("adapter_id", ["mihomo", "external_vpn_module", "custom-egress"])
+def test_summary_and_preflight_never_borrow_a_replaced_vpn_owner(monkeypatch, adapter_id, isolated_host_observations):
+    from types import SimpleNamespace
+
+    from fwrouter_api.adapters import mihomo
+    from fwrouter_api.services import dataplane_global, runtime
+
+    def unexpected_probe():
+        pytest.fail("the bundled controller no longer owns this observation")
+
+    monkeypatch.setattr(mihomo.DEFAULT_MIHOMO_ADAPTER, "health", unexpected_probe)
+    operations = SimpleNamespace(health=lambda: SimpleNamespace(runtime_state="running", active_server_id="selected"))
+    _register_custom_vpn(monkeypatch, adapter_id=adapter_id, operations=operations)
+    summary = runtime._build_runtime_summary()
+    assert summary["mihomo"]["adapter"] == adapter_id
+    assert summary["mihomo"]["active_server_id"] == "selected"
+    assert "secret.example" not in repr(summary)
+    preflight = dataplane_global.build_global_preflight(routing={"desired_mode": "vpn"})
+    assert preflight["can_enforce_global_vpn"] is False
+    assert preflight["vpn_adapter"]["adapter"] == adapter_id
+    assert "secret.example" not in repr(preflight)
+
+
 def test_ready_external_adapter_is_not_reported_functionally_running(monkeypatch) -> None:
     from fwrouter_api.adapters import mihomo
     from fwrouter_api.db.connection import db_session

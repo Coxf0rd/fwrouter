@@ -268,6 +268,9 @@ class AtomicUiPublicationTests(unittest.TestCase):
         install = str(ROOT / "installer" / "install.sh")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "backend"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "all"]), "exclusive")
+        self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "host"]), "exclusive")
+        self.assertEqual(component_install_lock._maintenance_mode(
+            [install, "--component", "ui", "--component", "host"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode(
             [install, "--deploy", "--component", "host", "--host-plan", "/tmp/plan.json"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "ui"]), "shared")

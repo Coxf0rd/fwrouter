@@ -493,7 +493,7 @@ def test_split_core_health_distinguishes_clean_install_from_residual_xray(monkey
     _configure_env(monkeypatch, tmp_path)
     monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
     monkeypatch.setattr(managed_components, "XRAY_AVAILABLE", False)
-    monkeypatch.setattr(runtime, "DEFAULT_MIHOMO_ADAPTER", mihomo.UnavailableMihomoAdapter())
+    monkeypatch.setattr(mihomo, "DEFAULT_MIHOMO_ADAPTER", mihomo.UnavailableMihomoAdapter())
     monkeypatch.setattr(runtime, "DEFAULT_XRAY_ADAPTER", xray.UnavailableXrayAdapter())
     monkeypatch.setattr(xray, "DEFAULT_XRAY_ADAPTER", runtime.DEFAULT_XRAY_ADAPTER)
     assert initialize_database()["ok"]

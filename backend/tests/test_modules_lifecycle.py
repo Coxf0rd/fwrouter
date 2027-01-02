@@ -617,7 +617,8 @@ def test_split_handoff_retires_managed_observations_and_cache(monkeypatch, mode)
 
     monkeypatch.setattr(xray_status.DEFAULT_XRAY_ADAPTER, "health", observed)
     monkeypatch.setattr(runtime.DEFAULT_XRAY_ADAPTER, "health", observed)
-    monkeypatch.setattr(runtime.DEFAULT_MIHOMO_ADAPTER, "health", lambda: pytest.fail("old VPN adapter"))
+    monkeypatch.setattr("fwrouter_api.adapters.mihomo.DEFAULT_MIHOMO_ADAPTER.health",
+                        lambda: pytest.fail("old VPN adapter"))
     monkeypatch.setattr(xray_status, "_xray_config_egress_summary", lambda: {"traffic_available": True})
     before = get_module_state("xray")
     result = xray_status.get_xray_status()

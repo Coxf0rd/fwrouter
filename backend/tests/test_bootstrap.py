@@ -473,7 +473,7 @@ def test_api_startup_aborts_before_handlers_or_schedulers_when_database_admissio
 
     from fwrouter_api import main as main_module
     for name in (
-        "scrub_jsonl_files", "register_extended_handlers", "start_maintenance_scheduler",
+        "scrub_jsonl_files", "get_default_job_manager", "register_extended_handlers", "start_maintenance_scheduler",
         "start_member_probe_scheduler", "start_active_observation_scheduler",
         "start_subject_inventory_scheduler", "start_external_collector_scheduler",
         "start_runtime_convergence_scheduler", "start_watchdog_scheduler",

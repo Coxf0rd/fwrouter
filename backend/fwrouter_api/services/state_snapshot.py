@@ -86,15 +86,11 @@ def mihomo_health_model_snapshot(*, force_refresh: bool = False) -> Any:
         if force_refresh:
             return mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER.health()
         return get_readonly_mihomo_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-    except Exception as exc:
+    except Exception:
         return mihomo_adapter_module.MihomoHealth(
-            runtime_state=mihomo_adapter_module.MihomoRuntimeState.FAILED,
-            message=str(exc),
-            details={
-                "adapter": "http",
-                "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
-                "error_message": str(exc),
-            },
+            runtime_state=mihomo_adapter_module.MihomoRuntimeState.UNKNOWN,
+            message="Mihomo health is unavailable.",
+            details={"adapter": "mihomo", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
         )
 
 
@@ -431,7 +427,7 @@ class StateSnapshot:
             model = mihomo_adapter_module.MihomoHealth(
                 runtime_state=mihomo_adapter_module.MihomoRuntimeState.NOT_CONFIGURED,
                 message="VPN runtime is not configured.",
-                details={},
+                details={"adapter": "none"},
             )
             return model, {
                 "runtime_state": "not_configured",

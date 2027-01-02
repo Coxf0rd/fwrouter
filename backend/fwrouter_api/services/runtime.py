@@ -8,7 +8,7 @@ from fwrouter_api.adapters.dataplane import (
     DEFAULT_DATAPLANE_ADAPTER as DEFAULT_DATAPLANE_ADAPTER,
 )
 from fwrouter_api.adapters.managed_components import managed_component_available
-from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
+from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER, XrayHealth, XrayRuntimeState
 from fwrouter_api.core.config import get_settings
@@ -34,24 +34,15 @@ from fwrouter_api.services.system_subjects import enrich_system_subject_summary
 from fwrouter_api.services.external_ingress import probe_external_ingress_runtime
 from fwrouter_api.services.external_source_observations import enabled_ingress_connections, ingress_probe_enabled
 from fwrouter_api.services.traffic import get_traffic_accounting_state
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 
 
 def _cached_mihomo_health():
-    from fwrouter_api.services.modules import get_module_state
+    # The module row records lifecycle intent. Only the registry knows which
+    # adapter currently owns observations, including a replacement under the same ID.
+    from fwrouter_api.services.state_snapshot import StateSnapshot
 
-    module = get_module_state("vpn")
-    if module and module.get("lifecycle_mode") in {"external", "none"}:
-        from fwrouter_api.services.state_snapshot import StateSnapshot
-
-        return StateSnapshot().mihomo_health_model()
-    if not managed_component_available("vpn"):
-        from fwrouter_api.services.runtime_adapters import vpn_runtime_not_configured
-
-        if vpn_runtime_not_configured():
-            return MihomoHealth(MihomoRuntimeState.NOT_CONFIGURED, message="VPN is not configured.",
-                                details={"adapter": "none"})
-    return get_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+    return StateSnapshot().mihomo_health_model()
 
 
 def _cached_xray_health():
@@ -116,6 +107,9 @@ def _project_module_runtime(
         elif name in {"vpn", "xray"} and lifecycle_mode == "managed":
             health = mihomo_health if name == "vpn" else xray_health
             observed = str(getattr(health.runtime_state, "value", health.runtime_state))
+            # A replacement's health cannot promote the bundled module.
+            if name == "vpn" and getattr(health, "details", {}).get("adapter_id"):
+                observed = "unknown"
             if not managed_component_available(name) or observed in {"unknown", "failed", "degraded", "not_configured"}:
                 if runtime_state == "running":
                     item["runtime_state"] = "degraded"
@@ -436,7 +430,7 @@ def _build_runtime_summary() -> dict[str, Any]:
             **runtime_enforcement,
         },
         "mihomo": {
-            "adapter": mihomo_health.details.get("adapter", "unknown"),
+            "adapter": mihomo_health.details.get("adapter_id") or mihomo_health.details.get("adapter", "unknown"),
             "runtime_state": mihomo_health.runtime_state.value,
             "active_server_id": mihomo_health.active_server_id,
             "message": mihomo_health.message,

@@ -101,6 +101,8 @@ run_install "$core_target" --component backend --component host
 assert_exists "$core_target/opt/fwrouter-api"
 assert_exists "$core_target/etc/systemd/system/fwrouter-api.service"
 assert_exists "$core_target/usr/local/libexec/fwrouter/dataplane-apply.sh"
+test -x "$core_target/usr/local/libexec/fwrouter/dataplane-snapshot-state.py"
+assert_exists "$core_target/etc/systemd/system/fwrouter-docker-subject-events.service"
 test "$(stat -c '%a' "$core_target/usr/local/libexec/fwrouter/docker-inventory.py")" = "644"
 assert_not_exists "$core_target/opt/fwrouter-mihomo"
 assert_not_exists "$core_target/opt/fwrouter-xray"

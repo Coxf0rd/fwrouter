@@ -75,8 +75,12 @@ class ApplicationLifecycle:
             operations.stop_prewarm(
                 timeout_seconds=max(0.0, deadline - operations.monotonic()),
             )
-            if job_manager is None:
+            # With startup disabled, requests can still have submitted jobs.
+            # On failed admission the app never served requests. Looking up
+            # the default manager here would register handlers during teardown.
+            if not startup_tasks_enabled:
                 job_manager = operations.job_manager_provider()
-            job_manager.wait_for_idle(
-                timeout_seconds=max(0.0, deadline - operations.monotonic()),
-            )
+            if job_manager is not None:
+                job_manager.wait_for_idle(
+                    timeout_seconds=max(0.0, deadline - operations.monotonic()),
+                )
