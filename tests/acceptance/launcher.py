@@ -2757,6 +2757,7 @@ def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
     browser_errors = {
         "profile", "launch", "dns", "name_not_resolved", "no_a", "no_https", "address_unreachable",
         "negotiation", "response", "unexpected", "timeout", "timed_out", "certificate", "resolver",
+        "no_ech_evidence", "https_order",
         "quic_response", "connection", "empty_response", "tls", "cert", "ssl", "ech", "http",
         "blocked", "aborted", "network", "tcp_missing", "udp_missing", "tcp_wrong_peer",
         "ssl_protocol_error", "ssl_version", "ssl_bad_record",

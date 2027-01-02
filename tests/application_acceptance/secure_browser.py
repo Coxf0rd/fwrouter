@@ -43,7 +43,7 @@ def _isolate() -> None:
         raise RuntimeError
 
 
-def _answer(query: bytes, config: bytes, seen: set[tuple[str, int]]) -> bytes:
+def _answer(query: bytes, config: bytes) -> tuple[bytes, tuple[str, int] | None]:
     if len(query) < 17 or query[4:6] != b"\x00\x01":
         raise ValueError
     labels = []
@@ -60,7 +60,6 @@ def _answer(query: bytes, config: bytes, seen: set[tuple[str, int]]) -> bytes:
     valid = canonical in NAMES and qclass == 1
     data = b""
     if valid:
-        seen.add((name, qtype))
         if qtype == 1:
             data = bytes((10, 240, 0, 2))
         elif qtype == 65 and canonical == NAMES[1]:
@@ -68,7 +67,7 @@ def _answer(query: bytes, config: bytes, seen: set[tuple[str, int]]) -> bytes:
             data = b"\x00\x01\x00" + struct.pack("!HH", 5, len(config)) + config
     header = query[:2] + struct.pack("!HHHHH", 0x8180 if valid else 0x8183, 1, int(bool(data)), 0, 0)
     answer = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 20, len(data)) + data if data else b""
-    return header + query[12:pos + 5] + answer
+    return header + query[12:pos + 5] + answer, (name, qtype) if valid else None
 
 
 class _DoH(http.server.BaseHTTPRequestHandler):
@@ -88,12 +87,21 @@ class _DoH(http.server.BaseHTTPRequestHandler):
         if self.path != "/dns-query" or not 17 <= size <= 4096:
             self.send_error(400)
             return
-        body = _answer(self.rfile.read(size), self.server.config, self.server.seen)
+        body, question = _answer(self.rfile.read(size), self.server.config)
+        if question is not None:
+            self.server.seen.add(question)
+        # Chromium may start TLS as soon as the address is available. Order
+        # only the hidden origin's parallel DoH answers, never the QUIC probe.
+        if question == (NAMES[1], 1) and not self.server.https_sent.wait(timeout=2):
+            self.server.order_timeout.set()
         self.send_response(200)
         self.send_header("Content-Type", "application/dns-message")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        if question == (NAMES[1], 65):
+            self.wfile.flush()
+            self.server.https_sent.set()
 
 
 def _resolver_identity(root: Path) -> tuple[ssl.SSLContext, str]:
@@ -162,10 +170,17 @@ def _probe(root: Path, endpoint: dict, server: http.server.ThreadingHTTPServer, 
                     failures.append("unexpected")
                 if not response or response.status != 200 or response.json() != {"origin": "owned-tls"}:
                     failures.append("response")
-                if replies.get(url) is not (host == NAMES[1]):
+                # Drain earlier response events on this CDP session. Playwright
+                # consumes the response body on a different protocol session.
+                session.send("Network.disable")
+                if type(replies.get(url)) is not bool:
+                    failures.append("no_ech_evidence")
+                elif replies[url] is not (host == NAMES[1]):
                     failures.append("negotiation")
             if (host, 1) not in server.seen:
                 failures.append("no_a")
+            if server.order_timeout.is_set():
+                failures.append("https_order")
             if host == NAMES[1] and (host, 65) not in server.seen:
                 failures.append("no_https")
             # Exercise the UDP path independently even if the TLS assertion failed.
@@ -197,6 +212,8 @@ def main() -> str:
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DoH) as server:
                 server.config = config
                 server.seen = set()
+                server.https_sent = threading.Event()
+                server.order_timeout = threading.Event()
                 server.context = context
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
