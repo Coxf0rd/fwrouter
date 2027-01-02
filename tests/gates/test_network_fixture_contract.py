@@ -1033,8 +1033,13 @@ class NetworkFixtureContractTests(unittest.TestCase):
         schema = json.loads((ROOT / "tests/acceptance/kernel_packet_profile_schema.json").read_text())
         self.assertEqual(schema["properties"]["packet_capture"]["required"],
                          ["libpcap_package_version", "libpcap_api_version_prefix", "capture_worker_sha256"])
+        capture = schema["properties"]["packet_capture"]["properties"]
+        self.assertEqual(capture["libpcap_package_version"]["const"], "1.10.3-1")
+        lock = json.loads((ROOT / "tests/acceptance/dependency-image.lock.json").read_text())
+        self.assertIn("libpcap0.8=1.10.3-1", lock["apt_packages"])
         dockerfile = (ROOT / "tests/acceptance/Dockerfile").read_text()
-        self.assertIn("libpcap0.8=1.10.3-1", dockerfile)
+        self.assertIn('test "$FWROUTER_KERNEL_PREFLIGHT" = 0 && test "$FWROUTER_KERNEL_PACKET" = 0',
+                      dockerfile)
         self.assertIn('receipt["packet_capture_runtime"] = capture_result',
                       LAUNCHER.read_text(encoding="utf-8"))
 
