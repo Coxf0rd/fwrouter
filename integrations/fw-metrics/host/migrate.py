@@ -17,7 +17,9 @@ if __name__ == "__main__":
     project = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(project), str(project.parents[1] / "backend")]
 
-from client_metrics import initialize_history, monthly_items
+from client_metrics import (
+    MONTHLY_ROWS, initialize_history, monthly_capacity, projected_capacity,
+)
 
 CORE = "fwrouter.db"
 HISTORY = "history.sqlite3"
@@ -52,6 +54,7 @@ def _counter(value: object) -> int:
 def _month(value: object) -> str:
     if not isinstance(value, str) or len(value) != 7 or value[4] != "-" or not value[:4].isdigit() or not value[5:].isdigit():
         raise ValueError("Invalid calendar month")
+    datetime.strptime(value, "%Y-%m")
     return value
 
 
@@ -61,8 +64,8 @@ def _core(src: sqlite3.Connection, dest: sqlite3.Connection) -> int:
     ).fetchone()
     if source_table is None:
         raise ValueError("Core history table is missing")
-    rows = src.execute("SELECT period_month, subject_id, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes, vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes FROM traffic_monthly ORDER BY period_month, subject_id").fetchall()
-    if len(rows) > 10000:
+    rows = src.execute("SELECT period_month, subject_id, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes, vpn_tx_bytes, blocked_rx_bytes, blocked_tx_bytes FROM traffic_monthly ORDER BY period_month, subject_id LIMIT ?", (MONTHLY_ROWS + 1,)).fetchall()
+    if len(rows) > MONTHLY_ROWS:
         raise ValueError("Core history exceeds the monthly API row limit")
     for row in rows:
         values = tuple(row)
@@ -75,13 +78,7 @@ def _core(src: sqlite3.Connection, dest: sqlite3.Connection) -> int:
         for value in counts:
             _counter(value)
         dest.execute("INSERT INTO client_months VALUES (?,?,?,?,?,?,?,?)", values)
-    cursor = dest.execute("SELECT * FROM client_months ORDER BY period_month DESC, subject_id")
-    cursor.row_factory = sqlite3.Row
-    budget = 5 * 1024 * 1024
-    while page := cursor.fetchmany(500):
-        budget -= len(json.dumps(monthly_items(page), ensure_ascii=False, separators=(",", ":")).encode()) + 2048
-        if budget < 0:
-            raise ValueError("Core history exceeds the monthly API byte limit")
+    dest.execute("INSERT INTO migration_meta SELECT 'core_last_month', coalesce(max(period_month), '') FROM client_months")
     return len(rows)
 
 
@@ -99,8 +96,14 @@ def _publish(data: Path, output: Path) -> None:
         finally:
             os.close(fd)
     fd = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    os.fchmod(fd, 0o700)
-    os.close(fd)
+    try:
+        # The unprivileged service must traverse the volume and create WAL files.
+        if os.geteuid() == 0:
+            os.fchown(fd, 65532, 65532)
+        os.fchmod(fd, 0o700)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if rename(-100, os.fsencode(data), parent, os.fsencode(output.name), 1):
@@ -110,7 +113,7 @@ def _publish(data: Path, output: Path) -> None:
         os.close(parent)
 
 
-def _load(source: Path, data: Path | None) -> dict[str, int | list[str]]:
+def _load(source: Path, data: Path | None) -> dict:
     source = source.absolute()
     inventory = _inventory(source)
     target = ":memory:" if data is None else str(data / HISTORY)
@@ -125,7 +128,10 @@ def _load(source: Path, data: Path | None) -> dict[str, int | list[str]]:
         dest.execute("INSERT INTO migration_meta VALUES ('format','fw-metrics-v1')")
         dest.commit()
         _check(dest)
-        summary = {"sources": ["core"], "client_months": count}
+        capacity = monthly_capacity(dest)
+        # Forecast only. The real number of active subjects can change after cutover.
+        summary = {"sources": ["core"], "client_months": count, "capacity": capacity,
+                   "projection": projected_capacity(dest, capacity)}
     if _inventory(source) != inventory:
         raise ValueError("Offline snapshot set changed")
     if data is not None:

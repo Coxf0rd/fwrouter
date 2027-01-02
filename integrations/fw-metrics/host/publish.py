@@ -123,6 +123,9 @@ def run(args: argparse.Namespace, root: Path) -> int:
             try:
                 connections, totals = domains.mihomo_connections(
                     port, config=args.mihomo_config, totals_only=args.mihomo_totals_port is not None)
+                if not totals:
+                    print("Controller totals unavailable", file=sys.stderr)
+                    failed = True
             except Exception:
                 print("Controller observation unavailable", file=sys.stderr)
                 failed = True
@@ -138,7 +141,8 @@ def run(args: argparse.Namespace, root: Path) -> int:
                 selector = tuple(args.wan_counter or counters.DEFAULT_WAN)
                 if args.create_wan_counter:
                     counters.create_wan_counter(args.create_wan_counter, selector)
-                totals["direct_forwarded_bytes"] = counters.wan_forwarded(*selector, iface=args.create_wan_counter)
+                value, epoch = counters.wan_forwarded(*selector, iface=args.create_wan_counter)
+                totals.update(direct_forwarded_bytes=value, direct_epoch=epoch)
             except Exception:
                 print("WAN counter unavailable", file=sys.stderr)
                 failed = True

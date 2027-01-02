@@ -50,3 +50,43 @@ def test_registry_snapshot_is_metadata_only_and_has_no_execution_handles() -> No
         assert set(payload) == {"family", "adapter_id", "contract_version", "required", "optional"}
         assert all(not callable(value) for value in payload.values())
         assert not any(key in payload for key in {"factory", "endpoint", "credentials", "resolver"})
+
+
+def test_push_is_bounded_and_retry_has_stable_identity(monkeypatch):
+    from contextlib import asynccontextmanager
+    from threading import BoundedSemaphore
+    from fwrouter_api.adapters.metrics import transport
+
+    seen = []
+    slots = BoundedSemaphore(1)
+
+    class Client:
+        def __init__(self, **options):
+            assert not options["trust_env"] and not options["follow_redirects"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        @asynccontextmanager
+        async def stream(self, method, url, *, content, headers):
+            seen.append(headers["idempotency-key"])
+            if code == 0:
+                raise TimeoutError
+            yield transport.httpx.Response(code, request=transport.httpx.Request(method, url))
+
+    monkeypatch.setattr(transport.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(transport, "_PUSH_SLOTS", slots)
+    config = {"url": "http://127.0.0.1:8080/metrics"}
+    payload = {"snapshot_id": "batch-1", "count": 12}
+    with slots, pytest.raises(MetricsSinkError, match="capacity"):
+        transport.send_metrics_payload(config, payload)
+    assert not seen
+    for code in (429, 503, 0):
+        with pytest.raises(MetricsSinkError):
+            transport.send_metrics_payload(config, payload)
+    code = 204
+    assert transport.send_metrics_payload(config, dict(reversed(list(payload.items())))) == 204
+    assert len(seen) == 4 and len(set(seen)) == 1

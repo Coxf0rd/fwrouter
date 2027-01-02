@@ -12,6 +12,27 @@ from dns_inputs import dns_payload
 from host import domains, publish
 
 
+class ControllerGenerationTests(TestCase):
+    def test_listener_change_during_read_invalidates_totals(self):
+        from io import StringIO
+
+        def listener(inode):
+            return StringIO(f"0: 0100007F:2382 00000000:0000 0A 0:0 00:0 0 0 0 {inode}\n")
+
+        with patch.object(domains, "_config_identity", return_value=(1,)), \
+                patch.object(domains, "_generated_secret", return_value="fixture"), \
+                patch.object(domains, "HTTPConnection") as client, \
+                patch.object(Path, "read_text", return_value="test-boot"), \
+                patch.object(Path, "open", side_effect=[listener(10), listener(10), listener(10), listener(11)]):
+            response = client.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"uploadTotal":10,"downloadTotal":20,"connections":[]}'
+            _, totals = domains.mihomo_connections(9090, config=Path("fixture"))
+            self.assertEqual(len(totals["vpn_epoch"]), 64)
+            with self.assertRaises(ValueError):
+                domains.mihomo_connections(9090, config=Path("fixture"), totals_only=True)
+
+
 class PublisherTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -29,7 +50,7 @@ class PublisherTests(TestCase):
         self.connection = {"id": "private", "start": (self.now - timedelta(seconds=5)).isoformat(),
                            "metadata": {"sourceIP": "192.0.2.9", "sniffHost": "Example.test"},
                            "download": 101, "upload": 33}
-        self.enterContext(patch.object(domains, "mihomo_connections", return_value=([self.connection], {"vpn_download_bytes": 1000, "vpn_upload_bytes": 120})))
+        self.enterContext(patch.object(domains, "mihomo_connections", return_value=([self.connection], {"vpn_download_bytes": 1000, "vpn_upload_bytes": 120, "vpn_epoch": "a" * 64})))
         self.enterContext(patch.object(domains.subprocess, "run", side_effect=self.journal))
 
     def journal(self, argv, *, stdout, **kwargs):
@@ -86,12 +107,13 @@ class PublisherTests(TestCase):
         from host import counters
         args = Namespace(counters=True, dnsmasq=True, mihomo_port=9090, mihomo_totals_port=None, mihomo_config=None, bindings=str(self.bindings),
                          create_wan_counter=None, wan_counter=["inet", "fw_metrics", "mm_fwd_wan"])
-        with patch.object(counters, "wan_forwarded", return_value=42) as wan, \
+        with patch.object(counters, "wan_forwarded", return_value=(42, "b" * 64)) as wan, \
                 patch.object(counters, "collect", return_value={"snapshot_id": "one"}):
             self.assertEqual(publish.run(args, self.root), 0)
             wan.assert_called_once_with(*args.wan_counter, iface=None)
         totals = json.loads((self.root / "inputs/counters.json").read_bytes())
-        self.assertEqual(totals, {"direct_forwarded_bytes": 42, "vpn_download_bytes": 1000, "vpn_upload_bytes": 120})
+        self.assertEqual(totals, {"direct_forwarded_bytes": 42, "direct_epoch": "b" * 64,
+                                  "vpn_download_bytes": 1000, "vpn_upload_bytes": 120, "vpn_epoch": "a" * 64})
         self.assertEqual(json.loads((self.root / "inputs/traffic.json").read_bytes()), {"snapshot_id": "one"})
         self.assertEqual(len(json.loads(dns_payload())["dns_events"]), 1)
 

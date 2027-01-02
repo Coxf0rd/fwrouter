@@ -79,6 +79,26 @@ class ClientCounterTests(unittest.TestCase):
         self.assertEqual(self.monthly(1, "8")["traffic_monthly"][0]["direct_rx_bytes"], 0)
         self.assertFalse(self.reader.traffic(self.now + timedelta(hours=1))["source_complete"])
 
+    def test_integer_overflow_rolls_back_whole_snapshot(self):
+        self.collect("1", [sample("a", 0), sample("b", 0)])
+        self.collect("2", [sample("a", 1), sample("b", 2**63 - 1)])
+        self.assertFalse(self.collect("3", [sample("a", 2), sample("b", 1, epoch="b")])["source_complete"])
+        with closing(self.connect()) as db:
+            self.assertEqual(db.execute("SELECT direct_rx_bytes FROM client_months ORDER BY subject_id").fetchall(),
+                             [(1,), (2**63 - 1,)])
+            self.assertEqual(json.loads(db.execute("SELECT snapshot FROM client_feed").fetchone()[0])["snapshot_id"], "2")
+
+    def test_oversized_archive_rejected_before_first_page(self):
+        self.collect("1", [sample("a", 10)])
+        with closing(self.connect()) as db, db:
+            db.executemany("INSERT INTO client_months(period_month,subject_id) VALUES('2026-12',?)",
+                           [(str(i) + "界" * 230,) for i in range(6000)])
+        self.assertFalse(self.monthly()["source_complete"])
+        with closing(self.connect()) as db, db:
+            db.executemany("INSERT INTO client_months(period_month,subject_id) VALUES('2026-12',?)",
+                           [(str(i),) for i in range(4001)])
+        self.assertFalse(self.monthly()["source_complete"])
+
     def test_unavailable_until_complete_and_fresh(self):
         self.reader.sample(self.now)
         self.assertFalse(self.reader.traffic(self.now)["source_complete"])
@@ -110,11 +130,54 @@ class CanonicalMigrationTests(unittest.TestCase):
     def test_core_import_is_canonical_and_preserves_source(self):
         self.core()
         original = (self.source / "fwrouter.db").read_bytes()
-        self.assertEqual(check_only(self.source), {"sources": ["core"], "client_months": 2})
+        report = check_only(self.source)
+        self.assertEqual((report["sources"], report["client_months"]), (["core"], 2))
+        self.assertEqual(report["projection"]["rows"], 26)
+        self.assertTrue(report["projection"]["fits"])
         migrate(self.source, self.output)
         self.assertEqual((self.source / "fwrouter.db").read_bytes(), original)
         self.assertTrue((self.output / "history.sqlite3").is_file())
         self.assertTrue((self.output / "state.json").is_file())
         with closing(sqlite3.connect(self.output / "history.sqlite3")) as db:
             self.assertEqual(dict(db.execute("SELECT key, value FROM migration_meta")),
-                             {"core_imported": "1", "format": "fw-metrics-v1"})
+                             {"core_imported": "1", "format": "fw-metrics-v1", "core_last_month": "2026-12"})
+
+        feed = self.root / "feed"
+        now = datetime(2029, 1, 1, tzinfo=UTC)
+        feed.write_text(json.dumps({"schema_version": 1, "source_complete": True, "inventory_revision": 5,
+                                    "snapshot_id": "first", "sampled_at": now.isoformat(), "traffic_samples": []}))
+        reader = ClientMetrics(str(feed), lambda: sqlite3.connect(self.output / "history.sqlite3"))
+        reader.sample(now)
+        self.assertEqual(len(reader.monthly(now, 500, 0, None)["traffic_monthly"]), 2)
+
+    def test_root_publication_hands_directory_and_files_to_sampler(self):
+        import os
+        import stat
+        from unittest.mock import patch
+
+        self.core()
+        owners = []
+
+        def observe(fd, uid, gid):
+            owners.append((stat.S_ISDIR(os.fstat(fd).st_mode), uid, gid))
+
+        with patch("host.migrate.os.geteuid", return_value=0), patch("host.migrate.os.fchown", side_effect=observe):
+            migrate(self.source, self.output)
+        self.assertEqual(owners.count((True, 65532, 65532)), 1)
+        self.assertEqual(owners.count((False, 65532, 65532)), len(list(self.output.iterdir())))
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
+
+    def test_preflight_reports_growth_before_hitting_core_limits(self):
+        self.core()
+        with closing(sqlite3.connect(self.source / "fwrouter.db")) as db, db:
+            db.executemany("INSERT INTO traffic_monthly VALUES (?, '2026-12',1,2,3,4,5,6,'unused')",
+                           [(str(i),) for i in range(900)])
+        report = check_only(self.source)
+        self.assertEqual(report["capacity"]["pages"], 2)
+        self.assertGreater(report["projection"]["pages"], 20)
+        self.assertFalse(report["projection"]["fits"])
+        with closing(sqlite3.connect(self.source / "fwrouter.db")) as db, db:
+            db.execute("UPDATE traffic_monthly SET period_month='2026-13'")
+        with self.assertRaises(ValueError):
+            migrate(self.source, self.output)
+        self.assertFalse(self.output.exists())

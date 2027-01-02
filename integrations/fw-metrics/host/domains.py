@@ -87,6 +87,21 @@ def _generated_secret(path: Path, port: int) -> str:
     return fields.get(b"secret", "")
 
 
+def _controller_generation(port: int) -> str | None:
+    """Identify the configured local listener without storing process details."""
+    local = f"0100007F:{port:04X}"
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with Path("/proc/self/net/tcp").open(encoding="ascii") as sockets:
+            listeners = [fields[9] for line in sockets if len(fields := line.split()) >= 10
+                         and fields[1] == local and fields[3] == "0A"]
+    except OSError:
+        return None
+    if not boot or len(listeners) != 1 or not listeners[0].isdigit() or listeners[0] == "0":
+        return None
+    return _digest(boot, port, listeners[0])
+
+
 def mihomo_connections(port: int, *, config: Path | None = None, totals_only: bool = False) -> tuple[list[dict], dict]:
     """The host alone has access to the controller credential."""
     if config is None:
@@ -99,6 +114,7 @@ def mihomo_connections(port: int, *, config: Path | None = None, totals_only: bo
             raise ValueError("Controller config changed")
     if not secret or not secret.isascii() or not secret.isprintable() or not 1 <= port <= 65535:
         raise ValueError("Invalid controller settings")
+    generation = _controller_generation(port)
     client = HTTPConnection("127.0.0.1", port, timeout=4)
     try:
         client.request("GET", "/connections", headers={"Authorization": "Bearer " + secret})
@@ -112,8 +128,9 @@ def mihomo_connections(port: int, *, config: Path | None = None, totals_only: bo
         raise ValueError("Controller config changed")
     totals = {}
     rx, tx = payload.get("downloadTotal"), payload.get("uploadTotal")
-    if all(type(n) is int and 0 <= n < 2**64 for n in (rx, tx)):
-        totals = {"vpn_download_bytes": rx, "vpn_upload_bytes": tx}
+    if (generation and generation == _controller_generation(port)
+            and all(type(n) is int and 0 <= n < 2**64 for n in (rx, tx))):
+        totals = {"vpn_download_bytes": rx, "vpn_upload_bytes": tx, "vpn_epoch": generation}
     if totals_only:
         if not totals:
             raise ValueError("Missing or invalid aggregate counters")

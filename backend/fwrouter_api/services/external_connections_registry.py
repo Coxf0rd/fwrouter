@@ -214,6 +214,16 @@ def _selection_cache_keys_for_visibility(
     return affected
 
 
+def _clear_accounting_cache(*items: dict[str, Any] | None) -> None:
+    from fwrouter_api.services.traffic import _traffic_owner_identity
+
+    keys = {"traffic.external_monthly." + _traffic_owner_identity(item) for item in items
+            if item and isinstance(item.get("collector_config"), dict)
+            and item["collector_config"].get("accounting_source") is True}
+    if keys:
+        clear_live_probe_cache_matching(keys.__contains__)
+
+
 def _clear_changed_selection_cache(keys: set[str]) -> None:
     if keys:
         clear_live_probe_cache_matching(keys.__contains__)
@@ -488,6 +498,7 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
         from fwrouter_api.services.external_collectors import clear_external_connection_collector_state
 
         clear_external_connection_collector_state(connection_id)
+        _clear_accounting_cache(previous, current)
     if previous is None or changed_fields:
         _clear_changed_selection_cache({
             key for item in (previous, current) if (key := _selection_cache_key(item)) is not None
@@ -519,6 +530,7 @@ def delete_external_connection_record(connection_id: str) -> bool:
         from fwrouter_api.services.external_collectors import clear_external_connection_collector_state
 
         clear_external_connection_collector_state(normalized)
+        _clear_accounting_cache(previous)
     clear_live_probe_cache_for_connection(normalized)
     return bool(deleted)
 

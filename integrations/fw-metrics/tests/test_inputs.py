@@ -11,6 +11,63 @@ from observations import runtime_counters
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_pending_minute_survives_interrupted_flush_and_replay(self):
+        import app
+        from contextlib import closing
+
+        now = datetime(2027, 1, 2, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as work, patch.multiple(
+            app, STATE_FILE=str(Path(work) / "state.json"), HISTORY_FILE=str(Path(work) / "history.sqlite3"),
+            _state=app._empty_state("2027-01"), _last_save=0, _last_history_flush=0,
+            _last_history_bucket=None, _last_prune_day=None,
+        ), patch.object(app, "_now", return_value=now):
+            app._init_history_db(state_loaded=False)
+            app._queue_minute_history(now, {"traffic_month": {}, "cpu": {"percent": 37}, "net": {}},
+                                      12, app.SMOOTHING_SECONDS)
+            with patch.object(app, "_history_db", side_effect=OSError), self.assertRaises(OSError):
+                app._flush_history(force=True)
+            for _ in range(2):
+                app._state = app._empty_state("2027-01")
+                app._init_history_db(state_loaded=app._load_state())
+                self.assertIn("pending_minute", app._state)
+                app._flush_history(force=True)
+                self.assertNotIn("pending_minute", app._state)
+            with closing(app._history_db()) as db:
+                self.assertEqual(db.execute("SELECT cpu_percent, sample_count FROM metric_history").fetchall(),
+                                 [(37, 12)])
+
+    def test_restart_generations_and_repeated_feed(self):
+        import app
+
+        now = datetime(2027, 1, 2, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as work, patch.multiple(
+            app, WAN_IFACES=["wan"], STATE_FILE=str(Path(work) / "state.json"),
+            HISTORY_FILE=str(Path(work) / "history.sqlite3"), _state=app._empty_state("2027-01"),
+            _last_save=0, _last_history_flush=0, _last_prune_day=None,
+        ), patch.object(app, "_now", return_value=now):
+            app._init_history_db(state_loaded=False)
+
+            def observe(tick, n, generation="a", boot="one", index=3):
+                common = {"sampled": (now + timedelta(seconds=tick)).isoformat(), "epoch": generation * 64}
+                return app._update_traffic(now, boot, {"wan": (n, n)}, dict(common, forwarded=n),
+                                           dict(common, download=n, upload=n), {"wan": index})
+
+            self.assertEqual(observe(1, 10)["status"], "warming")
+            self.assertEqual(observe(1, 10)["vpn_download_bytes"], None)
+            self.assertEqual(observe(2, 20)["direct_forwarded_bytes"], 10)
+            app._flush_history(force=True)
+            app._state = app._empty_state("2027-01")
+            app._init_history_db(state_loaded=app._load_state())
+            self.assertEqual(observe(3, 25)["vpn_download_bytes"], 15)
+            self.assertEqual(observe(4, 500, "b", index=7)["status"], "warming")
+            restored = observe(5, 503, "b", index=7)
+            self.assertEqual([restored[k] for k in ("total_rx_bytes", "direct_forwarded_bytes", "vpn_upload_bytes")],
+                             [18, 18, 18])
+            self.assertEqual(observe(6, 900, "b", boot="two", index=7)["status"], "warming")
+            self.assertEqual(observe(7, 902, "b", boot="two", index=7)["total_tx_bytes"], 20)
+            self.assertEqual(observe(8, 1, "b", boot="two", index=7)["status"], "warming")
+            self.assertEqual(observe(9, 4, "b", boot="two", index=7)["vpn_download_bytes"], 23)
+
     def test_one_uplink_cannot_hide_a_reset_on_another(self):
         import app
 
@@ -108,8 +165,11 @@ class SnapshotTests(unittest.TestCase):
         self.rejected()
 
     def test_runtime_totals_are_optional_and_bounded(self):
-        self.feed.write_text('{"direct_forwarded_bytes":0,"vpn_upload_bytes":1,"vpn_download_bytes":2}')
-        self.assertEqual(runtime_counters(str(self.feed)), (0, {"download": 2, "upload": 1}))
+        self.feed.write_text(json.dumps({"direct_forwarded_bytes": 0, "direct_epoch": "a" * 64,
+                                         "vpn_upload_bytes": 1, "vpn_download_bytes": 2, "vpn_epoch": "b" * 64}))
+        direct, vpn = runtime_counters(str(self.feed))
+        self.assertEqual((direct["forwarded"], vpn["download"], vpn["upload"]), (0, 2, 1))
+        self.assertNotEqual(direct["epoch"], vpn["epoch"])
         stamp = self.now.timestamp() - 50
         os.utime(self.feed, (stamp, stamp))
         self.assertEqual(runtime_counters(str(self.feed), max_age=45), (None, None))

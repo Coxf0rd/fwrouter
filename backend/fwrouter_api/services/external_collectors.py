@@ -167,7 +167,8 @@ def _validate_accounting_snapshot(system: dict[str, Any], payload: dict[str, Any
         raise ValueError("Accounting source snapshot is incomplete or unsupported.")
     if str(payload.get("status") or "").lower() != "ok":
         raise ValueError("Accounting source reports an unhealthy snapshot.")
-    if not str(payload.get("snapshot_id") or "").strip():
+    snapshot_id = payload.get("snapshot_id")
+    if not isinstance(snapshot_id, str) or not snapshot_id.isprintable() or not snapshot_id.strip() or len(snapshot_id) > 256:
         raise ValueError("Accounting source snapshot_id is required.")
     try:
         inventory_revision = payload.get("inventory_revision")
@@ -452,8 +453,8 @@ def run_due_external_collectors_once(*, now: float | None = None) -> list[dict[s
             continue
         config = _collector_config(system)
         interval = max(30, int(config.get("interval_seconds") or 300))
-        last_run = _LAST_RUN_AT.get(connection_id, 0.0)
-        if current - last_run < interval:
+        last_run = _LAST_RUN_AT.get(connection_id)
+        if last_run is not None and current - last_run < interval:
             continue
         _LAST_RUN_AT[connection_id] = current
         results.append(

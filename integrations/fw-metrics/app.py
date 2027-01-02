@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import tempfile
 import time
@@ -46,7 +47,6 @@ _previous_cpu: tuple[int, int] | None = None
 _previous_net: tuple[float, dict[str, tuple[int, int]]] | None = None
 _last_save = -STATE_SAVE_INTERVAL
 _history_lock = Lock()
-_pending_history: deque[dict[str, Any]] = deque(maxlen=24)
 _storage_ok = True
 _last_history_bucket: str | None = None
 _last_history_flush = 0.0
@@ -277,6 +277,19 @@ def _wan_rates(now: float, interfaces: dict[str, tuple[int, int]] | None) -> dic
     }
 
 
+def _wan_indexes() -> dict[str, int] | None:
+    try:
+        return {name: socket.if_nametoindex(name) for name in WAN_IFACES}
+    except (OSError, ValueError):
+        return None
+
+
+_RUNTIME_FIELDS = {
+    "direct": {"forwarded": "direct_forwarded_bytes"},
+    "vpn": {"download": "vpn_download_bytes", "upload": "vpn_upload_bytes"},
+}
+
+
 def _load_state() -> bool:
     global _state
     try:
@@ -304,11 +317,17 @@ def _load_state() -> bool:
     last = data.get("last")
     if isinstance(last, dict):
         clean["last"] = {"boot_id": last.get("boot_id")}
-        if type(last.get("direct")) is int and last["direct"] >= 0:
-            clean["last"]["direct"] = last["direct"]
-        vpn = last.get("vpn")
-        if isinstance(vpn, dict) and all(type(vpn.get(k)) is int and vpn[k] >= 0 for k in ("download", "upload")):
-            clean["last"]["vpn"] = vpn
+        for name, fields in _RUNTIME_FIELDS.items():
+            entry = last.get(name)
+            if (isinstance(entry, dict) and isinstance(entry.get("epoch"), str)
+                    and re.fullmatch("[0-9a-f]{64}", entry["epoch"])
+                    and isinstance(entry.get("sampled"), str)
+                    and datetime.fromisoformat(entry["sampled"]).tzinfo is not None
+                    and all(type(entry.get(k)) is int and 0 <= entry[k] < 2**64 for k in fields)):
+                clean["last"][name] = entry
+        indexes = last.get("wan_indexes")
+        if isinstance(indexes, dict) and all(type(i) is int and i > 0 for i in indexes.values()):
+            clean["last"]["wan_indexes"] = indexes
         wan = last.get("wan")
         if isinstance(wan, dict) and all(
             isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair)
@@ -318,7 +337,18 @@ def _load_state() -> bool:
     for key in ("availability", "quality"):
         value = data.get(key)
         if isinstance(value, dict):
-            clean[key].update({name: item for name, item in value.items() if name in clean[key] and isinstance(item, (bool, str))})
+            expected = bool if key == "availability" else str
+            clean[key].update({name: item for name, item in value.items() if name in clean[key] and type(item) is expected})
+    pending = data.get("pending_minute")
+    if pending is not None:
+        if (not isinstance(pending, dict) or type(pending.get("sample_ts")) is not int
+                or not isinstance(pending.get("sampled_at"), str)):
+            raise ValueError("Invalid pending history minute")
+        sampled = datetime.fromisoformat(pending["sampled_at"])
+        if (sampled.tzinfo is None or sampled.timestamp() != pending["sample_ts"]
+                or sampled.strftime("%Y-%m") != saved_month):
+            raise ValueError("Pending history minute does not match checkpoint")
+        clean["pending_minute"] = pending
     # On a cold start in a later month, close the previous checkpoint
     # before replacing it, just as on a running month transition.
     _state = clean
@@ -335,6 +365,8 @@ def _save_state(now_mono: float, *, force: bool = False) -> None:
         try:
             json.dump(_state, stream, separators=(",", ":"), sort_keys=True, allow_nan=False)
             stream.flush()
+            if os.fstat(stream.fileno()).st_size > 64 * 1024:
+                raise ValueError("Traffic checkpoint exceeds the restore limit")
             os.fsync(stream.fileno())
             os.replace(stream.name, STATE_FILE)
         finally:
@@ -370,7 +402,7 @@ def _history_db() -> sqlite3.Connection:
     os.makedirs(directory, exist_ok=True)
     connection = sqlite3.connect(HISTORY_FILE, timeout=5.0)
     connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA synchronous=FULL")
     connection.execute("PRAGMA wal_autocheckpoint=500")
     return connection
 
@@ -464,9 +496,8 @@ def _queue_minute_history(now: datetime, sample: dict[str, Any], count: int, cov
         "quality": json.dumps(traffic.get("quality", {}), separators=(",", ":"), sort_keys=True),
     }
     with _history_lock:
-        if len(_pending_history) == _pending_history.maxlen:
-            LOG.warning("Minute history queue full; dropping oldest pending sample")
-        _pending_history.append(row)
+        # Save this one outstanding minute in the same checkpoint as its totals.
+        _state["pending_minute"] = row
 
 
 def _flush_history(force: bool = False) -> None:
@@ -480,20 +511,17 @@ def _flush_history(force: bool = False) -> None:
     cutoff_ts, cutoff_month = _month_cutoff(current_time)
     day_key = current_time.strftime("%Y-%m-%d")
     with _history_lock:
-        metrics = list(_pending_history)
+        pending = _state.get("pending_minute")
         with closing(_history_db()) as connection, connection:
-            if force:
-                # The next durable JSON may belong to a different month.
-                # Sync the closing WAL transaction before advancing it.
-                connection.execute("PRAGMA synchronous=FULL")
-            if metrics:
-                connection.executemany(
-                    """INSERT OR IGNORE INTO metric_history VALUES
+            if pending:
+                # A crash after COMMIT can replay an already durable minute.
+                connection.execute(
+                    """INSERT INTO metric_history VALUES
                     (:sample_ts,:sampled_at,:cpu_percent,:mem_percent,:disk_percent,:temp_c,
                      :wan_down_mbps,:wan_up_mbps,:wan_total_gib,:direct_forwarded_gib,
                      :vpn_proxy_gib,:wan_available,:direct_available,:vpn_available,
-                     :sample_count,:quality)""",
-                    metrics,
+                     :sample_count,:quality) ON CONFLICT(sample_ts) DO NOTHING""",
+                    pending,
                 )
             connection.execute(
                 """INSERT OR REPLACE INTO traffic_monthly VALUES
@@ -515,7 +543,7 @@ def _flush_history(force: bool = False) -> None:
                 connection.execute("PRAGMA incremental_vacuum(200)")
                 _last_prune_day = day_key
         _last_history_flush = now_mono
-        _pending_history.clear()
+        _state.pop("pending_minute", None)
 
 
 def _mean(samples: list[dict[str, Any]], section: str, key: str) -> float | None:
@@ -528,8 +556,9 @@ def _update_traffic(
     when: datetime,
     boot_id: str | None,
     interfaces: dict[str, tuple[int, int]] | None,
-    direct_counter: int | None,
-    vpn: dict[str, int] | None,
+    direct_counter: dict | None,
+    vpn: dict | None,
+    wan_indexes: dict[str, int] | None,
 ) -> dict[str, Any]:
     global _state, _last_save
     month = when.strftime("%Y-%m")
@@ -542,12 +571,12 @@ def _update_traffic(
     last = _state.get("last", {})
     if not boot_id or last.get("boot_id") != boot_id:
         last.clear()
-    if interfaces is not None and boot_id:
+    if interfaces is not None and boot_id and wan_indexes and wan_indexes.keys() == set(WAN_IFACES):
         current = {name: list(interfaces[name]) for name in WAN_IFACES}
         previous = last.get("wan")
         available = False
         quality = "warming_baseline"
-        if isinstance(previous, dict) and previous.keys() == current.keys():
+        if isinstance(previous, dict) and previous.keys() == current.keys() and last.get("wan_indexes") == wan_indexes:
             deltas = [(rx - previous[name][0], tx - previous[name][1])
                       for name, (rx, tx) in current.items()]
             if all(rx >= 0 and tx >= 0 for rx, tx in deltas):
@@ -558,49 +587,38 @@ def _update_traffic(
             else:
                 quality = "counter_reset_baseline"
         last["wan"] = current
+        last["wan_indexes"] = wan_indexes
         _state["availability"]["wan"] = available
         _state["quality"]["wan"] = quality
     else:
         _state["availability"]["wan"] = False
         _state["quality"]["wan"] = "interface_unavailable"
 
-    if direct_counter is not None and boot_id:
-        prior = last.get("direct")
-        if isinstance(prior, int) and direct_counter >= prior:
-            _state["direct_forwarded_bytes"] += direct_counter - prior
-            _state["availability"]["direct"] = True
-            _state["quality"]["direct"] = "forwarded_traffic_crossing_wan"
-        elif prior is None:
-            _state["availability"]["direct"] = False
-            _state["quality"]["direct"] = "warming_baseline"
-        else:
-            _state["availability"]["direct"] = False
-            _state["quality"]["direct"] = "counter_reset_baseline"
-        last["direct"] = direct_counter
-    else:
-        _state["availability"]["direct"] = False
-        _state["quality"]["direct"] = "counter_unavailable"
-
-    if vpn is not None and boot_id:
-        previous = last.get("vpn")
-        if isinstance(previous, dict):
-            dd = vpn["download"] - int(previous.get("download", vpn["download"]))
-            du = vpn["upload"] - int(previous.get("upload", vpn["upload"]))
-            if dd >= 0 and du >= 0:
-                _state["vpn_download_bytes"] += dd
-                _state["vpn_upload_bytes"] += du
-                _state["availability"]["vpn"] = True
-                _state["quality"]["vpn"] = "vpn_proxy_payload_all_clients"
-            else:
-                _state["availability"]["vpn"] = False
-                _state["quality"]["vpn"] = "vpn_counter_reset_baseline"
-        else:
-            _state["availability"]["vpn"] = False
-            _state["quality"]["vpn"] = "warming_baseline"
-        last["vpn"] = vpn
-    else:
-        _state["availability"]["vpn"] = False
-        _state["quality"]["vpn"] = "vpn_unavailable"
+    for name, observation in (("direct", direct_counter), ("vpn", vpn)):
+        previous = last.get(name)
+        if not boot_id or observation is None:
+            _state["availability"][name] = False
+            _state["quality"][name] = "counter_unavailable"
+            continue
+        if previous and observation["sampled"] <= previous["sampled"]:
+            # Polling the same publisher file is not a second measured interval.
+            if observation != previous:
+                _state["availability"][name] = False
+                _state["quality"][name] = "out_of_order"
+            continue
+        available = False
+        quality = "warming_baseline" if not previous else "counter_reset_baseline"
+        if previous and previous["epoch"] == observation["epoch"]:
+            fields = _RUNTIME_FIELDS[name]
+            deltas = {key: observation[field] - previous[field] for field, key in fields.items()}
+            if all(value >= 0 for value in deltas.values()):
+                for key, value in deltas.items():
+                    _state[key] += value
+                available = True
+                quality = "forwarded_traffic_crossing_wan" if name == "direct" else "vpn_proxy_payload_all_clients"
+        last[name] = observation
+        _state["availability"][name] = available
+        _state["quality"][name] = quality
 
     last["boot_id"] = boot_id
     _state["last"] = last
@@ -639,11 +657,21 @@ def _update_traffic(
 
 
 def _sample_once() -> None:
-    global _last_snapshot
+    global _last_snapshot, _previous_net
+    # Retry a failed minute transaction before accepting another bucket.
+    if "pending_minute" in _state:
+        _flush_history(force=True)
     mono = time.monotonic()
     now = _now()
     _clients.sample(now)
+    boot_id = _read_boot_id()
+    indexes = _wan_indexes()
     interfaces = _interfaces()
+    if not indexes or indexes != _wan_indexes():
+        interfaces = None
+    last = _state["last"]
+    if not boot_id or boot_id != last.get("boot_id") or indexes != last.get("wan_indexes"):
+        _previous_net = None
     rates = _wan_rates(mono, interfaces)
     memory = _memory()
     cpu = _cpu_percent()
@@ -679,7 +707,7 @@ def _sample_once() -> None:
         if disk:
             smoothed["disk"] = dict(disk)
             smoothed["disk"]["percent"] = _mean(active, "disk", "percent")
-        traffic = _update_traffic(now, _read_boot_id(), interfaces, direct_counter, vpn)
+        traffic = _update_traffic(now, boot_id, interfaces, direct_counter, vpn, indexes)
         uptime = None
         try:
             uptime = float(_read_text(os.path.join(HOST_PROC, "uptime")).split()[0])
@@ -710,7 +738,7 @@ def _sample_once() -> None:
                 "up_mbps_current": rates["up_mbps"],
                 "vpn_rx_bytes": None,
                 "vpn_tx_bytes": None,
-                "wan_forward_bytes_total": direct_counter,
+                "wan_forward_bytes_total": direct_counter["forwarded"] if direct_counter else None,
                 "traffic_scope": {
                     "down_up": "physical WAN interface octet rate",
                     "forwarded": "WAN transit counter only",
@@ -728,8 +756,8 @@ def _sample_once() -> None:
             },
         }
         _queue_minute_history(now, _last_snapshot, len(active), mono - active[0]["mono"] if active else 0.0)
-    if mono - _last_history_flush >= HISTORY_FLUSH_INTERVAL:
-        _flush_history()
+    if "pending_minute" in _state or mono - _last_history_flush >= HISTORY_FLUSH_INTERVAL:
+        _flush_history(force="pending_minute" in _state)
     else:
         _save_state(mono)
 

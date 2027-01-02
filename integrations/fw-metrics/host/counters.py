@@ -85,7 +85,7 @@ def _number(value: int, *, minimum: int = 0) -> int:
     return value
 
 
-def wan_forwarded(family: str, table: str, name: str, *, iface: str | None = None) -> int:
+def wan_forwarded(family: str, table: str, name: str, *, iface: str | None = None) -> tuple[int, str]:
     """Only an explicitly provisioned named WAN counter qualifies."""
     if family not in ("inet", "ip", "ip6") or not all(
             re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", field) for field in (table, name)):
@@ -116,7 +116,13 @@ def wan_forwarded(family: str, table: str, name: str, *, iface: str | None = Non
     observed = interfaces["iifname"]
     if (not observed or interfaces["oifname"] != observed or iface is not None and observed != {iface}):
         raise ValueError("Incomplete WAN forwarding coverage")
-    return _number(rows[0]["bytes"])
+    tables = [entry["table"] for entry in entries if "table" in entry
+              and entry["table"]["family"] == family and entry["table"]["name"] == table]
+    if len(tables) != 1:
+        raise ValueError("Ambiguous WAN counter generation")
+    identity = [_network_epoch(), family, table, name, _number(tables[0]["handle"], minimum=1),
+                _number(rows[0]["handle"], minimum=1), sorted(observed)]
+    return _number(rows[0]["bytes"]), hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 DEFAULT_WAN = ("inet", "fw_metrics", "mm_fwd_wan")

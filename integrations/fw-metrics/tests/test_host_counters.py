@@ -136,16 +136,20 @@ class HostCounterTests(TestCase):
 
     def test_wan_counter_is_scoped_to_the_selected_table(self):
         selector = ("inet", "operator_table", "mm_fwd_wan")
-        row = {"family": "inet", "table": "operator_table", "name": "mm_fwd_wan", "bytes": 91}
+        row = {"family": "inet", "table": "operator_table", "name": "mm_fwd_wan", "bytes": 91, "handle": 3}
         table = {"family": "inet", "table": "operator_table"}
-        items = [{"counter": row}, {"chain": {**table, "name": "forward", "hook": "forward"}}]
+        items = [{"table": {"family": "inet", "name": "operator_table", "handle": 4}},
+                 {"counter": row}, {"chain": {**table, "name": "forward", "hook": "forward"}}]
         for direction in ("iifname", "oifname"):
             items.append({"rule": {**table, "chain": "forward", "expr": [
                 {"match": {"op": "==", "left": {"meta": {"key": direction}}, "right": "eth0"}},
                 {"counter": {"name": "mm_fwd_wan"}}]}})
         with patch.object(counters, "_nft", return_value=items) as nft:
-            self.assertEqual(counters.wan_forwarded(*selector), 91)
+            value, epoch = counters.wan_forwarded(*selector)
+            self.assertEqual(value, 91)
             nft.assert_called_once_with("table", *selector[:2])
+            row["handle"] += 1
+            self.assertNotEqual(counters.wan_forwarded(*selector)[1], epoch)
             with self.assertRaises(ValueError):
                 counters.wan_forwarded(*selector, iface="eth1")
             last = items.pop()

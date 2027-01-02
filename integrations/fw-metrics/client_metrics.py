@@ -14,6 +14,12 @@ _HEADER = {"source": "fw_metrics", "schema_version": SCHEMA_VERSION}
 _UNAVAILABLE = {**_HEADER, "status": "unavailable", "source_complete": False}
 _PATHS = ("direct", "vpn", "blocked")
 _MAX_BYTES = 2 * 1024 * 1024
+MONTHLY_PAGE = 500
+MONTHLY_PAGES = 20
+MONTHLY_ROWS = MONTHLY_PAGE * MONTHLY_PAGES
+MONTHLY_BYTES = 5 * 1024 * 1024
+_PAGE_OVERHEAD = 2048  # bounded snapshot ID, timestamps, cursors and envelope
+_MAX_COUNTER = 2**63 - 1
 
 
 def _text(value, limit=256):
@@ -66,6 +72,11 @@ def initialize(db: sqlite3.Connection) -> None:
 def initialize_history(connection: sqlite3.Connection) -> None:
     """Shared by the offline importer and the live sampler."""
     initialize(connection)
+    # A volume imported without a cutoff cannot distinguish older imported
+    # months from subsequently collected ones. Preserve all existing months once.
+    connection.execute("""INSERT OR IGNORE INTO migration_meta(key, value)
+        SELECT 'core_last_month', coalesce(max(period_month), '') FROM client_months
+        HAVING EXISTS (SELECT 1 FROM migration_meta WHERE key='core_imported' AND value='1')""")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS metric_history (
             sample_ts INTEGER PRIMARY KEY,
@@ -133,11 +144,14 @@ def _record(db: sqlite3.Connection, incoming: dict) -> None:
             continue  # First observation establishes a baseline only.
         rx, tx, _ = counter_interval(row["rx_bytes"], row["tx_bytes"], row["metadata"]["counter_epoch"], prior)
         # Only the three fixed path identifiers validated by _read reach the SQL.
-        db.execute(f"""INSERT INTO client_months(period_month, subject_id, {path}_rx_bytes, {path}_tx_bytes)
+        changed = db.execute(f"""INSERT INTO client_months(period_month, subject_id, {path}_rx_bytes, {path}_tx_bytes)
             VALUES (?, ?, ?, ?) ON CONFLICT(period_month, subject_id) DO UPDATE SET
             {path}_rx_bytes=coalesce({path}_rx_bytes,0)+excluded.{path}_rx_bytes,
-            {path}_tx_bytes=coalesce({path}_tx_bytes,0)+excluded.{path}_tx_bytes""",
-            (when[:7], row["subject_id"], rx, tx))
+            {path}_tx_bytes=coalesce({path}_tx_bytes,0)+excluded.{path}_tx_bytes
+            WHERE coalesce({path}_rx_bytes,0) <= ? AND coalesce({path}_tx_bytes,0) <= ?""",
+            (when[:7], row["subject_id"], rx, tx, _MAX_COUNTER - rx, _MAX_COUNTER - tx))
+        if changed.rowcount != 1:
+            raise ValueError("Monthly counter overflow")
     db.execute("""INSERT INTO client_feed VALUES(1,?,?,?)
         ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot""", (wire, uuid4().hex, when))
     cutoff = db.execute("SELECT strftime('%Y-%m',?,'start of month','-11 months')", (when[:10],)).fetchone()[0]
@@ -153,6 +167,7 @@ class ClientMetrics:
         self.path = path
         self.connect = connect
         self.current = None
+        self._sized = None
 
     def sample(self, now: datetime) -> None:
         if not self.path:
@@ -175,7 +190,7 @@ class ClientMetrics:
 
     def monthly(self, now: datetime, limit: int, offset: int, snapshot_id: str | None) -> dict:
         current = self.traffic(now)
-        if (not current["source_complete"] or not 1 <= limit <= 500 or not 0 <= offset < 10000
+        if (not current["source_complete"] or not 1 <= limit <= MONTHLY_PAGE or not 0 <= offset < MONTHLY_ROWS
                 or (offset and not snapshot_id) or (snapshot_id is not None and snapshot_id != current["snapshot_id"])):
             return _UNAVAILABLE
         try:
@@ -185,8 +200,11 @@ class ClientMetrics:
                 saved = db.execute("SELECT snapshot, accounting_epoch, coverage FROM client_feed").fetchone()
                 if not saved or json.loads(saved[0]) != current:
                     return _UNAVAILABLE
-                if db.execute("SELECT count(*) FROM client_months").fetchone()[0] > 10000:
-                    return _UNAVAILABLE
+                # Check the whole archive before returning even its first page.
+                # All pages are bound to the same committed feed and read transaction.
+                if self._sized is not current:
+                    monthly_capacity(db)
+                    self._sized = current
                 rows = db.execute("""SELECT * FROM client_months ORDER BY period_month DESC, subject_id
                                     LIMIT ? OFFSET ?""", (limit + 1, offset)).fetchall()
         except (OSError, sqlite3.Error, ValueError):
@@ -208,8 +226,42 @@ def monthly_items(rows: list[sqlite3.Row]) -> list[dict]:
     for row in items:
         for path in _PATHS:
             rx, tx = row[f"{path}_rx_bytes"], row[f"{path}_tx_bytes"]
-            if rx is not None and tx is not None:
-                if type(rx) is not int or type(tx) is not int:
+            if rx is not None or tx is not None:
+                if type(rx) is not int or type(tx) is not int or min(rx, tx) < 0:
                     raise ValueError("Invalid monthly counter")
                 row[f"total_{path}_bytes"] = rx + tx
     return items
+
+
+def monthly_capacity(db: sqlite3.Connection) -> dict[str, int]:
+    """Bound a complete Core read, including response metadata for every page."""
+    count = db.execute("SELECT count(*) FROM client_months").fetchone()[0]
+    if count > MONTHLY_ROWS:
+        raise ValueError("History exceeds the monthly API row limit")
+    cursor = db.execute("SELECT * FROM client_months ORDER BY period_month DESC, subject_id")
+    cursor.row_factory = sqlite3.Row
+    size = 0
+    while page := cursor.fetchmany(MONTHLY_PAGE):
+        size += len(json.dumps(monthly_items(page), ensure_ascii=False, separators=(",", ":")).encode()) + _PAGE_OVERHEAD
+        if size > MONTHLY_BYTES:
+            raise ValueError("History exceeds the monthly API byte limit")
+    return {"rows": count, "pages": max(1, (count + MONTHLY_PAGE - 1) // MONTHLY_PAGE),
+            "bytes_upper_bound": size or _PAGE_OVERHEAD}
+
+
+def projected_capacity(db: sqlite3.Connection, capacity: dict[str, int]) -> dict:
+    """Upper bound for 12 additional months with the same distinct clients."""
+    subjects = 0
+    growth = 0
+    for (subject,) in db.execute("SELECT DISTINCT subject_id FROM client_months"):
+        subjects += 1
+        row = {"subject_id": subject, "period_month": "9999-12"}
+        for path in _PATHS:
+            row.update({f"{path}_rx_bytes": _MAX_COUNTER, f"{path}_tx_bytes": _MAX_COUNTER,
+                        f"total_{path}_bytes": 2 * _MAX_COUNTER})
+        growth += 1 + len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode())
+    count = capacity["rows"] + subjects * 12
+    pages = max(1, (count + MONTHLY_PAGE - 1) // MONTHLY_PAGE)
+    size = capacity["bytes_upper_bound"] + 12 * growth + (pages - capacity["pages"]) * (_PAGE_OVERHEAD + 1)
+    return {"subjects": subjects, "months": 12, "rows": count, "pages": pages, "bytes_upper_bound": size,
+            "fits": count <= MONTHLY_ROWS and size <= MONTHLY_BYTES and pages <= MONTHLY_PAGES}

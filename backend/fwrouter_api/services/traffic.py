@@ -146,7 +146,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
         current_identity = payload.get("accounting_epoch")
         current_sampled = payload.get("sampled_at")
         current_snapshot = payload.get("snapshot_id")
-        if not current_identity or not current_sampled or not current_snapshot:
+        if not current_sampled or any(
+            not isinstance(value, str) or not value.isprintable() or not value.strip() or len(value) > 256
+            for value in (current_identity, current_snapshot)
+        ):
             raise ValueError("Metrics source snapshot metadata is missing.")
         try:
             when = datetime.fromisoformat(str(current_sampled).replace("Z", "+00:00"))
@@ -161,6 +164,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
             raise ValueError("Metrics pages belong to mixed snapshots.")
         current_coverage = payload.get("coverage_started_at")
         current_period_timezone = payload.get("period_timezone")
+        if current_coverage is not None:
+            coverage_time = datetime.fromisoformat(str(current_coverage).replace("Z", "+00:00"))
+            if coverage_time.tzinfo is None or coverage_time > when:
+                raise ValueError("Invalid metrics coverage boundary.")
         if identity is not None and (coverage_started != current_coverage or period_timezone != current_period_timezone):
             raise ValueError("Metrics pages have inconsistent coverage metadata.")
         identity, sampled, epoch, snapshot_id = current_identity, current_sampled, current_identity, current_snapshot
@@ -180,6 +187,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
                 value = row.get(key)
                 if value is not None and (type(value) is not int or value < 0):
                     raise ValueError("Malformed metrics counter value.")
+            for path in TRAFFIC_PATHS:
+                rx, tx, total = (row.get(f"{path}_rx_bytes"), row.get(f"{path}_tx_bytes"), row.get(f"total_{path}_bytes"))
+                if total is not None and rx is not None and tx is not None and total != rx + tx:
+                    raise ValueError("Inconsistent metrics monthly total.")
         rows.extend(page)
         if len(rows) > 10000:
             raise ValueError("Metrics source returned too many rows.")

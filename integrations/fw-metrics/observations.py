@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from datetime import UTC, datetime
 
@@ -24,7 +25,7 @@ def snapshot(path: str, *, limit: int = MAX_BATCH_BYTES) -> tuple[bytes, datetim
         return data, datetime.fromtimestamp(info.st_mtime, UTC)
 
 
-def runtime_counters(path: str, *, max_age: float = 120) -> tuple[int | None, dict[str, int] | None]:
+def runtime_counters(path: str, *, max_age: float = 120) -> tuple[dict | None, dict | None]:
     """Accept aggregate observations without access to controller credentials or nft."""
     if not path:
         return None, None
@@ -33,11 +34,15 @@ def runtime_counters(path: str, *, max_age: float = 120) -> tuple[int | None, di
         if not 0 <= (datetime.now(UTC) - sampled).total_seconds() < max_age:
             return None, None
         values = decode_dns_events_json(raw)
-        if any(type(n) is not int or not 0 <= n < 2**64 for n in values.values()):
-            return None, None
-        vpn = None
-        if "vpn_download_bytes" in values and "vpn_upload_bytes" in values:
-            vpn = {"download": values["vpn_download_bytes"], "upload": values["vpn_upload_bytes"]}
-        return values.get("direct_forwarded_bytes"), vpn
+        def observation(source: str, **fields: str) -> dict | None:
+            epoch = values.get(source + "_epoch")
+            counters = {field: values.get(key) for field, key in fields.items()}
+            if (not isinstance(epoch, str) or not re.fullmatch("[0-9a-f]{64}", epoch)
+                    or any(type(n) is not int or not 0 <= n < 2**64 for n in counters.values())):
+                return None
+            return {**counters, "epoch": epoch, "sampled": sampled.isoformat()}
+
+        return (observation("direct", forwarded="direct_forwarded_bytes"),
+                observation("vpn", download="vpn_download_bytes", upload="vpn_upload_bytes"))
     except (OSError, ValueError, OverflowError):
         return None, None

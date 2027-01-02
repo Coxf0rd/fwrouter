@@ -1457,3 +1457,27 @@ def test_metrics_selection_rejects_incompatible_consumers(kwargs, code):
     with pytest.raises(MetricsAdapterError) as error:
         select_metrics_adapter("standard_http_v1", **kwargs)
     assert error.value.code == code
+
+
+def test_monthly_cache_cannot_survive_owner_removal(monkeypatch, tmp_path):
+    from fwrouter_api.services import traffic
+    from fwrouter_api.services.external_connections_registry import delete_external_connection_record
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    _owner()
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", lambda owner: _healthy_monthly())
+    assert traffic.get_external_traffic_monthly()["snapshot_id"] == "snapshot"
+    assert delete_external_connection_record("fw-metrics")
+    _owner()
+    monkeypatch.setattr(traffic, "_load_external_traffic_monthly", lambda owner: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(ExternalTrafficSourceUnavailable):
+        traffic.get_external_traffic_monthly()
+
+
+def test_first_poll_after_boot_does_not_wait_a_full_interval(monkeypatch):
+    monkeypatch.setattr(external_collectors, "_LAST_RUN_AT", {})
+    monkeypatch.setattr(external_collectors, "_load_interval_external_systems", lambda: [_connection()])
+    monkeypatch.setattr(external_collectors, "run_external_connection_collector", lambda *a, **k: {"ok": True})
+    assert external_collectors.run_due_external_collectors_once(now=1) == [{"ok": True}]
+    assert external_collectors.run_due_external_collectors_once(now=2) == []
