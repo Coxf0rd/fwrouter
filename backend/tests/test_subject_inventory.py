@@ -250,6 +250,16 @@ def test_find_subject_by_ip_uses_direct_active_detail_lookup(monkeypatch, tmp_pa
     assert external["detail"]["hostname"] == "active-external"
     assert find_subject_by_ip("192.0.2.7")["subject_id"] == "fallback"
     assert find_subject_by_ip("192.0.2.8") is None
+    with db_session() as connection:
+        connection.execute(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, stable_key, desired_mode,
+                   is_active, is_deleted, metadata_json
+               ) VALUES ('connection-b:active', 'external_network_client', 'external_network_source',
+                         'connection-b:active', 'global', 1, 0, ?)""",
+            (json.dumps({"connection_id": "connection-b", "detail": {"provider_ip": "100.64.0.10"}}),),
+        )
+    assert find_subject_by_ip("100.64.0.10") is None
 
 
 def test_subject_inventory_sync_imports_standalone_inspected_docker(monkeypatch, tmp_path: Path) -> None:
@@ -373,10 +383,11 @@ def test_external_inventory_binds_each_node_to_its_enabled_connection(mesh_ingre
         **mesh_ingress, "provider": "tunnel", "implementation_kind": "overlay",
         "collector_config": {"script_id": "tunnel_status"},
     })
-    monkeypatch.setattr(subject_inventory, "enabled_ingress_connections", lambda: {
-        key: {"connection_id": key, "runtime_type": provider, "integration_mode": "command_probe"}
-        for key, provider in (("one", "mesh"), ("two", "tunnel"))
-    })
+    for key, provider in (("one", "mesh"), ("two", "tunnel")):
+        upsert_external_connection_record({
+            "connection_id": key, "connection_type": "external_network_source",
+            "runtime_type": provider, "integration_mode": "command_probe",
+        })
     probes = []
 
     def probe(script_id, extra_args=None):
@@ -1504,7 +1515,9 @@ def test_builtin_and_external_subject_identity_conflicts_are_rejected_both_ways(
     assert saved["display_name"] == "Built-in"
 
 
-def test_sync_identity_collision_is_not_counted_and_stales_only_exact_external_owner(monkeypatch, tmp_path: Path) -> None:
+def test_sync_identity_collision_is_not_counted_and_stales_only_exact_external_owner(
+    mesh_ingress, monkeypatch, tmp_path: Path,
+) -> None:
     from fwrouter_api.services import subject_inventory as inventory
 
     _configure_env(monkeypatch, tmp_path)
@@ -1532,10 +1545,9 @@ def test_sync_identity_collision_is_not_counted_and_stales_only_exact_external_o
         "enabled": True, "collector_config": {"script_id": "mesh_probe"}, "value_json": "{}",
     })
     contract = {"subject_type": "external_network_client", "implementation_kind": "mesh", "collector_config": {"script_id": "mesh_probe"}}
-    monkeypatch.setattr(inventory, "enabled_ingress_connections", lambda: {"mesh-a": {
-        "connection_id": "mesh-a", "runtime_type": "mesh", "enabled": True,
-        "collector_config": {"script_id": "mesh_probe"},
-    }})
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+
+    monkeypatch.setattr(inventory, "enabled_ingress_connections", lambda: {"mesh-a": get_external_connection("mesh-a")})
     monkeypatch.setattr(inventory, "ingress_probe_enabled", lambda item: True)
     monkeypatch.setattr(inventory, "external_ingress_contract", lambda provider: contract if provider == "mesh" else None)
     monkeypatch.setattr(inventory, "_run_script", lambda *args, **kwargs: _FakeScriptResult("mesh_probe", "{}"))
@@ -1550,3 +1562,49 @@ def test_sync_identity_collision_is_not_counted_and_stales_only_exact_external_o
     assert saved["xray:peer-a"]["subject_type"] == "xray"
     assert saved["xray:peer-a"]["is_active"] is True
     assert saved["external:mesh:stale"]["is_active"] is False
+
+
+@pytest.mark.parametrize("change", ["disabled", "replaced", "recreated", "empty"])
+def test_inventory_discards_late_peer_changes_only_for_changed_owner(mesh_ingress, monkeypatch, tmp_path, change):
+    from fwrouter_api.services.external_connections_registry import delete_external_connection_record
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    configs = {}
+    for key in ("first", "second"):
+        configs[key] = {
+            "connection_id": key, "connection_type": "external_network_source",
+            "runtime_type": "mesh", "integration_mode": "command_probe",
+            "collector_config": {"script_id": "mesh_status", "extra_args": [key]},
+        }
+        upsert_external_connection_record(configs[key])
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._discover_lan_records", lambda: ([], True))
+    sync_subject_inventory(discover_docker=False, external_ingress_nodes=[
+        {"connection_id": key, "node_id": "old"} for key in configs
+    ])
+
+    def probe(script_id, extra_args):
+        if extra_args == ["first"]:
+            config = configs["first"].copy()
+            if change == "recreated":
+                assert delete_external_connection_record("first")
+            elif change == "disabled":
+                config["enabled"] = False
+            else:
+                config["address"] = "replacement.invalid"
+            upsert_external_connection_record(config)
+            if change == "empty":
+                return _FakeScriptResult(script_id, '{"Peer":[]}')
+        return _FakeScriptResult(script_id, '{"Peer":[{"ID":"new","Online":true,"Addresses":["192.0.2.1"]}]}')
+
+    monkeypatch.setattr("fwrouter_api.services.subject_inventory._run_script", probe)
+    result = sync_subject_inventory(discover_docker=False, discover_external_ingress=True)
+    assert result["ok"] is False
+    assert [w["error_code"] for w in result["warnings"]] == ["EXTERNAL_INGRESS_SOURCE_CONFLICT"]
+    assert result["sources"]["first"]["complete"] is False
+    assert result["sources"]["first"]["peers_imported_count"] == 0
+    assert result["synced_counts"]["external_network_client"] == 1
+    assert result["stale_counts"]["external_network_client"] == 1
+    assert {row["subject_id"] for row in list_subjects(subject_type="external_network_client") if row["is_active"]} == {
+        "first:old", "second:new",
+    }

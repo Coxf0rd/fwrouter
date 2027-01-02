@@ -355,3 +355,26 @@ def test_split_ingress_status_requires_verified_online_instance_and_redacts_scri
         assert status["ok"] is (arg == "ok")
         assert "private diagnostic" not in repr(status)
     assert len(calls) == 7
+
+
+def test_address_and_hint_evidence_agree_with_inventory_and_route(mesh_ingress, monkeypatch):
+    from fwrouter_api.services.external_source_observations import external_source_observations_from_payload
+    from fwrouter_api.services.scoped_egress import _matcher_from_subject
+    from fwrouter_api.services.subject_inventory import _external_ingress_records
+
+    monkeypatch.setitem(mesh_ingress["status_mapping"], "preferred_address_network", "192.0.2.0/24")
+    payload = {"Peer": [
+        {"ID": "bad-hint", "Online": False, "UsesExitNode": "false"},
+        {"ID": "bad-ip", "Online": True, "Addresses": [{"invalid": True}], "UsesExitNode": True},
+        {"ID": "dual", "Online": True, "Addresses": ["2001:db8::1", "192.0.2.2"]},
+    ]}
+    rows = external_ingress_clients_from_payload("mesh", payload, connection_id="home")
+    assert [row["stable_key"] for row in rows] == ["dual"]
+    state = external_source_observations_from_payload("mesh", payload, connection_id="home")
+    assert state["complete"] is False
+    assert state["by_subject_id"]["home:dual"]["ip_address"] == "192.0.2.2"
+    record, = _external_ingress_records("mesh", rows)
+    subject = {"subject_type": record.subject_type, "implementation_kind": "mesh", "detail": record.detail}
+    assert _matcher_from_subject(subject)["matcher"]["value"] == "192.0.2.2"
+    subject["detail"] = {"provider_ip": "invalid"}
+    assert _matcher_from_subject(subject)["resolved"] is False

@@ -181,7 +181,9 @@ def find_subject_by_ip(ip_address: str) -> dict[str, Any] | None:
             (normalized_ip,),
         ).fetchone()
         if row is None:
-            row = connection.execute(
+            # One IP can occur in multiple independent ingress networks.
+            # Recency alone cannot establish which peer made this request.
+            matches = connection.execute(
                 """
                 SELECT s.*
                 FROM subjects AS s
@@ -194,11 +196,11 @@ def find_subject_by_ip(ip_address: str) -> dict[str, Any] | None:
                           json_extract(s.metadata_json, '$.detail.ip_address')
                       )
                   END
-                ORDER BY COALESCE(s.last_seen_at, s.updated_at, s.created_at) DESC
-                LIMIT 1
+                LIMIT 2
                 """,
                 (normalized_ip,),
-            ).fetchone()
+            ).fetchall()
+            row = matches[0] if len(matches) == 1 else None
 
     if row is None:
         return None

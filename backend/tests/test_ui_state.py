@@ -3180,3 +3180,40 @@ def test_list_ui_clients_reuses_cached_traffic_and_effective_state(monkeypatch, 
     assert second
     assert len(traffic_calls) == 1
     assert len(effective_calls) == 1
+
+
+def test_external_connection_patch_checks_instance_under_write_lock(monkeypatch, tmp_path):
+    import pytest
+    from fwrouter_api.services import external_connections_registry as registry
+    from fwrouter_api.services import ui_display_settings_external as ui
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    config = {
+        "connection_id": "shared-a", "label": "Initial", "connection_type": "external_network_source",
+        "runtime_type": "provider-a",
+    }
+    registry.upsert_external_connection_record(config)
+    assert ui.external_connection_contract("shared.a") is None
+    with pytest.raises(ExternalConnectionValidationError):
+        ui.delete_custom_external_connection("shared.a")
+    normalize = ui._normalize_external_connection_input
+
+    def concurrent_write(*args, **kwargs):
+        item = normalize(*args, **kwargs)
+        if remove:
+            assert registry.delete_external_connection_record("shared-a")
+        else:
+            registry.upsert_external_connection_record({**config, "label": "New label"})
+        return item
+
+    monkeypatch.setattr(ui, "_normalize_external_connection_input", concurrent_write)
+    for remove in (False, True):
+        with pytest.raises(ExternalConnectionValidationError) as error:
+            ui.upsert_custom_external_connection("shared-a", {"address": "new.invalid"}, partial=True)
+        assert error.value.code == "EXTERNAL_CONNECTION_CHANGED"
+        saved = registry.get_external_connection("shared-a")
+        if remove:
+            assert saved is None
+        else:
+            assert saved["label"] == "New label" and not saved["address"]

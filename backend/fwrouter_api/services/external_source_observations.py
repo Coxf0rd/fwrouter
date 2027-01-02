@@ -5,6 +5,7 @@ import hashlib
 import json
 import subprocess
 from datetime import UTC, datetime
+from ipaddress import ip_address, ip_network
 from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
@@ -55,13 +56,28 @@ def mapped_string(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> 
     return str(value or "").strip()
 
 
-def mapped_addresses(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> list[str]:
+def provider_address(value: Any) -> str:
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("Invalid provider IP")
+    return str(ip_address(value.strip()))
+
+
+def mapped_addresses(
+    item: dict[str, Any], fields: list[str] | tuple[str, ...], mapping: dict[str, Any],
+) -> list[str] | None:
+    """Distinguish a missing address from a malformed row that cannot replace evidence."""
     value = _first_mapping_value(item, fields)
-    if isinstance(value, list):
-        return [str(entry) for entry in value if str(entry or "").strip()]
-    if value not in (None, ""):
-        return [str(value)]
-    return []
+    if value is None:
+        return []
+    entries = value if isinstance(value, list) else [value]
+    try:
+        addresses = [provider_address(entry) for entry in entries]
+        if preferred := mapping.get("preferred_address_network"):
+            network = ip_network(preferred)
+            addresses.sort(key=lambda address: ip_address(address) not in network)
+        return addresses
+    except ValueError:
+        return None
 
 
 def _peer_payload_reports_complete(payload: dict[str, Any]) -> bool:
@@ -172,7 +188,9 @@ def _observation_from_item(
         mapping.get("self_online_field" if is_local_identity else "peer_online_field") or "online"
     )
     external_id = mapped_string(item, identity_fields)
-    addresses = mapped_addresses(item, address_fields)
+    addresses = mapped_addresses(item, address_fields, mapping)
+    if addresses is None:
+        return None
     display_name = mapped_string(item, name_fields)
     if not external_id and not addresses and not display_name:
         return None

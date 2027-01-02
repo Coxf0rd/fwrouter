@@ -683,8 +683,8 @@ def test_external_registry_rechecks_exclusive_target_in_the_write_transaction(mo
     assert stored["label"] == "Updated"
     assert traces == [
         ["target_scan"],
+        # Return the committed projection, without rereading a possibly replaced owner.
         ["begin", "target_scan", "registry", "generated", "audit"],
-        [],
     ]
     assert len(_audit_rows("external_connection.registry_changed")) == 3
 

@@ -55,25 +55,31 @@ def _generate_external_connection_id(payload: dict[str, Any]) -> str:
     )
 
 
-def create_custom_external_connection(payload: dict[str, Any]) -> dict[str, Any]:
-    generated_id = _generate_external_connection_id(payload if isinstance(payload, dict) else {})
-    return upsert_custom_external_connection(generated_id, payload, partial=False)
-
-
-def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
-    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
-
-    normalized_id = _slugify_system_id(connection_id)
-    if not normalized_id:
+def _validated_connection_id(connection_id: str) -> str:
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
         raise ExternalConnectionValidationError(
             "INVALID_EXTERNAL_CONNECTION_ID",
-            "External connection id is required.",
-            {"connection_id": "required"},
+            "Use the exact connection id returned by the registry.",
+            {"connection_id": "invalid"},
         )
+    return connection_id
+
+
+def create_custom_external_connection(payload: dict[str, Any]) -> dict[str, Any]:
+    generated_id = _generate_external_connection_id(payload if isinstance(payload, dict) else {})
+    return upsert_custom_external_connection(generated_id, payload, create_only=True)
+
+
+def upsert_custom_external_connection(
+    connection_id: str, payload: dict[str, Any], *, partial: bool = False, create_only: bool = False,
+) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+
+    normalized_id = _validated_connection_id(connection_id)
 
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    existing = get_external_connection(normalized_id)
+    existing = None if create_only else get_external_connection(normalized_id)
     if partial and existing is None:
         raise ExternalConnectionValidationError(
             "EXTERNAL_CONNECTION_NOT_FOUND",
@@ -87,7 +93,7 @@ def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any
         partial=partial,
     )
     item["connection_id"] = existing.get("connection_id") if existing else normalized_id
-    stored = upsert_external_connection_record(item)
+    stored = upsert_external_connection_record(item, expected_config=existing or {})
     merge_external_visibility_delta({normalized_id: True})
     saved = _load_display_settings_raw()
     return {
@@ -99,13 +105,7 @@ def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any
 def delete_custom_external_connection(connection_id: str) -> dict[str, Any]:
     from fwrouter_api.services.external_connections_registry import delete_external_connection_record
 
-    normalized_id = _slugify_system_id(connection_id)
-    if not normalized_id:
-        raise ExternalConnectionValidationError(
-            "INVALID_EXTERNAL_CONNECTION_ID",
-            "External connection id is required.",
-            {"connection_id": "required"},
-        )
+    normalized_id = _validated_connection_id(connection_id)
     if not delete_external_connection_record(normalized_id):
         raise ExternalConnectionValidationError(
             "EXTERNAL_CONNECTION_NOT_FOUND",
@@ -371,10 +371,9 @@ def _strict_external_collector_config(
 def external_connection_contract(connection_id: str) -> dict[str, Any] | None:
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    normalized = _slugify_system_id(connection_id)
-    if not normalized:
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
         return None
-    system = get_external_connection(normalized)
+    system = get_external_connection(connection_id)
     if not system:
         return None
     return _external_connection_response(system)["external_connection"]

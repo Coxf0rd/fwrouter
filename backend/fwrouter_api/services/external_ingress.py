@@ -21,10 +21,6 @@ def _provider_contract(provider: str) -> dict[str, Any]:
     return contract
 
 
-def _truthy_any(item: dict[str, Any], fields: list[str] | tuple[str, ...]) -> bool:
-    return any(bool(item.get(field)) for field in fields)
-
-
 def _payload_dict(result: ScriptResult) -> dict[str, Any]:
     try:
         payload = decode_artifact_json(result.stdout)
@@ -62,9 +58,11 @@ def external_ingress_clients_from_payload(
 
     clients: list[dict[str, Any]] = []
     for item in peers:
-        addresses = mapped_addresses(item, address_fields)
-        address = str(addresses[0]).strip() if addresses else ""
-        routing_hint = _truthy_any(item, routing_hint_fields)
+        addresses = mapped_addresses(item, address_fields, mapping)
+        if addresses is None:
+            continue
+        address = addresses[0] if addresses else ""
+        routing_hint = any(item.get(field) is True for field in routing_hint_fields)
         online = item.get(online_field) is True
         importable = (
             routing_hint or (online and bool(address))
@@ -225,7 +223,9 @@ def _probe_external_ingress_runtime_uncached(
         return _probe_failure(provider, connection_id, script_id, "STATUS_UNVERIFIED")
     clients = external_ingress_clients_from_payload(provider, payload, connection_id=connection_id)
     hostname = mapped_string(self_info, tuple(mapping.get("self_hostname_fields") or ()))
-    addresses = mapped_addresses(self_info, tuple(mapping.get("self_address_fields") or ()))
+    addresses = mapped_addresses(self_info, tuple(mapping.get("self_address_fields") or ()), mapping)
+    if addresses is None:
+        return _probe_failure(provider, connection_id, script_id, "STATUS_UNVERIFIED")
     state_field = str(mapping.get("self_state_field") or "state")
 
     return {

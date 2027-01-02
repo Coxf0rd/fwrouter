@@ -2573,7 +2573,7 @@ def _patch_runtime(monkeypatch) -> None:
     monkeypatch.setattr(runtime_service, "DEFAULT_DATAPLANE_ADAPTER", adapter)
     monkeypatch.setattr(dataplane_global_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
     monkeypatch.setattr(mihomo_adapter_module, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
-    monkeypatch.setattr(runtime_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
+    monkeypatch.setattr(runtime_service, "_cached_mihomo_health", _ReadyMihomoAdapter().health)
     monkeypatch.setattr(mihomo_config_service, "reconcile_mihomo_runtime", lambda *_args, **_kwargs: {"ok": True})
     monkeypatch.setattr(mihomo_config_service, "validate_mihomo_candidate_config", lambda **_kwargs: {"ok": True})
     import fwrouter_api.services.subscription_pipeline as subscription_pipeline_service

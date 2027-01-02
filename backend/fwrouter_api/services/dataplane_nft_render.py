@@ -40,7 +40,13 @@ from fwrouter_api.services.network_contract import (
     trusted_client_ipv4_nft_set,
     trusted_client_ipv6_nft_set,
 )
-from fwrouter_api.services.subject_taxonomy import subject_needs_transparent_policy
+from fwrouter_api.services.subject_taxonomy import EXTERNAL_INGRESS_SUBJECT_TYPES, subject_needs_transparent_policy
+
+
+class IngressPolicyConflictError(ValueError):
+    """IP-only rules and named counters require a unique owner."""
+
+    error_code = "INGRESS_POLICY_CONFLICT"
 
 
 class DockerPolicyConflictError(ValueError):
@@ -270,15 +276,25 @@ def render_owned_table_candidate(
         if subject_needs_transparent_policy(str(subject.get("subject_type") or ""))
     ]
 
+    source_owners: dict[str, bool] = {}
+    counter_owners: dict[str, bool] = {}
     for subject in traffic_counter_subjects:
         sid = subject.get("subject_id")
         slug = _traffic_counter_suffix(sid)
+        external = subject.get("subject_type") in EXTERNAL_INGRESS_SUBJECT_TYPES
+        if slug in counter_owners and (external or counter_owners[slug]):
+            raise IngressPolicyConflictError("External client counter has multiple owners.")
+        counter_owners[slug] = external
         counter_declarations.append(f'    counter cnt_{slug}_direct_tx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_direct_rx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_vpn_tx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_vpn_rx {{ }}')
 
         addresses = traffic_addresses(subject)
+        for address in addresses:
+            if address in source_owners and (external or source_owners[address]):
+                raise IngressPolicyConflictError("External client source address has multiple owners.")
+            source_owners[address] = external
         if not addresses:
             continue
         protocol = "ip6" if ":" in addresses[0] else "ip"

@@ -232,7 +232,13 @@ def _matcher_from_subject(subject: dict[str, Any]) -> dict[str, Any]:
 
 
 def _ip_matcher(candidate_ip: str, *, resolution_reason: str) -> dict[str, Any]:
-    parsed = ip_address(candidate_ip)
+    try:
+        parsed = ip_address(candidate_ip)
+    except ValueError:
+        return {"resolved": False, "match_key": None, "resolution_reason": "invalid_subject_ip"}
+    if getattr(parsed, "scope_id", None):
+        return {"resolved": False, "match_key": None, "resolution_reason": "invalid_subject_ip"}
+    candidate_ip = str(parsed)
     if parsed.version == 4:
         return {
             "resolved": True,

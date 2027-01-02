@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import subprocess
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,7 @@ from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.external_ingress import external_ingress_clients_from_script_result
 from fwrouter_api.services.external_source_observations import (
-    enabled_ingress_connections, external_subject_id, ingress_probe_enabled,
+    enabled_ingress_connections, external_subject_id, ingress_probe_enabled, provider_address,
 )
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.subject_taxonomy import (
@@ -314,7 +315,11 @@ def _external_ingress_records(
         if not item_connection_id:
             continue
         node_id = str(item.get("provider_node_id") or item.get("node_id") or item.get("id") or "").strip()
-        provider_ip = str(item.get("ip_address") or item.get(str(contract["identity_kind"])) or item.get("ip") or "").strip()
+        raw_ip = item.get("ip_address") or item.get(str(contract["identity_kind"])) or item.get("ip")
+        try:
+            provider_ip = provider_address(raw_ip) if raw_ip else ""
+        except ValueError:
+            continue
         hostname = str(item.get("hostname") or item.get("display_name") or item.get("name") or "").strip()
         stable = str(item.get("stable_key") or node_id or provider_ip or hostname).strip()
         if not stable:
@@ -339,7 +344,7 @@ def _external_ingress_records(
                     "source": item.get("source") or provider,
                     "provider": provider,
                     "connection_id": item_connection_id or None,
-                    "routing_hint": bool(item.get("routing_hint")),
+                    "routing_hint": item.get("routing_hint") is True,
                     "import_reason": item.get("import_reason"),
                     "collected_at": _utc_timestamp(),
                 },
@@ -542,9 +547,10 @@ def assign_external_subject_connection(
     return get_subject(new_id) or {}
 
 
-def _upsert_subject(record: SubjectInventoryRecord) -> bool:
-    with db_session() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+def _upsert_subject(record: SubjectInventoryRecord, *, transaction: sqlite3.Connection | None = None) -> bool:
+    with nullcontext(transaction) if transaction is not None else db_session() as connection:
+        if transaction is None:
+            connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             "SELECT subject_type, implementation_kind, metadata_json FROM subjects WHERE subject_id = ?",
             (record.subject_id,),
@@ -661,6 +667,7 @@ def _mark_missing_subjects(
     seen_subject_ids: set[str],
     *,
     connection_id: str | None = None,
+    transaction: sqlite3.Connection | None = None,
 ) -> int:
     runtime_state = INACTIVE_RUNTIME_BY_TYPE[subject_type]
     scoped_connection_id = str(connection_id or "").strip()
@@ -668,7 +675,7 @@ def _mark_missing_subjects(
         return 0
     subject_types = stored_subject_types_for_filter(subject_type)
     subject_type_placeholders = ", ".join("?" for _ in subject_types)
-    with db_session() as connection:
+    with nullcontext(transaction) if transaction is not None else db_session() as connection:
         if seen_subject_ids:
             placeholders = ", ".join("?" for _ in seen_subject_ids)
             query = f"""
@@ -1014,43 +1021,60 @@ def sync_subject_inventory(
     synced_counts: dict[str, int] = {}
     stale_counts: dict[str, int] = {}
     tombstoned_counts: dict[str, int] = {}
-    seen_by_type: dict[str, set[str]] = {}
     settings = get_settings()
-
-    refreshed_subject_types.update(refreshed_external_connections_by_type)
-    # Explicit host rows can supplement a snapshot but cannot establish
-    # absence when discovery was disabled or failed.
-
     for subject_type, records in records_by_type.items():
-        seen_subject_ids: set[str] = set()
-        seen_by_connection_id: dict[str, set[str]] = {}
-        accepted_count = 0
+        external = subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES
+        complete_ids = refreshed_external_connections_by_type.get(subject_type, set())
+        groups: dict[str, list[SubjectInventoryRecord]] = {key: [] for key in sorted(complete_ids)}
         for record in records:
-            if not _upsert_subject(record):
-                warnings.append({
-                    "source": "subject_inventory",
-                    "error_code": "SUBJECT_IDENTITY_CONFLICT",
-                    "message": "A subject identity collides with an existing subject owner.",
-                })
-                continue
-            accepted_count += 1
-            seen_subject_ids.add(record.subject_id)
-            record_connection_id = str(record.metadata.get("connection_id") or "").strip()
-            if record_connection_id:
-                seen_by_connection_id.setdefault(record_connection_id, set()).add(record.subject_id)
-        if subject_type in refreshed_subject_types:
-            scoped_connection_ids = refreshed_external_connections_by_type.get(subject_type) or set()
-            if scoped_connection_ids:
-                stale_counts[subject_type] = sum(
-                    _mark_missing_subjects(
-                        subject_type,
-                        seen_by_connection_id.get(connection_id, set()),
-                        connection_id=connection_id,
+            key = str(record.metadata.get("connection_id") or "") if external else ""
+            groups.setdefault(key, []).append(record)
+
+        accepted = 0
+        seen: set[str] = set()
+        for key, batch in groups.items():
+            # Only hold the lock during persistence. Even a verified empty response
+            # must still belong to the same enabled instance before retiring peers.
+            with db_session() if external else nullcontext() as transaction:
+                if external:
+                    from fwrouter_api.services.external_connections_registry import (
+                        _get_external_connection, collection_identity,
                     )
-                    for connection_id in scoped_connection_ids
-                )
-            else:
-                stale_counts[subject_type] = _mark_missing_subjects(subject_type, seen_subject_ids)
+
+                    transaction.execute("BEGIN IMMEDIATE")
+                    if key not in connections or (
+                        collection_identity(_get_external_connection(transaction, key))
+                        != collection_identity(connections[key])
+                    ):
+                        warnings.append({
+                            "source": key,
+                            "error_code": "EXTERNAL_INGRESS_SOURCE_CONFLICT",
+                            "message": "Connection changed during inventory. Previous observations retained.",
+                        })
+                        if key in sources and sources[key].get("connection_id") == key:
+                            sources[key].update(complete=False, peers_imported_count=0)
+                        continue
+
+                seen.clear()
+                for record in batch:
+                    # A conflicting identity is not evidence that the stored peer disappeared.
+                    seen.add(record.subject_id)
+                    if not _upsert_subject(record, transaction=transaction):
+                        warnings.append({
+                            "source": "subject_inventory",
+                            "error_code": "SUBJECT_IDENTITY_CONFLICT",
+                            "message": "A subject identity collides with an existing subject owner.",
+                        })
+                        continue
+                    accepted += 1
+                if key in complete_ids:
+                    stale_counts.setdefault(subject_type, 0)
+                    stale_counts[subject_type] += _mark_missing_subjects(
+                        subject_type, seen, connection_id=key, transaction=transaction,
+                    )
+
+        if subject_type in refreshed_subject_types:
+            stale_counts[subject_type] = _mark_missing_subjects(subject_type, seen)
             if settings.subject_inventory_tombstone_missing_system_subjects:
                 tombstoned = _tombstone_missing_system_subjects(
                     subject_type,
@@ -1058,8 +1082,7 @@ def sync_subject_inventory(
                 )
                 if tombstoned:
                     tombstoned_counts[subject_type] = tombstoned
-        synced_counts[subject_type] = accepted_count
-        seen_by_type[subject_type] = seen_subject_ids
+        synced_counts[subject_type] = accepted
 
     result = {
         "ok": not any(

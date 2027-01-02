@@ -271,7 +271,7 @@ def _patch_runtime(monkeypatch) -> None:
     monkeypatch.setattr(runtime_service, "DEFAULT_DATAPLANE_ADAPTER", adapter)
     monkeypatch.setattr(dataplane_global_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
     monkeypatch.setattr(apply_orchestrator_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
-    monkeypatch.setattr(runtime_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
+    monkeypatch.setattr(runtime_service, "_cached_mihomo_health", _ReadyMihomoAdapter().health)
     monkeypatch.setattr(
         runtime_service,
         "read_live_dataplane_payload",
@@ -1178,3 +1178,30 @@ def test_repeat_clear_without_override_preserves_pending_recovery(
                 assert connection.execute(
                     "SELECT 1 FROM apply_versions WHERE job_id=?", (job["job_id"],),
                 ).fetchone() is None
+
+
+def test_independent_ingress_networks_cannot_share_address_or_counter(mesh_ingress, isolated_host_observations):
+    from fwrouter_api.services.dataplane_nft_render import IngressPolicyConflictError, render_owned_table_candidate
+
+    def peer(key, address):
+        return {
+            "subject_id": key, "subject_type": "external_network_client",
+            "is_active": True, "dataplane_path": "direct",
+            "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "family": "ipv4", "value": address}},
+        }
+
+    first = peer("one:peer-a", "192.0.2.10")
+    other = peer("two:peer-a", "192.0.2.11")
+    manifest = {
+        "summary": {"global_mode": "direct"},
+        "global_preflight": {"vpn_contour": {}},
+        "subjects": [first, other],
+        "extra": {"rules_effective": {"rules": []}},
+    }
+    assert "cnt_two_peer_a_direct_tx" in render_owned_table_candidate(manifest)
+    for conflict in (peer("two:peer-a", "192.0.2.10"), peer("one-peer:a", "192.0.2.11")):
+        manifest["subjects"] = [first, conflict]
+        with pytest.raises(IngressPolicyConflictError):
+            render_owned_table_candidate(manifest)
+    manifest["extra"]["core_bypass"] = {"enabled": True}
+    assert "intentional bypass" in render_owned_table_candidate(manifest)

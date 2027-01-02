@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from typing import Any
 
 from fwrouter_api.adapters.runtimes.base import (
@@ -305,7 +306,10 @@ def _audit_registry_change(
         )
 
 
-def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
+def upsert_external_connection_record(
+    item: dict[str, Any], *, expected_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """When supplied, require the config used for validation. An empty dict means create only."""
     connection_id = _slugify_system_id(item.get("connection_id"))
     if not connection_id:
         from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
@@ -379,6 +383,20 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
         connection.execute("BEGIN IMMEDIATE")
         _validate_external_vpn_conflict(stored, connection=connection)
         previous = _get_external_connection(connection, connection_id)
+        if expected_config is not None and (
+            bool(previous) != bool(expected_config)
+            or (previous and any(
+                previous.get(field) != expected_config.get(field)
+                for field in ("connection_id", "created_at", *_AUDITED_CONFIG_FIELDS)
+            ))
+        ):
+            from fwrouter_api.services.ui_display_settings_common import ExternalConnectionValidationError
+
+            raise ExternalConnectionValidationError(
+                "EXTERNAL_CONNECTION_CHANGED",
+                "Connection changed while editing. Reload before retrying.",
+                {"connection_id": "conflict"},
+            )
         target = stored.get("replacement_target")
         if (stored.get("connection_type") == RUNTIME_ID_EXTERNAL_VPN and target
                 and (not previous or previous.get("replacement_target") != target
@@ -422,7 +440,7 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 replacement_target, location, address, integration_mode, refresh_mode,
                 enabled, value_json, created_at, updated_at, last_seen_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
             ON CONFLICT(connection_id) DO UPDATE SET
                 system_id = excluded.system_id,
                 label = excluded.label,
@@ -451,6 +469,7 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
                 stored["refresh_mode"],
                 1 if stored["enabled"] else 0,
                 _json_dumps(stored),
+                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"),
                 item.get("last_seen_at"),
             ),
         )
@@ -504,12 +523,12 @@ def upsert_external_connection_record(item: dict[str, Any]) -> dict[str, Any]:
             key for item in (previous, current) if (key := _selection_cache_key(item)) is not None
         })
     clear_live_probe_cache_for_connection(connection_id)
-    return get_external_connection(connection_id) or stored
+    return current
 
 
 def delete_external_connection_record(connection_id: str) -> bool:
     normalized = _slugify_system_id(connection_id)
-    if not normalized:
+    if not normalized or normalized != connection_id:
         return False
     with db_session() as connection:
         connection.execute("BEGIN IMMEDIATE")
