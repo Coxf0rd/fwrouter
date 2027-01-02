@@ -12,7 +12,7 @@ import tempfile
 import time
 from collections import deque
 from contextlib import asynccontextmanager, closing, contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
