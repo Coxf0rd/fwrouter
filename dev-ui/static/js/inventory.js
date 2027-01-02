@@ -30,7 +30,6 @@ import {
   has,
   isObj,
   invalid,
-  errorText,
   requireComplete,
   readOnly,
   readDenied,
@@ -92,6 +91,18 @@ const trafficValue = (bytes) => {
     ? `<span class="dim" title="${na()}">—</span>`
     : `<span class="weekly-traffic">${value}</span>`;
 };
+// Keep the reason, not the translated text captured by the rejected request.
+function inventoryFailure() {
+  if (feedback === "denied") return t("inventoryDenied");
+  const reason = feedback === "partial"
+    ? t("inventoryPartial")
+    : feedback === "older"
+      ? t("inventoryOlder")
+      : feedback === "invalid"
+        ? t("inventoryInvalid")
+        : t("inventoryFailed");
+  return reason + (loaded ? " · " + t("inventoryStale") : "");
+}
 const currentText = () =>
   !api
     ? l(
@@ -99,13 +110,13 @@ const currentText = () =>
         "Demo · all devices, including inactive ones",
       )
     : !has("getInventory")
-      ? l("API инвентаря не подключён", "Inventory API is not connected")
+      ? t("inventoryDisconnected")
       : busy
-        ? l("Загрузка инвентаря…", "Loading inventory…") +
+        ? t("inventoryLoading") +
           (readOnly && loaded && feedback
-            ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
+            ? " · " + t("inventoryStale")
             : "")
-        : feedback || (!loaded ? na() : "");
+        : feedback ? inventoryFailure() : !loaded ? na() : "";
 function deviceEditable(row) {
   return (
     !readOnly && row.editable !== false && (!api || (row.id && has("updateInventoryDevice")))
@@ -303,6 +314,7 @@ const filters = [
     test: (r, value) => snapshotEgress(r) === value,
   }] : []),
 ];
+const countsKnown = () => !readDenied("inventory") && (!readOnly || (loaded && !busy && !feedback));
 const deviceTables = Object.fromEntries(
   [false, true].map((settings) => [
     settings ? "settings" : "admin",
@@ -324,7 +336,7 @@ const deviceTables = Object.fromEntries(
       onRender: settings
         ? undefined
         : ({ count }) =>
-            ($("deviceCount").textContent = t("shown") + " " + (readDenied("inventory") ? "—" : count)),
+            ($("deviceCount").textContent = t("shown") + " " + (countsKnown() ? count : "—")),
     }),
   ]),
 );
@@ -340,12 +352,12 @@ export function renderDevices(settings = false) {
   const list = rows.filter(
     (row) => current === "all" || row.category === current,
   );
-  const countsKnown = !readDenied("inventory") && (!readOnly || (loaded && !busy && !feedback));
+  const known = countsKnown();
   const tabs = $(settings ? "settingsClientTabs" : "deviceTabs");
   tabs.innerHTML = (settings ? ["all", ...inventoryMenu] : menu.slice(0, -1))
     .map(
       (k) =>
-        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${countsKnown ? rows.filter((r) => k === "all" || r.category === k).length : "—"}</span></button>`,
+        `<button type="button" class="${k === current ? "is-active" : ""}" aria-pressed="${k === current}" data-cat="${k}">${icon(cats[k] ?? "box")}${k === modulesKey ? t("modules") : clientGroupLabel(k)}<span class="seg__count">${known ? rows.filter((r) => k === "all" || r.category === k).length : "—"}</span></button>`,
     )
     .join("");
   const table = $(settings ? "settingsClientsWrap" : "adminDevicesWrap");
@@ -382,15 +394,16 @@ export function renderDevices(settings = false) {
                 ? "loading"
                 : "ready",
     stale: !!feedback && !!loaded,
+    preservePage: readOnly && loaded && (busy || !!feedback),
   });
   if (settings)
     $("inventoryStatus").textContent =
       readOnly && withModules && modules.failed
-        ? currentText() || l("Сведения о модулях недоступны.", "Module details unavailable.")
+        ? currentText() || t("modulesUnavailable")
         : !readOnly && current === modulesKey ? "" : currentText();
   else
     $("adminInventorySource").textContent = api
-      ? currentText() || l("Инвентарь FWRouter", "FWRouter inventory")
+      ? currentText() || t("inventorySource")
       : t("inventoryDemo");
   if (!settings)
     $("adminInventorySource")
@@ -405,8 +418,9 @@ export function renderDevices(settings = false) {
         !(button === "settingsClientsRefresh" && modules.available));
     $(button).title =
       api && !has("getInventory") && !modules.available
-        ? l("API инвентаря не подключён", "Inventory API is not connected")
-        : "";
+        ? t("inventoryDisconnected")
+        : t("refresh");
+    $(button).setAttribute("aria-label", $(button).title);
     showPending(
       $(button),
       busy || (button === "settingsClientsRefresh" && modules.loading),
@@ -477,15 +491,15 @@ export function loadInventory(internal = false) {
   if (!readOnly) feedback = "";
   renderBoth();
   readTask = (async () => {
-    let confirmedInventory = false;
+    let confirmedInventory = false, failure = "unavailable";
     try {
-      const result = requireComplete(
-        await api.getInventory({ includeInactive: true }),
-        readOnly,
-      );
+      const result = await api.getInventory({ includeInactive: true });
+      failure = result?.complete === false ? "partial" : "invalid";
+      requireComplete(result, readOnly);
       if (
         !Array.isArray(result?.items) ||
-        result.items.some((r) => !isObj(r) || typeof r.name !== "string")
+        result.items.some((r) => !isObj(r) || typeof r.name !== "string" ||
+          (readOnly && (!r.name.trim() || (r.active != null && typeof r.active !== "boolean"))))
       )
         throw invalid();
       const ids = result.items
@@ -493,14 +507,12 @@ export function loadInventory(internal = false) {
         .filter((id) => typeof id === "string" && id.trim());
       if (new Set(ids).size !== ids.length || (readOnly && ids.length !== result.items.length))
         throw invalid();
-      if (
-        Number.isSafeInteger(result.revision) &&
-        revision !== null &&
-        result.revision < revision
-      )
-        throw new Error(
-          l("Получен более старый снимок.", "An older snapshot was received."),
-        );
+      if (readOnly && Object.hasOwn(result, "revision") &&
+          (!Number.isSafeInteger(result.revision) || result.revision < 0)) throw invalid();
+      if (Number.isSafeInteger(result.revision) && revision !== null && result.revision < revision) {
+        failure = "older";
+        throw invalid();
+      }
       if (Number.isSafeInteger(result.revision)) revision = result.revision;
       rows = result.items.map((row) => ({
         ...row,
@@ -526,7 +538,7 @@ export function loadInventory(internal = false) {
         rows = null;
         loaded = false;
         revision = null;
-        feedback = l("Инвентарь недоступен.", "Inventory unavailable.");
+        feedback = "denied";
         if (e?.status === 401 || e?.status === 403) {
           deviceTables.admin.clearSearch();
           deviceTables.settings.clearSearch();
@@ -535,12 +547,7 @@ export function loadInventory(internal = false) {
         clearModuleSelection();
         return false;
       }
-      feedback =
-        l("Не удалось считать устройства: ", "Could not load devices: ") +
-        errorText(e) +
-        (loaded
-          ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
-          : "");
+      feedback = failure;
       return false;
     } finally {
       busy = false;

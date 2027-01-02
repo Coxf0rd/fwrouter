@@ -1,10 +1,11 @@
 import { $ } from "./dom.js";
 import { t } from "./i18n.js";
 import { state } from "./state.js";
+import { dateLocale } from "../locales/index.js";
 let updated = document.documentElement.dataset.readOnly === "true" ? null : new Date();
 const activity = new EventTarget();
 const time = () =>
-  updated.toLocaleTimeString(state.locale === "ru" ? "ru-RU" : "en-GB", {
+  updated.toLocaleTimeString(dateLocale(state.locale), {
     hour12: false,
   });
 export const subscribeToActivity = (listener) =>

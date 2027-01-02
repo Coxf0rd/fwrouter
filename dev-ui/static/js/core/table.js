@@ -84,7 +84,8 @@ export function createTable({
   let options = { rows: [], phase: "idle" },
     sort = null,
     query = "",
-    page = 0;
+    page = 0,
+    shownPage = 0;
   const activeFilters = Object.create(null);
   let host, bar, pager;
   function init() {
@@ -113,7 +114,7 @@ export function createTable({
     pager.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-table-page]");
       if (!btn) return;
-      page += Number(btn.dataset.tablePage);
+      page = shownPage + Number(btn.dataset.tablePage);
       draw();
     });
     if (bar) {
@@ -167,8 +168,10 @@ export function createTable({
       sort?.dir,
     );
     const count = Math.ceil(ordered.length / pageSize);
-    page = Math.max(0, Math.min(page, Math.max(0, count - 1)));
-    const showing = ordered.slice(page * pageSize, (page + 1) * pageSize);
+    // A pending snapshot may temporarily hide every match for an activity filter.
+    shownPage = Math.max(0, Math.min(page, Math.max(0, count - 1)));
+    if (!options.preservePage) page = shownPage;
+    const showing = ordered.slice(shownPage * pageSize, (shownPage + 1) * pageSize);
     if (bar) {
       bar.hidden =
         rows.length < minRowsForControls &&
@@ -232,7 +235,7 @@ export function createTable({
     pager.innerHTML =
       count < 2
         ? ""
-        : `<span class="mono">${page * pageSize + 1}–${page * pageSize + showing.length} / ${ordered.length}</span><div><button type="button" class="btn icon-btn" data-table-page="-1" aria-label="${l("Предыдущая страница", "Previous page")}" ${page === 0 ? "disabled" : ""}>‹</button> <button type="button" class="btn icon-btn" data-table-page="1" aria-label="${l("Следующая страница", "Next page")}" ${page + 1 >= count ? "disabled" : ""}>›</button></div>`;
+        : `<span class="mono">${shownPage * pageSize + 1}–${shownPage * pageSize + showing.length} / ${ordered.length}</span><div><button type="button" class="btn icon-btn" data-table-page="-1" aria-label="${l("Предыдущая страница", "Previous page")}" ${shownPage === 0 ? "disabled" : ""}>‹</button> <button type="button" class="btn icon-btn" data-table-page="1" aria-label="${l("Следующая страница", "Next page")}" ${shownPage + 1 >= count ? "disabled" : ""}>›</button></div>`;
     if (focusKey) {
       const next = [
         ...host.querySelectorAll("[data-table-sort],[data-focus-key]"),

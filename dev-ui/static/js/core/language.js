@@ -1,10 +1,10 @@
 import { $ } from "./dom.js";
 import { t } from "./i18n.js";
 import { state, save } from "./state.js";
+import { locales, supported } from "../locales/index.js";
 
-const languages = { ru: "Русский", en: "English" };
 export function renderLanguage() {
-  const name = languages[state.locale] ?? languages.ru;
+  const name = t("languageName");
   $("localeName").textContent = name;
   $("localeName").lang = state.locale;
   $("localeToggle").setAttribute("aria-label", `${t("language")}: ${name}`);
@@ -19,6 +19,17 @@ export function setupLanguage(onChange) {
   const trigger = $("localeToggle"),
     picker = $("languagePicker"),
     options = $("languageOptions");
+  for (const tag of Object.keys(locales)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "language-option";
+    button.dataset.locale = button.lang = tag;
+    const name = document.createElement("strong"), code = document.createElement("small");
+    name.textContent = t("languageName", tag);
+    code.textContent = tag.toUpperCase();
+    button.append(name, code);
+    options.append(button);
+  }
   function toggle(open, restore = false) {
     options.hidden = !open;
     trigger.setAttribute("aria-expanded", open);
@@ -28,7 +39,7 @@ export function setupLanguage(onChange) {
   trigger.onclick = () => toggle(options.hidden);
   options.onclick = (e) => {
     const locale = e.target.closest("[data-locale]")?.dataset.locale;
-    if (!Object.hasOwn(languages, locale)) return;
+    if (!supported(locale)) return;
     state.locale = locale;
     save();
     toggle(false, true);

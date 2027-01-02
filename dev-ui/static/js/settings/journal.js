@@ -1,7 +1,7 @@
 import { reportRead, showPending } from "../core/interaction.js";
 import { loadSubscriptions } from "./subscriptions.js";
 import { $, esc } from "../core/dom.js";
-import { t, tr as l } from "../core/i18n.js";
+import { t, formatMessage, tr as l } from "../core/i18n.js";
 import {
   api,
   has,
@@ -124,6 +124,16 @@ export function filterEvents(events, tab, level, query) {
       ),
   );
 }
+function journalFailure(view) {
+  if (!view.journalError) return "";
+  if (view.journalError === "denied") return l("Журнал недоступен.", "Journal unavailable.");
+  const reason = view.journalError === "unsupported"
+    ? l("Эта версия API не поддерживает отдельную выборку аудита.",
+        "This API version does not support a separate audit window.")
+    : readOnly ? l("Не удалось обновить журнал.", "Could not refresh the journal.")
+      : l("Не удалось обновить журнал: ", "Could not refresh the journal: ") + view.journalError;
+  return reason + (view.liveEvents ? " · " + t("inventoryStale") : "");
+}
 function renderJournalTable() {
   const { liveEvents, receivedAt, journalBusy, journalError } = currentJournalWindow();
   const q = $("adminEventsSearch").value,
@@ -144,12 +154,9 @@ function renderJournalTable() {
           (readOnly && journalError && liveEvents
             ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
             : "")
-        : journalError;
+        : journalFailure(currentJournalWindow());
   const counts = readOnly && liveEvents
-    ? l(
-        `В выборке: ${liveEvents.length}. По фильтрам: ${rows.length}. Фильтры и страницы — только в этой выборке.`,
-        `Bounded snapshot: ${liveEvents.length}. Matching entries: ${rows.length}. Filters and pages cover this snapshot only.`,
-      )
+    ? formatMessage("journalCounts", { total: liveEvents.length, shown: rows.length })
     : "";
   const receipt = readOnly && receivedAt !== null
     ? l("Выборка получена: ", "Snapshot received: ") + utcLabel(new Date(receivedAt).toISOString())
@@ -196,17 +203,17 @@ export async function loadJournal() {
   const audit = auditSelected(), view = currentJournalWindow();
   if (!has("getEvents") || view.journalBusy) return;
   const scope = journalScope;
+  let failure = "failed";
   view.journalBusy = true;
   if (!readOnly) view.journalError = "";
   renderJournalTable();
   try {
     const result = requireComplete(await (audit ? api.getEvents({ window: "audit" }) : api.getEvents()), readOnly);
     if (scope !== journalScope) return false;
-    if (audit && result.window !== "audit")
-      throw new Error(l(
-        "Эта версия API не поддерживает отдельную выборку аудита.",
-        "This API version does not support a separate audit window.",
-      ));
+    if (audit && result.window !== "audit") {
+      failure = "unsupported";
+      throw invalid();
+    }
     const rows = result?.items;
     if (
       !Array.isArray(rows) ||
@@ -240,19 +247,14 @@ export async function loadJournal() {
         cached.liveEvents = null;
         cached.receivedAt = null;
         cached.revision = null;
-        cached.journalError = l("Журнал недоступен.", "Journal unavailable.");
+        cached.journalError = "denied";
       }
       const search = $("adminEventsSearch");
       search.value = search.defaultValue = "";
       journalTable.firstPage();
       return false;
     }
-    view.journalError =
-      l("Не удалось обновить журнал: ", "Could not refresh the journal: ") +
-      errorText(e) +
-      (view.liveEvents
-        ? " · " + l("Показаны устаревшие данные.", "Showing stale data.")
-        : "");
+    view.journalError = readOnly ? failure : errorText(e);
     return false;
   } finally {
     view.journalBusy = false;
@@ -312,7 +314,7 @@ export function setupJournal() {
     const view = currentJournalWindow();
     const ok = await loadJournal();
     if (ok !== undefined)
-      notify(ok ? l("Журнал обновлён", "Journal refreshed") : view.journalError, {
+      notify(ok ? l("Журнал обновлён", "Journal refreshed") : journalFailure(view), {
         kind: ok ? "success" : "error",
       });
   };

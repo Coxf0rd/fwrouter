@@ -2070,6 +2070,8 @@
     syncSettingsClientTabs();
     const tab = settingsClientsTab;
     const cacheEntry = getInventoryCacheEntry(tab);
+    // An aborted tab can still own an unsettled promise in both caches.
+    const superseded = cacheEntry.promise && cacheEntry.sequence !== settingsInventoryRequestSeq;
     if (!opts.force && cacheEntry.payload) {
       renderSettingsInventoryPayload(cacheEntry.payload);
       if (cacheEntry.payload.items?.some((item) => item?.health?.reason === "HEALTH_EVIDENCE_NOT_LOADED")) {
@@ -2077,7 +2079,7 @@
       }
       clearDynamicStatus("settingsClientsState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.inventory)) return cacheEntry.payload;
-      if (cacheEntry.promise) return cacheEntry.promise;
+      if (cacheEntry.promise && !superseded) return cacheEntry.promise;
       setText("settingsClientsState", t("status.refreshing"));
     }
     if (tab === "connections") {
@@ -2086,8 +2088,9 @@
       clearDynamicStatus("settingsClientsState");
       return;
     }
-    if (!opts.force && cacheEntry.promise) return cacheEntry.promise;
+    if (!opts.force && cacheEntry.promise && !superseded) return cacheEntry.promise;
     const seq = ++settingsInventoryRequestSeq;
+    cacheEntry.sequence = seq;
     if (settingsInventoryAbortController) {
       settingsInventoryAbortController.abort();
     }
@@ -2106,7 +2109,7 @@
             limit: 200,
             include_inactive: true,
             live_observations: includeLiveObservations,
-            force: Boolean(opts.force),
+            force: Boolean(opts.force || superseded),
             signal: settingsInventoryAbortController.signal,
           })
           : fetchApiV2(
@@ -2115,9 +2118,18 @@
           )
       )));
       if (seq !== settingsInventoryRequestSeq) return;
-      const payload = {
-        items: responses.flatMap((data) => (Array.isArray(data.items) ? data.items : [])),
-      };
+      if (responses.some((data) => !Array.isArray(data?.items) || data.complete === false)) {
+        throw new Error(t("settings.inventory.invalid_snapshot"));
+      }
+      const payload = { items: responses.flatMap((data) => data.items) };
+      const ids = new Set();
+      for (const item of payload.items) {
+        const id = item?.subject_id;
+        if (typeof id !== "string" || !id.trim() || ids.has(id)) {
+          throw new Error(t("settings.inventory.invalid_snapshot"));
+        }
+        ids.add(id);
+      }
       setCachePayload(cacheEntry, payload);
       // Returning to a fresh cached tab does not advance the request sequence.
       if (settingsClientsTab !== tab) return payload;
@@ -2128,23 +2140,21 @@
       }
       return payload;
     })();
-    cacheEntry.promise = request.finally(() => {
-      cacheEntry.promise = null;
-    });
-
-    try {
-      return await cacheEntry.promise;
-    } catch (e) {
-      if (e?.name === "AbortError") return;
-      if (seq !== settingsInventoryRequestSeq || settingsClientsTab !== tab) return;
+    const pending = request.catch((e) => {
+      if (e?.name === "AbortError" || seq !== settingsInventoryRequestSeq) return;
+      cacheEntry.payload = null;
+      cacheEntry.loadedAt = 0;
+      dataStore?.invalidate?.(["settingsInventory"]);
+      if (settingsClientsTab !== tab) return;
       settingsInventoryItems = [];
       renderSettingsClients();
       setText("settingsClientsState", t("status.error_prefix", { message: actionMessage(e) }));
-    } finally {
-      if (seq === settingsInventoryRequestSeq) {
-        settingsInventoryAbortController = null;
-      }
-    }
+    }).finally(() => {
+      if (cacheEntry.promise === pending) cacheEntry.promise = null;
+      if (seq === settingsInventoryRequestSeq) settingsInventoryAbortController = null;
+    });
+    cacheEntry.promise = pending;
+    return pending;
   }
 
   async function loadSettingsWorkspace() {

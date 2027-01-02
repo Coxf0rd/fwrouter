@@ -37,6 +37,7 @@ import {
   loadInitialEgress,
   loadEgress,
 } from "./admin/egress.js";
+import { renderClientDetails } from "./settings/client-details.js";
 import { setupInventory, renderDevices, loadInventory, loadInitialInventory } from "./inventory.js";
 import {
   setupJournal,
@@ -83,12 +84,15 @@ function render() {
   document
     .querySelectorAll("[data-title]")
     .forEach((e) => (e.title = t(e.dataset.title)));
+  document.querySelectorAll("[data-aria]").forEach((el) =>
+    el.setAttribute("aria-label", t(el.dataset.aria)));
   renderLanguage();
   $("trafficToggle").setAttribute("aria-label", t("trafficTitle"));
   switchView();
   renderRouting();
   renderDevices();
   renderDevices(true);
+  renderClientDetails();
   renderEvents();
   renderTools();
   renderProxies();

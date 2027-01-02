@@ -1,4 +1,4 @@
-import { tr as l } from "./i18n.js";
+import { formatMessage, tr as l } from "./i18n.js";
 import { api, has, isObj, observationTime, readOnly, recordRead, readDenied } from "./backend.js";
 import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
@@ -177,8 +177,7 @@ export function monthlyStatus(data) {
           : l("Последний сбор: ", "Last collection: ")) + monthlyStamp(lastCollectedAt)
       : "",
     Number.isSafeInteger(retentionMonths) && retentionMonths > 0
-      ? l(`Хранение в системе учёта: до ${retentionMonths} мес.`,
-          `Accounting retention: up to ${retentionMonths} months`) : "",
+      ? formatMessage("accountingRetention", { months: retentionMonths }) : "",
     limit,
   ].filter(Boolean).join(" · ");
 }
@@ -226,8 +225,7 @@ function renderMonthlyTraffic() {
   const items = readOnly ? filterMonthlyRows(rows) : rows;
   status.textContent = monthlyStatus(monthlySnapshot);
   if (readOnly)
-    status.textContent += l(` · Показано строк: ${items.length} из ${rows.length}`,
-                            ` · Rows shown: ${items.length} of ${rows.length}`);
+    status.textContent += " · " + formatMessage("rowsShown", { shown: items.length, total: rows.length });
   if (!items.length) {
     table.innerHTML = empty(l("В этой выборке нет строк.", "No rows in this snapshot."));
     return;

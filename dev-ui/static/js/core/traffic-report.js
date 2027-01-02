@@ -1,5 +1,5 @@
 import { $, esc } from "./dom.js";
-import { tr as l } from "./i18n.js";
+import { formatMessage, tr as l } from "./i18n.js";
 import { invalid, isObj, observationTime, readOnly } from "./backend.js";
 import { formatBytes, na, stamp, text } from "./format.js";
 import { showPending } from "./interaction.js";
@@ -10,10 +10,8 @@ export const weekOptions = Object.freeze(
   Array.from({ length: 12 }, (_, i) => i + 1),
 );
 export function weekLabel(n) {
-  return l(
-    `${n} ${n === 1 ? "неделя" : n < 5 ? "недели" : "недель"}`,
-    `${n} ${n === 1 ? "week" : "weeks"}`,
-  );
+  const form = new Intl.PluralRules(state.locale).select(n);
+  return formatMessage("week_" + form, { n });
 }
 export const granularity = (weeks) => (weeks <= 4 ? "day" : "week");
 export const bytes = (v) =>

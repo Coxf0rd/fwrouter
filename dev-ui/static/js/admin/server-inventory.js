@@ -607,6 +607,12 @@ function selectionNote(s) {
     );
   return "";
 }
+function serverFeedback() {
+  if (!readOnly || !loadError) return feedback;
+  if (readDenied("servers")) return l("Сведения о серверах недоступны.", "Server data unavailable.");
+  return l("Не удалось обновить серверы.", "Could not refresh servers.") +
+    (stale ? " · " + t("inventoryStale") : "");
+}
 export function renderServerInventory() {
   const inventory = view(),
     s = readOnly && stale ? null : inventory,
@@ -668,7 +674,7 @@ export function renderServerInventory() {
           ? readOnly && stale
             ? l("Чтение серверов… Данные устарели.", "Loading servers… Stale data.")
             : l("Чтение серверов…", "Loading servers…")
-          : feedback,
+          : serverFeedback(),
     remote && !op
       ? l(
           "Backend применяет выбор. Обновите список, чтобы проверить результат.",
@@ -793,11 +799,10 @@ export async function loadServerInventory() {
       revision = null;
       stale = false;
       if (e?.status === 401 || e?.status === 403) serverTable.clearSearch();
-      feedback = l("Сведения о серверах недоступны.", "Server data unavailable.");
       return false;
     }
     stale = !!snapshot;
-    feedback =
+    if (!readOnly) feedback =
       l("Не удалось обновить серверы: ", "Could not refresh servers: ") +
       safeError(e) +
       (stale
@@ -1036,7 +1041,7 @@ export function setupServerInventory() {
         notify(
           ok
             ? l("Список серверов обновлён", "Server list refreshed")
-            : feedback,
+            : serverFeedback(),
           { kind: ok ? "success" : "error" },
         );
     } else {

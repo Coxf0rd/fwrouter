@@ -23,7 +23,7 @@
           <div><strong>FWRouter</strong><small>VPN ROUTER</small></div></a
         >
         <div class="nav-label" data-t="workspace">Рабочая область</div>
-        <nav class="nav-seg" aria-label="Разделы">
+        <nav class="nav-seg" data-aria="navigation" aria-label="Разделы">
           <button class="nav-btn is-active" type="button" data-view="admin">
             <svg class="icon" aria-hidden="true">
               <use href="./static/img/icons.svg#i-dashboard" /></svg
@@ -110,23 +110,6 @@
                 <div class="language-caption" data-t="language">
                   Язык интерфейса
                 </div>
-                <button
-                  type="button"
-                  class="language-option"
-                  data-locale="ru"
-                  lang="ru"
-                  aria-pressed="true"
-                >
-                  <strong>Русский</strong><small>RU</small></button
-                ><button
-                  type="button"
-                  class="language-option"
-                  data-locale="en"
-                  lang="en"
-                  aria-pressed="false"
-                >
-                  <strong>English</strong><small>EN</small>
-                </button>
               </div>
             </div>
           </div>
@@ -192,7 +175,7 @@
                     class="seg mode-seg"
                     id="adminModeSeg"
                     role="group"
-                    aria-label="Режим маршрутизации"
+                    data-aria="routeMode" aria-label="Режим маршрутизации"
                   >
                     <button id="adminModeDirectBtn" data-mode="DIRECT" disabled>
                       <svg class="icon" aria-hidden="true">
@@ -486,7 +469,7 @@
                   class="seg device-tabs"
                   id="deviceTabs"
                   role="group"
-                  aria-label="Категории устройств"
+                  data-aria="deviceCategories" aria-label="Категории устройств"
                 ></div>
                 <div class="table-scroll" id="adminDevicesWrap"></div>
                 <div class="card-footer">
@@ -538,7 +521,7 @@
                 <div
                   class="seg journal-tabs"
                   id="settingsSourceTabs"
-                  aria-label="Журнал и инструменты"
+                  data-aria="journalTools" aria-label="Журнал и инструменты"
                 ></div>
                 <div
                   class="inventory-status note table-load-status"
@@ -897,7 +880,7 @@
                   class="seg device-tabs"
                   id="settingsClientTabs"
                   role="group"
-                  aria-label="Категории инвентаря"
+                  data-aria="inventoryCategories" aria-label="Категории инвентаря"
                 ></div>
                 <div
                   id="inventoryStatus"
@@ -997,7 +980,7 @@
             <section class="card report-panel monthly-traffic" id="monthlyTrafficPanel" hidden>
               <div class="split report-panel-head">
                 <h3 data-t="monthlyTrafficTitle">Трафик по календарным месяцам</h3>
-                <button id="monthlyTrafficRefresh" class="btn icon-btn" type="button" data-title="refreshMonthlyTraffic" aria-label="Обновить месячную статистику">
+                <button id="monthlyTrafficRefresh" class="btn icon-btn" type="button" data-title="refreshMonthlyTraffic" data-aria="refreshMonthlyTraffic" aria-label="Обновить месячную статистику">
                   <svg class="icon" aria-hidden="true"><use href="./static/img/icons.svg#i-refresh" /></svg>
                 </button>
               </div>

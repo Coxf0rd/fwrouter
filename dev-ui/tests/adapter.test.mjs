@@ -490,7 +490,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
         classList: { toggle() {} }, setAttribute() {}, removeAttribute() {}, toggleAttribute() {},
       });
       const table = () => ({
-        before(bar) { this.bar = bar; }, after() {},
+        before(bar) { this.bar = bar; }, after(pager) { this.pager = pager; },
         addEventListener(type, handler) { this[type] = handler; },
         contains: () => false, setAttribute() {},
       });
@@ -509,6 +509,23 @@ test("read-only views interpret the actual facade projections", async (t) => {
         dataset: {}, contains: () => false, querySelector: () => ({}),
         addEventListener(type, handler) { this[type] = handler; },
       });
+      const { setupLanguage, renderLanguage } = await import("../static/js/core/language.js");
+      const { locales } = await import("../static/js/locales/index.js");
+      const options = [];
+      elements.localeName = {};
+      elements.languagePicker = { addEventListener() {} };
+      elements.localeToggle = { ...button(), focus() {} };
+      elements.languageOptions = { ...button(), append: (b) => options.push(b), querySelectorAll: () => options };
+      const create = document.createElement, listen = document.addEventListener;
+      document.createElement = () => ({ ...button(), dataset: {}, append() {} });
+      document.addEventListener = () => {};
+      setupLanguage(() => { renderLanguage(); renderDevices(); renderDevices(true); });
+      document.createElement = create;
+      document.addEventListener = listen;
+      const changeLanguage = (locale) => elements.languageOptions.onclick({
+        target: { closest: () => options.find((b) => b.dataset.locale === locale) },
+      });
+      assert.deepEqual(options.map((b) => b.lang), Object.keys(locales));
       const filter = (value, tableFilter = "status") =>
         settings.bar.change({ target: { dataset: { tableFilter }, value } });
       const client = { id: "c", name: "LAN-client", category: "lan", active: true };
@@ -540,7 +557,9 @@ test("read-only views interpret the actual facade projections", async (t) => {
           })),
         ], types: [], complete: true,
       } });
-      replies.push(full, json({ ok: true, data: { items, complete: false } }),
+      let finishFirst;
+      replies.push(new Promise((resolve) => { finishFirst = resolve; }),
+        json({ ok: true, data: { items, complete: false } }),
         json({ ok: true, data: { items: [client, client], complete: true } }), full,
         modules, json(null, 503), modules);
       const inventoryTabs = [elements.deviceTabs, elements.settingsClientTabs];
@@ -564,7 +583,18 @@ test("read-only views interpret the actual facade projections", async (t) => {
       const first = loadInitialInventory();
       assertUnknownCounts();
       assert.equal(loadInitialInventory(), first);
+      changeLanguage("en");
+      assert.equal(elements.localeName.textContent, "English");
+      assert.match(elements.inventoryStatus.textContent, /Loading inventory/);
+      assert.match(elements.settingsClientsRefresh.title, /Refresh/);
+      assert.match(settings.innerHTML, /Loading data/);
+      assert.match(elements.deviceCount.textContent, /—/);
+      assert.equal(loadInventory(), first);
+      finishFirst(full);
       assert.equal(await first, true);
+      assert.match(settings.innerHTML, />Active</);
+      assert.doesNotMatch(settings.innerHTML, /Активен/);
+      changeLanguage("ru");
       assert.equal(loadInitialInventory(), undefined);
       assert.match(admin.innerHTML, /badge green/);
       assertConfirmedCounts();
@@ -589,6 +619,11 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null, "Pending inventory is unclassified");
       assert.equal(await partial, false);
+      changeLanguage("en");
+      assert.match(elements.inventoryStatus.textContent, /Only part.*Showing stale data/);
+      assert.match(elements.deviceCount.textContent, /—/);
+      changeLanguage("ru");
+      assert.match(elements.inventoryStatus.textContent, /часть инвентаря.*устаревшие/);
       assertUnknownCounts();
       assert.equal(settings.innerHTML.match(egressCells), null);
       assert.doesNotMatch(settings.innerHTML, /badge green/);
@@ -610,7 +645,10 @@ test("read-only views interpret the actual facade projections", async (t) => {
       assert.equal(await loadModules(), true);
       renderDevices(true);
       assert.match(settings.innerHTML, /data-inventory-module="m"/);
-      assert.equal(await loadModules(), false);
+      const refreshingModules = loadModules();
+      renderDevices(true);
+      assert.doesNotMatch(settings.innerHTML, /data-inventory-module|badge green/);
+      assert.equal(await refreshingModules, false);
       const reread = loadModules();
       assert.equal(moduleInventoryState().failed, true);
       renderDevices(true);
@@ -623,6 +661,29 @@ test("read-only views interpret the actual facade projections", async (t) => {
       renderDevices(true);
       filter("module:active");
       assert.match(settings.innerHTML, /data-inventory-module="m"/);
+
+      // A filtered page can have no visible matches while activity is unconfirmed.
+      const many = Array.from({ length: 25 }, (_, i) => ({ ...client, id: "p" + i, name: "LAN-" + i }));
+      const inventoryPage = (revision, items) => json({ ok: true, data: { revision, items, complete: true } });
+      replies.push(inventoryPage(5, many), inventoryPage(4, many), inventoryPage(6, [{ ...client, active: "false" }]),
+        json(null, 503), inventoryPage(6, many), inventoryPage(7, items));
+      filter("deviceActive");
+      assert.equal(await loadInventory(), true);
+      settings.pager.click({ target: { closest: () => ({ dataset: { tablePage: "1" } }) } });
+      assert.match(settings.innerHTML, /LAN-24/);
+      for (const reason of [/более старый/, /Некорректный/, /Не удалось загрузить/]) {
+        assert.equal(await loadInventory(), false);
+        assert.match(elements.inventoryStatus.textContent, reason);
+        assert.doesNotMatch(settings.innerHTML, /badge green/);
+      }
+      const pageRetry = loadInventory();
+      changeLanguage("en");
+      assert.equal(await pageRetry, true);
+      assert.match(settings.innerHTML, /LAN-24/);
+      assert.match(settings.innerHTML, />Active</);
+      changeLanguage("ru");
+      filter("module:active");
+      assert.equal(await loadInventory(), true);
 
       // Reuse the same table hosts: createTable keeps them once mounted.
       const { readDenied } = await import("../static/js/core/backend.js");
@@ -1775,6 +1836,7 @@ test("read-only views interpret the actual facade projections", async (t) => {
       ...Array(6).fill("/api/v2/ui-next/api/traffic-monthly"),
       ...Array(4).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       ...Array(3).fill("/api/v2/ui-next/api/modules"),
+      ...Array(6).fill("/api/v2/ui-next/api/inventory?includeInactive=true"),
       // Access lifecycle, selection states, then three latency-window reads.
       ...Array(6 + 9 + 3).fill("/api/v2/ui-next/api/servers"),
       // Access lifecycle, restricted sources, counted sources and empty sources.

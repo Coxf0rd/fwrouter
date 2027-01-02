@@ -737,7 +737,7 @@ async function lanDraftCases() {
     '  pick: toggleSettingsTrafficChoice, toggle: toggleSettingsVisibility, load: loadSettingsWorkspace,',
     '  tab(value, options) { settingsClientsTab = value; return loadSettingsInventory(options); },',
     '  system: () => settingsSystemVisibility.docker,',
-    '  pending: () => getInventoryCacheEntry("all").promise };',
+    '  pending: (tab = "all") => getInventoryCacheEntry(tab).promise };',
   ].join("\n"))(document, window, wrap, fetchApiV2, errors);
 
   api.render({ items: [{ ...a }, { ...lan }] });
@@ -1059,15 +1059,50 @@ async function lanDraftCases() {
   release({ items: [{ ...external, alias: "Updated" }] });
   await active;
   assert.strictEqual(row("C").alias.value, "Updated");
+  // A stale finally must not release a newer same-tab request.
+  const firstRead = api.tab("external_client", { force: true });
+  const firstDone = release;
+  const secondRead = api.tab("external_client", { force: true });
+  const secondDone = release;
+  const owner = api.pending("external_client");
+  assert.ok(owner);
+  firstDone({ items: [{ ...external, alias: "Older" }] });
+  await firstRead;
+  assert.strictEqual(api.pending("external_client"), owner);
+  document.dispatchEvent(new Event("fwrouter:locale"));
+  assert.strictEqual(row("C").alias.value, "Updated");
+  secondDone({ items: [{ ...external, alias: "Newer" }] });
+  await secondRead;
+  assert.strictEqual(row("C").alias.value, "Newer");
   await api.tab("connections");
   wrap.meta.textContent = "";
   wrap.markup = "";
   document.dispatchEvent(new Event("fwrouter:locale"));
   assert.strictEqual(wrap.meta.textContent, "settings.connections.meta");
   assert.match(wrap.markup, /settings\.connections\.empty/);
-  assert.strictEqual(inventoryReads, after + 1);
+  assert.strictEqual(inventoryReads, after + 3);
   assert.strictEqual(errors.length, beforeErrors);
   assert.strictEqual(writes.length, beforeWrites);
+  const oldLan = api.tab("local_client");
+  const releaseOld = release;
+  const other = api.tab("infrastructure");
+  const releaseOther = release;
+  const newLan = api.tab("local_client");
+  assert.strictEqual(inventoryReads, after + 6);
+  releaseOld({ items: [a] });
+  releaseOther({ items: [] });
+  await Promise.all([oldLan, other]);
+  assert.ok(api.pending("local_client"));
+  release({ items: [lan] });
+  await newLan;
+  assert.deepStrictEqual(rows.map(item => item.dataset.settingsClientRow), ["B"]);
+  for (const bad of [{ items: [a], complete: false }, { items: [a, a] }, {}]) {
+    const refresh = api.tab("local_client", { force: true });
+    release(bad);
+    await refresh;
+    assert.strictEqual(rows.length, 0);
+  }
+  assert.strictEqual(errors.length, beforeErrors + 3);
 }
 
 async function trafficPreferenceCases() {

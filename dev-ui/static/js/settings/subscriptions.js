@@ -14,7 +14,7 @@ import { facts } from "./components.js";
 let snapshot = null,
   selected = null,
   busy = false,
-  feedback = "",
+  readFailed = false,
   results = null,
   pending = null,
   stale = false,
@@ -112,13 +112,17 @@ function resultView() {
   const items = Array.isArray(results.items) ? results.items : [];
   return `<details class="tool-detail" open><summary class="card-footer"><strong>${l("Результат последней операции", "Latest operation result")}</strong>${icon("down", "chev")}</summary><div class="details-content stack">${items.length ? items.map((r) => `<div class="source-detail stack"><strong>${info(r.name)}</strong><dl class="tool-facts">${facts(stagesHtml(r.stages))}</dl>${r.error ? `<p class="note">${info(r.error)}</p>` : ""}</div>`).join("") : `<p class="note">${l("Отдельные результаты не переданы. Проверьте состояние источников.", "Per-source results were not returned. Check the source statuses.")}</p>`}</div></details>`;
 }
+const subscriptionFeedback = () => readFailed
+  ? l("Не удалось обновить источники", "Could not refresh sources") +
+    (stale ? " · " + l("данные устарели", "stale data") : "")
+  : "";
 export function renderSubscriptions() {
   const restore = restoreFocus($("settingsSubscriptionsPane"));
   $("subscriptionsSummary").textContent = summary();
   $("subscriptionsRead").disabled =
     busy || !!pending || !has("getSubscriptions");
   $("subscriptionsRead").hidden = !has("getSubscriptions");
-  $("subscriptionFeedback").textContent = feedback;
+  $("subscriptionFeedback").textContent = subscriptionFeedback();
   $("subscriptionResumeRow").hidden =
     !pending || busy || $("actionConfirm").open;
   showPending($("settingsSubscriptionsPane"), busy);
@@ -315,7 +319,7 @@ async function execute(action, opts = {}) {
     await read();
     refreshed = true;
     stale = false;
-    feedback = "";
+    readFailed = false;
     recordRead("subscriptions", null, loadSubscriptions);
   } catch (e) {
     if (recordRead("subscriptions", e, loadSubscriptions)) {
@@ -323,9 +327,7 @@ async function execute(action, opts = {}) {
       selected = null;
     }
     stale = !!snapshot;
-    feedback =
-      l("Не удалось обновить источники", "Could not refresh sources") +
-      (stale ? " · " + l("данные устарели", "stale data") : "");
+    readFailed = true;
   }
   const confirmed =
     refreshed &&
@@ -334,7 +336,7 @@ async function execute(action, opts = {}) {
       : response?.state === "succeeded");
   let reply;
   if (!action && !opts.mutates)
-    reply = refreshed ? { status: "success" } : unknown(feedback);
+    reply = refreshed ? { status: "success" } : unknown(subscriptionFeedback());
   else if (actionError && (!actionUnknown || !confirmed))
     reply = {
       status: actionUnknown ? "unknown" : "error",
@@ -496,7 +498,7 @@ export function setupSubscriptions(onChange) {
             const reply = await loadSubscriptions();
             if (reply?.status !== "success")
               return {
-                ...unknown(feedback),
+                ...unknown(subscriptionFeedback()),
                 retryLabel: l("Проверить статус", "Check status"),
               };
           }

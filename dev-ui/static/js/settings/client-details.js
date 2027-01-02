@@ -53,7 +53,8 @@ export function clientProfile(profile, id) {
     throw invalid();
   if (!readOnly) return profile;
   const { name, address, category, active, egress, desiredMode, appliedMode, applyState } = profile;
-  if (typeof name !== "string" || !name.trim()) throw invalid();
+  if (typeof name !== "string" || !name.trim() || (active != null && typeof active !== "boolean"))
+    throw invalid();
   // A new projection replaces the old one; omitted fields stay unknown.
   return { id, name, address, category, active, egress, desiredMode, appliedMode, applyState,
     dnsAvailable: profile.dnsAvailable === true };

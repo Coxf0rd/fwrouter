@@ -301,7 +301,7 @@ function detailView(m, type, wasOpen) {
 }
 export function renderModules() {
   const restore = restoreFocus($("moduleDetail"));
-  const m = readOnly && needsRead ? null : selectedModule(),
+  const m = readOnly && (needsRead || reading) ? null : selectedModule(),
     type = selectedType();
   $("moduleSummary").textContent = !has("getModules")
     ? reasonMissing()
@@ -324,7 +324,8 @@ export function renderModules() {
         : "";
   showPending($("inventoryModulePanel"), working || reading);
   $("moduleFeedback").textContent =
-    reading && !snapshot ? l("Чтение модулей…", "Reading modules…") : notice;
+    reading && (readOnly || !snapshot) ? t("modulesLoading")
+      : readOnly && needsRead ? t("modulesFailed") : notice;
   $("moduleResumeRow").hidden =
     (!pending && !readback) ||
     working ||
@@ -666,7 +667,7 @@ export function selectedInventoryModuleId() {
 }
 export function moduleInventoryState() {
   return {
-    items: readOnly && needsRead ? [] : items().map((m) => ({
+    items: readOnly && (needsRead || reading) ? [] : items().map((m) => ({
       id: m.id,
       name: m.name,
       typeName: moduleTypeLabel(m, typeFor(m.typeId)),

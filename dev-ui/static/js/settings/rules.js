@@ -71,6 +71,11 @@ function groupStatus(key, group, savedDefault) {
     ? l("Сохранено по данным группы", "Saved according to group metadata")
     : na();
 }
+function policyFailure() {
+  if (!readOnly) return l("Не удалось обновить политику: ", "Could not refresh policy: ") + policyError;
+  return readDenied("rules") ? l("Сведения недоступны.", "Details unavailable.")
+    : l("Не удалось обновить политику.", "Could not refresh policy.");
+}
 export function renderPolicy() {
   const r = job?.refilter ?? policy?.refilter;
   const phases = job?.phases ?? r?.phases ?? {};
@@ -129,8 +134,7 @@ export function renderPolicy() {
   if (jobError && jobId) messages.push(jobError);
   if (policyError)
     messages.push(
-      l("Не удалось обновить политику: ", "Could not refresh policy: ") +
-        policyError +
+      policyFailure() +
         (policy ? l(" · устаревшие данные", " · stale data") : ""),
     );
   $("refilterProgress").textContent = messages.join("\n");
@@ -230,11 +234,11 @@ export async function loadPolicy() {
     return true;
   } catch (e) {
     if (recordRead("rules", e, loadPolicy)) {
-      policyError = l("Сведения недоступны.", "Details unavailable.");
+      policyError = true;
       policy = null;
       policyLoaded = false;
       rawDirty = false;
-    } else policyError = errorText(e);
+    } else policyError = readOnly || errorText(e);
     return false;
   } finally {
     policyBusy = false;
@@ -397,7 +401,7 @@ export function setupRules() {
   $("refreshPolicy").onclick = async () => {
     const ok = await loadPolicy();
     if (ok !== undefined)
-      notify(ok ? l("Политика обновлена", "Policy refreshed") : policyError, {
+      notify(ok ? l("Политика обновлена", "Policy refreshed") : policyFailure(), {
         kind: ok ? "success" : "error",
       });
   };

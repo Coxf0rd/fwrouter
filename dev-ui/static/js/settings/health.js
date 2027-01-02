@@ -1,7 +1,7 @@
 import { notify } from "../core/activity.js";
 import { reportRead, showPending } from "../core/interaction.js";
 import { $, esc } from "../core/dom.js";
-import { tr as l } from "../core/i18n.js";
+import { formatMessage, tr as l } from "../core/i18n.js";
 import {
   api, has, isObj, invalid, errorText, readOnly, observationWindow, observationTime,
   redrawOnExpiry,
@@ -91,8 +91,8 @@ export function renderHealth() {
   $("healthProgress").textContent = healthDenied
     ? l("Сведения о состоянии недоступны.", "Health data unavailable.")
     : healthError
-      ? l("Не удалось получить данные: ", "Could not obtain data: ") +
-        healthError +
+      ? (readOnly ? l("Не удалось получить данные.", "Could not obtain data.")
+          : l("Не удалось получить данные: ", "Could not obtain data: ") + healthError) +
         (stale ? l(" · устаревшие данные", " · stale data") : "")
       : readOnly && healthBusy ? l("Чтение снимка…", "Reading snapshot…") : "";
   updateDetails(
@@ -116,7 +116,7 @@ export function renderHealth() {
           else if (["ok", "degraded", "failed"].includes(c?.state)) {
             const source = k === "vpn" ? "Mihomo" : k === "clients" ? "Xray" : null;
             const prefix = source
-              ? l(`В кэше ${source}: `, `Cached ${source}: `)
+              ? formatMessage("cachedSource", { source })
               : l("В кэше: ", "Cached: ");
             caption.push(prefix + label(healthStates[c.state]));
           }
