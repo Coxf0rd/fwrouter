@@ -1481,3 +1481,16 @@ def test_first_poll_after_boot_does_not_wait_a_full_interval(monkeypatch):
     monkeypatch.setattr(external_collectors, "run_external_connection_collector", lambda *a, **k: {"ok": True})
     assert external_collectors.run_due_external_collectors_once(now=1) == [{"ok": True}]
     assert external_collectors.run_due_external_collectors_once(now=2) == []
+
+
+def test_metrics_period_requires_explicit_capability():
+    from fwrouter_api.adapters.metrics_contract import parse_metrics_descriptor
+
+    descriptor = select_metrics_adapter("fw_metrics", requires=("period",))
+    assert descriptor["period_path"] == "/api/v1/traffic/period"
+    with pytest.raises(MetricsAdapterError):
+        select_metrics_adapter("standard_http_v1", requires=("period",))
+    custom = dict(descriptor, source="other", runtime_type="other", period_path="/other/report")
+    assert parse_metrics_descriptor(json.dumps(custom).encode()) == custom
+    with pytest.raises(MetricsAdapterError):
+        parse_metrics_descriptor(json.dumps(dict(custom, period_path="//another-host")).encode())

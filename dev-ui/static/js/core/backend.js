@@ -19,6 +19,8 @@ function pageApi() {
       if (typeof reader !== "function") return unavailable;
       result[key] = reader.bind(bridge);
     }
+    if (typeof bridge.getMeasuredTraffic === "function")
+      result.getMeasuredTraffic = bridge.getMeasuredTraffic.bind(bridge);
     // Older read-only bridges can still serve the rest of the dashboard.
     if (typeof bridge.getClientTraffic === "function")
       result.getClientTraffic = bridge.getClientTraffic.bind(bridge);

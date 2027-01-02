@@ -17,10 +17,11 @@ from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import client_metrics
+import periods
 from dns_inputs import dns_payload
 from fwrouter_api.adapters.metrics_contract import decode_metrics_object
 from observations import runtime_counters, snapshot
@@ -551,6 +552,7 @@ def _flush_history(force: bool = False) -> None:
                 _monthly_record(_state),
             )
             if _last_prune_day != day_key:
+                periods.prune(connection, current_time)
                 connection.execute(
                     "DELETE FROM metric_history WHERE sample_ts < ? AND sample_ts > "
                     "coalesce(CAST((SELECT value FROM migration_meta WHERE key='last_sample_ts') AS INTEGER), 0)",
@@ -695,6 +697,8 @@ def _sample_once() -> None:
     last = _state["last"]
     if not boot_id or boot_id != last.get("boot_id") or indexes != last.get("wan_indexes"):
         _previous_net = None
+    with closing(_history_db()) as db, db:
+        periods.record_wan(db, now, boot_id, indexes, interfaces, WAN_IFACES, SAMPLE_INTERVAL)
     rates = _wan_rates(mono, interfaces)
     memory = _memory()
     cpu = _cpu_percent()
@@ -864,6 +868,18 @@ def dns_events() -> Response:
 def client_traffic(response: Response) -> dict:
     response.headers["Cache-Control"] = "no-store"
     return _clients.traffic(datetime.now(UTC))
+
+
+@app.get("/api/v1/traffic/period")
+def traffic_period(response: Response, start: int, end: int, subject_id: str | None = None) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with closing(_history_db()) as db:
+            return periods.report(db, start, end, subject_id, datetime.now(UTC))
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid traffic period") from exc
+    except (sqlite3.Error, OSError, OverflowError) as exc:
+        raise HTTPException(503, "Traffic history unavailable") from exc
 
 
 @app.get("/api/v1/traffic/monthly")

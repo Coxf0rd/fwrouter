@@ -1,5 +1,5 @@
 import { $, esc } from "../core/dom.js";
-import { tr as l } from "../core/i18n.js";
+import { t, tr as l } from "../core/i18n.js";
 import { api, has, invalid, isObj, readOnly, readDenied, recordRead } from "../core/backend.js";
 import { notify, raiseToasts } from "../core/activity.js";
 import { showPending } from "../core/interaction.js";
@@ -23,6 +23,9 @@ import {
   byteText,
   bytes,
   routes,
+  validateMeasuredPeriod,
+  renderMeasuredRange,
+  measuredSummary,
 } from "../core/traffic-report.js";
 import { state } from "../core/state.js";
 
@@ -40,6 +43,11 @@ function clearPeriod(entry) {
   entry.trafficRevision++;
   entry.trafficBusy = entry.trafficError = false;
   entry.report = null;
+}
+function clearMeasured(entry) {
+  entry.measuredRevision++;
+  entry.measuredBusy = entry.measuredError = false;
+  entry.measuredReport = null;
 }
 const visibleRow = (row) => readDenied(profileKey(row)) ? { id: row.id } : row;
 const profileVal = (profile, row, key) =>
@@ -194,7 +202,7 @@ export function renderClientDetails() {
   $("clientClose").setAttribute("aria-label", $("clientClose").title);
   $("clientOverviewTitle").textContent = l("Устройство", "Device");
   $("clientTrafficTitle").textContent = readOnly && periodAvailable()
-    ? l("Период наблюдения DNS", "DNS observation period")
+    ? t("trafficDnsPeriod")
     : l("Трафик", "Traffic");
   $("clientDnsTitle").textContent = report?.dns?.hasObservedFlows
     ? l("Домены и трафик", "Domains and traffic")
@@ -372,6 +380,31 @@ export function renderClientDetails() {
         : inventoryTotals
           ? metrics(inventoryTotals)
           : "";
+  const measured = $("clientMeasuredTraffic");
+  const measuredAvailable = !denied && readOnly && has("getMeasuredTraffic") &&
+    current.profile?.active === true && !current.profileError;
+  $("clientMeasuredPanel").hidden = !measuredAvailable;
+  if (measuredAvailable) {
+    $("clientMeasuredTitle").textContent = t("trafficClient");
+    renderMeasuredRange("client", current.measuredRange, current.measuredBusy,
+      (range) => loadMeasuredClient(current, range));
+    const mr = current.measuredReport;
+    if (mr) {
+      const shown = measured.querySelector("details")?.open;
+      measured.innerHTML = `<p class="note">${esc(rangeLabel(mr))}</p>` +
+        measuredSummary(mr) + chart(mr);
+      const details = measured.querySelector("details");
+      if (details) details.open = !!shown;
+    } else {
+      measured.textContent = current.measuredError
+        ? t("trafficLoadFailed")
+        : t("trafficLoading");
+    }
+    if (!periodAvailable()) {
+      $("clientTrafficTitle").textContent = t("trafficDnsPeriod");
+      $("clientTrafficStatus").textContent = t("trafficDnsMissing");
+    }
+  } else measured.replaceChildren();
   const chartDetails = traffic.querySelector("details");
   if (chartDetails) chartDetails.open = !!chartOpen;
   domainView();
@@ -433,6 +466,9 @@ async function loadProfile(manual = false) {
     if (readOnly) {
       if (periodAvailable()) loadPeriod(entry.weeks);
       else clearPeriod(entry);
+      if (entry.profile.active === true && has("getMeasuredTraffic"))
+        loadMeasuredClient(entry, entry.measuredRange);
+      else clearMeasured(entry);
     }
     if (current === entry && manual)
       notify(l("Сведения о клиенте обновлены", "Client details refreshed"));
@@ -442,6 +478,7 @@ async function loadProfile(manual = false) {
       if (current?.row.id === entry.row.id) {
         current.profileRevision++;
         current.profile = null;
+        clearMeasured(current);
         clearPeriod(current);
         current.row = visibleRow(current.row);
         current.profileError = false;
@@ -451,6 +488,7 @@ async function loadProfile(manual = false) {
     }
     if (revision !== entry.profileRevision) return;
     if (readOnly) {
+      clearMeasured(entry);
       clearPeriod(entry);
       if (entry.profile) entry.profile.dnsAvailable = false;
     }
@@ -528,6 +566,31 @@ async function loadPeriod(weeks, manual = false, sort = current?.sort, dir = cur
     if (current === entry) renderClientDetails();
   }
 }
+async function loadMeasuredClient(entry, range) {
+  if (!entry || entry !== current || !has("getMeasuredTraffic")) return;
+  const revision = ++entry.measuredRevision;
+  entry.measuredBusy = true;
+  entry.measuredError = false;
+  entry.measuredRange = range;
+  entry.measuredReport = null;
+  renderClientDetails();
+  try {
+    const options = { ...range, subjectId: entry.row.id };
+    const response = await api.getMeasuredTraffic(options);
+    if (entry !== current || !dialog().open || revision !== entry.measuredRevision) return;
+    entry.measuredReport = validateMeasuredPeriod(response, options);
+    entry.measuredError = false;
+  } catch {
+    if (entry !== current || !dialog().open || revision !== entry.measuredRevision) return;
+    entry.measuredReport = null;
+    entry.measuredError = true;
+  } finally {
+    if (entry === current && dialog().open && revision === entry.measuredRevision) {
+      entry.measuredBusy = false;
+      renderClientDetails();
+    }
+  }
+}
 export function syncClientRow(row, stale, { confirmedAbsent = false, pending = false } = {}) {
   if (!current || !dialog().open) return;
   // Only a successful, complete read can confirm that this ID is no longer available.
@@ -537,6 +600,7 @@ export function syncClientRow(row, stale, { confirmedAbsent = false, pending = f
   }
   if (readOnly && row !== current.row) {
     current.profileRevision++;
+    clearMeasured(current);
     clearPeriod(current);
     current.profile = null;
     current.profileError = returnToMonthly;
@@ -555,6 +619,10 @@ export function clearClientDetails() {
   $("clientProfileStatus").textContent = "";
   $("clientDomainRows").innerHTML = "";
   $("clientRange").textContent = "";
+  $("clientMeasuredTraffic").replaceChildren();
+  $("clientMeasuredPanel").hidden = true;
+  $("clientMeasuredPeriod").dataset.editing = "false";
+  $("clientMeasuredStart").value = $("clientMeasuredEnd").value = "";
 }
 export function openClientDetails(row, trigger, stale, fromOverview = false, pending = false) {
   if (dialog().open || readDenied("inventory")) return;
@@ -564,6 +632,11 @@ export function openClientDetails(row, trigger, stale, fromOverview = false, pen
     row: visibleRow(row),
     profileRevision: 0,
     trafficRevision: 0,
+    measuredRevision: 0,
+    measuredBusy: false,
+    measuredReport: null,
+    measuredError: false,
+    measuredRange: { weeks: 1 },
     scrollY: window.scrollY,
     trigger,
     inventoryStale: stale,
@@ -591,7 +664,7 @@ export function setupClientDetails() {
   dialog().addEventListener("close", () => {
     const entry = current;
     if (dialog().open) return;
-    if (readOnly) clearClientDetails();
+    if (readOnly) { if (entry) entry.measuredRevision++; clearClientDetails(); }
     else current = null;
     if (entry && window.scrollY !== entry.scrollY)
       window.scrollTo({ top: entry.scrollY, behavior: "instant" });

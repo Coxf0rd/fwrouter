@@ -72,5 +72,23 @@
     getClientTraffic: async (id, options) => read(clientPath(id) + "/traffic", dnsQuery(options)),
     getDomainTraffic: async (options) => read("traffic/domains", dnsQuery(options, true)),
     getMonthlyTraffic: () => read("traffic-monthly"),
+    getMeasuredTraffic: async (options = { weeks: 1 }) => {
+      const params = new URLSearchParams();
+      const weeks = options.weeks;
+      const custom = Number.isSafeInteger(options.start) && Number.isSafeInteger(options.end) &&
+        options.end > options.start && options.end - options.start <= 84 * 86400;
+      if (Number.isInteger(weeks) && weeks >= 1 && weeks <= 12 && options.start === undefined && options.end === undefined) {
+        params.set("weeks", String(weeks));
+      } else if (weeks === undefined && custom && options.start >= 0 && options.end <= Date.now() / 1000) {
+        params.set("start", String(options.start));
+        params.set("end", String(options.end));
+      } else throw new Error("FWRouter measured traffic range was invalid.");
+      if (options.subjectId !== undefined) {
+        if (typeof options.subjectId !== "string" || !options.subjectId.trim())
+          throw new Error("FWRouter client ID was invalid.");
+        params.set("subject_id", options.subjectId);
+      }
+      return read("traffic/period", "?" + params);
+    },
   });
 })();

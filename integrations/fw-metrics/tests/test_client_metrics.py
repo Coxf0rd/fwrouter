@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 from client_metrics import ClientMetrics, initialize
+import periods
+from fwrouter_api.adapters.metrics_contract import validate_period
 from host.migrate import check_only, migrate
 
 
@@ -39,6 +41,82 @@ class ClientCounterTests(unittest.TestCase):
 
     def monthly(self, offset=0, sid=None):
         return self.reader.monthly(self.now, 1, offset, sid)
+
+    def period(self, subject="user-a", seconds=120):
+        end = int(self.now.timestamp())
+        with closing(self.connect()) as db:
+            result = periods.report(db, end - seconds, end, subject, self.now)
+        validate_period(result, "fw_metrics", end - seconds, end, subject)
+        return result
+
+    def test_measured_intervals_need_continuous_subject_and_counter_set(self):
+        def rows(n, epoch="a", subject="user-a"):
+            values = [sample("a", n, n, epoch), sample("b", n, route="vpn"),
+                      sample("z", 10*n, route="blocked")]
+            return [dict(row, subject_id=subject) for row in values]
+
+        self.collect("1", rows(100))
+        self.assertTrue(self.period()["empty"])
+        self.collect("2", rows(100), delay=15)
+        self.assertEqual(self.period(seconds=15)["totals"], {"rxBytes": 0, "txBytes": 0, "coveredSeconds": 15})
+        self.assertTrue(self.period(seconds=15)["complete"])
+        self.collect("3", rows(109), delay=15)
+        self.reader = ClientMetrics(str(self.feed), self.connect)
+        self.reader.sample(self.now)
+        self.assertTrue(self.period(seconds=14)["empty"])  # no interpolation
+        self.collect("4", rows(200, "b"))
+        self.collect("5", rows(300, "b", "user-b"))
+        self.collect("6", rows(350, "b", "user-b"), delay=45)
+        self.assertTrue(self.period("user-b")["empty"])
+        self.collect("7", rows(355, "b", "user-b"))
+        self.assertEqual(self.period("user-b")["totals"]["rxBytes"], 10)
+        self.assertEqual(self.period()["totals"], {"rxBytes": 18, "txBytes": 9, "coveredSeconds": 30})
+        self.assertFalse(self.period()["complete"])
+        self.assertTrue(self.period(None)["empty"])
+
+    def test_period_rejected_snapshot_interrupts_coverage_across_restart(self):
+        self.collect("1", [sample("a", 9)])
+        self.collect("2", [sample("a", 99)], source_complete=False)
+        self.reader = ClientMetrics(str(self.feed), self.connect)
+        self.collect("3", [sample("a", 20)])
+        self.assertTrue(self.period()["empty"])
+        self.collect("4", [sample("a", 27)])
+        self.assertEqual(self.period()["totals"]["rxBytes"], 7)
+        self.assertEqual(self.monthly()["traffic_monthly"][0]["direct_rx_bytes"], 18)
+
+    def test_wan_graph_and_ledger_across_boundaries(self):
+        start = int(self.now.timestamp())
+
+        def observe(delay, n, idx=1, boot="boot"):
+            self.now += timedelta(seconds=delay)
+            with closing(self.connect()) as db, db:
+                periods.record_wan(db, self.now, boot, {"wan": idx}, {"wan": (n, 2*n)}, ["wan"], 5)
+
+        observe(0, 100)
+        observe(5, 120)
+        observe(0, 300)
+        observe(5, 1)
+        observe(5, 100, idx=2)
+        observe(5, 130, idx=2, boot="new")
+        observe(3578, 200)
+        observe(5, 201)
+        observe(3600, 350)
+        result = self.period(None, int(self.now.timestamp()) - start)
+        self.assertEqual(result["totals"], {"rxBytes": 21, "txBytes": 42, "coveredSeconds": 10})
+        self.assertEqual([b["rxBytes"] for b in result["buckets"]], [20, 1, None])
+        self.assertEqual([b["coveredSeconds"] for b in result["buckets"]], [7, 3, 0])
+        # Exclude the initial observation. Only one interval remains, spanning
+        # two chart buckets. The first is partially covered without a zero bar.
+        shifted = self.period(None, int(self.now.timestamp()) - start - 1)
+        self.assertEqual(shifted["totals"], {"rxBytes": 1, "txBytes": 2, "coveredSeconds": 5})
+        self.assertEqual([b["rxBytes"] for b in shifted["buckets"]], [None, 1, None])
+        self.assertEqual([b["coveredSeconds"] for b in shifted["buckets"]], [3, 2, 0])
+        with closing(self.connect()) as db, db:
+            periods.prune(db, self.now + timedelta(days=86))
+        self.assertTrue(self.period(None, 8000)["empty"])
+        for duration in (0, 84 * 86400 + 1):
+            with self.assertRaises(ValueError):
+                self.period(None, duration)
 
     def test_baseline_replay_reset_and_month_rollover(self):
         self.collect("1", [sample("a", 100, 50)])

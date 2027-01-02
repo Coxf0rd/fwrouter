@@ -1,4 +1,4 @@
-import { formatMessage, tr as l } from "./i18n.js";
+import { formatMessage, t, tr as l } from "./i18n.js";
 import { api, has, isObj, observationTime, readOnly, recordRead, readDenied } from "./backend.js";
 import { reportRead } from "./interaction.js";
 import { notify } from "./activity.js";
@@ -15,6 +15,9 @@ import {
   weekLabel,
   granularity,
   validateReport,
+  validateMeasuredPeriod,
+  renderMeasuredRange,
+  measuredSummary,
   rangeLabel,
   metrics,
   chart,
@@ -31,18 +34,24 @@ let snapshot = null,
   monthlySnapshot = null,
   monthlyBusy = false,
   monthlyFailed = false;
-const available = () => has("getTrafficReport");
+const measuredAvailable = () => readOnly && has("getMeasuredTraffic") && !!$("trafficMeasuredControls");
+let customRange = null;
+let reportRevision = 0;
+const available = () => measuredAvailable() || has("getTrafficReport");
 const monthlyAvailable = () => has("getMonthlyTraffic");
 const panel = (id, title, body) =>
   `<section class="card report-panel" id="${id}"><h3>${title}</h3>${body}</section>`;
 export function renderTraffic() {
   renderDomains();
-  drawPeriod({
-    prefix: "traffic",
-    weeks,
-    pending: busy,
-    available: available(),
-  });
+  const controls = $("trafficMeasuredControls");
+  if (controls) controls.hidden = !measuredAvailable();
+  if (measuredAvailable()) {
+    $("trafficPeriodControls").hidden = true;
+    renderMeasuredRange("traffic", customRange || { weeks }, busy,
+      (range) => loadReport(range.weeks || weeks, { manual: true, range }));
+  } else {
+    drawPeriod({ prefix: "traffic", weeks, pending: busy, available: available() });
+  }
   const status = $("trafficStatus"),
     body = $("trafficMetrics");
   status.textContent = !available()
@@ -66,10 +75,19 @@ export function renderTraffic() {
         ? l("Загрузка статистики…", "Loading statistics…")
         : "";
   $("trafficRange").textContent = snapshot
-    ? `${weekLabel(weeks)} · ${rangeLabel(snapshot)}`
+    ? `${snapshot.measuredPeriod && customRange ? "" : weekLabel(weeks) + " · "}${rangeLabel(snapshot)}`
     : "";
   if (!snapshot) {
     body.innerHTML = "";
+    renderMonthlyTraffic();
+    return;
+  }
+  if (measuredAvailable()) {
+    const detailsOpen = body.querySelector("details")?.open;
+    body.innerHTML = panel("trafficTotals", t("trafficWan"), measuredSummary(snapshot)) +
+      panel("trafficChart", t("trafficChartTitle"), chart(snapshot));
+    const details = body.querySelector("details");
+    if (details) details.open = !!detailsOpen;
     renderMonthlyTraffic();
     return;
   }
@@ -101,7 +119,7 @@ export function renderTraffic() {
     ) +
     panel(
       "trafficChart",
-      l("Динамика трафика", "Traffic over time"),
+      t("trafficChartTitle"),
       chart(snapshot),
     ) +
     `<div class="report-pair">${panel("trafficDevices", l("Топ устройств", "Top devices"), ranking(snapshot.devices))}${panel("trafficCategories", l("Трафик по категориям", "Traffic by category"), ranking(snapshot.categories))}</div>` +
@@ -340,29 +358,34 @@ async function loadMonthlyTraffic({ manual = false } = {}) {
     renderMonthlyTraffic();
   }
 }
-async function loadReport(requested = weeks, { manual = false } = {}) {
-  if (!available() || busy || !weekOptions.includes(requested)) return;
+async function loadReport(requested = weeks, { manual = false, range = customRange } = {}) {
+  if (!available() || busy || (!range && !weekOptions.includes(requested))) return;
+  const revision = ++reportRevision;
   busy = true;
-  // Keep the confirmed range, values, and graph visible while a new interval is requested.
-  drawPeriod({ prefix: "traffic", weeks, pending: true, available: true });
-  if (!snapshot) renderTraffic();
+  if (measuredAvailable()) {
+    // Don't display the old WAN values under a new range or accounting source.
+    weeks = requested;
+    customRange = range?.start !== undefined ? range : null;
+    snapshot = null;
+    failed = false;
+  }
+  renderTraffic();
   try {
-    const result = validateReport(
-      await api.getTrafficReport({
-        weeks: requested,
-        granularity: granularity(requested),
-      }),
-      requested,
-    );
+    const result = measuredAvailable()
+      ? validateMeasuredPeriod(await api.getMeasuredTraffic(range || { weeks: requested }), range || { weeks: requested })
+      : validateReport(await api.getTrafficReport({ weeks: requested, granularity: granularity(requested) }), requested);
+    if (revision !== reportRevision) return false;
     snapshot = result;
     weeks = requested;
     failed = false;
     reportRead("traffic-report", null);
     if (manual) notify(l("Статистика обновлена", "Statistics refreshed"));
     return true;
-  } catch {
+  } catch (error) {
+    if (revision !== reportRevision) return false;
     failed = true;
-    reportRead("traffic-report", true, () => loadReport(weeks));
+    if (measuredAvailable()) snapshot = null;
+    reportRead("traffic-report", error, readOnly ? null : () => loadReport(weeks));
     if (manual)
       notify(
         l("Не удалось обновить статистику", "Could not refresh statistics"),
@@ -370,12 +393,12 @@ async function loadReport(requested = weeks, { manual = false } = {}) {
       );
     return false;
   } finally {
-    busy = false;
+    if (revision === reportRevision) busy = false;
     renderTraffic();
   }
 }
 export function enterTraffic() {
-  if (!snapshot || failed) loadReport(weeks);
+  if ((measuredAvailable() || !snapshot || failed) && !busy) loadReport(weeks);
   if (readOnly || !monthlySnapshot || monthlyFailed) return loadMonthlyTraffic();
 }
 export function setupTraffic() {
@@ -396,6 +419,7 @@ export function setupTraffic() {
 // invalidate pending reads whenever the panel or the statistics view closes.
 let domains = null;
 export function closeDomains() {
+  if (busy) { reportRevision++; busy = false; }
   domains = null;
   renderDomains();
 }
@@ -414,10 +438,10 @@ function renderDomains() {
   status.textContent = "";
   if (!domains) return;
   const { weeks, sort, direction, report, busy } = domains;
-  $("domainsPeriodLabel").textContent = l("Период", "Period");
-  $("domainsRefresh").textContent = l("Обновить", "Refresh");
+  $("domainsPeriodLabel").textContent = t("trafficPeriod");
+  $("domainsRefresh").textContent = t("refresh");
   select.disabled = $("domainsRefresh").disabled = busy;
-  const options = weekOptions.map((n) => `<option value="${n}">${weekLabel(n)}</option>`).join("");
+  const options = weekOptions.map((n) => `<option value="${n}">${esc(weekLabel(n))}</option>`).join("");
   if (select.innerHTML !== options) select.innerHTML = options;
   select.value = String(weeks);
   if (!report) {

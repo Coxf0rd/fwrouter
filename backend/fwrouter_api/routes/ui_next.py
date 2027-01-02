@@ -44,7 +44,7 @@ from fwrouter_api.services.live_probe_cache import (
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
 from fwrouter_api.db.schema_state import summarize_schema_state
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
-from fwrouter_api.services.traffic import readonly_monthly_snapshot
+from fwrouter_api.services.traffic import get_external_traffic_period, period_bounds, readonly_monthly_snapshot
 from fwrouter_api.adapters.dns_events_contract import DnsEventsAdapterError
 from fwrouter_api.services.dns_events import dns_owner, domain_report
 from fwrouter_api.services.subscription import (
@@ -705,6 +705,44 @@ def ui_next_read_resource(resource: str, request: Request) -> dict[str, Any]:
 def ui_next_domains(request: Request, response: Response) -> dict[str, Any]:
     response.headers['Cache-Control'] = 'no-store'
     return _domain_response(request, None)
+
+
+@router.get("/api/traffic/period")
+def ui_next_traffic_period(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    sites = request.headers.getlist("sec-fetch-site")
+    if sites and sites not in (["same-origin"], ["none"]):
+        raise HTTPException(status_code=403, detail="Traffic observations are private",
+                            headers={"Cache-Control": "no-store"})
+    params = request.query_params
+    try:
+        if (set(params) - {"weeks", "start", "end", "subject_id"}
+                or any(len(params.getlist(k)) != 1 for k in params)):
+            raise ValueError
+        start, end = period_bounds(*(int(params[k]) if k in params else None for k in ("weeks", "start", "end")))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid traffic period parameters") from exc
+
+    requested = params.get("subject_id")
+    try:
+        with readonly_db_session_scope():
+            subject = None
+            if requested is not None:
+                if not re.fullmatch(r"client:[0-9a-f]{24}", requested):
+                    raise HTTPException(status_code=404, detail="Client is unavailable")
+                clients: dict[str, str] = {}
+                inventory = _inventory_payload(clients=clients)
+                subject = next((key for key, value in clients.items() if value == requested), None)
+                if subject is None or not any(row["id"] == requested and row.get("active") is True
+                                              for row in inventory["items"]):
+                    raise HTTPException(status_code=404, detail="Client is unavailable")
+            report = get_external_traffic_period(start=start, end=end, subject_id=subject)
+            return {"ok": True, "data": {**report, "clientId": requested}}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Traffic period is unavailable",
+                            headers={"Cache-Control": "no-store"}) from exc
 
 
 @router.get("/api/client/{subject_id}/traffic")

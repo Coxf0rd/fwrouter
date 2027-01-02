@@ -60,7 +60,8 @@ def metrics_registry() -> AdapterRegistry:
 def _catalog(descriptors: dict[str, dict[str, Any]]) -> AdapterRegistry:
     # Accounting v1 needs both reads. No descriptor can add write operations.
     return AdapterRegistry(
-        AdapterManifest("metrics", item["runtime_type"], frozenset({"snapshot", "monthly"}),
+        AdapterManifest("metrics", item["runtime_type"],
+                        frozenset({"snapshot", "monthly", "period"} if "period_path" in item else {"snapshot", "monthly"}),
                         contract_version=item["schema_version"])
         for item in descriptors.values()
     )
@@ -76,9 +77,10 @@ def select_metrics_adapter(runtime_type: str, *, version: int = CONTRACT_VERSION
     return next(item for item in descriptors.values() if item["runtime_type"] == selected.adapter_id)
 
 
-def accounting_endpoint(runtime_type: str, config: dict[str, Any]) -> tuple[dict[str, Any], SplitResult, int]:
+def accounting_endpoint(runtime_type: str, config: dict[str, Any], *,
+                        requires: tuple[str, ...] = ("snapshot", "monthly")) -> tuple[dict[str, Any], SplitResult, int]:
     """Use one admission contract when saving, polling and reading monthly traffic."""
-    adapter = select_metrics_adapter(runtime_type)
+    adapter = select_metrics_adapter(runtime_type, requires=requires)
     parsed = urlsplit(str(config.get("url") or ""))
     if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
             or parsed.username is not None or parsed.password is not None

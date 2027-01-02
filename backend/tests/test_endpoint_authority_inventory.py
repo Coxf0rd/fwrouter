@@ -22,9 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-# The gateway serves only /s/{token}. No remaining management route changed
-# its authority, scope or dependency graph when the client text route was removed.
-REVIEWED_AUTHORITY_SHA256 = "4acd161a0f7e8d05d8657698d810d29e469df1e6166ad59a46a1dff43a62c843"
+# Both period handlers are management-only reads. The UI projection accepts
+# opaque client IDs, and neither handler admits cross-site browser requests.
+REVIEWED_AUTHORITY_SHA256 = "0644651bc806e1a6f34ae94fbed7d1c4e7fced4992e0762f7ae0c2f70d794a14"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",

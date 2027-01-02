@@ -959,8 +959,8 @@
               <div class="report-controls" id="trafficPeriodControls">
                 <label class="field report-period"
                   ><span id="trafficPeriodLabel">Период</span
-                  ><select class="input" id="trafficPeriod"></select></label
-                ><span
+                  ><select class="input" id="trafficPeriod"></select></label>
+                <span
                   class="report-spinner"
                   id="trafficSpinner"
                   aria-hidden="true"
@@ -971,6 +971,12 @@
                   </svg>
                 </button>
               </div>
+            </div>
+            <div class="report-controls measured-controls" id="trafficMeasuredControls" hidden>
+              <label class="field report-period"><span id="trafficMeasuredPeriodLabel"></span><select class="input" id="trafficMeasuredPeriod"></select></label>
+              <label class="field report-period"><span id="trafficMeasuredStartLabel"></span><input class="input" id="trafficMeasuredStart" type="datetime-local"></label>
+              <label class="field report-period"><span id="trafficMeasuredEndLabel"></span><input class="input" id="trafficMeasuredEnd" type="datetime-local"></label>
+              <button id="trafficMeasuredApply" class="btn" type="button"></button>
             </div>
             <div class="report-context">
               <p class="note" id="trafficRange"></p>
@@ -1115,6 +1121,16 @@
               </div>
               <p class="note" role="status" id="clientProfileStatus"></p>
               <div id="clientOverview"></div>
+            </section>
+            <section class="report-panel" id="clientMeasuredPanel" hidden>
+              <h3 id="clientMeasuredTitle"></h3>
+              <div class="report-controls measured-controls" id="clientMeasuredControls">
+                <label class="field report-period"><span id="clientMeasuredPeriodLabel"></span><select class="input" id="clientMeasuredPeriod"></select></label>
+                <label class="field report-period"><span id="clientMeasuredStartLabel"></span><input class="input" id="clientMeasuredStart" type="datetime-local"></label>
+                <label class="field report-period"><span id="clientMeasuredEndLabel"></span><input class="input" id="clientMeasuredEnd" type="datetime-local"></label>
+                <button id="clientMeasuredApply" class="btn" type="button"></button>
+              </div>
+              <div id="clientMeasuredTraffic"></div>
             </section>
             <section class="report-panel">
               <div class="split report-panel-head">

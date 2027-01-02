@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from fwrouter_api.jobs.manager import get_default_job_manager
@@ -13,6 +13,8 @@ from fwrouter_api.services.traffic import (
     ExternalTrafficOwnerConflict,
     get_external_traffic_accounting_owner,
     get_external_traffic_monthly,
+    get_external_traffic_period,
+    period_bounds,
     get_traffic_accounting_state,
     list_monthly_traffic,
     monthly_rows_from_snapshot,
@@ -75,6 +77,31 @@ def list_monthly_traffic_endpoint(
         return ApiResponse(ok=False, data={"traffic_monthly": [], "source_state": "unavailable"},
                            error={"code": "TRAFFIC_SOURCE_UNAVAILABLE", "message": "Selected traffic source is unavailable."})
     return ApiResponse(ok=True, data={"traffic_monthly": rows, **source_meta})
+
+
+@router.get("/traffic/period", response_model=ApiResponse, summary="Measured WAN or client traffic")
+def traffic_period_endpoint(
+    request: Request, response: Response, weeks: int | None = None, start: int | None = None,
+    end: int | None = None, subject_id: str | None = Query(None, min_length=1, max_length=256),
+) -> ApiResponse:
+    response.headers["Cache-Control"] = "no-store"
+    sites = request.headers.getlist("sec-fetch-site")
+    if sites and sites not in (["same-origin"], ["none"]):
+        raise HTTPException(status_code=403, detail="Traffic observations are private",
+                            headers={"Cache-Control": "no-store"})
+    try:
+        params = request.query_params
+        if (set(params) - {"weeks", "start", "end", "subject_id"}
+                or any(len(params.getlist(k)) != 1 for k in params)):
+            raise ValueError
+        start, end = period_bounds(weeks, start, end)
+        data = get_external_traffic_period(start=start, end=end, subject_id=subject_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid traffic period parameters") from exc
+    except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable) as exc:
+        raise HTTPException(status_code=503, detail="Traffic period is unavailable",
+                            headers={"Cache-Control": "no-store"}) from exc
+    return ApiResponse(ok=True, data=data)
 
 
 @router.get("/traffic/native-bindings", response_model=ApiResponse, summary="Export native traffic counter bindings")

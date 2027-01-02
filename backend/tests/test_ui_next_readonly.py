@@ -805,3 +805,53 @@ def test_facade_reads_initialized_fixture_without_starting_runtime_checks(monkey
         response = client.get(f"/api/v2/ui-next/api/{resource}")
         assert response.status_code == 200, (resource, response.text)
         assert response.json()["ok"] is True
+
+
+def test_measured_period_uses_only_bound_subject_and_verified_coverage(monkeypatch):
+    import json
+    from fwrouter_api.services import traffic
+
+    owner = {"connection_id": "meter", "runtime_type": "fw_metrics",
+             "collector_config": {"url": "http://127.0.0.1:9393"}}
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: owner)
+    monkeypatch.setattr(ui_next, "read_ui_settings_inventory_snapshot", lambda **kw: InventorySnapshot(
+        [{"subject_id": "private-client", "is_active": True}], complete=True))
+    monkeypatch.setattr(ui_next, "fetch_modules", lambda: [])
+    monkeypatch.setattr(ui_next, "list_external_connections", lambda: [])
+    bounds = {"startAt": "2026-01-01T00:00:00+00:00", "endAt": "2026-01-01T00:01:00+00:00"}
+    totals = {"rxBytes": 21, "txBytes": 0, "coveredSeconds": 45}
+    payload = {"schema_version": 1, "source": "fw_metrics", "status": "ok",
+               "scope": "client", "clientId": "private-client", "complete": False, "empty": False,
+               "period": {**bounds, "stepSeconds": 3600}, "totals": totals, "buckets": [{**bounds, **totals}]}
+    calls = []
+
+    def read(url, *, limit, timeout):
+        calls.append(url)
+        assert limit == 65536 and timeout == 5
+        return json.dumps(payload).encode()
+
+    monkeypatch.setattr(traffic, "read_metrics_response", read)
+    client = _client()
+    root = "/api/v2/ui-next/api/traffic/period"
+    opaque = ui_next._opaque_id("client", "private-client")
+    query = "?start=1767225600&end=1767225660"
+    url = root + query + "&subject_id=" + opaque
+    assert client.get(root + "?weeks=13").status_code == 422
+    assert client.get(root + query + "&weeks=1").status_code == 422
+    assert client.get(root + query + "&subject_id=private-client").status_code == 404
+    assert client.get(url, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert not calls
+    response = client.get(url)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json()["data"]["clientId"] == opaque and "private-client" not in response.text
+    assert calls == ["http://127.0.0.1:9393/api/v1/traffic/period" + query + "&subject_id=private-client"]
+    for field, value in (("clientId", "another-client"), ("complete", True), ("extra", "private"),
+                         ("totals", dict(totals, rxBytes=42)), ("buckets", [])):
+        with monkeypatch.context() as context:
+            context.setitem(payload, field, value)
+            assert client.get(url).status_code == 503
+    payload.update(scope="wan", clientId=None)
+    assert client.get("/api/v2/traffic/period" + query).json()["data"]["totals"] == totals
+    owners = iter([owner, None])
+    monkeypatch.setattr(traffic, "get_external_traffic_accounting_owner", lambda: next(owners))
+    assert client.get(root + query).status_code == 503

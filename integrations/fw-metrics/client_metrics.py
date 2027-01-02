@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fwrouter_api.adapters.metrics_contract import SCHEMA_VERSION, counter_interval, decode_metrics_object, require_metrics_version
 from observations import snapshot
+import periods
 
 _HEADER = {"source": "fw_metrics", "schema_version": SCHEMA_VERSION}
 _UNAVAILABLE = {**_HEADER, "status": "unavailable", "source_complete": False}
@@ -59,6 +60,7 @@ def _read(path: str, now: datetime) -> dict:
 
 
 def initialize(db: sqlite3.Connection) -> None:
+    periods.initialize(db)
     db.execute("CREATE TABLE IF NOT EXISTS migration_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS client_seen(snapshot_id TEXT PRIMARY KEY, sampled INTEGER)")
     db.execute("""CREATE TABLE IF NOT EXISTS client_feed (
@@ -123,6 +125,7 @@ def _record(db: sqlite3.Connection, incoming: dict) -> None:
     db.execute("BEGIN IMMEDIATE")
     saved = db.execute("SELECT snapshot FROM client_feed").fetchone()
     previous = {}
+    old = {}
     if saved:
         if saved[0] == wire:
             return
@@ -137,12 +140,15 @@ def _record(db: sqlite3.Connection, incoming: dict) -> None:
     sampled = int(datetime.fromisoformat(when).timestamp())
     db.execute("DELETE FROM client_seen WHERE sampled < ?", (sampled - 615,))
     db.execute("INSERT INTO client_seen VALUES (?,?)", (incoming["snapshot_id"], sampled))
+    deltas = {}
     for row in incoming["traffic_samples"]:
         prior = previous.get(row["counter_key"])
         path = row["path"]
         if not prior or prior["subject_id"] != row["subject_id"] or prior["path"] != path:
             continue  # First observation establishes a baseline only.
-        rx, tx, _ = counter_interval(row["rx_bytes"], row["tx_bytes"], row["metadata"]["counter_epoch"], prior)
+        rx, tx, kind = counter_interval(row["rx_bytes"], row["tx_bytes"], row["metadata"]["counter_epoch"], prior)
+        if kind == "delta":
+            deltas[row["counter_key"]] = (rx, tx)
         # Only the three fixed path identifiers validated by _read reach the SQL.
         changed = db.execute(f"""INSERT INTO client_months(period_month, subject_id, {path}_rx_bytes, {path}_tx_bytes)
             VALUES (?, ?, ?, ?) ON CONFLICT(period_month, subject_id) DO UPDATE SET
@@ -152,6 +158,7 @@ def _record(db: sqlite3.Connection, incoming: dict) -> None:
             (when[:7], row["subject_id"], rx, tx, _MAX_COUNTER - rx, _MAX_COUNTER - tx))
         if changed.rowcount != 1:
             raise ValueError("Monthly counter overflow")
+    periods.record_clients(db, incoming, old, deltas)
     db.execute("""INSERT INTO client_feed VALUES(1,?,?,?)
         ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot""", (wire, uuid4().hex, when))
     cutoff = db.execute("SELECT strftime('%Y-%m',?,'start of month','-11 months')", (when[:10],)).fetchone()[0]
@@ -181,6 +188,8 @@ class ClientMetrics:
             self.current = incoming
         except (OSError, sqlite3.Error, ValueError, OverflowError, TypeError, KeyError):
             self.current = None
+            with closing(self.connect()) as db, db:
+                periods.interrupt_clients(db)
 
     def traffic(self, now: datetime) -> dict:
         current = self.current

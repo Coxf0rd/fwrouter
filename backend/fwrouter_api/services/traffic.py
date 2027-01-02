@@ -18,7 +18,9 @@ from fwrouter_api.adapters.external_services.counters import (
 from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
 from fwrouter_api.adapters.runtimes.vpn import GLOBAL_COUNTER_DEFAULTS
 from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
-from fwrouter_api.adapters.metrics_contract import MetricsAdapterError, counter_interval, decode_metrics_object, require_metrics_version
+from fwrouter_api.adapters.metrics_contract import (
+    MetricsAdapterError, counter_interval, decode_metrics_object, period_step, require_metrics_version, validate_period,
+)
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.dataplane_nft_sets import _safe_set_suffix, _traffic_counter_suffix
@@ -105,6 +107,44 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
     if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
         raise ExternalTrafficSourceUnavailable("Metrics source selection changed.")
     return result
+
+
+def period_bounds(weeks: int | None, start: int | None, end: int | None) -> tuple[int, int]:
+    now = int(time.time())
+    if weeks is not None:
+        if start is not None or end is not None or not 1 <= weeks <= 12:
+            raise ValueError("Invalid week range")
+        return now - weeks * 7 * 86400, now
+    if start is None or end is None or end > now:
+        raise ValueError("Expected a closed range")
+    period_step(start, end)
+    return start, end
+
+
+def get_external_traffic_period(*, start: int, end: int, subject_id: str | None = None) -> dict[str, Any]:
+    """Only the current accounting owner can attest a measured interval."""
+    owner = get_external_traffic_accounting_owner()
+    if not owner:
+        raise ExternalTrafficSourceUnavailable("No external metrics source is configured.")
+    identity = _traffic_owner_identity(owner)
+    params = {"start": str(start), "end": str(end)}
+    if subject_id is not None:
+        if not subject_id.strip() or len(subject_id) > 256 or not subject_id.isprintable():
+            raise ValueError("Invalid subject identifier.")
+        params["subject_id"] = subject_id
+    try:
+        adapter, parsed, timeout = accounting_endpoint(
+            str(owner.get("runtime_type") or ""), owner.get("collector_config") or {}, requires=("period",),
+        )
+        url = parsed._replace(path=adapter["period_path"], query=urlencode(params)).geturl()
+        raw = read_metrics_response(url, timeout=timeout, limit=64 * 1024)
+        payload = decode_metrics_object(raw)
+        validate_period(payload, adapter["source"], start, end, subject_id)
+    except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+        raise ExternalTrafficSourceUnavailable("Selected traffic period is unavailable.") from exc
+    if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
+        raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
+    return payload
 
 
 def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[str, Any]:
