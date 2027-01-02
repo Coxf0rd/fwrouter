@@ -194,7 +194,11 @@ def _package_temperature() -> float | None:
                 continue
             if name != "coretemp":
                 continue
-            for label_path in sorted(os.listdir(base)):
+            try:
+                labels = sorted(os.listdir(base))
+            except OSError:
+                continue
+            for label_path in labels:
                 if not re.fullmatch(r"temp\d+_label", label_path):
                     continue
                 try:
@@ -203,11 +207,12 @@ def _package_temperature() -> float | None:
                         continue
                     input_path = os.path.join(base, label_path.removesuffix("_label") + "_input")
                     value = float(_read_text(input_path).strip()) / 1000.0
-                    return round(value, 2) if 0 < value < 120 else None
+                    if 0 < value < 120:
+                        return round(value, 2)
                 except (OSError, ValueError):
-                    return None
+                    continue
     except OSError:
-        return None
+        pass
     # Thermal zone fallback is safe only when the zone identifies as package temp.
     zones = os.path.join(HOST_SYS, "class/thermal")
     try:
@@ -220,7 +225,8 @@ def _package_temperature() -> float | None:
                 value = float(_read_text(os.path.join(base, "temp")).strip())
                 if value > 1000:
                     value /= 1000.0
-                return round(value, 2) if 0 < value < 120 else None
+                if 0 < value < 120:
+                    return round(value, 2)
             except (OSError, ValueError):
                 continue
     except OSError:
@@ -305,6 +311,10 @@ def _load_state() -> bool:
             or saved_month > month):
         raise ValueError("Invalid or future traffic state month")
     clean = _empty_state(saved_month)
+    if "archive_id" in data:
+        if not isinstance(data["archive_id"], str) or not re.fullmatch("[0-9a-f]{32}", data["archive_id"]):
+            raise ValueError("Invalid archive identity")
+        clean["archive_id"] = data["archive_id"]
     started = data.get("collection_started_at")
     if not isinstance(started, str) or datetime.fromisoformat(started).tzinfo is None:
         raise ValueError("Invalid traffic start time")
@@ -425,16 +435,26 @@ def _writer_lock():
 
 def _init_history_db(*, state_loaded: bool) -> None:
     required = os.environ.get("FW_METRICS_REQUIRE_IMPORT", "")
-    if required not in ("", "core"):
+    if required not in ("", "core", "host", "both"):
         raise ValueError("Invalid required migration source")
-    if required and not os.path.isfile(HISTORY_FILE):
+    archive_id = _state.get("archive_id") if state_loaded else None
+    if (required or archive_id) and not os.path.isfile(HISTORY_FILE):
         raise ValueError("Required imported volume missing")
     with closing(_history_db()) as connection, connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         imported = dict(connection.execute("SELECT key, value FROM migration_meta")) if "migration_meta" in tables else {}
-        if required and imported.get("core_imported") != "1":
+        if required in ("core", "both") and imported.get("core_imported") != "1":
             raise ValueError("Required migration source missing")
-        if required and not {"traffic_monthly", "metric_history", "client_months"} <= tables:
+        host = required in ("host", "both") or archive_id or "host_imported" in imported or "archive_id" in imported
+        if host:
+            if (not archive_id or imported.get("archive_id") != archive_id
+                    or imported.get("host_imported") != "1" or imported.get("format") != "fw-metrics-v1"):
+                raise ValueError("Missing or mismatched host archive and checkpoint")
+            if imported.get("timezone") != LOCAL_TZ.key or WAN_IFACES != [imported.get("wan_iface")]:
+                raise ValueError("Host archive requires its original timezone and WAN interface")
+            if not {"last_sample_ts", "last_month"} <= imported.keys():
+                raise ValueError("Missing archive retention boundaries")
+        if (required or host) and not {"traffic_monthly", "metric_history", "client_months"} <= tables:
             raise ValueError("Incomplete imported database")
         if "traffic_monthly" in tables:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(traffic_monthly)")}
@@ -566,7 +586,10 @@ def _update_traffic(
         raise ValueError("Clock moved into a closed month")
     if month > _state["month"]:
         _flush_history(force=True)
-        _state = _empty_state(month)
+        next_state = _empty_state(month)
+        if "archive_id" in _state:
+            next_state["archive_id"] = _state["archive_id"]
+        _state = next_state
         _last_save = -STATE_SAVE_INTERVAL
     last = _state.get("last", {})
     if not boot_id or last.get("boot_id") != boot_id:

@@ -11,6 +11,25 @@ from observations import runtime_counters
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_package_temperature_uses_identified_zone_without_working_hwmon(self):
+        import app
+
+        with tempfile.TemporaryDirectory() as work, patch.object(app, "HOST_SYS", work):
+            thermal = Path(work) / "class/thermal/thermal_zone0"
+            thermal.mkdir(parents=True)
+            (thermal / "type").write_text("x86_pkg_temp")
+            (thermal / "temp").write_text("48500")
+            self.assertEqual(app._package_temperature(), 48.5)
+            sensor = Path(work) / "class/hwmon/hwmon0"
+            sensor.mkdir(parents=True)
+            (sensor / "name").write_text("coretemp")
+            (sensor / "temp1_label").write_text("Package id 0")
+            self.assertEqual(app._package_temperature(), 48.5)
+            (sensor / "temp1_input").write_text("0")
+            self.assertEqual(app._package_temperature(), 48.5)
+            (thermal / "type").write_text("unrelated")
+            self.assertIsNone(app._package_temperature())
+
     def test_pending_minute_survives_interrupted_flush_and_replay(self):
         import app
         from contextlib import closing
