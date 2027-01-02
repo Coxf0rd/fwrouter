@@ -69,6 +69,6 @@ AGENTS.md
 /integrations/homeassistant/
 
 # Local extensions and working documentation
-/.private/
+.private/
 /knowledge/
 /docs/

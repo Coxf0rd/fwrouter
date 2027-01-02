@@ -4081,6 +4081,11 @@ def test_dev_snapshot_retains_only_secondary_deployable_assets(deployment_fixtur
     (secondary / 'lab').mkdir(exist_ok=True)
     (secondary / 'lab/private.db').write_text('never deployed')
     (secondary / 'index.html.extra').write_text('not the entry')
+    for folder in ("backend", "ui", "host", "installer", "dev-ui/static"):
+        private = source / folder / ".private"
+        private.mkdir()
+        (private / "site.json").write_text("local only")
+        assert not deploy._deployable_source_path(f"{folder}/.private/site.json".encode())
     paths.state_dir.mkdir(mode=0o700, parents=True)
     snapshot = deploy._dev_snapshot_capture(source, paths)
     with deploy._materialize_development_snapshot(paths, snapshot) as (captured, *_):
@@ -4088,6 +4093,8 @@ def test_dev_snapshot_retains_only_secondary_deployable_assets(deployment_fixtur
         assert (captured / 'dev-ui/static/js/adapter.js').read_text() == 'GET only'
         assert not (captured / 'dev-ui/lab').exists()
         assert not (captured / 'dev-ui/index.html.extra').exists()
+        assert not list(captured.rglob(".private"))
+    assert (source / "backend/.private/site.json").read_text() == "local only"
 
 
 def test_documented_ui_probe_works_without_acceptance_policy(deployment_fixture, monkeypatch) -> None:

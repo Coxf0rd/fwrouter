@@ -119,7 +119,7 @@ class AtomicUiPublicationTests(unittest.TestCase):
         source = self.root / "disposable-source"
         (source / "installer").mkdir(parents=True)
         for name in ("install.sh", "ui_publication.py", "controlled_backend_lifecycle.py",
-                     "component_install_lock.py", "obsolete-backend-paths.txt"):
+                     "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, source / "installer" / name)
         (source / "backend").mkdir()
         (source / "backend" / "source.py").write_text("compatible backend source\n")
@@ -194,7 +194,8 @@ class AtomicUiPublicationTests(unittest.TestCase):
         source = self.root / "copy-failure-source"
         installer = source / "installer"
         installer.mkdir(parents=True)
-        for name in ("install.sh", "component_install_lock.py", "obsolete-backend-paths.txt"):
+        for name in ("install.sh", "component_install_lock.py", "backend_retirement.py",
+                     "controlled_backend_lifecycle.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, installer / name)
         backend = source / "backend"
         (backend / "scripts").mkdir(parents=True)
@@ -855,7 +856,7 @@ else:
         source = self.root / "concurrent-ui-source"
         (source / "installer").mkdir(parents=True)
         for name in ("install.sh", "ui_publication.py", "controlled_backend_lifecycle.py",
-                     "component_install_lock.py", "obsolete-backend-paths.txt"):
+                     "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, source / "installer" / name)
         publisher = source / "installer/ui_publication.py"
         code = publisher.read_text()
@@ -899,7 +900,7 @@ def _exchange(left: Path, right: Path) -> None:
 
         backend_b_source = self.root / "concurrent-backend-source"
         (backend_b_source / "installer").mkdir(parents=True)
-        for name in ("install.sh", "component_install_lock.py", "obsolete-backend-paths.txt",
+        for name in ("install.sh", "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt",
                      "controlled_backend_lifecycle.py"):
             shutil.copy2(ROOT / "installer" / name, backend_b_source / "installer" / name)
         backend_b = backend_b_source / "backend"
@@ -950,6 +951,15 @@ def _exchange(left: Path, right: Path) -> None:
             self.publish()
         self.assertFalse(self.active.is_symlink())
         self.assertEqual((self.active / "old.txt").read_text(), "complete prior tree")
+
+    def test_nested_private_directory_cannot_be_published(self) -> None:
+        local = self.ui / "static/.private/site.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("local only")
+        with self.assertRaisesRegex(ui_publication.PublicationError, "Private files"):
+            self.publish()
+        self.assertEqual(local.read_text(), "local only")
+        self.assertFalse(self.active.is_symlink())
 
     def test_symlink_source_is_rejected(self) -> None:
         (self.ui / "unsafe").symlink_to("/etc/passwd")

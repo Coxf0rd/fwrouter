@@ -237,7 +237,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--parent", type=Path, required=True)
     parser.add_argument("--fd", type=int, required=True)
-    parser.add_argument("--check-bundled", action="store_true")
     parser.add_argument("--bundled", action="store_true")
     parser.add_argument("--rollback")
     parser.add_argument("--split", action="store_true")
@@ -246,8 +245,4 @@ if __name__ == "__main__":
     parser.add_argument("--wheels", type=Path)
     parser.add_argument("--provision", action="store_true")
     options = parser.parse_args()
-    if options.check_bundled:
-        if lifecycle._installed_components(options.parent / "fwrouter-api") is not None:
-            raise ValueError("Cannot overlay a split backend")
-    else:
-        print(json.dumps({"backend_manifest_sha256": install(options)}))
+    print(json.dumps({"backend_manifest_sha256": install(options)}))

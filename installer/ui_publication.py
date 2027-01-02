@@ -71,6 +71,8 @@ def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None,
         for name in names:
             if not relative.parts and root_entries is not None and name not in root_entries:
                 continue
+            if name == ".private":
+                raise PublicationError("Private files are not allowed in a published tree")
             entries_seen += 1
             if entries_seen > MAX_UI_ENTRIES:
                 raise PublicationError(f"UI source exceeds the {MAX_UI_ENTRIES}-entry limit")

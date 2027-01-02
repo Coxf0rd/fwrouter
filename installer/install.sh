@@ -359,13 +359,10 @@ enable_unit_if_installed() {
 }
 
 install_backend() {
+  set -- "$REPO_ROOT/installer/backend_retirement.py" --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD"
+  python3 -B "$@" --check
   copy_tree "$REPO_ROOT/backend" "$(target_path opt/fwrouter-api)"
-  while IFS= read -r obsolete; do
-    case "$obsolete" in
-      ""|\#*) continue ;;
-      *) rm -f "$(target_path opt/fwrouter-api)/$obsolete" ;;
-    esac
-  done < "$REPO_ROOT/installer/obsolete-backend-paths.txt"
+  python3 -B "$@"
   ensure_executable "$(target_path opt/fwrouter-api/scripts/bootstrap-state.sh)"
   ensure_executable "$(target_path opt/fwrouter-api/scripts/check-clean-tree-surface.sh)"
   ensure_executable "$(target_path opt/fwrouter-api/scripts/check_boot_persistence.sh)"
@@ -585,9 +582,6 @@ if want_component backend; then
     python3 -B "$REPO_ROOT/installer/split_install.py" "$@"
     SETUP_PYTHON_ENV=0
   else
-    if [ -e "$backend_root/fwrouter_api/adapters/managed_components.py" ] || [ -L "$backend_root" ]; then
-      python3 -B "$REPO_ROOT/installer/split_install.py" --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --check-bundled
-    fi
     install_backend
   fi
 fi

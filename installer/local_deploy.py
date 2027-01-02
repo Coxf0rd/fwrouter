@@ -2889,6 +2889,8 @@ DEV_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _deployable_source_path(name: bytes) -> bool:
+    if b".private" in name.split(b"/"):
+        return False
     return (name.startswith(DEV_SOURCE_PREFIXES)
             or name == b"dev-ui/index.html" or name.startswith(b"dev-ui/static/"))
 
@@ -3067,7 +3069,7 @@ def _materialize_development_snapshot(paths: Paths, metadata: dict):
                     count += 1
                     parts = PurePosixPath(member.name).parts
                     if (count > MAX_TREE_ENTRIES * 4 or not parts
-                            or any(part in {"", ".", "..", ".git"} for part in parts)
+                            or any(part in {"", ".", "..", ".git", ".private"} for part in parts)
                             or parts[0] not in {"backend", "ui", "host", "installer", "dev-ui"}
                             or (parts[0] == "dev-ui" and not (
                                 member.name in {"dev-ui", "dev-ui/static"}
@@ -3740,6 +3742,8 @@ def _normalize_legacy_ui(target: Path, owner_uid: int) -> None:
     def walk(directory_fd: int) -> None:
         nonlocal count
         for name in sorted(os.listdir(directory_fd)):
+            if name == ".private":
+                raise DeploymentError("Private files cannot be made web-readable")
             count += 1
             if count > MAX_TREE_ENTRIES:
                 raise DeploymentError("legacy UI directory exceeds the bounded entry limit")
@@ -6455,7 +6459,8 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                     }
                     rollback_paths = {item["path"] for item in _selected_backend_manifest(source.root, paths, lifecycle)}
                     obsolete = {
-                        line for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
+                        line.partition(" ")[0]
+                        for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
                         if line and not line.startswith("#")
                     }
                     if last.get("mode") != "DEV" and installed_paths - rollback_paths - obsolete - proven_retirements:

@@ -279,6 +279,23 @@ assert_exists "$deploy_target/opt/fwrouter-api"
 assert_exists "$deploy_target/opt/fwrouter-ui"
 assert_not_exists "$deploy_target/opt/fwrouter-mihomo"
 
+# Only byte-identical retired entries may be removed from an old bundle.
+retired="$deploy_target/opt/fwrouter-api/fwrouter_api/adapters/removed.py"
+local_dir="$deploy_target/etc/fwrouter/private"
+mkdir -p "$local_dir"
+echo "site data" >"$local_dir/settings.json"
+echo "local change" >"$retired"
+pin="$(printf 'prior version\n' | sha256sum | cut -d' ' -f1)"
+echo "fwrouter_api/adapters/removed.py $pin" >>"$deploy_repo/installer/obsolete-backend-paths.txt"
+if run_install_with_repo_root "$deploy_repo" --deploy --component backend --target "$deploy_target" 2>/dev/null; then
+  fail "modified retired file silently removed"
+fi
+assert_contains "$retired" 'local change'
+echo "prior version" >"$retired"
+run_install_with_repo_root "$deploy_repo" --deploy --component backend --target "$deploy_target"
+assert_not_exists "$retired"
+assert_contains "$local_dir/settings.json" 'site data'
+
 # Publish the optional source context only, in a disposable target and checkout.
 metrics_target="$(make_target)"
 metrics_source="$deploy_repo/integrations/fw-metrics"

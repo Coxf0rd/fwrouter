@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import ipaddress
-import json
-import os
 from typing import Any
 
+from fwrouter_api.adapters.dns_events_contract import normalize_domain
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.core.network_defaults import (
     DEFAULT_LAN_INTERFACE_DENY_PREFIXES,
-    DEFAULT_LOCAL_LAN_HOSTS,
     DEFAULT_PROTECTED_IPV4_NETWORKS,
     DEFAULT_PROTECTED_IPV6_NETWORKS,
     DEFAULT_RULES_EXTRA_PROTECTED_NETWORKS,
@@ -165,22 +163,21 @@ def lan_interface_allowed(ifname: str) -> bool:
 
 
 def local_lan_hosts() -> dict[str, str]:
-    configured: Any = get_settings().local_lan_hosts
-    raw_env = os.environ.get("FWROUTER_LOCAL_LAN_HOSTS")
-    if raw_env is not None:
-        try:
-            configured = json.loads(raw_env)
-        except json.JSONDecodeError:
-            configured = None
-    if not isinstance(configured, dict):
-        return dict(DEFAULT_LOCAL_LAN_HOSTS)
-    normalized: dict[str, str] = {}
-    for raw_host, raw_description in configured.items():
-        hostname = str(raw_host).strip().lower().rstrip(".")
-        if not hostname:
-            continue
-        normalized[hostname] = str(raw_description or "").strip()
-    return normalized or dict(DEFAULT_LOCAL_LAN_HOSTS)
+    # Settings resolves process environment over .env over packaged defaults.
+    # An invalid override must never silently discard the site's previous names.
+    normalized = {}
+    for raw_host, description in get_settings().local_lan_hosts.items():
+        hostname = normalize_domain(raw_host)
+        if hostname in normalized:
+            raise ValueError("Duplicate local LAN hostname after normalization")
+        normalized[hostname] = description.strip()
+    if not normalized:
+        raise ValueError("Local LAN host mapping is empty")
+    return normalized
+
+
+def local_lan_hosts_configured() -> bool:
+    return "local_lan_hosts" in get_settings().model_fields_set
 
 
 def network_contract_manifest() -> dict[str, Any]:
