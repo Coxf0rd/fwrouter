@@ -3523,9 +3523,11 @@ def test_dev_admission_rechecks_installed_mode_and_snapshot_under_component_lock
 
 
 def _dev_generation_fixture(deployment_fixture, monkeypatch):
-    deploy, paths, source, old_source, *_ = deployment_fixture
+    # ROOT can contain runner artifacts. Use the same pristine Git checkout
+    # for the captured generation and the updater trust and lineage checks.
+    deploy, paths, _, source, *_ = deployment_fixture
     paths.state_dir.mkdir(mode=0o700, parents=True)
-    metadata = deploy._dev_snapshot_capture(old_source, paths)
+    metadata = deploy._dev_snapshot_capture(source, paths)
     metadata.pop("_created_by_capture", None)
     with deploy._materialize_development_snapshot(paths, metadata) as (_captured, captured_commit, _scratch):
         metadata.update(mode="DEV", qualification_status="NOT_VERIFIED", git_sha=captured_commit)
@@ -3589,6 +3591,7 @@ def test_accepted_dev_rebinds_stale_updater_only_after_fresh_native_proof(
         Lifecycle={"status": "PASS"}, Timers={"status": "PASS"}))
     monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: last["installed_content"])
     monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda *_: {})
+    monkeypatch.syspath_prepend(str(source / "installer"))
     ui = SimpleNamespace(_exchange=deploy._load_module(
         source / "installer/ui_publication.py", "test_rebind_ui")._exchange)
     monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, ui))
