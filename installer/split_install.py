@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 import stat
 import subprocess
@@ -20,7 +19,6 @@ import controlled_backend_lifecycle as lifecycle
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 CODE_ROOTS = {"pyproject.toml", "fwrouter_api_maintenance.py", "scripts", "fwrouter_api",
               "tests", "README.md", "CONTROL_PLANE_TRANSFER.md", "uv.lock", lifecycle.COMPONENT_FILE}
-RELEASES = ".fwrouter-backend-releases"
 
 
 def _environment(root: Path, destination: Path) -> None:
@@ -73,23 +71,6 @@ def _copy_export(source: Path, destination: Path, manifest: list[dict]) -> None:
         raise ValueError("Backend snapshot verification failed")
 
 
-def _archive(parent: Path, digest: str, *, create: bool = False) -> Path:
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise ValueError("Expected a complete backend SHA256")
-    directory = parent / RELEASES
-    if create:
-        directory.mkdir(mode=0o700, exist_ok=True)
-    release = directory / digest
-    for path in (directory, release):
-        if path == release and create and not path.exists() and not path.is_symlink():
-            break
-        info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o700):
-            raise ValueError("Unsafe rollback directory")
-    return release
-
-
 def _check_export(target: Path, manifest: list[dict]) -> None:
     roots = {Path(row["path"]).parts[0] for row in manifest}
     if not roots <= CODE_ROOTS or not {"fwrouter_api", "pyproject.toml", "scripts"} <= roots:
@@ -111,7 +92,8 @@ def _check_export(target: Path, manifest: list[dict]) -> None:
         raise ValueError("Missing executable bootstrap helper")
 
 
-def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *, transition: bool) -> None:
+def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *, transition: bool,
+            resuming: bool = False) -> None:
     _check_export(target, before)
     _check_export(staged, after)
     selected = lifecycle._installed_components(staged)
@@ -122,17 +104,17 @@ def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *
     new = {entry["path"]: entry["sha256"] for entry in after}
     if not transition and old.keys() - new.keys():
         raise ValueError("Unexpected backend files require controlled retirement")
-    changed = {Path(path).parts[0] for path in old.keys() | new.keys() if old.get(path) != new.get(path)}
+    changed = lifecycle._layout_changes(before, after)
     old_roots = {Path(path).parts[0] for path in old}
     new_roots = {Path(path).parts[0] for path in new}
     for name in new_roots - old_roots:
         if os.path.lexists(target / name):
             raise ValueError("Existing unmanaged path blocks backend transition")
-    if transition:
+    if transition and not resuming:
         # Keep the exact old code for offline return. A live return still
         # requires the qualified owner, source pins and a lifecycle transfer.
         digest = lifecycle._manifest_digest(before)
-        release = _archive(target.parent, digest, create=True)
+        release = lifecycle._layout_archive(target.parent, digest, create=True)
         if not release.exists():
             snapshot = staged.parent / "previous"
             _copy_export(target, snapshot, before)
@@ -146,7 +128,7 @@ def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *
     exchanged = []
     try:
         # Keep the environment at its original path and publish the selection last.
-        for name in sorted(changed, key=lambda key: (key == lifecycle.COMPONENT_FILE, key)):
+        for name in changed:
             if name not in old_roots:
                 (staged / name).rename(target / name)
             elif name not in new_roots:
@@ -154,7 +136,7 @@ def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *
             else:
                 component_bundle.exchange(staged / name, target / name)
             exchanged.append(name)
-        component_bundle.sync_directory(target)
+            component_bundle.sync_directory(target)
         if (lifecycle._backend_manifest(target) != after
                 or lifecycle._installed_components(target) != selected):
             raise ValueError("Installed backend differs from the verified export")
@@ -173,19 +155,30 @@ def _update(target: Path, staged: Path, before: list[dict], after: list[dict], *
 def install(args: argparse.Namespace) -> str:
     target = args.parent / "fwrouter-api"
     component_install_lock.verify_inherited_lock(args.parent, args.fd, maintenance_mode="exclusive")
-    current = lifecycle._installed_components(target)
     live = component_install_lock._uses_host_maintenance_lease(args.parent)
     if args.rollback and (live or args.split or args.bundled or args.wheels or not args.expected):
         raise ValueError("Archived rollback requires an offline target and current manifest pin")
     if args.bundled and (args.split or args.wheels or not args.expected):
         raise ValueError("Bundled return requires the installed manifest pin")
-    if current is None and not (args.split or args.rollback):
-        raise ValueError("Migration requires explicit split selection")
     if (target / ".env").is_symlink() or (target / ".venv").is_symlink():
         raise ValueError("Unsafe local backend environment")
     before = lifecycle._backend_manifest(target) if target.exists() else None
-    if args.expected is not None and (not before or lifecycle._manifest_digest(before) != args.expected):
-        raise ValueError("Backend changed since selection")
+    resuming = args.expected is not None and (not before or lifecycle._manifest_digest(before) != args.expected)
+    if resuming:
+        if not before or not (args.split or args.rollback or args.bundled):
+            raise ValueError("Backend changed since selection")
+        # A partial publication can have a new binding and the old marker.
+        # Interpret the original selection only from its verified archive.
+        original = lifecycle._layout_archive(args.parent, args.expected)
+        prior = lifecycle._backend_manifest(original)
+        if lifecycle._manifest_digest(prior) != args.expected:
+            raise ValueError("Archived backend failed manifest verification")
+        _check_export(original, prior)
+        current = lifecycle._installed_components(original)
+    else:
+        current = lifecycle._installed_components(target)
+    if current is None and not (args.split or args.rollback):
+        raise ValueError("Migration requires explicit split selection")
     runtimes = tuple(sorted(args.runtime)) if args.split else current
     if args.bundled:
         runtimes = None
@@ -194,7 +187,7 @@ def install(args: argparse.Namespace) -> str:
     with tempfile.TemporaryDirectory(dir=args.parent, prefix=".fwrouter-backend-") as work:
         staged = Path(work) / "backend"
         if args.rollback:
-            release = _archive(args.parent, args.rollback)
+            release = lifecycle._layout_archive(args.parent, args.rollback)
             saved = lifecycle._backend_manifest(release)
             if lifecycle._manifest_digest(saved) != args.rollback:
                 raise ValueError("Archived backend failed manifest verification")
@@ -217,6 +210,9 @@ def install(args: argparse.Namespace) -> str:
             (staged / "scripts/bootstrap-state.sh").chmod(0o755)
         after = lifecycle._backend_manifest(staged)
         digest = lifecycle._manifest_digest(after)
+        transition = args.rollback is not None or current != runtimes
+        if resuming and (not transition or not lifecycle._layout_prefix(prior, before, after)):
+            raise ValueError("Backend changed since selection")
         if before is None:
             if args.provision:
                 if not live:
@@ -229,12 +225,11 @@ def install(args: argparse.Namespace) -> str:
                 if (checkpoint["status"] != "pending" or checkpoint["backend_manifest"] != after
                         or checkpoint["backend_manifest_sha256"] != digest):
                     raise ValueError("Split update requires the matching controlled lifecycle checkpoint")
-            transition = args.rollback is not None or current != runtimes
             if transition and live:
                 history = checkpoint.get("source_transitions") or []
                 if not history or history[-1]["from_manifest_sha256"] != args.expected:
                     raise ValueError("Layout transition requires an exact lifecycle source transfer")
-            _update(target, staged, before, after, transition=transition)
+            _update(target, staged, before, after, transition=transition, resuming=resuming)
     return digest
 
 

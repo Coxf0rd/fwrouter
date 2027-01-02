@@ -98,7 +98,13 @@ def publish(parent: Path, fd: int, expected: str | None, release: str | None, ro
     releases = parent / ".fw-metrics-releases"
     current = _current(target, releases)
     if expected is not None and current != expected:
-        raise ValueError("Installed fw-metrics bundle differs from --expected-bundle")
+        # A retry may follow the atomic pointer switch but precede its acknowledgement.
+        # Require both exact releases. An unpinned update still fails closed.
+        if current is None or current != (rollback or release):
+            raise ValueError("Installed fw-metrics bundle differs from --expected-bundle")
+        previous = releases / f"release-{expected}"
+        if publication._walk_tree(previous, owner_uid=os.geteuid())[0] != expected:
+            raise ValueError("Previous fw-metrics release failed verification")
 
     with tempfile.TemporaryDirectory(dir=parent, prefix=".fw-metrics-") as work:
         staged = Path(work) / "bundle"
@@ -106,6 +112,9 @@ def publish(parent: Path, fd: int, expected: str | None, release: str | None, ro
         if release is not None and digest != release:
             raise ValueError("Candidate differs from --metrics-release")
         if digest == current:
+            if _current(target, releases) != current:
+                raise ValueError("Installed fw-metrics changed during verification")
+            component_bundle.sync_directory(parent)
             return digest
         if current is not None and expected is None:
             raise ValueError("Changing fw-metrics requires --expected-bundle")

@@ -41,7 +41,7 @@ def _read(path: Path) -> bytes:
         return data
 
 
-def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
+def publish(parent: Path, fd: int, name: str, expected: str | None, *, check: bool = False) -> str:
     component_install_lock.verify_inherited_lock(parent, fd, maintenance_mode="shared")
     if name not in {"mihomo", "xray"}:
         raise ValueError("Unknown managed runtime")
@@ -52,9 +52,11 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
     data = _read(source / compose.name)
     readme = _read(source / "README.md")
     digest = hashlib.sha256(data).hexdigest()
-    if not target.exists():
+    if not os.path.lexists(target):
         if expected is not None:
             raise ValueError("No previous Compose definition")
+        if check:
+            return digest
         with tempfile.TemporaryDirectory(dir=parent, prefix=f".{name}-") as work:
             fresh = Path(work) / name
             fresh.mkdir(mode=0o755)
@@ -73,6 +75,8 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
         return digest
     if expected is None:
         raise ValueError("Changing an installed Compose definition requires --expected-compose")
+    if check:
+        return digest
     with tempfile.TemporaryDirectory(dir=parent, prefix=f".{name}-") as work:
         staged = Path(work) / name
         staged.mkdir(mode=stat.S_IMODE(info.st_mode))
@@ -84,7 +88,12 @@ def publish(parent: Path, fd: int, name: str, expected: str | None) -> str:
         if _read(compose) != previous or _read(target / "README.md") != previous_readme:
             raise ValueError("Installed runtime bundle changed before publication")
         component_bundle.exchange(staged, target)
-        component_bundle.sync_directory(parent)
+        try:
+            component_bundle.sync_directory(parent)
+        except OSError:
+            component_bundle.exchange(staged, target)
+            component_bundle.sync_directory(parent)
+            raise
     return digest
 
 
@@ -94,5 +103,6 @@ if __name__ == "__main__":
     parser.add_argument("--fd", type=int, required=True)
     parser.add_argument("--runtime", required=True, choices=["mihomo", "xray"])
     parser.add_argument("--expected")
+    parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    print(json.dumps({args.runtime: publish(args.parent, args.fd, args.runtime, args.expected)}))
+    print(json.dumps({args.runtime: publish(args.parent, args.fd, args.runtime, args.expected, check=args.check)}))

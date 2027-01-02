@@ -121,6 +121,15 @@ assert_not_exists "$xray_target/opt/fwrouter-api"
 assert_contains "$xray_target/opt/fwrouter-xray/docker-compose.yml" 'FWROUTER_DOCKER_PROXY_NETWORK:-fwrouter_proxy'
 assert_not_contains "$xray_target/opt/fwrouter-xray/docker-compose.yml" 'proxy_net:'
 
+# A rejected combined install must not have published earlier components.
+echo '# local edit' >>"$xray_target/opt/fwrouter-xray/docker-compose.yml"
+if run_install "$xray_target" --all 2>/dev/null; then
+  fail "full install ignored runtime drift"
+fi
+assert_not_exists "$xray_target/opt/fwrouter-api"
+assert_not_exists "$xray_target/opt/fwrouter-ui"
+assert_not_exists "$xray_target/opt/fwrouter-mihomo"
+
 all_target="$(make_target)"
 run_install "$all_target" --all
 assert_exists "$all_target/opt/fwrouter-api"
@@ -287,6 +296,8 @@ test "$(metrics_digest)" = "$first" || fail "local notes changed the fw-metrics 
 publish_metrics --metrics-release "$first"
 test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"
 assert_exists "$metrics_app/docker-compose.yaml"
+assert_contains "$metrics_app/docker-compose.yaml" 'FW_METRICS_DATA:-metrics-data}:/data'
+assert_contains "$metrics_app/docker-compose.yaml" 'FW_METRICS_INPUTS:-metrics-inputs}:/inputs:ro'
 first_image="$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
 assert_exists "$metrics_app/Dockerfile.dockerignore"
 assert_exists "$metrics_app/dns_inputs/dnsmasq_journal.py"
@@ -299,6 +310,9 @@ assert_exists "$metrics_app/host/fw-metrics-publish.service"
 assert_exists "$metrics_app/host/fw-metrics-publish.timer"
 assert_exists "$metrics_install/backend/fwrouter_api/adapters/dns_events_contract.py"
 assert_exists "$metrics_install/backend/fwrouter_api/adapters/metrics_contract.py"
+for contract in dns_events_contract metrics_contract; do
+  cmp "$deploy_repo/backend/fwrouter_api/adapters/$contract.py" "$metrics_install/backend/fwrouter_api/adapters/$contract.py"
+done
 assert_not_exists "$metrics_app/tests"
 assert_not_exists "$metrics_app/README.md"
 assert_not_exists "$metrics_app/host/fixture-notes.md"
@@ -314,6 +328,7 @@ if publish_metrics 2>/dev/null || publish_metrics --expected-bundle "$second" 2>
 fi
 test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"
 publish_metrics --expected-bundle "$first" --metrics-release "$second"
+publish_metrics --expected-bundle "$first" --metrics-release "$second"
 assert_exists "$metrics_app/host/local_reader.py"
 test "$first_image" != "$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
 ln -s ../app.py "$metrics_source/host/link.py"
@@ -321,10 +336,12 @@ if publish_metrics --expected-bundle "$second" 2>/dev/null; then
   fail "fw-metrics included a symlink"
 fi
 publish_metrics --expected-bundle "$second" --rollback-bundle "$first"
+publish_metrics --expected-bundle "$second" --rollback-bundle "$first"
 assert_not_exists "$metrics_app/host/local_reader.py"
 test "$first_image" = "$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
 echo '# drift' >>"$metrics_target/opt/.fw-metrics-releases/release-$second/integrations/fw-metrics/app.py"
-if publish_metrics --expected-bundle "$first" --rollback-bundle "$second" 2>/dev/null; then
+if publish_metrics --expected-bundle "$second" --rollback-bundle "$first" 2>/dev/null ||
+   publish_metrics --expected-bundle "$first" --rollback-bundle "$second" 2>/dev/null; then
   fail "fw-metrics accepted a modified rollback release"
 fi
 test "$(readlink "$metrics_install")" = ".fw-metrics-releases/release-$first"

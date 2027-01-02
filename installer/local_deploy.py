@@ -1405,16 +1405,66 @@ def _selected_backend_manifest(source: Path, paths: Paths, lifecycle) -> list[di
     return project(source / "backend", installed)
 
 
-def _check_layout_pin(paths: Paths, source: Path, lifecycle) -> None:
+def _interrupted_layout(paths: Paths, lifecycle, installed: list[dict], selected: list[dict],
+                        checkpoint: dict) -> bool:
+    verify = getattr(lifecycle, "_layout_prefix", None)
+    transitions = checkpoint.get("source_transitions") or []
+    operation = _read_identity(paths).get("operation") or {}
+    digest = lifecycle._manifest_digest(selected)
+    if (not callable(verify) or not transitions or checkpoint.get("status") != "pending"
+            or operation.get("status") not in {"PENDING", "FAILED"}
+            or operation.get("lifecycle_operation_id") != checkpoint["operation_id"]
+            or transitions[-1]["operation_id"] != checkpoint["operation_id"]
+            or transitions[-1]["from_manifest_sha256"] != paths.layout_from
+            or transitions[-1]["to_manifest_sha256"] != digest
+            or checkpoint["backend_manifest_sha256"] != digest):
+        return False
+    archive = lifecycle._layout_archive(paths.target("opt"), paths.layout_from)
+    original = lifecycle._backend_manifest(archive)
+    return lifecycle._manifest_digest(original) == paths.layout_from and verify(original, installed, selected)
+
+
+def _rollback_layout(paths: Paths, source: Path, lifecycle, previous: str, target: str) -> Paths:
+    """Resolve the accepted layout even between the package and marker exchanges."""
+    if not callable(getattr(lifecycle, "_layout_for_digest", None)):
+        return paths
+    try:
+        if lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle)) == target:
+            return paths
+    except lifecycle.LifecycleError:
+        # Never infer a selection from a broken inventory. Only a pinned
+        # transfer plus the exact retained prefix permits that state.
+        desired = lifecycle._layout_for_digest(source / "backend", target)
+        selected = lifecycle._layout_manifest(source / "backend", desired)
+        state = paths.state_dir / "pending.json"
+        if not state.exists() or not _interrupted_layout(
+                replace(paths, layout_from=previous), lifecycle,
+                lifecycle._backend_manifest(paths.target("opt/fwrouter-api")),
+                selected, lifecycle._read_checkpoint(state)):
+            raise
+    else:
+        desired = lifecycle._layout_for_digest(source / "backend", target)
+    name = next(key for key, value in BACKEND_LAYOUTS.items() if value == desired)
+    return replace(paths, backend_layout=name, layout_from=previous)
+
+
+def _check_layout_pin(paths: Paths, source: Path, lifecycle) -> bool:
+    """Return true only for a verified partial publication of this operation."""
     installed = paths.target("opt/fwrouter-api")
-    desired = lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle))
-    current = lifecycle._manifest_digest(lifecycle._backend_manifest(installed))
+    selected = _selected_backend_manifest(source, paths, lifecycle)
+    actual = lifecycle._backend_manifest(installed)
+    current = lifecycle._manifest_digest(actual)
     if current != paths.layout_from:
-        if current == desired and _read_identity(paths).get("dev_admission"):
-            return
+        if actual == selected and _read_identity(paths).get("dev_admission"):
+            return False
+        state = paths.state_dir / "pending.json"
+        if state.exists() and _interrupted_layout(paths, lifecycle, actual, selected,
+                                                 lifecycle._read_checkpoint(state)):
+            return True
         raise DeploymentIncomplete("Installed backend changed since layout selection.")
     if lifecycle._installed_components(installed) == BACKEND_LAYOUTS[paths.backend_layout]:
         raise DeploymentIncomplete("Requested layout is already installed. Use a normal code update.")
+    return False
 
 
 def _source_content_identity(source: Path, lifecycle, ui, paths: Paths) -> dict:
@@ -2183,8 +2233,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         lifecycle, lock_module, ui = (_source_modules(source, selected) if engine_source == source
                                       else _source_modules(source, selected, engine_source=engine_source))
         _require_development_lifecycle_contract(engine_source, lifecycle)
-        if selected.backend_layout:
-            _check_layout_pin(selected, source, lifecycle)
+        partial_layout = selected.backend_layout and _check_layout_pin(selected, source, lifecycle)
         result["source_commit"] = metadata["base_git_sha"]
         result["source"] = {key: metadata[key] for key in
                              ("path", "base_git_sha", "dirty", "content_sha256", "file_count")}
@@ -2223,7 +2272,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
             if "Backend" in changed:
                 installed_digest = lifecycle._manifest_digest(
                     lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
-                if not _known_installed_backend(paths, installed_digest):
+                if not partial_layout and not _known_installed_backend(paths, installed_digest):
                     with _managed_staging_workspace(paths) as recovery_scratch:
                         _materialize_recoverable_old_source(paths, engine_source, lifecycle,
                                                             recovery_scratch / "old-source")
@@ -4248,7 +4297,9 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
             raise DeploymentError("lifecycle checkpoint changed before publication")
         installed_under_lock = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
         if (paths.backend_layout and installed_under_lock != selected_manifest
-                and lifecycle._manifest_digest(installed_under_lock) != paths.layout_from):
+                and lifecycle._manifest_digest(installed_under_lock) != paths.layout_from
+                and not _interrupted_layout(paths, lifecycle, installed_under_lock, selected_manifest,
+                                            checkpoint_under_lock)):
             raise DeploymentError("Backend layout source changed before publication")
         if installed_under_lock != installed_before_lock:
             raise DeploymentError("installed backend changed before publication")
@@ -6347,12 +6398,9 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
             if rollback_pin["qualification"] != source.qualification:
                 raise DeploymentIncomplete("Stable rollback source no longer matches the accepted pin.")
             target_sha = rollback_pin["installed_content"]["backend_sha256"]
-            if (callable(getattr(lifecycle, "_layout_for_digest", None)) and
-                    lifecycle._manifest_digest(_selected_backend_manifest(source.root, selected, lifecycle)) != target_sha):
-                desired = lifecycle._layout_for_digest(source.root / "backend", target_sha)
-                name = next(key for key, value in BACKEND_LAYOUTS.items() if value == desired)
-                selected = replace(selected, backend_layout=name,
-                                   layout_from=last["installed_content"]["backend_sha256"])
+            selected = _rollback_layout(selected, source.root, lifecycle,
+                                        last["installed_content"]["backend_sha256"], target_sha)
+            if selected.backend_layout:
                 paths = selected
             reconstructed = _source_content_identity(source.root, lifecycle, ui, selected)
             if reconstructed != rollback_pin["installed_content"]:

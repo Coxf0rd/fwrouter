@@ -390,7 +390,7 @@ install_ui() {
 }
 
 install_runtime() {
-  set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --runtime "$1"
+  set -- --parent "$(target_path opt)" --fd "$COMPONENT_LOCK_FD" --runtime "$@"
   [ -z "$EXPECTED_COMPOSE" ] || set -- "$@" --expected "$EXPECTED_COMPOSE"
   python3 -B "$REPO_ROOT/installer/runtime_publication.py" "$@"
 }
@@ -559,6 +559,14 @@ if want_explicit_component ui-container; then
   [ -z "$EXPECTED_BUNDLE" ] || set -- "$@" --expected "$EXPECTED_BUNDLE"
   exec python3 -B "$REPO_ROOT/installer/ui_container.py" --install "$@"
 fi
+
+# Reject runtime drift before publishing any part of a combined install.
+# The publication below rechecks the same files under the inherited lock.
+for runtime in mihomo xray; do
+  if want_component "$runtime" && [ "$COMPONENTS" != " $runtime" ]; then
+    install_runtime "$runtime" --check >/dev/null
+  fi
+done
 
 if want_component backend; then
   backend_root="$(target_path opt/fwrouter-api)"

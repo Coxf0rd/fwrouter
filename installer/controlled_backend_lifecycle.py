@@ -292,6 +292,52 @@ def _layout_manifest(root: Path, selected: tuple[str, ...] | None) -> list[dict[
             for path, data in sorted(_split_payload(root, selected).items(), key=lambda item: item[0].as_posix())]
 
 
+BACKEND_RELEASES = ".fwrouter-backend-releases"
+
+
+def _layout_archive(parent: Path, digest: str, *, create: bool = False) -> Path:
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Expected a complete backend SHA256")
+    directory = parent / BACKEND_RELEASES
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    release = directory / digest
+    for path in (directory, release):
+        if path == release and create and not path.exists() and not path.is_symlink():
+            break
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("Unsafe rollback directory")
+    return release
+
+
+def _layout_changes(before: list[dict], after: list[dict]) -> list[str]:
+    old = {row["path"]: row for row in before}
+    new = {row["path"]: row for row in after}
+    roots = {path.split("/", 1)[0] for path in old.keys() | new.keys() if old.get(path) != new.get(path)}
+    return sorted(roots, key=lambda name: (name == COMPONENT_FILE, name))
+
+
+def _layout_prefix(before: list[dict], installed: list[dict], selected: list[dict]) -> bool:
+    """Only accept a strict prefix of the ordered, atomic top-level replacements."""
+    def grouped(manifest):
+        groups = {}
+        for row in manifest:
+            groups.setdefault(row["path"].split("/", 1)[0], []).append(row)
+        return groups
+
+    state, desired, actual = map(grouped, (before, selected, installed))
+    for root in _layout_changes(before, selected)[:-1]:
+        if root in desired:
+            state[root] = desired[root]
+        else:
+            del state[root]
+        if state == actual:
+            return True
+    return False
+
+
 def _layout_for_digest(root: Path, digest: str) -> tuple[str, ...] | None:
     """Resolve an accepted/transfer pin only against exact, reproducible exports."""
     for selected in (None, (), ("xray",), ("mihomo",), ("mihomo", "xray")):

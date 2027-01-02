@@ -327,6 +327,12 @@ def _run(parent: Path, command: list[str]) -> int:
         mode = _maintenance_mode(command)
         maintenance_fd = _acquire_maintenance_lease(parent, mode)
         if maintenance_fd is not None:
+            # FD 8 can already hold the component mutex. Preserve it before
+            # mapping the maintenance lease, even when that lease occupies 9.
+            if fd == MAINTENANCE_LEASE_FD:
+                moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, LOCK_FD + 1)
+                os.close(fd)
+                fd = moved
             if maintenance_fd != MAINTENANCE_LEASE_FD:
                 os.dup2(maintenance_fd, MAINTENANCE_LEASE_FD, inheritable=True)
                 os.close(maintenance_fd)
