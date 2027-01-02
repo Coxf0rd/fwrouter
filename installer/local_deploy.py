@@ -2012,12 +2012,12 @@ def _remember_development_admission(paths: Paths, source: dict, previous: dict,
         _write_identity(paths, record)
 
 
-def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate: Path,
-                                        policy: dict, *, runtime_checks: bool = True) -> None:
-    """Admit only replacement of the exact installed DEV generation whose proof is missing."""
+def _verify_installed_dev_generation(paths: Paths, identity: dict, candidate: Path, policy: dict,
+                                     *, accepted: bool, runtime_checks: bool = True):
+    """Check the stored generation, its selected export and the independent Stable fallback."""
     operation = identity.get("operation") or {}
     last = identity.get("last_verified_install") or {}
-    admission = identity.get("dev_admission")
+    admission = identity.get("dev_current" if accepted else "dev_admission")
     requested = operation.get("requested_source") or {}
     if (not isinstance(admission, dict) or operation.get("status") != "VERIFIED_CONTENT"
             or operation.get("lifecycle_status") != "complete"
@@ -2025,18 +2025,14 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
             or requested.get("mode") != "DEV"
             or last.get("mode") != "DEV" or last.get("git_sha") != admission.get("git_sha")
             or requested.get("git_sha") != admission.get("git_sha")
-            or last.get("acceptance", {}).get("status") != "NOT_VERIFIED"
-            or operation.get("acceptance", {}).get("status") != "NOT_VERIFIED"
-            or last.get("native_proof", {}).get("status") != "NOT_VERIFIED"
-            or operation.get("native_proof", {}).get("status") != "NOT_VERIFIED"
             or not isinstance(last.get("installed_content"), dict)
             or last.get("source_content") != last.get("installed_content")
             or identity.get("stable_admission") or identity.get("rollback_admission")):
-        raise DeploymentIncomplete("Only a content-verified DEV generation with incomplete native acceptance can be superseded.")
+        raise DeploymentIncomplete("A complete, content-verified DEV generation is required.")
     source_fields = ("path", "git_sha", "base_git_sha", "dirty", "content_sha256", "snapshot_sha256",
                      "snapshot_path", "file_count")
     if any(requested.get(key) != admission.get(key) or last.get(key) != admission.get(key)
-           for key in source_fields):
+           for key in (*source_fields, "backend_layout", "layout_from")):
         raise DeploymentIncomplete("The admitted, recorded and installed DEV source identities do not agree.")
     components = identity.get("components") or {}
     expected_components = {"backend": last["installed_content"]["backend_sha256"],
@@ -2048,7 +2044,7 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
            or components[name].get("operation_id") != last.get("operation_id")
            or components[name].get("installed_sha256") != digest
            for name, digest in expected_components.items()):
-        raise DeploymentIncomplete("Installed component pins do not match the incomplete DEV generation identity.")
+        raise DeploymentIncomplete("Installed component pins do not match the recorded DEV generation identity.")
     stable = identity.get("stable_current")
     if (not isinstance(stable, dict) or not _valid_qualification(stable.get("qualification"))
             or stable.get("qualification", {}).get("source_sha") != stable.get("source_sha")
@@ -2076,15 +2072,43 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
             raise DeploymentError("The admitted DEV snapshot Git identity changed.")
         old_lifecycle, _old_lock, old_ui = _source_modules(old_source, paths)
         if _installed_content_identity(old_source, paths, old_lifecycle, old_ui) != last["installed_content"]:
-            raise DeploymentIncomplete("Installed content no longer matches the incomplete DEV generation identity.")
+            raise DeploymentIncomplete("Installed content no longer matches the recorded DEV generation identity.")
         checkpoint_path = paths.state_dir / "pending.json"
         checkpoint = old_lifecycle._read_checkpoint(checkpoint_path) if checkpoint_path.exists() else {"status": "complete"}
         if checkpoint.get("status") != "complete":
             raise DeploymentIncomplete("The lifecycle checkpoint is not complete; resume it before superseding DEV.")
+        if accepted:
+            if (not last.get("lifecycle_operation_id")
+                    or checkpoint.get("operation_id") != last["lifecycle_operation_id"]
+                    or checkpoint.get("backend_manifest_sha256") != last["installed_content"]["backend_sha256"]
+                    or checkpoint.get("pending_units") != []
+                    or checkpoint.get("maintenance_operation") is not None
+                    or checkpoint.get("runtime_quiescence") is not None
+                    or _source_content_identity(old_source, old_lifecycle, old_ui, paths) != last["installed_content"]):
+                raise DeploymentIncomplete("The accepted DEV checkpoint or snapshot no longer matches the installation.")
+            report = {"stages": {}}
+            _report_lifecycle(report, paths, old_lifecycle)
+            if any(report["stages"].get(name, {}).get("status") != "PASS" for name in ("Lifecycle", "Timers")):
+                raise DeploymentIncomplete("The accepted DEV lifecycle or timers are not ready.")
         if runtime_checks:
             health = _read_health(paths, old_lifecycle, policy)
             if not health or any(row.get("status") != "PASS" for row in health.values()):
-                raise DeploymentIncomplete("Current DEV component health must pass before replacing its incomplete generation.")
+                raise DeploymentIncomplete("Current DEV component health must pass before replacing its recorded generation.")
+    return lifecycle
+
+
+def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate: Path,
+                                        policy: dict, *, runtime_checks: bool = True) -> None:
+    """Admit only replacement of the exact installed DEV generation whose proof is missing."""
+    operation = identity.get("operation") or {}
+    last = identity.get("last_verified_install") or {}
+    if (last.get("acceptance", {}).get("status") != "NOT_VERIFIED"
+            or operation.get("acceptance", {}).get("status") != "NOT_VERIFIED"
+            or last.get("native_proof", {}).get("status") != "NOT_VERIFIED"
+            or operation.get("native_proof", {}).get("status") != "NOT_VERIFIED"):
+        raise DeploymentIncomplete("Only a content-verified DEV generation with incomplete native acceptance can be superseded.")
+    lifecycle = _verify_installed_dev_generation(paths, identity, candidate, policy, accepted=False,
+                                                runtime_checks=runtime_checks)
     if runtime_checks:
         _strict_database_preflight(paths, lifecycle, candidate)
         images, _detail, _policy = _runtime_image_evidence(paths, policy)
@@ -3447,6 +3471,26 @@ def _read_dev_updater(paths: Paths, *, require_current_main: bool = True) -> dic
     return identity
 
 
+def _database_switch_updater(paths: Paths, identity: dict, source: Path) -> str:
+    """Identify a verified updater able to finish this DEV database handoff."""
+    def source_digest(relative: str) -> str:
+        return hashlib.sha256(_read_stable_source_file(source / relative, paths.owner_uid)).hexdigest()
+
+    expected = source_digest("installer/local_deploy.py")
+    if expected != _digest(Path(__file__)):
+        raise DeploymentIncomplete("Inspect the database switch with the updater from the selected source.")
+    if _verified_main_updater(paths, identity) == expected:
+        return "MAIN"
+    directory = paths.state_dir / DEV_UPDATER_DIRECTORY
+    if not os.path.lexists(directory):
+        raise DeploymentIncomplete("No retained DEV updater is available for this database switch.")
+    local = _read_dev_updater(paths)
+    if (local["module_sha256"] != expected or local.get("backup_owner_sha256")
+            != source_digest("backend/fwrouter_api/services/database_backup.py")):
+        raise DeploymentIncomplete("The DEV updater or backup owner differs from the database switch source.")
+    return "DEV"
+
+
 def _retained_backup_owner(paths: Paths) -> Path | None:
     directory = paths.state_dir / DEV_UPDATER_DIRECTORY
     if Path(__file__).resolve() == directory / "local_deploy.py":
@@ -3488,14 +3532,38 @@ def _verify_pending_dev_updater_replacement(paths: Paths, source: Path, commit: 
         raise DeploymentIncomplete("Installed content no longer matches the pre-publication Stable baseline.")
 
 
-def _verify_incomplete_dev_updater_replacement(paths: Paths, source: Path, commit: str,
-                                                identity: dict, previous: dict) -> None:
-    admission = identity.get("dev_admission") or {}
-    for ancestor in (previous["source_sha"], admission["base_git_sha"]):
+def _verify_dev_updater_lineage(source: Path, commit: str, previous: dict, generation: dict) -> None:
+    for ancestor in (previous["source_sha"], generation["base_git_sha"]):
         if _run(["/usr/bin/git", "-C", str(source), "merge-base", "--is-ancestor", ancestor, commit],
                 timeout=30).returncode:
             raise DeploymentIncomplete("The replacement DEV updater must descend from the retained engine and admitted source.")
-    _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
+
+
+def _verify_accepted_dev_updater_replacement(paths: Paths, source: Path, commit: str,
+                                             identity: dict, previous: dict) -> None:
+    """Rebind only the local installer. No application or recovery pin changes here."""
+    operation = identity.get("operation") or {}
+    last = identity.get("last_verified_install") or {}
+    current = identity.get("dev_current")
+    proof = last.get("native_proof") or {}
+    refs = proof.get("evidence_refs")
+    if (not isinstance(current, dict) or identity.get("dev_admission") is not None
+            or identity.get("dev_retired") is not None
+            or last.get("acceptance", {}).get("status") != "VERIFIED"
+            or last.get("acceptance") != operation.get("acceptance")
+            or proof != operation.get("native_proof") or proof.get("status") != "PASS"
+            or proof.get("scope") != "ui" or not isinstance(refs, list)
+            or len(refs) != 1 or not _hex(refs[0], 64)
+            or not last.get("operation_id") or last["operation_id"] != operation.get("operation_id")
+            or last.get("lifecycle_operation_id") != operation.get("lifecycle_operation_id")
+            or last.get("source_content") != operation.get("source_content")):
+        raise DeploymentIncomplete("Only an accepted, idle DEV installation can replace its local updater.")
+    _verify_dev_updater_lineage(source, commit, previous, current)
+    policy = _require_acceptance_policy(paths)
+    lifecycle = _verify_installed_dev_generation(paths, identity, source, policy, accepted=True)
+    fresh = _native_acceptance(paths, lifecycle, last["installed_content"]["backend_sha256"], policy)
+    if fresh.get("status") != "PASS" or fresh.get("scope") != "ui" or not _hex(fresh.get("proof_sha256"), 64):
+        raise DeploymentIncomplete("Current DEV native acceptance must pass before replacing its local updater.")
 
 
 def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, identity: dict,
@@ -3607,7 +3675,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
     compile(backup_payload, backup_relative, "exec")
     with _configuration_component_lock(paths, command=True):
         initial_identity = _read_identity(paths)
-        if initial_identity.get("dev_retired") is not None:
+        if (initial_identity.get("dev_retired") is not None
+                and not (initial_identity.get("dev_admission") is None
+                         and (initial_identity.get("last_verified_install") or {}).get("mode") == "DEV")):
             cleanup_result: dict = {}
             _cleanup_development_snapshots(paths, cleanup_result)
             if cleanup_result.get("storage", {}).get("cleanup_failures"):
@@ -3620,7 +3690,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
             and operation.get("status") == "VERIFIED_CONTENT"
             and operation.get("lifecycle_status") == "complete"
             and operation.get("acceptance", {}).get("status") == "NOT_VERIFIED")
-        if ((last.get("mode") == "DEV" and not pending_dev_supersession) or any(
+        accepted_dev = (last.get("mode") == "DEV" and identity.get("dev_admission") is None
+                        and last.get("acceptance", {}).get("status") == "VERIFIED")
+        if ((last.get("mode") == "DEV" and not (pending_dev_supersession or accepted_dev)) or any(
                 identity.get(k) for k in ("stable_admission", "rollback_admission"))
                 or operation.get("status") in {"PENDING", "FAILED"}):
             raise DeploymentIncomplete("Complete the existing application deployment or recovery before installing a DEV updater.")
@@ -3635,15 +3707,20 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
             and not any(identity.get(key) is not None for key in (
                 "dev_current", "dev_retired", "dev_baseline_backup",
                 "stable_admission", "rollback_admission")))
-        previous = (_read_dev_updater(paths, require_current_main=not can_retire_local_binding)
+        previous = (_read_dev_updater(paths, require_current_main=not (can_retire_local_binding or accepted_dev))
                     if os.path.lexists(directory) else None)
         if previous == receipt:
             return {**receipt, "path": str(directory / "local_deploy.py"), "result": "NOOP"}
-        if identity.get("dev_admission"):
+        if accepted_dev:
+            if previous is None:
+                raise DeploymentIncomplete("The installed DEV generation has no retained local updater to replace.")
+            _verify_accepted_dev_updater_replacement(paths, source, commit, identity, previous)
+        elif identity.get("dev_admission"):
             if previous is None:
                 raise DeploymentIncomplete("The admitted DEV operation has no retained updater to replace.")
             if pending_dev_supersession:
-                _verify_incomplete_dev_updater_replacement(paths, source, commit, identity, previous)
+                _verify_dev_updater_lineage(source, commit, previous, identity["dev_admission"])
+                _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
             elif (last.get("mode") == "STABLE"
                     and operation.get("kind") != "self_upgrade"):
                 _verify_prepublication_stable_dev_updater_replacement(
@@ -3655,6 +3732,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
         with _configuration_component_lock(paths):
             if _read_identity(paths) != identity:
                 raise DeploymentIncomplete("Deployment identity changed during local updater readiness checks.")
+            if accepted_dev and (_verified_main_updater(paths, identity) != main_digest
+                                 or _read_dev_updater(paths, require_current_main=False) != previous):
+                raise DeploymentIncomplete("Updater identity changed during DEV readiness checks.")
             _check_trusted_tree(paths.state_dir, paths.owner_uid)
             staging = Path(tempfile.mkdtemp(prefix=".dev-updater-", dir=paths.state_dir))
             exchanged = False
@@ -6995,6 +7075,16 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
                     summary["source"] = candidate
                     summary["source_commit"] = candidate["git_sha"]
                     _stage(summary, "Source", "PASS", f"local DEV @ {candidate['git_sha'][:12]}; working contents read")
+                    if last.get("mode") == "DEV" and args.source:
+                        # Optional capability, independent of ordinary deployment acceptance.
+                        try:
+                            owner = _database_switch_updater(paths, identity, dev_path)
+                        except (DeploymentError, OSError) as exc:
+                            detail = str(exc) if isinstance(exc, DeploymentError) else "Cannot read updater files."
+                            summary["database_switch_updater"] = {"status": "INCOMPLETE", "detail": detail}
+                            summary["warnings"].append(f"DEV database switch unavailable. {detail}")
+                        else:
+                            summary["database_switch_updater"] = {"status": "PASS", "owner": owner}
                 status, code = _stable_check(paths, summary, identity)
                 if not (args.dev or args.stable or args.rollback):
                     summary["mode"] = ("DEV" if identity.get("dev_admission") else

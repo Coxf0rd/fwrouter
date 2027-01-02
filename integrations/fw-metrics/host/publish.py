@@ -155,7 +155,8 @@ def run(args: argparse.Namespace, root: Path) -> int:
                 selector = tuple(args.wan_counter or counters.DEFAULT_WAN)
                 if args.create_wan_counter:
                     counters.create_wan_counter(args.create_wan_counter, selector)
-                value, epoch = counters.wan_forwarded(*selector, iface=args.create_wan_counter)
+                interface = args.create_wan_counter or args.expected_wan_interface
+                value, epoch = counters.wan_forwarded(*selector, iface=interface)
                 totals.update(direct_forwarded_bytes=value, direct_epoch=epoch)
             except Exception:
                 print("WAN counter unavailable", file=sys.stderr)
@@ -189,6 +190,8 @@ def main() -> int:
     parser.add_argument("--dnsmasq", action="store_true")
     parser.add_argument("--wan-counter", nargs=3, metavar=("FAMILY", "TABLE", "NAME"))
     parser.add_argument("--create-wan-counter", metavar="IFACE")
+    parser.add_argument("--expected-wan-interface", metavar="IFACE",
+                        help="Require both directions of an existing WAN counter on this interface")
     parser.add_argument("--mihomo-port", type=int)
     parser.add_argument("--mihomo-totals-port", type=int)
     parser.add_argument("--mihomo-config", type=Path)
@@ -206,6 +209,11 @@ def main() -> int:
         parser.error("--mihomo-port and --mihomo-totals-port are mutually exclusive")
     if args.mihomo_config and args.mihomo_port is None and args.mihomo_totals_port is None:
         parser.error("Specify the controller port")
+    if args.expected_wan_interface is not None:
+        if not args.wan_counter or args.create_wan_counter is not None or args.print_counters:
+            parser.error("--expected-wan-interface requires an existing --wan-counter")
+        if not args.expected_wan_interface:
+            parser.error("Expected a non-empty WAN interface")
     if args.expected_bindings_sha256 is not None and not args.check_counters:
         parser.error("--expected-bindings-sha256 requires --check-counters")
     if args.check_counters:
@@ -214,7 +222,7 @@ def main() -> int:
         report = counters.check_counters(args.expected_bindings_sha256)
         if args.wan_counter:
             try:
-                counters.wan_forwarded(*args.wan_counter)
+                counters.wan_forwarded(*args.wan_counter, iface=args.expected_wan_interface)
                 report["wan_ready"] = True
             except Exception:
                 report["wan_ready"] = False

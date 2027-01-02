@@ -2240,18 +2240,25 @@ def run_command(argv: list[str] | None = None) -> dict[str, Any]:
         try:
             with local_deploy._configuration_component_lock(paths, command=True):
                 local_deploy._stable_service_state(paths, sys.modules[__name__])
-                if args.command == "freeze-db":
-                    identity = local_deploy._read_identity(paths)
-                    last = identity.get("last_verified_install") or {}
-                    if (last.get("acceptance", {}).get("status") != "VERIFIED"
-                            or last.get("native_proof", {}).get("status") != "PASS"
-                            or last.get("installed_content", {}).get("backend_sha256")
-                                != args.expected_current_manifest_sha256
-                            or any(identity.get(key) is not None for key in
-                                   ("dev_admission", "stable_admission", "rollback_admission"))):
-                        raise LifecycleError("complete the current backend acceptance before database maintenance")
                 lock_fd = _locked(state_dir)
                 try:
+                    if args.command == "freeze-db":
+                        identity = local_deploy._read_identity(paths)
+                        last = identity.get("last_verified_install") or {}
+                        if (last.get("acceptance", {}).get("status") != "VERIFIED"
+                                or last.get("native_proof", {}).get("status") != "PASS"
+                                or last.get("installed_content", {}).get("backend_sha256")
+                                    != args.expected_current_manifest_sha256
+                                or any(identity.get(key) is not None for key in
+                                       ("dev_admission", "stable_admission", "rollback_admission"))):
+                            raise LifecycleError("complete the current backend acceptance before database maintenance")
+                        # Do not stop DEV without an updater for the handoff. Keep interrupted freezes recoverable.
+                        if (last.get("mode") == "DEV"
+                                and _read_checkpoint(state_dir / "pending.json")["status"] == "complete"):
+                            try:
+                                local_deploy._database_switch_updater(paths, identity, SOURCE_BACKEND.parent)
+                            except local_deploy.DeploymentError as exc:
+                                raise LifecycleError(f"database switch updater unavailable: {exc}") from exc
                     return _database_switch(args, state_dir, lock_fd)
                 finally:
                     os.close(lock_fd)

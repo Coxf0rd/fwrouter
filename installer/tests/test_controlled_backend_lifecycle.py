@@ -1468,6 +1468,43 @@ def test_normalize_legacy_timers_resumes_after_partial_failure(legacy_timer_mode
     assert lifecycle._normalize_legacy_timer_modes()["normalized_timers"] == list(lifecycle.PERSISTENT_TIMERS[1:])
 
 
+def test_freeze_checks_handoff_before_stopping_dev_but_preserves_interrupted_recovery(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import sys
+
+    state = tmp_path / "rollout"
+    state.mkdir(mode=0o700)
+    digest = "a" * 64
+    last = {"mode": "DEV", "acceptance": {"status": "VERIFIED"}, "native_proof": {"status": "PASS"},
+            "installed_content": {"backend_sha256": digest}}
+    calls = []
+
+    def unavailable(*_):
+        calls.append("check")
+        raise RuntimeError("stale updater")
+
+    deploy = SimpleNamespace(Paths=lambda: None, DeploymentError=RuntimeError,
+                             _configuration_component_lock=lambda *a, **kw: nullcontext(),
+                             _stable_service_state=lambda *_: None,
+                             _read_identity=lambda _: {"last_verified_install": last},
+                             _database_switch_updater=unavailable)
+    monkeypatch.setitem(sys.modules, "local_deploy", deploy)
+    monkeypatch.setitem(sys.modules, lifecycle.__name__, lifecycle)
+    monkeypatch.setattr(lifecycle, "DEFAULT_STATE_DIR", state)
+    monkeypatch.setattr(lifecycle, "_validate_state_dir", lambda path: path)
+    checkpoint = {"status": "complete"}
+    monkeypatch.setattr(lifecycle, "_read_checkpoint", lambda _: checkpoint)
+    monkeypatch.setattr(lifecycle, "_database_switch", lambda *_: calls.append("switch"))
+    args = ["freeze-db", "--expected-current-manifest-sha256", digest]
+    with patch.object(lifecycle.os, "geteuid", return_value=0):
+        with pytest.raises(lifecycle.LifecycleError, match="stale updater"):
+            lifecycle.run_command(args)
+        assert calls == ["check"]
+        checkpoint["status"] = "pending"
+        lifecycle.run_command(args)
+        assert calls == ["check", "switch"]
+
+
 def test_database_switch_replays_after_replace_and_preserves_return_point(tmp_path, monkeypatch):
     from contextlib import closing
     import hashlib

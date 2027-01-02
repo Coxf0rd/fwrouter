@@ -36,12 +36,13 @@ class ControllerGenerationTests(TestCase):
 class PublisherTests(TestCase):
     def test_readiness_checks_both_aggregates_without_publication(self):
         argv = ["publish", "--check-counters", "--wan-counter", "inet", "example", "wan",
-                "--mihomo-totals-port", "9090"]
+                "--expected-wan-interface", "eth1", "--mihomo-totals-port", "9090"]
         with patch("sys.argv", argv), patch("builtins.print") as output, patch.object(publish, "run") as run, \
                 patch.object(publish.counters, "check_counters", return_value={"ok": True}), \
-                patch.object(publish.counters, "wan_forwarded", side_effect=ValueError("private")), \
+                patch.object(publish.counters, "wan_forwarded", side_effect=ValueError("private")) as wan, \
                 patch.object(domains, "mihomo_connections", return_value=(None, {"vpn_epoch": "private"})):
             self.assertEqual(publish.main(), 1)
+            wan.assert_called_once_with("inet", "example", "wan", iface="eth1")
             self.assertEqual(json.loads(output.call_args.args[0]), {"ok": False, "wan_ready": False, "vpn_ready": True})
             run.assert_not_called()
 
@@ -152,11 +153,12 @@ class PublisherTests(TestCase):
     def test_publisher_keeps_client_and_aggregate_feeds_independent(self):
         from host import counters
         args = Namespace(counters=True, dnsmasq=True, mihomo_port=9090, mihomo_totals_port=None, mihomo_config=None, bindings=str(self.bindings),
-                         create_wan_counter=None, wan_counter=["inet", "fw_metrics", "mm_fwd_wan"])
+                         create_wan_counter=None, expected_wan_interface="eth1",
+                         wan_counter=["inet", "fw_metrics", "mm_fwd_wan"])
         with patch.object(counters, "wan_forwarded", return_value=(42, "b" * 64)) as wan, \
                 patch.object(counters, "collect", return_value={"snapshot_id": "one"}):
             self.assertEqual(publish.run(args, self.root), 0)
-            wan.assert_called_once_with(*args.wan_counter, iface=None)
+            wan.assert_called_once_with(*args.wan_counter, iface="eth1")
         totals = json.loads((self.root / "inputs/counters.json").read_bytes())
         self.assertEqual(totals, {"direct_forwarded_bytes": 42, "direct_epoch": "b" * 64,
                                   "vpn_download_bytes": 1000, "vpn_upload_bytes": 120, "vpn_epoch": "a" * 64})

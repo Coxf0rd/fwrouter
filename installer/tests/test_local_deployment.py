@@ -3522,8 +3522,7 @@ def test_dev_admission_rechecks_installed_mode_and_snapshot_under_component_lock
     assert "dev_admission" not in record
 
 
-def test_dev_incomplete_supersession_requires_exact_identity_recovery_health_and_native_reason(
-        deployment_fixture, monkeypatch) -> None:
+def _dev_generation_fixture(deployment_fixture, monkeypatch):
     deploy, paths, source, old_source, *_ = deployment_fixture
     paths.state_dir.mkdir(mode=0o700, parents=True)
     metadata = deploy._dev_snapshot_capture(old_source, paths)
@@ -3575,6 +3574,61 @@ def test_dev_incomplete_supersession_requires_exact_identity_recovery_health_and
     monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
         "status": "NOT_VERIFIED", "reason": "native_generation_receipt_missing_or_invalid"})
 
+    return deploy, paths, source, identity, lifecycle
+
+
+def test_accepted_dev_rebinds_stale_updater_only_after_fresh_native_proof(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, source, identity, lifecycle = _dev_generation_fixture(deployment_fixture, monkeypatch)
+    last = identity["last_verified_install"]
+    checkpoint = {"status": "complete", "operation_id": last["operation_id"], "pending_units": [],
+                  "backend_manifest_sha256": last["installed_content"]["backend_sha256"]}
+    (paths.state_dir / "pending.json").write_text(json.dumps(checkpoint))
+    lifecycle._read_checkpoint = lambda _: checkpoint
+    monkeypatch.setattr(deploy, "_report_lifecycle", lambda result, *_: result["stages"].update(
+        Lifecycle={"status": "PASS"}, Timers={"status": "PASS"}))
+    monkeypatch.setattr(deploy, "_source_content_identity", lambda *_: last["installed_content"])
+    monkeypatch.setattr(deploy, "_require_acceptance_policy", lambda *_: {})
+    ui = SimpleNamespace(_exchange=deploy._load_module(
+        source / "installer/ui_publication.py", "test_rebind_ui")._exchange)
+    monkeypatch.setattr(deploy, "_source_modules", lambda *_: (lifecycle, None, ui))
+    main = ["b" * 64]
+    monkeypatch.setattr(deploy, "_verified_main_updater", lambda *_: main[0])
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: {})
+    previous = deploy._install_dev_updater(paths, source)
+    main[0] = "c" * 64
+    monkeypatch.setattr(deploy, "_read_identity", lambda _: identity)
+    with pytest.raises(deploy.DeploymentIncomplete, match="qualified updater changed"):
+        deploy._read_dev_updater(paths)
+    with pytest.raises(deploy.DeploymentIncomplete, match="qualified updater changed"):
+        deploy._database_switch_updater(paths, identity, source)
+    with pytest.raises(deploy.DeploymentIncomplete):
+        deploy._install_dev_updater(paths, source)
+    identity["dev_current"] = identity.pop("dev_admission")
+    for record in (last, identity["operation"]):
+        record.update(lifecycle_operation_id=last["operation_id"], source_content=last["installed_content"],
+                      native_proof={"status": "PASS", "scope": "ui", "evidence_refs": ["e" * 64]},
+                      acceptance={"status": "VERIFIED", "verified_at": "2026-11-20T00:00:00Z"})
+    with pytest.raises(deploy.DeploymentIncomplete, match="Current DEV native acceptance"):
+        deploy._install_dev_updater(paths, source)
+    monkeypatch.setattr(deploy, "_native_acceptance", lambda *_: {
+        "status": "PASS", "scope": "ui", "proof_sha256": "f" * 64})
+    checkpoint["operation_id"] = str(uuid.uuid4())
+    with pytest.raises(deploy.DeploymentIncomplete, match="checkpoint"):
+        deploy._install_dev_updater(paths, source)
+    checkpoint["operation_id"] = last["operation_id"]
+    assert deploy._read_dev_updater(paths, require_current_main=False)["main_updater_sha256"] == previous["main_updater_sha256"]
+    before = json.dumps(identity, sort_keys=True)
+    assert deploy._install_dev_updater(paths, source)["result"] == "SUCCESS"
+    assert deploy._read_dev_updater(paths)["main_updater_sha256"] == main[0]
+    assert deploy._database_switch_updater(paths, identity, source) == "DEV"
+    assert deploy._install_dev_updater(paths, source)["result"] == "NOOP"
+    assert json.dumps(identity, sort_keys=True) == before
+
+
+def test_dev_incomplete_supersession_requires_exact_identity_recovery_health_and_native_reason(
+        deployment_fixture, monkeypatch) -> None:
+    deploy, paths, source, identity, _ = _dev_generation_fixture(deployment_fixture, monkeypatch)
     deploy._verify_incomplete_dev_supersession(paths, identity, source, {})
 
     # A previous Stable backup may be listed before the current Stable
