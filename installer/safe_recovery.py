@@ -41,6 +41,8 @@ REQUIRED_GATES = (
 BACKEND_INSTALLER_INPUTS = {
     "installer/install.sh",
     "installer/obsolete-backend-paths.txt",
+    "installer/backend_retirement.py",
+    "installer/controlled_backend_lifecycle.py",
     "installer/component_install_lock.py",
 }
 
@@ -112,7 +114,7 @@ def _tracked_source_files(repo_root: Path) -> list[tuple[str, Path, int]]:
             continue
         if relative.startswith("backend/"):
             components = safe.parts[1:]
-            if any(part in {".env", ".venv", ".pytest_cache", "__pycache__", ".git"}
+            if any(part in {".env", ".venv", ".pytest_cache", "__pycache__", ".git", ".private"}
                    or part.startswith(".env.") or part.endswith((".pyc", ".pyo", ".db", ".sqlite",
                                                                   ".sqlite3", ".bak"))
                    or ".bak-" in part for part in components):
@@ -290,7 +292,7 @@ def verify(artifact_dir: Path, receipt_path: Path) -> tuple[dict[str, Any], list
     for entry in entries:
         name = entry.get("path")
         _safe_relative(name if isinstance(name, str) else "")
-        if not (name in BACKEND_INSTALLER_INPUTS
+        if ".private" in PurePosixPath(name).parts or not (name in BACKEND_INSTALLER_INPUTS
                 or name.startswith("backend/")):
             raise RecoveryError("artifact manifest contains an out-of-scope path")
         if (not isinstance(entry.get("sha256"), str) or len(entry["sha256"]) != 64

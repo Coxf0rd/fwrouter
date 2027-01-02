@@ -271,7 +271,7 @@ def _patch_runtime(monkeypatch) -> None:
     monkeypatch.setattr(runtime_service, "DEFAULT_DATAPLANE_ADAPTER", adapter)
     monkeypatch.setattr(dataplane_global_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
     monkeypatch.setattr(apply_orchestrator_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
-    monkeypatch.setattr(runtime_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
+    monkeypatch.setattr(runtime_service, "_cached_mihomo_health", _ReadyMihomoAdapter().health)
     monkeypatch.setattr(
         runtime_service,
         "read_live_dataplane_payload",
@@ -1132,3 +1132,76 @@ def test_system_summary_exposes_scoped_egress_blocked_warning(
         warning["code"] == "FWROUTER_SCOPED_EGRESS_BLOCKED"
         for warning in summary["warnings"]
     )
+
+
+@pytest.mark.parametrize("endpoint", ["mode", "server-override"])
+def test_repeat_clear_without_override_preserves_pending_recovery(
+    monkeypatch, tmp_path: Path, isolated_host_observations, endpoint: str,
+) -> None:
+    from fwrouter_api.services import apply_orchestrator_server_handlers as servers
+    from fwrouter_api.services import apply_orchestrator_subject_handlers as subjects
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    register_extended_handlers(get_default_job_manager())
+    _patch_runtime(monkeypatch)
+    _seed_routing_state(desired_mode="vpn")
+    subject_id = "lan-repeat-clear"
+    _seed_lan_subject(subject_id, desired_mode="global", ip_address="192.168.30.19")
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE subjects SET apply_state='pending', updated_at='2000-01-01 00:00:00' WHERE subject_id=?",
+            (subject_id,),
+        )
+        before = dict(connection.execute("SELECT * FROM subjects WHERE subject_id=?", (subject_id,)).fetchone())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Clearing an absent override must not apply, switch selectors or write policy")
+
+    monkeypatch.setattr(servers, "_switch_subject_mihomo_selector", unexpected)
+    monkeypatch.setattr(servers, "clear_subject_server_override", unexpected)
+    monkeypatch.setattr(subjects, "_run_pipeline_for_state", unexpected)
+    monkeypatch.setattr(subjects, "_clear_subject_user_mode", unexpected)
+    with _client() as client:
+        for _ in range(2):
+            response = client.delete(f"/api/v2/subjects/{subject_id}/{endpoint}")
+            assert response.status_code == 200 and response.json()["ok"] is True
+            job = response.json()["data"]["job"]
+            mutation = job["result"]["mutation"]
+            assert mutation["ok"] is True and mutation["runtime_state_unchanged"] is True
+            assert mutation["apply_id"] is None and "audit_context" not in mutation
+            assert mutation["subject"]["apply_state"] == "pending"
+            with db_session() as connection:
+                assert dict(connection.execute(
+                    "SELECT * FROM subjects WHERE subject_id=?", (subject_id,),
+                ).fetchone()) == before
+                assert connection.execute(
+                    "SELECT 1 FROM apply_versions WHERE job_id=?", (job["job_id"],),
+                ).fetchone() is None
+
+
+def test_independent_ingress_networks_cannot_share_address_or_counter(mesh_ingress, isolated_host_observations):
+    from fwrouter_api.services.dataplane_nft_render import IngressPolicyConflictError, render_owned_table_candidate
+
+    def peer(key, address):
+        return {
+            "subject_id": key, "subject_type": "external_network_client",
+            "is_active": True, "dataplane_path": "direct",
+            "scoped_runtime": {"matcher": {"nft_expr": "ip saddr", "family": "ipv4", "value": address}},
+        }
+
+    first = peer("one:peer-a", "192.0.2.10")
+    other = peer("two:peer-a", "192.0.2.11")
+    manifest = {
+        "summary": {"global_mode": "direct"},
+        "global_preflight": {"vpn_contour": {}},
+        "subjects": [first, other],
+        "extra": {"rules_effective": {"rules": []}},
+    }
+    assert "cnt_two_peer_a_direct_tx" in render_owned_table_candidate(manifest)
+    for conflict in (peer("two:peer-a", "192.0.2.10"), peer("one-peer:a", "192.0.2.11")):
+        manifest["subjects"] = [first, conflict]
+        with pytest.raises(IngressPolicyConflictError):
+            render_owned_table_candidate(manifest)
+    manifest["extra"]["core_bypass"] = {"enabled": True}
+    assert "intentional bypass" in render_owned_table_candidate(manifest)

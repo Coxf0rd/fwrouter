@@ -719,7 +719,10 @@ details[open] > summary .chev {
   z-index: 1;
   top: calc(100% + 7px);
   right: 0;
-  width: 164px;
+  min-width: 164px;
+  max-width: min(320px, 85vw);
+  max-height: 65vh;
+  overflow: auto;
   box-shadow: 0 16px 40px #05040ca3;
   padding: 6px;
 }

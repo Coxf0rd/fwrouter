@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
 from collections import OrderedDict
+from datetime import UTC, datetime
 from enum import Enum
 from threading import Event, Lock, get_ident
 from time import monotonic
@@ -20,12 +21,14 @@ _MAX_SIZE_DEPTH = 64
 _EXPIRY_SWEEP_INTERVAL_SECONDS = 1.0
 
 _CACHE_LOCK = Lock()
-_CACHE: OrderedDict[str, tuple[float, Any, int]] = OrderedDict()
+_CacheEntry = tuple[float, Any, int, datetime | None]  # expiry, value, retained bytes, direct probe completion
+_CACHE: OrderedDict[str, _CacheEntry] = OrderedDict()
 _CACHE_RETAINED_BYTES = 0
 _INFLIGHT: dict[str, tuple[Event, dict[str, Any]]] = {}
 _LAST_EXPIRY_SWEEP_AT = 0.0
 
 _READONLY_MIHOMO_HEALTH_CACHE_KEY = "dataplane_global.mihomo_health"
+READONLY_MIHOMO_HEALTH_TTL_SECONDS = 2.0
 
 
 class _UncacheableValue(Exception):
@@ -41,10 +44,13 @@ def _readonly_mihomo_health_cache_key(adapter: Any) -> str:
 
 def get_readonly_mihomo_health(adapter: Any, *, loader: Callable[[], Any] | None = None) -> Any:
     """Return a short-lived, coalesced Mihomo health snapshot for read-only callers."""
+    from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
+
     probe = loader if loader is not None else adapter.health
     return get_live_probe_cache(
         _readonly_mihomo_health_cache_key(adapter),
-        ttl_seconds=2.0,
+        ttl_seconds=READONLY_MIHOMO_HEALTH_TTL_SECONDS,
+        _record_mihomo_completion=loader is None and adapter is DEFAULT_MIHOMO_ADAPTER,
         loader=probe,
     )
 
@@ -52,6 +58,13 @@ def get_readonly_mihomo_health(adapter: Any, *, loader: Callable[[], Any] | None
 def peek_readonly_mihomo_health(adapter: Any) -> Any | None:
     """Return completed Mihomo health evidence without starting or waiting for a probe."""
     return peek_live_probe_cache(_readonly_mihomo_health_cache_key(adapter))
+
+
+def peek_readonly_mihomo_observation(adapter: Any) -> tuple[Any, float, datetime] | None:
+    entry = _peek_cache_entry(_readonly_mihomo_health_cache_key(adapter))
+    if entry is None or entry[3] is None:
+        return None
+    return entry[1], entry[0], entry[3]
 
 
 def _value_size_bytes(value: Any) -> int:
@@ -149,7 +162,7 @@ def _value_size_bytes(value: Any) -> int:
     return visit(value)
 
 
-def _remove_cache_entry_locked(key: str, retired: list[tuple[float, Any, int]]) -> None:
+def _remove_cache_entry_locked(key: str, retired: list[_CacheEntry]) -> None:
     global _CACHE_RETAINED_BYTES
     cached = _CACHE.pop(key, None)
     if cached is not None:
@@ -161,7 +174,7 @@ def _remove_cache_entry_locked(key: str, retired: list[tuple[float, Any, int]]) 
 
 def _sweep_expired_locked(
     now: float,
-    retired: list[tuple[float, Any, int]],
+    retired: list[_CacheEntry],
     *,
     requested_key: str | None = None,
 ) -> None:
@@ -184,7 +197,8 @@ def _admit_cache_entry_locked(
     expires_at: float,
     value: Any,
     retained_bytes: int,
-    retired: list[tuple[float, Any, int]],
+    retired: list[_CacheEntry],
+    completed_at: datetime | None = None,
 ) -> None:
     global _CACHE_RETAINED_BYTES
     _remove_cache_entry_locked(key, retired)
@@ -198,7 +212,7 @@ def _admit_cache_entry_locked(
         oldest_key = next(iter(_CACHE))
         _remove_cache_entry_locked(oldest_key, retired)
 
-    _CACHE[key] = (expires_at, value, retained_bytes)
+    _CACHE[key] = (expires_at, value, retained_bytes, completed_at)
     _CACHE_RETAINED_BYTES += retained_bytes
 
 
@@ -209,10 +223,11 @@ def get_live_probe_cache(
     loader: Callable[[], Any],
     force_refresh: bool = False,
     wait_timeout_seconds: float | None = None,
+    _record_mihomo_completion: bool = False,
 ) -> Any:
     now = monotonic()
     if not force_refresh:
-        retired: list[tuple[float, Any, int]] = []
+        retired: list[_CacheEntry] = []
         with _CACHE_LOCK:
             _sweep_expired_locked(now, retired, requested_key=key)
             cached = _CACHE.get(key)
@@ -222,7 +237,7 @@ def get_live_probe_cache(
             if cached is not None:
                 _remove_cache_entry_locked(key, retired)
 
-    retired: list[tuple[float, Any, int]] = []
+    retired: list[_CacheEntry] = []
     with _CACHE_LOCK:
         _sweep_expired_locked(now, retired, requested_key=key)
         cached = _CACHE.get(key) if not force_refresh else None
@@ -251,6 +266,7 @@ def get_live_probe_cache(
 
     try:
         value = loader()
+        completed_at = datetime.now(UTC) if _record_mihomo_completion else None
         ttl = max(float(ttl_seconds), 0.0)
         finished_at = monotonic()
         expires_at = finished_at + ttl
@@ -273,6 +289,7 @@ def get_live_probe_cache(
                     _value_size_bytes(value)
                     + str.__sizeof__(key)
                     + _CACHE_ENTRY_OVERHEAD_BYTES
+                    + (completed_at.__sizeof__() if completed_at is not None else 0)
                 )
             except Exception:
                 # Sizing is an admission optimization. An unmeasurable value
@@ -285,7 +302,7 @@ def get_live_probe_cache(
                 if (current is not None and current[0] is event and current[1] is holder
                         and expires_at > admitted_at):
                     _sweep_expired_locked(admitted_at, retired)
-                    _admit_cache_entry_locked(key, expires_at, value, retained_bytes, retired)
+                    _admit_cache_entry_locked(key, expires_at, value, retained_bytes, retired, completed_at)
         return value
     except BaseException as exc:
         holder["error"] = exc
@@ -312,7 +329,7 @@ def get_live_probe_cache_many(
         return ({}, set()) if include_cached_keys else {}
 
     now = monotonic()
-    retired: list[tuple[float, Any, int]] = []
+    retired: list[_CacheEntry] = []
     cached_values: dict[str, Any] = {}
     owned: dict[str, tuple[Event, dict[str, Any]]] = {}
     waiting: dict[str, tuple[Event, dict[str, Any]]] = {}
@@ -386,24 +403,34 @@ def get_live_probe_cache_many(
 
 
 def peek_live_probe_cache(key: str) -> Any | None:
-    now = monotonic()
-    retired: list[tuple[float, Any, int]] = []
+    entry = peek_live_probe_cache_with_expiry(key)
+    return entry[0] if entry is not None else None
+
+
+def peek_live_probe_cache_with_expiry(key: str) -> tuple[Any, float] | None:
+    """Read one completed value and its monotonic deadline without loading or waiting."""
+    entry = _peek_cache_entry(key)
+    return (entry[1], entry[0]) if entry is not None else None
+
+
+def _peek_cache_entry(key: str) -> _CacheEntry | None:
+    retired: list[_CacheEntry] = []
     with _CACHE_LOCK:
+        now = monotonic()
         _sweep_expired_locked(now, retired, requested_key=key)
         cached = _CACHE.get(key)
         if cached is None:
             return None
-        expires_at, value, _retained_bytes = cached
-        if expires_at <= now:
+        if cached[0] <= now:
             _remove_cache_entry_locked(key, retired)
             return None
         _CACHE.move_to_end(key)
-        return value
+        return cached
 
 
 def clear_live_probe_cache() -> None:
     global _CACHE_RETAINED_BYTES, _LAST_EXPIRY_SWEEP_AT
-    retired: list[tuple[float, Any, int]] = []
+    retired: list[_CacheEntry] = []
     with _CACHE_LOCK:
         retired.extend(_CACHE.values())
         _CACHE.clear()
@@ -415,7 +442,7 @@ def clear_live_probe_cache() -> None:
 
 def clear_live_probe_cache_matching(predicate: Callable[[str], bool]) -> None:
     global _CACHE_RETAINED_BYTES
-    retired: list[tuple[float, Any, int]] = []
+    retired: list[_CacheEntry] = []
     with _CACHE_LOCK:
         for key in tuple(_CACHE):
             if predicate(key):

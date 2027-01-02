@@ -40,6 +40,10 @@ class DependencyImageContractTests(unittest.TestCase):
         self.assertIn("Acquire::Check-Valid-Until=false", recipe)
         self.assertIn("--require-hashes", recipe)
         self.assertNotIn("/workspace/backend", recipe)
+        for key in ("recipe_sha256", "patch_sha256"):
+            changed = dict(checked, dnsmasq={**checked["dnsmasq"], key: "0" * 64})
+            with self.subTest(key=key), self.assertRaises(prepare.PreparationError):
+                prepare.validate_lock(changed, root=ROOT)
 
     def test_locked_package_versions_require_unique_exact_inventory(self):
         versions = prepare.KERNEL_PACKET_TOOL_VERSIONS
@@ -65,6 +69,7 @@ class DependencyImageContractTests(unittest.TestCase):
                                           for target in node.targets))
         keys = {key.value for key in sources_assignment.value.keys if isinstance(key, ast.Constant)}
         self.assertEqual({
+            "dnsmasq/build.sh", "dnsmasq/nftset-sigchld.patch",
             "native/xray", "native/mihomo", "native/chromium.tar", "requirements-ci.txt",
             "requirements-browser.txt", "dependency-image.lock.json", "Dockerfile",
         }, keys)

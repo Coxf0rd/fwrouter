@@ -16,6 +16,24 @@ REQUIRED_CHAINS = (
     "fwrouter_vpn_full",
 )
 
+
+def owned_table_ready(payload: object) -> bool:
+    """Only complete boolean observations authorize reuse of an existing table."""
+    if not isinstance(payload, dict) or payload.get("table_exists") is not True:
+        return False
+    if payload.get("ok", True) is not True or payload.get("owned_table", OWNED_TABLE) != OWNED_TABLE:
+        return False
+    chains = payload.get("required_chains")
+    if (not isinstance(chains, dict) or not all(chains.get(key) is True for key in REQUIRED_CHAINS)
+            or not all(value is True for value in chains.values())):
+        return False
+    if "artifact_consistency" in payload:
+        consistency = payload["artifact_consistency"]
+        if not isinstance(consistency, dict) or consistency.get("ok") is not True:
+            return False
+    return True
+
+
 STATIC_SECURE_DNS_BYPASS_IPV4 = (
     "1.1.1.1",
     "1.0.0.1",

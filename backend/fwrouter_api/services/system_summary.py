@@ -11,9 +11,7 @@ from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 from fwrouter_api.services.modules import fetch_modules, find_module
 from fwrouter_api.services.runtime import get_scoped_egress_runtime_summary
 from fwrouter_api.services.subject_taxonomy import (
-    CLIENT_PLANE_SUBJECT_TYPES,
     CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES,
-    EXTERNAL_INGRESS_SUBJECT_TYPES,
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
     NATIVE_INGRESS_SUBJECT_TYPES,
     SYSTEM_SCOPED_SUBJECT_TYPES,
@@ -137,7 +135,9 @@ def _build_system_summary_uncached(
             }
         )
     modules_by_name = {str(module.get("module_name") or ""): module for module in modules}
-    for contract in external_ingress_contracts():
+    ingress_providers = external_ingress_contracts()
+    ingress_types = {contract["subject_type"] for contract in ingress_providers}
+    for contract in ingress_providers:
         provider = str(contract.get("provider") or "").strip()
         module_name = str(contract.get("module_concept") or provider).strip()
         subject_type = str(contract.get("subject_type") or "external ingress subject").strip()
@@ -187,15 +187,17 @@ def _build_system_summary_uncached(
             "bypass": bypass,
         },
         "subject_taxonomy": {
-            "client_subjects": sorted(CLIENT_PLANE_SUBJECT_TYPES),
+            "client_subjects": sorted(
+                NATIVE_INGRESS_SUBJECT_TYPES | ingress_types | EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES
+            ),
             "native_ingress_subjects": sorted(NATIVE_INGRESS_SUBJECT_TYPES),
-            "external_ingress_subjects": sorted(EXTERNAL_INGRESS_SUBJECT_TYPES),
+            "external_ingress_subjects": sorted(ingress_types),
             "explicit_external_client_subjects": sorted(EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES),
             "system_subjects": sorted({*SYSTEM_SCOPED_SUBJECT_TYPES, *CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES}),
-            "external_ingress_providers": external_ingress_contracts(),
+            "external_ingress_providers": ingress_providers,
             "notes": [
-                "`tailscale` is a module/service concept, not a client subject type.",
-                "Legacy provider subject rows are normalized to generic external subject types with provider attribution.",
+                "`external-ingress` is a module/service concept, not a client subject type.",
+                "External clients use a generic subject type and identify their provider through implementation_kind.",
                 "External ingress providers are transport modules whose decoded client payload is policy-routed as client subjects.",
             ],
         },

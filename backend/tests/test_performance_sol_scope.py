@@ -200,7 +200,7 @@ def test_mihomo_health_uses_one_proxies_request(monkeypatch, tmp_path: Path) -> 
 
 def test_ui_settings_uses_compact_subject_url() -> None:
     source = Path(__file__).parents[2].joinpath("ui/static/js/settings.js").read_text(encoding="utf-8")
-    assert "/state/subjects?limit=500&include_legacy=false" in source
+    assert "/state/subjects?limit=500" in source
 
 
 def test_compact_success_job_result_has_stable_fields_and_no_truncation() -> None:

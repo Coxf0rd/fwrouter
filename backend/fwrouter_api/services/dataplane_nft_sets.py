@@ -1,14 +1,77 @@
 from __future__ import annotations
 
+import hashlib
+from ipaddress import ip_address
 from typing import Any, Callable
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.dataplane_nft_constants import OWNED_TABLE
+from fwrouter_api.services.docker_policy import MAX_DOCKER_IPV4_SOURCE_ADDRESSES, _docker_ipv4_addresses
 from fwrouter_api.services.network_contract import reserved_interface_role
 
 
 def _safe_set_suffix(value: str) -> str:
     return "".join(character.lower() if character.isalnum() else "_" for character in value).strip("_")
+
+
+def _traffic_counter_suffix(subject_id: str) -> str:
+    # Docker names and Compose separators collapse to the same nft identifier.
+    if subject_id.startswith("docker:"):
+        return "docker_id_" + hashlib.sha256(subject_id.encode("utf-8")).hexdigest()
+    return _safe_set_suffix(subject_id)
+
+
+def scoped_addresses(matcher: dict[str, Any]) -> list[str]:
+    """Normalize one reversible address matcher for both policy and accounting."""
+    expr = matcher.get("nft_expr")
+    version = {"ip saddr": 4, "ip6 saddr": 6}.get(expr) if isinstance(expr, str) else None
+    primary = matcher.get("value")
+    values = matcher.get("values")
+    if values is None:
+        values = [primary]
+    elif not matcher.get("family"):
+        raise ValueError("missing scoped source matcher family")
+    if (not version or matcher.get("family", f"ipv{version}") != f"ipv{version}"
+            or not isinstance(values, list) or not 1 <= len(values) <= MAX_DOCKER_IPV4_SOURCE_ADDRESSES
+            or not isinstance(primary, str) or primary not in values):
+        raise ValueError("invalid scoped source matcher values")
+    addresses = set()
+    for value in values:
+        if not isinstance(value, str) or "%" in value:
+            raise ValueError("invalid scoped source matcher values")
+        address = ip_address(value)
+        if address.version != version or (matcher.get("values") is not None and str(address) != value):
+            raise ValueError("inconsistent scoped source matcher values")
+        addresses.add(str(address))
+    return sorted(addresses)
+
+
+def traffic_addresses(subject: dict[str, Any]) -> list[str]:
+    """Only count addresses supported by both source and reverse rules."""
+    effective = subject.get("effective_state")
+    scoped = (effective if isinstance(effective, dict) else subject).get("scoped_runtime")
+    if not isinstance(scoped, dict):
+        return []
+    matcher = scoped.get("matcher", scoped)
+    if not isinstance(matcher, dict):
+        return []
+    try:
+        addresses = scoped_addresses(matcher)
+    except ValueError:
+        return []
+    if subject.get("subject_type") == "docker":
+        detail = subject.get("detail") or {}
+        source = (detail.get("source") or detail.get("source_json")) if isinstance(detail, dict) else None
+        if isinstance(source, dict) or isinstance(subject.get("observed_docker_source"), dict):
+            observed = _docker_ipv4_addresses(subject)
+            if not observed:
+                return []
+            inventory = sorted(str(address) for address in observed)
+            if not set(addresses).issubset(inventory) or (matcher.get("values") is not None and addresses != inventory):
+                return []
+            return inventory
+    return addresses
+
 
 def _chunk_elements(elements: list[str], *, chunk_size: int = 512) -> list[list[str]]:
     return [elements[index : index + chunk_size] for index in range(0, len(elements), chunk_size)]

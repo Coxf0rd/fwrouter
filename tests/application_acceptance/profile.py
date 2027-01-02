@@ -20,12 +20,12 @@ PROFILE_SCHEMA = "fwrouter-acceptance-profile/v2"
 KERNEL_DATAPLANE_PROFILE = "hosted-kernel-dataplane"
 KERNEL_PACKET_PROFILE = "hosted-kernel-packet"
 MIHOMO_HANDOFF = {"address": "172.18.0.1", "subnet": "172.18.0.0/24", "gateway": "172.18.0.254"}
-PACKET_DNSMASQ_BASE_VERSION = "2.90-4~deb12u2"
+PACKET_DNSMASQ_BASE_VERSION = "2.93-0+fwrouter1~deb12u1"
 PACKET_BIND9_DNSUTILS_VERSION = "1:9.18.49-1~deb12u1"
 PACKET_IPTABLES_VERSION = "1.8.9-2"
 KERNEL_PACKET_TOOL_PACKAGE_VERSIONS = {
     "nftables": "1.0.6-2+deb12u2", "iproute2": "6.1.0-3", "tcpdump": "4.99.3-1",
-    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.90-4~deb12u2",
+    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.93-0+fwrouter1~deb12u1",
     "iptables": "1.8.9-2", "bind9-dnsutils": "1:9.18.49-1~deb12u1",
 }
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -55,12 +55,11 @@ class ProfileError(RuntimeError):
     pass
 
 
-def _qualification_error(facts: dict[str, Any]) -> str | None:
-    """Pure fail-closed environment predicate, testable without host effects."""
-    if facts.get("uid") != 10001 or facts.get("gid") != 10001:
-        return "acceptance requires the fixed non-root uid/gid 10001:10001"
-    if str(facts.get("hostname", "")).strip().lower() == "minisk":
-        return "acceptance refuses the production hostname"
+def _container_identity_error(facts: dict[str, Any]) -> str | None:
+    # Compose supplies the short container ID as the hostname in the isolated UTS namespace.
+    name = facts.get("hostname")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{12}", name):
+        return "acceptance requires the default isolated container identity"
     for key, message in (
         ("docker_marker_regular", "container marker is missing or invalid"),
         ("production_api_absent", "production API installation is present"),
@@ -71,6 +70,13 @@ def _qualification_error(facts: dict[str, Any]) -> str | None:
         if facts.get(key) is not True:
             return message
     return None
+
+
+def _qualification_error(facts: dict[str, Any]) -> str | None:
+    """Pure fail-closed environment predicate, testable without host effects."""
+    if facts.get("uid") != 10001 or facts.get("gid") != 10001:
+        return "acceptance requires the fixed non-root uid/gid 10001:10001"
+    return _container_identity_error(facts)
 
 
 def _kernel_qualification_error(facts: dict[str, Any], *, expected_cap_eff: int = 1 << 12) -> str | None:
@@ -82,18 +88,7 @@ def _kernel_qualification_error(facts: dict[str, Any], *, expected_cap_eff: int 
         return "kernel dataplane process does not share its container PID 1 network namespace"
     if facts.get("netns_differs_from_host") is not True:
         return "kernel dataplane network namespace is not distinct from the hosted runner"
-    if str(facts.get("hostname", "")).strip().lower() == "minisk":
-        return "acceptance refuses the production hostname"
-    for key, message in (
-        ("docker_marker_regular", "container marker is missing or invalid"),
-        ("production_api_absent", "production API installation is present"),
-        ("readonly_root", "container root filesystem is not read-only"),
-        ("readonly_profile_mount", "acceptance profile mount is not read-only"),
-        ("fixed_workspace", "acceptance workspace is not the fixed /workspace tree"),
-    ):
-        if facts.get(key) is not True:
-            return message
-    return None
+    return _container_identity_error(facts)
 
 
 def _require_host_qualification(profile_path: Path) -> dict[str, Any]:
@@ -108,26 +103,25 @@ def _require_host_qualification(profile_path: Path) -> dict[str, Any]:
         profile_readonly = bool(os.statvfs(str(profile_path)).f_flag & getattr(os, "ST_RDONLY", 1))
         workspace = Path("/workspace")
         fixed_workspace = workspace.is_dir() and workspace.resolve(strict=True) == workspace
+        for path in ("/opt/fwrouter-api", "/opt/fwrouter-xray", "/opt/fwrouter-mihomo",
+                     "/etc/fwrouter", "/etc/systemd/system/fwrouter-api.service", "/opt/fw-metrics"):
+            try:
+                Path(path).lstat()
+            except FileNotFoundError:
+                continue
+            raise ProfileError("production installation marker is present")
         facts = {
             "uid": os.getuid(), "gid": os.getgid(), "hostname": socket.gethostname(),
             "docker_marker_regular": docker_regular,
-            "production_api_absent": not Path("/opt/fwrouter-api").exists() and not Path("/opt/fwrouter-api").is_symlink(),
+            "production_api_absent": True,
             "readonly_root": root_readonly, "readonly_profile_mount": profile_readonly,
             "fixed_workspace": fixed_workspace,
         }
     except OSError as exc:
         raise ProfileError("could not establish hosted-container qualification") from exc
-    if str(facts.get("hostname", "")).strip().lower() == "minisk":
-        raise ProfileError("acceptance refuses the production hostname")
-    for key, message in (
-        ("docker_marker_regular", "container marker is missing or invalid"),
-        ("production_api_absent", "production API installation is present"),
-        ("readonly_root", "container root filesystem is not read-only"),
-        ("readonly_profile_mount", "acceptance profile mount is not read-only"),
-        ("fixed_workspace", "acceptance workspace is not the fixed /workspace tree"),
-    ):
-        if facts.get(key) is not True:
-            raise ProfileError(message)
+    error = _container_identity_error(facts)
+    if error:
+        raise ProfileError(error)
     return facts
 
 
@@ -209,7 +203,7 @@ def _verify_packet_router_profile(profile: dict[str, Any], facts: dict[str, Any]
             or dns.get("dnsmasq_base_package_version") != PACKET_DNSMASQ_BASE_VERSION
             or dns.get("bind9_dnsutils_package_version") != PACKET_BIND9_DNSUTILS_VERSION
             or dns.get("iptables_package_version") != PACKET_IPTABLES_VERSION
-            or dns.get("dnsmasq_version_prefix") != "Dnsmasq version 2.90"
+            or dns.get("dnsmasq_version_prefix") != "Dnsmasq version 2.93-fwrouter1"
             or dns.get("dnsmasq_nftset_required") is not True):
         raise ProfileError("DNS native package/runtime pin differs from the fixed packet profile")
     worker = Path("/workspace/tests/acceptance/packet_capture_worker.py")
@@ -255,7 +249,7 @@ def _verify_packet_router_profile(profile: dict[str, Any], facts: dict[str, Any]
     if (dns_packages != {"dnsmasq-base": PACKET_DNSMASQ_BASE_VERSION,
                          "bind9-dnsutils": PACKET_BIND9_DNSUTILS_VERSION,
                          "iptables": PACKET_IPTABLES_VERSION}
-            or dnsmasq.returncode != 0 or not dnsmasq_text.startswith(dns["dnsmasq_version_prefix"])
+            or dnsmasq.returncode != 0 or not dnsmasq_text.startswith(dns["dnsmasq_version_prefix"] + " ")
             or len(dnsmasq_text.splitlines()) < 2 or "nftset" not in dnsmasq_text.splitlines()[1].split()
             or not _dig_version_matches(dig.returncode, dig.stdout, dig.stderr)):
         raise ProfileError("pinned real dnsmasq/dig native runtime is unavailable or lacks nftset support")

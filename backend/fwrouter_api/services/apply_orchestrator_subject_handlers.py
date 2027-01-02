@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fwrouter_api.services.subject_taxonomy import subject_follows_global_mode
@@ -14,6 +15,7 @@ from fwrouter_api.services.apply_orchestrator_commits import (
 )
 from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_CLEAR_SUBJECT_USER_MODE as INTENT_CLEAR_SUBJECT_USER_MODE,
+    INTENT_RESTORE_SCOPED_RULES,
     INTENT_SET_SUBJECT_ADMIN_MODE as INTENT_SET_SUBJECT_ADMIN_MODE,
     INTENT_SET_SUBJECT_USER_MODE as INTENT_SET_SUBJECT_USER_MODE,
 )
@@ -26,6 +28,7 @@ from fwrouter_api.services.apply_orchestrator_results import (
 )
 from fwrouter_api.services.apply_orchestrator_state import (
     _load_server_override_map as _load_server_override_map,
+    _project_future_subjects,
     _load_user_override_map as _load_user_override_map,
     _persist_subject_failure as _persist_subject_failure,
     _sync_subject_server_override_statuses as _sync_subject_server_override_statuses,
@@ -47,9 +50,103 @@ from fwrouter_api.services.subjects import (
 )
 
 
+def _project_mode_change(
+    *,
+    routing: dict[str, Any],
+    user_overrides: dict[str, dict[str, Any]],
+    server_overrides: dict[str, dict[str, Any]],
+    desired_mode_updates: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    runtime_enforcement = build_runtime_enforcement_state()
+    bypass_state = get_core_bypass_state()
+    return _project_future_subjects(
+        current_subjects=list_subjects(include_deleted=False, limit=1000),
+        enrich=enrich_subject_with_effective_state,
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        runtime_enforcement=runtime_enforcement,
+        bypass_state=bypass_state,
+        desired_mode_updates=desired_mode_updates,
+    )
+
+
+def _restore_scoped_rules(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild the existing policy without staging or committing a subject edit."""
+    from fwrouter_api.adapters.xray_common import xray_writer_guard
+    from fwrouter_api.db.connection import db_session
+    from fwrouter_api.services.apply_orchestrator_commits import _recovery_snapshot
+    from fwrouter_api.services.apply_orchestrator_state import read_scoped_recovery_subjects
+    from fwrouter_api.services.dataplane_live import _probe_live_global_mode_uncached, scoped_rule_identities
+    from fwrouter_api.services.provider_recovery import emergency_override
+
+    owner = dict(intent=INTENT_RESTORE_SCOPED_RULES, job_id=str(job["job_id"]),
+                 requested_by=str(job.get("requested_by") or "startup-scoped-subject-recovery"))
+    target = payload.get("subject_id")
+    mode = payload.get("mode")
+
+    def refused() -> dict[str, Any]:
+        return _build_failure_result(
+            **owner, stage="fence", code="SCOPED_RECOVERY_UNPROVEN",
+            message="Startup could not establish the current scoped policy owner.",
+        )
+
+    def snapshot() -> dict[str, Any]:
+        with db_session() as connection:
+            connection.execute("BEGIN")
+            state = _recovery_snapshot(connection)
+            # Do not publish a truncated projection or consume another job's intent.
+            counts = connection.execute(
+                "SELECT COUNT(*), SUM(apply_state IN ('pending', 'applying')) FROM subjects WHERE is_deleted=0"
+            ).fetchone()
+            if counts[0] > 1000 or counts[1]:
+                raise ValueError("SCOPED_RECOVERY_UNPROVEN")
+            return state
+
+    with xray_writer_guard(timeout_seconds=5):
+        if not isinstance(target, str) or not isinstance(mode, str) or emergency_override():
+            return refused()
+        try:
+            before = snapshot()
+            persisted = read_scoped_recovery_subjects()
+            required = {row["subject_id"]: row["desired_mode"] for row in persisted}
+            if required.get(target) != mode or any(not row.get("matcher") for row in persisted):
+                return refused()
+            live = _probe_live_global_mode_uncached()
+            if live.get("ok") is not True or not isinstance(live.get("raw_chain"), str):
+                return refused()
+            routing = before["routing"]
+            if set(required.items()) <= scoped_rule_identities(
+                live["raw_chain"], selective_default=routing["selective_default"],
+                matchers={row["subject_id"]: row["matcher"] for row in persisted},
+            ):
+                return _build_success_result(**owner, stage="verify", apply_result={}, runtime_state_unchanged=True)
+            subjects = _project_mode_change(
+                routing=routing, user_overrides=_load_user_override_map(), server_overrides=_load_server_override_map(),
+            )
+            if (not required.keys() <= {row["subject_id"] for row in subjects}
+                    or before != snapshot() or emergency_override()
+                    or persisted != read_scoped_recovery_subjects()):
+                return refused()
+        except (OSError, sqlite3.Error, ValueError):
+            return refused()
+        applied = _run_pipeline_for_state(
+            job_id=owner["job_id"], reason=INTENT_RESTORE_SCOPED_RULES,
+            input_data={"intent": INTENT_RESTORE_SCOPED_RULES, "restore_scoped_rules": required},
+            routing=routing, subjects=subjects, core_intent_revision=before["core_revision"],
+        )
+        if applied.get("ok") is not True:
+            return _build_failure_result(
+                **owner, stage=str(applied.get("stage") or "apply"), code="SCOPED_RECOVERY_FAILED",
+                message="Could not restore the existing scoped policy.", apply_id=applied.get("apply_id"),
+            )
+        return _build_success_result(**owner, stage="verify", apply_result=applied)
 
 
 def _execute_set_subject_admin_mode(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    # Older queued startup jobs used the administrative intent.
+    if job.get("requested_by") == "startup-scoped-subject-recovery":
+        return _restore_scoped_rules(job, payload)
     subject_id = str(payload.get("subject_id") or "").strip()
     payload_subject_ids = payload.get("subject_ids")
     subject_ids = [
@@ -212,8 +309,10 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             validation_failures.append({"subject_id": current_subject_id, **validation})
 
     if validation_failures:
+        # Reject the job before staging intent. No apply was attempted, so
+        # preserve the subject's existing state, including pending recovery.
         first_failure = validation_failures[0]
-        result = _build_failure_result(
+        return _build_failure_result(
             intent=INTENT_SET_SUBJECT_ADMIN_MODE,
             job_id=str(job["job_id"]),
             requested_by=requested_by,
@@ -221,13 +320,6 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             code=str(first_failure["code"]),
             message=str(first_failure["message"]),
         )
-        for failure in validation_failures:
-            # Unsupported explicit Xray modes are a pure request rejection:
-            # no intent or runtime operation occurred, so do not overwrite a
-            # previously healthy subject's last applied state.
-            if str(failure.get("code") or "") != "SUBJECT_MODE_UNSUPPORTED":
-                _persist_subject_failure(str(failure["subject_id"]))
-        return result
 
     for current_subject_id in subject_ids:
         _stage_subject_admin_mode(
@@ -246,25 +338,12 @@ def _execute_set_subject_admin_mode_impl(job: dict[str, Any], payload: dict[str,
             user_overrides.pop(current_subject_id, None)
     server_overrides = _load_server_override_map()
 
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    target_subject_ids = set(subject_ids)
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            (
-                {**dict(current_subject), "desired_mode": mode}
-                if str(current_subject["subject_id"]) in target_subject_ids
-                else dict(current_subject)
-            ),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        desired_mode_updates={current_subject_id: mode for current_subject_id in subject_ids},
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),
@@ -358,7 +437,8 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
 
     validation = _validate_subject_user_mode(subject, mode)
     if validation is not None:
-        result = _build_failure_result(
+        # Invalid requests never reached apply. Preserve any pending recovery.
+        return _build_failure_result(
             intent=INTENT_SET_SUBJECT_USER_MODE,
             job_id=str(job["job_id"]),
             requested_by=requested_by,
@@ -366,8 +446,6 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
             code=validation["code"],
             message=validation["message"],
         )
-        _persist_subject_failure(subject_id)
-        return result
 
     subject_type = str(subject.get("subject_type") or "").strip().lower()
     routing = get_routing_snapshot()
@@ -380,20 +458,11 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
     }
     server_overrides = _load_server_override_map()
 
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            dict(current_subject),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),
@@ -429,10 +498,6 @@ def _execute_set_subject_user_mode(job: dict[str, Any], payload: dict[str, Any])
 
     _commit_subject_user_mode(subject_id=subject_id, mode=mode, requested_by=requested_by)
     committed_subject = enrich_subject_with_effective_state(get_subject(subject_id) or subject, routing=routing)
-    future_subjects = [
-        committed_subject if str(item["subject_id"]) == subject_id else item
-        for item in future_subjects
-    ]
     _sync_subject_server_override_statuses([committed_subject])
     return _build_success_result(
         intent=INTENT_SET_SUBJECT_USER_MODE,
@@ -484,20 +549,11 @@ def _execute_clear_subject_user_mode(job: dict[str, Any], payload: dict[str, Any
 
     routing = get_routing_snapshot()
     server_overrides = _load_server_override_map()
-    runtime_enforcement = build_runtime_enforcement_state()
-    bypass_state = get_core_bypass_state()
-    current_subjects = list_subjects(include_deleted=False, limit=1000)
-    future_subjects = [
-        enrich_subject_with_effective_state(
-            dict(current_subject),
-            routing=routing,
-            user_override=user_overrides.get(str(current_subject["subject_id"])),
-            server_override=server_overrides.get(str(current_subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for current_subject in current_subjects
-    ]
+    future_subjects = _project_mode_change(
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+    )
 
     apply_result = _run_pipeline_for_state(
         job_id=str(job["job_id"]),

@@ -4,9 +4,9 @@ set -eu
 BASE_URL="${FWROUTER_BASE_URL:-http://127.0.0.1:5000/api/v2}"
 SNAPSHOT_FILE="${FWROUTER_SNAPSHOT_FILE:-}"
 LAN_SUBJECT_ID="${FWROUTER_LAN_SUBJECT_ID:-}"
-TAILSCALE_SUBJECT_ID="${FWROUTER_TAILSCALE_SUBJECT_ID:-}"
+EXTERNAL_INGRESS_SUBJECT_ID="${FWROUTER_EXTERNAL_INGRESS_SUBJECT_ID:-}"
 LAN_SERVER_ID="${FWROUTER_LAN_SERVER_ID:-}"
-TAILSCALE_SERVER_ID="${FWROUTER_TAILSCALE_SERVER_ID:-}"
+EXTERNAL_INGRESS_SERVER_ID="${FWROUTER_EXTERNAL_INGRESS_SERVER_ID:-}"
 
 require_cmd() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -95,9 +95,9 @@ if [ -n "$LAN_SUBJECT_ID" ] && [ -n "$LAN_SERVER_ID" ]; then
     api_post "/subjects/$LAN_SUBJECT_ID/server-override" "{\"server_id\":\"$LAN_SERVER_ID\",\"requested_by\":\"linux-live-acceptance\",\"run_now\":true}" | show_json
 fi
 
-if [ -n "$TAILSCALE_SUBJECT_ID" ] && [ -n "$TAILSCALE_SERVER_ID" ]; then
-    print_json_title "Tailscale scoped egress override"
-    api_post "/subjects/$TAILSCALE_SUBJECT_ID/server-override" "{\"server_id\":\"$TAILSCALE_SERVER_ID\",\"requested_by\":\"linux-live-acceptance\",\"run_now\":true}" | show_json
+if [ -n "$EXTERNAL_INGRESS_SUBJECT_ID" ] && [ -n "$EXTERNAL_INGRESS_SERVER_ID" ]; then
+    print_json_title "external ingress scoped egress override"
+    api_post "/subjects/$EXTERNAL_INGRESS_SUBJECT_ID/server-override" "{\"server_id\":\"$EXTERNAL_INGRESS_SERVER_ID\",\"requested_by\":\"linux-live-acceptance\",\"run_now\":true}" | show_json
 fi
 
 print_json_title "Scoped egress after overrides"
@@ -135,9 +135,9 @@ if [ -n "$LAN_SUBJECT_ID" ] && [ -n "$LAN_SERVER_ID" ]; then
     api_delete "/subjects/$LAN_SUBJECT_ID/server-override" | show_json
 fi
 
-if [ -n "$TAILSCALE_SUBJECT_ID" ] && [ -n "$TAILSCALE_SERVER_ID" ]; then
-    print_json_title "Clear Tailscale override"
-    api_delete "/subjects/$TAILSCALE_SUBJECT_ID/server-override" | show_json
+if [ -n "$EXTERNAL_INGRESS_SUBJECT_ID" ] && [ -n "$EXTERNAL_INGRESS_SERVER_ID" ]; then
+    print_json_title "Clear external ingress override"
+    api_delete "/subjects/$EXTERNAL_INGRESS_SUBJECT_ID/server-override" | show_json
 fi
 
 echo

@@ -43,6 +43,8 @@ def update_watchdog_module(
     error_code: str | None = None,
     error_message: str | None = None,
 ) -> dict[str, Any] | None:
+    # The check may have started before a disable or a Core bypass.
+    # Check ownership in the write itself, even on the scheduler error path.
     with db_session() as connection:
         connection.execute(
             """
@@ -54,7 +56,10 @@ def update_watchdog_module(
                 error_code = ?,
                 error_message = ?,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE module_name = 'watchdog'
+            WHERE module_name = 'watchdog' AND desired_state = 'enabled'
+              AND NOT EXISTS (
+                  SELECT 1 FROM modules WHERE module_name = 'core' AND runtime_state = 'paused'
+              )
             """,
             (runtime_state, status_text, error_code, error_message),
         )

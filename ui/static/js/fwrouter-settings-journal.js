@@ -404,7 +404,7 @@
     return `
       <div class="settings-event-context settings-rules-context">
         <div class="settings-event-context__top">
-          <span class="settings-event__badge">Re-filter</span>
+          <span class="settings-event__badge">${escapeHtml(t("events.category.rules"))}</span>
           <span class="settings-event__level settings-event__level--info">
             ${escapeHtml(applyStatus)}
           </span>

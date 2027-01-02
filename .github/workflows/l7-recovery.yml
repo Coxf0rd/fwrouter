@@ -72,9 +72,10 @@ jobs:
           name: fwrouter-l7-${{ github.sha }}
           path: |
             ${{ runner.temp }}/fwrouter-l7-plan.json
-            ${{ runner.temp }}/fwrouter-l7-recovery.log
             ${{ runner.temp }}/fwrouter-acceptance-inputs/inputs.json
-            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/**
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/hosted-acceptance-report.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/runtime-scale-metrics.json
+            ${{ runner.temp }}/fwrouter-acceptance-*-artifacts/application-acceptance-receipt.json
           if-no-files-found: warn
           retention-days: 30
           compression-level: 3

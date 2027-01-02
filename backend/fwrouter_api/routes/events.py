@@ -91,6 +91,9 @@ _SECURE_EVENT_OPENAPI = {
         "409": _secure_event_error_response(
             ["EVENTS_CURSOR_STALE"], "The cursor no longer identifies the same event history anchor.",
         ),
+        "429": _secure_event_error_response(
+            ["API_CLIENT_RATE_LIMITED"], "The registered client has exhausted its shared one-minute request budget.",
+        ),
         "503": _secure_event_error_response(
             ["EVENTS_AUTH_CONFIG_UNAVAILABLE", "EVENTS_READ_UNAVAILABLE"],
             "The client registry or event store is unavailable.",

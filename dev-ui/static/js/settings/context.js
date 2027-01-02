@@ -55,7 +55,7 @@ export function renderContext(journalTab) {
         ),
       ],
       [
-        l("Обновление Re-filter", "Re-filter update"),
+        l("Обновление правил", "Rules update"),
         l(
           "Загрузка, генерация и применение — отдельные этапы. При обновлении UI не отправляет ручные правила и настройки.",
           "Download, generation, and application are separate phases. The UI does not submit manual rules or preferences when updating.",

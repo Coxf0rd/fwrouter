@@ -165,11 +165,17 @@ else:
 PY
 }
 
+owned_chain_present() {
+    # Match the entire chain header, not prefixes such as output_nat.
+    printf '%s\n' "$TABLE_OUTPUT" | grep -Eq "^[[:space:]]*chain[[:space:]]+$1[[:space:]]*[{]"
+}
+
 load_routing_contract() {
     MANIFEST_PATH="$1"
+    RESTORE_MISSING_CORE_TABLE=false
 
     if [ -n "$MANIFEST_PATH" ] && [ -f "$MANIFEST_PATH" ]; then
-        eval "$(
+        CONTRACT_VALUES="$(
             python3 - "$MANIFEST_PATH" <<'PY'
 import json
 import shlex
@@ -215,6 +221,7 @@ def first_bool(*paths):
 
 
 values = {
+    "RESTORE_MISSING_CORE_TABLE": first_bool("input.restore_missing_core_table"),
     "ROUTING_MODE": first_string(
         "summary.global_mode",
         "routing_global_state.applied_mode",
@@ -271,7 +278,8 @@ for key, value in values.items():
     if value:
         print(f"{key}={shlex.quote(value)}")
 PY
-        )"
+        )" || return 1
+        eval "$CONTRACT_VALUES"
     fi
 
     [ -n "${ROUTING_MODE:-}" ] || ROUTING_MODE="direct"

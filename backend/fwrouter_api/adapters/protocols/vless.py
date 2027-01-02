@@ -6,6 +6,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from . import xray
 from .base import ProtocolHookResult, ProtocolIntegration, ProtocolIntegrationCapabilities, ProtocolValidationIssue
 
 
@@ -132,11 +133,24 @@ def _parse_uri(uri: str) -> ProtocolHookResult:
         port = parsed.port
     except ValueError:
         port = None
-    if not parsed.hostname or not port or not parsed.username:
+    if not parsed.hostname or not port or not parsed.username or parsed.password is not None:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("invalid_endpoint", "uri"),))
     network = str(query.get("type") or query.get("network") or "tcp").strip() or "tcp"
     if network not in {"tcp", "ws", "http", "h2", "grpc", "xhttp"}:
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_transport", "network"),))
+    allowed = {"security", "type", "network", "udp", "pbk", "sid", "spx", "seed",
+               "flow", "encryption", "sni", "fp"}
+    if network == "grpc":
+        allowed.update(("serviceName", "grpc-service-name"))
+    if network in {"ws", "http", "h2", "xhttp"}:
+        allowed.update(("path", "host"))
+    if network == "xhttp":
+        allowed.update(("mode", "extra"))
+    if query.keys() - allowed:
+        return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_parameter", "uri.query"),))
+    for primary, alias in (("type", "network"), ("serviceName", "grpc-service-name")):
+        if primary in query and alias in query and query[primary] != query[alias]:
+            return ProtocolHookResult(True, issues=(ProtocolValidationIssue("conflicting_parameter", "uri.query"),))
     # Mihomo v1.19.31 has no spiderX option. Its REALITY invalid-auth
     # crawler requests https://<serverName>/, so only provider spx="/" has
     # an equivalent representation. The authenticated path is unaffected.
@@ -218,10 +232,23 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     tls_settings = stream.get("tlsSettings")
     if tls_settings and security != "tls":
         return ProtocolHookResult(True, issues=(ProtocolValidationIssue("unsupported_security", "tlsSettings"),))
+    tls = tls_settings if isinstance(tls_settings, dict) else {}
+    if tls.get("allowInsecure") is not None and not isinstance(tls["allowInsecure"], bool):
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),)
+        )
     settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
     vnext = settings.get("vnext") if isinstance(settings.get("vnext"), list) else []
+    if len(vnext) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.vnext"),)
+        )
     target = vnext[0] if vnext and isinstance(vnext[0], dict) else {}
     users = target.get("users") if isinstance(target.get("users"), list) else []
+    if len(users) > 1:
+        return ProtocolHookResult(
+            True, issues=(ProtocolValidationIssue("unsupported_option", "settings.vnext.users"),)
+        )
     user = users[0] if users and isinstance(users[0], dict) else {}
     network = str(stream.get("network") or "tcp")
     proxy: dict[str, Any] = {
@@ -242,12 +269,9 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     if security:
         proxy["security"] = security
         proxy["tls"] = security in {"tls", "reality"}
-    tls = tls_settings if isinstance(tls_settings, dict) else {}
     if tls:
         proxy["servername"] = tls.get("serverName") or proxy.get("servername")
         if tls.get("allowInsecure") is not None:
-            if not isinstance(tls["allowInsecure"], bool):
-                return ProtocolHookResult(True, issues=(ProtocolValidationIssue("invalid_field", "tlsSettings.allowInsecure"),))
             proxy["skip-cert-verify"] = tls["allowInsecure"]
         if isinstance(tls.get("alpn"), list):
             proxy["alpn"] = tls["alpn"]
@@ -268,7 +292,17 @@ def _parse_xray(outbound: dict[str, Any]) -> ProtocolHookResult:
     return ProtocolHookResult(True, proxy=proxy)
 
 
+def _project_xray(proxy: dict[str, Any]) -> ProtocolHookResult:
+    xray.check_fields(proxy, xray.STREAM_FIELDS | {"server", "port", "uuid", "flow", "encryption"})
+    user = {"id": xray.string(proxy["uuid"]), "encryption": xray.string(proxy.get("encryption", "none"))}
+    if proxy.get("flow"):
+        user["flow"] = xray.string(proxy["flow"])
+    settings = {"vnext": [{**xray.endpoint(proxy), "users": [user]}]}
+    return xray.output("vless", settings, xray.stream_settings(proxy, require_tls=False))
+
+
 INTEGRATION = ProtocolIntegration(
+    project_xray=_project_xray,
     capabilities=ProtocolIntegrationCapabilities(
         protocol="vless", security="tls_or_reality",
         source_import_formats=("plain_uri_lines", "base64_subscription", "json_profile", "clash_yaml"),

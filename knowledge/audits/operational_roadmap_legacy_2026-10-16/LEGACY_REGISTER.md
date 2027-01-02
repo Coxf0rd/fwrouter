@@ -4,6 +4,13 @@ Source: main3f96e1e. Read-only source/reference/history audit, not runtime telem
 
 Summary: SAFE TO REMOVE — none confirmed; NEEDS MIGRATION — event/log surfaces, state legacy option, taxonomy and historical event data; KEEP — active facades, verified reconcile sentinel, migrations/upgrade/recovery/install safeguards; UNKNOWN — recovery alias external imports, unsupported/schema population and permission-call removal economics. Do not equate optional adapters with obsolete modules.
 
+## Stage 6.5 compatibility decisions
+
+- **Keep the subject filter contract.** `services/subject_taxonomy.py` owns the persisted aliases for Tailscale and Xray. URL spellings such as `tailscale-nodes` select a family of stored types. They do not identify additional database types. The UI maps these families to separate inventory roles.
+- **Keep startup normalization.** `bootstrap_backend()` runs it before scoped recovery. A normalized Tailscale row requires the external network source role and Tailscale implementation. A stored user override prevents automatic admin-mode reapplication for that row.
+- **Keep public projections and facades.** Settings and the local API CLI explicitly request `include_legacy=false`. The state route still defaults to the legacy projection. Both events and logs routers are registered. Watchdog and Xray still import their service facades and global apply still uses the Mihomo selective fast path.
+- **Recovery alias remains unknown outside the repository.** The bootstrap compatibility test still calls `recover_startup_routing_to_direct()`. Its absence from internal runtime callers does not establish that external consumers have migrated.
+
 ## Candidate registry
 
 | Candidate and exact source | Current call/reachability evidence | Classification | Required gate / resource evidence |
@@ -64,3 +71,27 @@ A proposed reduction of connection setup belongs to measured owner-scoped execut
 ## Current disposition cross-reference — 2026-10-18
 
 The [Operational closure assessment](../operational_closure_2026-10-18/REPORT.md) reconciles implemented Package1–3 work and residual resource risks against main c85c0c8. This remains the single Stage6-owned legacy register; the assessment does not create another deletion backlog. Existing KEEP/NEEDS MIGRATION/UNKNOWN classifications stand. The measured session-setup/conditional chmod candidate remains DEFERRED; no permission repair, migration compatibility or durability guarantee was removed. Operation-owned Xray batching and canonical no-op SQL guards were implemented in PR15 without deleting compatibility surfaces. No additional legacy removal is authorized or necessary merely to reach zero Ruff findings.
+
+## Stage 6.5 source review — 2026-12-14
+
+Baseline `c3bd0b6`. The original entries above describe `3f96e1e`. References below identify source and regression coverage, not test results, runtime telemetry, removal approval or Stage 6.4 release acceptance.
+
+### Backend (original lines 11–18)
+
+Backend paths are relative to `backend/fwrouter_api/`; backend tests are in `backend/tests/`.
+
+- **UNKNOWN — recovery alias.** `services/bootstrap.py:416–419` delegates to persisted-mode recovery; startup calls the canonical function at :733. External imports remain unknown (`test_bootstrap.py:1358`).
+- **KEEP — Mihomo sentinel.** `services/mihomo_reconcile.py:54–72` requests full reconciliation without mutating runtime. `services/apply_orchestrator_global_handlers.py:702–710` consumes it; `services/apply_orchestrator.py:387` retains the dynamic binding (`test_mihomo_config_runtime.py:2525`).
+- **KEEP — watchdog facade.** `services/watchdog.py:39–43` imports both flows via `services/watchdog_flows.py` for the scheduler and API (`main.py:131,229`; `test_watchdog.py:2637`).
+- **KEEP — Xray facade.** `routes/xray.py:15` and `services/apply_orchestrator_pipeline.py:10,76` use `services/xray.py`; materialization belongs to `services/xray_materialize.py` (`test_xray.py:5002`).
+- **NEEDS MIGRATION — events and logs.** `ui/static/js/settings.js:2353–2371` reads typed recent events and falls back to both operational and technical logs. Both surfaces remain registered (`main.py:214,225`; `test_api_client_attribution.py:294–296`).
+- **NEEDS MIGRATION — subject DTO.** Settings explicitly requests `include_legacy=false` (`ui/static/js/settings.js:2543`; `test_performance_sol_scope.py:203`). This omits the `legacy` field containing `raw`, not subjects. The list defaults to true; detail has no such query option and uses the default (`routes/state.py:31–57`; `services/state_projection.py:822,831–844,914–926`).
+- **NEEDS MIGRATION — stored taxonomy.** After schema admission, `services/bootstrap.py:1023–1026` still calls `normalize_subject_taxonomy` (:106–153) for stored `tailscale` and `tailscale_node` rows, independently of DTO selection (`test_bootstrap.py:173`).
+- **NEEDS MIGRATION — historical event rows.** `services/events.py:1063,1079,1122` still adapts legacy records on read; diagnostics consumes projected history (`services/diagnostics.py:1013–1068`; `test_events_model.py:113,131`).
+
+### Startup, database and recovery (original lines 37–46)
+
+- The 7→25 migration chain and historical offline upgrade execution are retired. `host/systemd/fwrouter-api.service` uses `backend/fwrouter_api_maintenance.py:83–109` before API lifespan (`main.py:119,159` → `services/bootstrap.py:1017`). `db/connection.py:367–378` creates schema 27 only when absent and inspects existing files without migration. External legacy DB populations remain **UNKNOWN**.
+- **KEEP** schema drift checks and the three recognized existing schema-27 profiles (`db/schema_state.py:294–323,729–752`). The CLI retains read-only canonical 27 verification and a separate preflight limited to `legacy_migrated_schema27_manual_ping_additive` (`cli.py:318–401`; `test_database_schema_lifecycle.py:173,219,404,465,526–644`).
+- **KEEP** installed-tree cleanup. `installer/install.sh:300–313` uses five entries in `installer/obsolete-backend-paths.txt`, now including `fwrouter_api/db/migrations.py` and `tests/test_db_migrations.py`. The list also bounds rollback retirements and is a required recovery input (`installer/local_deploy.py:6187`, `installer/safe_recovery.py:41–45`; `installer/tests/test_atomic_ui_publication.py:140`).
+- `6004400` remains historical evidence only. SQLite session and permission costs require matched Stage 6A measurements before any optimization.

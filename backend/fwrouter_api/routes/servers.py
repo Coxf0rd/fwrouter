@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Literal
 
 from fwrouter_api.schemas import ApiResponse
@@ -65,14 +65,14 @@ class UpdateGlobalRoutingRequest(BaseModel):
     run_now: bool = True
 
 
-class CustomHttpsProxyServerRequest(BaseModel):
+class CustomHttpsProxyServerRequest(BaseModel, extra="forbid"):
     server_name: str
     proxy_type: str = "http"
     host: str
     port: int
     username: str | None = None
     password: str | None = None
-    tls: bool = True
+    tls: bool = Field(default=True, description="Defaults to true for HTTP and false for SOCKS5.")
     sni: str | None = None
     skip_cert_verify: bool = False
     path: str | None = None
@@ -80,13 +80,53 @@ class CustomHttpsProxyServerRequest(BaseModel):
     global_list: bool = True
     requested_by: str | None = "api"
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_proxy_fields(cls, values: object) -> object:
+        if not isinstance(values, dict):
+            return values
+        # Validation errors echo unknown input values. Never reflect proxy credentials.
+        fields = {k: v if k in cls.model_fields else None for k, v in values.items()}
+        if str(fields.get("proxy_type")).strip().lower() == "socks5":
+            fields.setdefault("tls", False)
+        return fields
+
+
+class ExpectedServerPreferences(BaseModel, strict=True, extra="forbid"):
+    vpn_auto: bool | None = None
+    vpn_auto_priority: int | None = Field(default=None, ge=-1, le=5)
+    vpn_auto_priority_origin: Literal["manual", "auto", "legacy"] | None = None
+    global_list: bool | None = None
+
 
 class UpdateServerPreferencesRequest(BaseModel):
+    expected_preferences: ExpectedServerPreferences | None = None
     vpn_auto: bool | None = None
     vpn_auto_priority: int | None = Field(default=None, ge=-1, le=5)
     global_list: bool | None = None
     reconcile_mihomo: bool = True
     requested_by: str | None = "api"
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_protected_patch(cls, values: object) -> object:
+        if not isinstance(values, dict) or "expected_preferences" not in values:
+            return values  # Legacy clients retain the original coercion and echo rules.
+        expected = values["expected_preferences"]
+        fields = set(values)
+        if fields - cls.model_fields.keys() or not isinstance(expected, dict):
+            raise ValueError("Invalid protected preferences request.")
+        for key in ("vpn_auto", "global_list", "reconcile_mihomo"):
+            if key in values and type(values[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean.")
+        if "vpn_auto_priority" in values and type(values["vpn_auto_priority"]) is not int:
+            raise ValueError("vpn_auto_priority must be an integer.")
+        required = fields & {"global_list"}
+        if fields & {"vpn_auto", "vpn_auto_priority"}:
+            required.update(("vpn_auto", "vpn_auto_priority", "vpn_auto_priority_origin"))
+        if not required or set(expected) != required or None in expected.values():
+            raise ValueError("Expected preferences must cover exactly the edited groups.")
+        return values
 
 
 class ReplaceVpnAutoServersRequest(BaseModel):
@@ -119,7 +159,7 @@ def list_servers_endpoint(
     vpn_auto: bool | None = None,
     global_list: bool | None = None,
     include_virtual_xray_vpn_auto: bool = False,
-    include_provider_legacy: bool = False,
+    include_provider_managed: bool = False,
     limit: int = Query(default=500, ge=1, le=1000),
 ) -> ApiResponse:
     servers = list_servers_api(
@@ -127,7 +167,7 @@ def list_servers_endpoint(
         vpn_auto=vpn_auto,
         global_list=global_list,
         include_virtual_xray_vpn_auto=include_virtual_xray_vpn_auto,
-        include_provider_legacy=include_provider_legacy,
+        include_provider_managed=include_provider_managed,
         limit=limit,
     )
     return ApiResponse(ok=True, data={"servers": servers})
@@ -224,6 +264,10 @@ def update_server_preferences_endpoint(
         vpn_auto=request.vpn_auto,
         vpn_auto_priority=request.vpn_auto_priority,
         global_list=request.global_list,
+        expected_preferences=(
+            request.expected_preferences.model_dump(exclude_unset=True)
+            if request.expected_preferences is not None else None
+        ),
         reconcile_mihomo=request.reconcile_mihomo,
         requested_by=request.requested_by or "api",
     )

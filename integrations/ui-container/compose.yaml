@@ -1,0 +1,34 @@
+name: fwrouter-ui
+services:
+  fwrouter-ui:
+    image: "${FWROUTER_UI_IMAGE:?specify the trusted nginx repository}@sha256:${FWROUTER_UI_SHA256:?specify the verified image digest}"
+    pull_policy: never
+    user: "101:101"
+    restart: unless-stopped
+    ports:
+      - target: 8080
+        published: "${FWROUTER_UI_PORT:-8081}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /opt/fwrouter-ui
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./nginx.conf
+        target: /etc/nginx/fwrouter.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["nginx"]
+    command: ["-c", "/etc/nginx/fwrouter.conf", "-g", "daemon off;"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

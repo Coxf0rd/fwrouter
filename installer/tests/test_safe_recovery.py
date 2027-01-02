@@ -32,13 +32,13 @@ def _source_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "source"
     (repo / "backend/scripts").mkdir(parents=True)
     (repo / "installer").mkdir()
-    shutil.copyfile(REPO / "installer/install.sh", repo / "installer/install.sh")
-    shutil.copyfile(REPO / "installer/obsolete-backend-paths.txt",
-                    repo / "installer/obsolete-backend-paths.txt")
-    shutil.copyfile(REPO / "installer/component_install_lock.py",
-                    repo / "installer/component_install_lock.py")
+    for name in recovery.BACKEND_INSTALLER_INPUTS:
+        shutil.copyfile(REPO / name, repo / name)
     (repo / "backend/fwrouter_api").mkdir()
     (repo / "backend/fwrouter_api/__init__.py").write_text("SAFE_RECOVERY_FIXTURE = True\n")
+    binding = repo / "backend/fwrouter_api/adapters/managed_components.py"
+    binding.parent.mkdir()
+    binding.write_text("_EXPECTED: dict[str, str] | None = None\n")
     (repo / "backend/.gitignore").write_text("secret.env\n__pycache__/\n*.bak\n")
     bootstrap = """#!/bin/sh
 set -eu
@@ -50,8 +50,7 @@ mkdir -p "$1" "$2" "$3"
     (repo / "installer/install.sh").chmod(0o755)
     _git(repo, "config", "user.email", "safe-recovery@example.invalid")
     _git(repo, "config", "user.name", "Safe Recovery Test")
-    _git(repo, "add", "backend", "installer/install.sh", "installer/obsolete-backend-paths.txt",
-         "installer/component_install_lock.py")
+    _git(repo, "add", "backend", *sorted(recovery.BACKEND_INSTALLER_INPUTS))
     _git(repo, "commit", "--quiet", "-m", "fixture")
     return repo
 

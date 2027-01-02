@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -17,10 +19,71 @@ from fwrouter_api.services.subject_policy import (
 )
 from fwrouter_api.services.subject_server_override_codec import project_row
 from fwrouter_api.services.subject_taxonomy import (
+    transparent_ingress_contract_for_subject,
     subject_follows_global_mode,
 )
 from fwrouter_api.services.subjects import list_subjects
 from fwrouter_api.services.apply_orchestrator_results import _scoped_runtime_error_code, _scoped_runtime_message
+
+
+def startup_routing_digest(routing: dict[str, Any]) -> str:
+    """Bind all persisted routing fields without copying diagnostics into job input."""
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps(routing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def read_scoped_recovery_subjects() -> list[dict[str, Any]]:
+    """Return active canonical LAN and registered external subjects with clean apply state."""
+    from fwrouter_api.services.scoped_egress import _matcher_from_subject
+    with db_session() as connection:
+        rows = connection.execute(
+            """
+            SELECT subject_id, subject_type, implementation_kind, desired_mode, applied_mode, apply_state,
+                   (SELECT ip_address FROM subject_lan WHERE subject_lan.subject_id=subjects.subject_id) AS lan_ip,
+                   CASE WHEN subject_type != 'lan' AND json_valid(metadata_json)
+                        THEN json_extract(metadata_json, '$.detail') END AS provider_detail
+            FROM subjects
+            WHERE is_active = 1 AND is_deleted = 0
+              AND (subject_type = 'lan' OR (
+                    subject_type = 'external_network_client'
+                    AND subject_role = 'external_network_source'
+                  ))
+              AND desired_mode IN ('direct', 'selective', 'vpn')
+              AND applied_mode = desired_mode AND apply_state = 'clean'
+              AND NOT EXISTS (
+                  SELECT 1 FROM subject_user_overrides AS overrides
+                  WHERE overrides.subject_id = subjects.subject_id
+              )
+            ORDER BY updated_at DESC, subject_id
+            """
+        ).fetchall()
+    subjects = []
+    for row in rows:
+        subject = dict(row)
+        lan_ip = subject.pop("lan_ip")
+        provider_detail = subject.pop("provider_detail")
+        implementation = subject.get("implementation_kind")
+        if subject["subject_type"] != "lan" and not transparent_ingress_contract_for_subject(
+            subject["subject_type"], implementation,
+        ):
+            continue
+        try:
+            if subject["subject_type"] == "lan":
+                source = {**subject, "detail": {"ip_address": lan_ip}}
+            else:
+                source = {
+                    **subject,
+                    "detail": json.loads(provider_detail) if provider_detail else {},
+                }
+            matcher = _matcher_from_subject(source).get("matcher")
+            if matcher:
+                subject["matcher"] = matcher
+        except (TypeError, ValueError):
+            subject["matcher"] = None
+        subjects.append(subject)
+    return subjects
 
 
 def _load_user_override_map() -> dict[str, dict[str, Any]]:
@@ -61,6 +124,35 @@ def _load_server_override_map() -> dict[str, dict[str, Any]]:
     }
 
 
+def _project_future_subjects(
+    *,
+    current_subjects: list[dict[str, Any]],
+    enrich: Callable[..., dict[str, Any]],
+    routing: dict[str, Any],
+    user_overrides: dict[str, dict[str, Any]],
+    server_overrides: dict[str, dict[str, Any]],
+    runtime_enforcement: dict[str, Any],
+    bypass_state: dict[str, Any],
+    desired_mode_updates: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    updates = desired_mode_updates or {}
+    projected = []
+    for current_subject in current_subjects:
+        subject_id = str(current_subject["subject_id"])
+        subject = dict(current_subject)
+        if subject_id in updates:
+            subject["desired_mode"] = updates[subject_id]
+        projected.append(enrich(
+            subject,
+            routing=routing,
+            user_override=user_overrides.get(subject_id),
+            server_override=server_overrides.get(subject_id),
+            runtime_enforcement=runtime_enforcement,
+            bypass_state=bypass_state,
+        ))
+    return projected
+
+
 def _load_subjects_with_overrides(
     *,
     routing: dict[str, Any],
@@ -69,20 +161,15 @@ def _load_subjects_with_overrides(
 ) -> list[dict[str, Any]]:
     runtime_enforcement = build_runtime_enforcement_state()
     bypass_state = get_core_bypass_state()
-    
-    all_subjects = list_subjects(include_deleted=False, limit=1000)
-    
-    return [
-        enrich_subject_with_effective_state(
-            subject,
-            routing=routing,
-            user_override=user_overrides.get(str(subject["subject_id"])),
-            server_override=server_overrides.get(str(subject["subject_id"])),
-            runtime_enforcement=runtime_enforcement,
-            bypass_state=bypass_state,
-        )
-        for subject in all_subjects
-    ]
+    return _project_future_subjects(
+        current_subjects=list_subjects(include_deleted=False, limit=1000),
+        enrich=enrich_subject_with_effective_state,
+        routing=routing,
+        user_overrides=user_overrides,
+        server_overrides=server_overrides,
+        runtime_enforcement=runtime_enforcement,
+        bypass_state=bypass_state,
+    )
 
 
 def _subject_follows_global(subject: dict[str, Any]) -> bool:

@@ -88,7 +88,7 @@ def run_vpn_watchdog_auto_check(
 
     from fwrouter_api.services.provider_recovery import emergency_override, try_verified_reentry
     if emergency_override():
-        controller = deps.get_vpn_runtime_controller(deps.active_watchdog_vpn_adapter(), routing=routing)
+        controller = deps.get_vpn_runtime_controller(routing=routing)
         _capture_controller_selection_fence(controller)
         recovery = try_verified_reentry(controller, timeout_ms=timeout_ms, reason=reason) if allow_switch else {"ok": True, "status": "emergency_direct", "action": "none", "effective_override": "emergency_direct"}
         return {**recovery, "automated": True, "reason": reason, "routing": routing,
@@ -137,11 +137,10 @@ def run_vpn_watchdog_auto_check(
         )
         return result
 
-    vpn_adapter = deps.active_watchdog_vpn_adapter()
-    runtime_controller = deps.get_vpn_runtime_controller(vpn_adapter, routing=routing)
+    runtime_controller = deps.get_vpn_runtime_controller(routing=routing)
+    vpn_adapter = runtime_controller.vpn_adapter
     # Bind any later selector write to the durable active/revision observed
     # before traffic and health evidence is collected.
-    # Bind any later selector write before collecting runtime/traffic evidence.
     _capture_controller_selection_fence(runtime_controller)
     runtime_state = runtime_controller.get_state()
     active_server_id = str(runtime_state.get("active_target_id") or deps.watchdog_adapter_subject(vpn_adapter, routing) or "").strip() or None

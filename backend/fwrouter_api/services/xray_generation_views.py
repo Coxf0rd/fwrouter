@@ -38,7 +38,7 @@ def capture_derived_rows(
                 metadata = {}
             detail = metadata.get("detail") if isinstance(metadata, dict) else {}
             detail = detail if isinstance(detail, dict) else {}
-            client_id = str(detail.get("client_uuid") or detail.get("client_id") or "")
+            client_id = str(detail.get("client_uuid") or "")
             email = str(detail.get("email") or "").lower()
             if client_id in expected_ids or email in expected_emails or any(email.startswith(prefix) for prefix in prefixes):
                 selected.append(row)
@@ -174,7 +174,6 @@ def capture_current_projection() -> dict[str, Any]:
     with db_session() as connection:
         rows = connection.execute(
             """SELECT json_extract(metadata_json, '$.detail.client_uuid') AS client_uuid,
-                      json_extract(metadata_json, '$.detail.client_id') AS client_id,
                       json_extract(metadata_json, '$.detail.email') AS email
                FROM subjects WHERE implementation_kind='xray' AND is_active=1 AND is_deleted=0
                  AND COALESCE(json_extract(metadata_json, '$.detail.enabled'), 1)=1
@@ -193,7 +192,7 @@ def capture_current_projection() -> dict[str, Any]:
         fence = read_selection_fence(connection)
     identities: list[tuple[str, str]] = []
     for row in rows:
-        client_id = str(row["client_uuid"] or row["client_id"] or "").strip()
+        client_id = str(row["client_uuid"] or "").strip()
         email = str(row["email"] or "").strip()
         if not client_id or not email:
             raise ValueError("current_xray_identity_incomplete")
@@ -306,9 +305,17 @@ def verify_public_projection(
 
     auto_selection = _capture_generation_auto_selection()
     routing = auto_selection.get("routing") or {}
-    active_auto = str(routing.get("active_auto_server_id") or "").strip()
+    # The virtual profile follows vpn-global. In fixed mode an old Auto ID
+    # is neither required nor sufficient to establish that binding.
+    from fwrouter_api.services.server_state import fixed_intent_is_clean_and_unexpired
+
+    mode = str(routing.get("server_mode") or "auto")
+    global_target_valid = (
+        fixed_intent_is_clean_and_unexpired(routing) if mode == "fixed"
+        else mode == "auto" and bool(str(routing.get("active_auto_server_id") or "").strip())
+    )
     binding_by_identity = {
-        (str(item.get("client_uuid") or item.get("client_id") or "").strip(),
+        (str(item.get("client_uuid") or "").strip(),
          str(item.get("client_email") or "").strip()): item
         for item in collect_xray_runtime_bindings()
     }
@@ -333,7 +340,7 @@ def verify_public_projection(
             if public_server_id == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID:
                 if (str(binding.get("selected_server_id") or "").strip() != "vpn-global"
                         or str(binding.get("selected_server_source") or "").strip() != "vpn_auto"
-                        or not active_auto):
+                        or not global_target_valid):
                     return False
             else:
                 if bound_server_id != public_server_id and not _supersession_alias_owns(

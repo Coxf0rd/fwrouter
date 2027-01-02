@@ -36,6 +36,19 @@ Selective listeners route through `rule: fwrouter-transparent`. Full-VPN listene
 
 Scoped LAN/Tailscale full-VPN subjects are selected in nftables through the full-VPN contour, not by adding broad source-CIDR rules into Mihomo sub-rules.
 
+### Restart authority (v1 proposal)
+
+The existing `POST /api/v2/mihomo/restart` route delegates to
+`services/mihomo_runtime.py::restart_mihomo_container`. Core checks the `vpn`
+module through `services/modules.py::managed_runtime_operation_blocked`.
+Only `lifecycle_mode=managed` permits further checks. This is not evidence of
+runtime readiness, policy application or a successful restart.
+
+For `external` (`installed=true`) and `none` (`installed=false`), the service
+returns `ok=false`, `status=blocked`, `stage=lifecycle`, `operation=mihomo_container_restart`
+and `error_code=MIHOMO_MANAGED_RUNTIME_REQUIRED` without advancing the selection
+revision or invoking the runtime. A missing `vpn` row instead yields `MODULE_NOT_FOUND`.
+
 ### Transparent listener health
 
 FWRouter verifies the `fwrouter-redir` TCP listener and `fwrouter-tproxy` UDP socket with a bounded, passive `ss` socket-table snapshot filtered to their configured ports. It does not open test connections to these transparent inbounds: those connections can be interpreted as redirected client traffic and rejected as a loopback path. Health requires the configured protocol, port, and bind to match; an IPv6 wildcard may satisfy an IPv4 wildcard only when `ss` explicitly reports `v6only:0`. Missing `ss`, command errors/timeouts, oversized output, or ambiguous dual-stack information fail closed as listener-not-present. The adapter's `runtime_state=running` still means its controller/configuration checks passed; routing qualification separately requires both listener socket observations. Socket presence proves local bind/readiness only; it does not replace native configuration readback or packet-path qualification.

@@ -67,7 +67,7 @@ def set_subject_server_override(
     currently available in at least one user-visible list: vpn-auto or global-list.
     This function only stores desired override state. Runtime materialization
     depends on subject-specific scoped egress support:
-    - LAN and Tailscale-node subjects can materialize inside the owned nft contour.
+    - LAN and external network clients can materialize inside the owned nft contour.
     - Xray virtual vpn-auto intent is represented by a typed target with no
       servers FK; Xray binding materialization maps it to the vpn-global group.
     """
@@ -242,6 +242,7 @@ def clear_subject_server_override(
     """Clear manual server override and return subject to global/auto behavior."""
 
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row_before = connection.execute(
             """
             SELECT

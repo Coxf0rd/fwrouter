@@ -255,7 +255,7 @@ def _read_acceptance_xray_checkpoint_lifecycle(state: Path) -> dict[str, object]
         os.close(directory_fd)
 
 
-def _prepare_db(state: Path) -> None:
+def _prepare_db(state: Path):
     os.environ["FWROUTER_STATE_DIR"] = str(state)
     os.environ["FWROUTER_ENVIRONMENT"] = "test"
     os.environ["FWROUTER_STARTUP_TASKS_ENABLED"] = "0"
@@ -264,25 +264,33 @@ def _prepare_db(state: Path) -> None:
     get_settings.cache_clear()
     from fwrouter_api.db.connection import db_session, initialize_database
     initialize_database()
-    with db_session() as connection:
-        connection.execute(
-            """INSERT OR REPLACE INTO modules
-               (module_name, desired_state, lifecycle_mode, runtime_state, apply_state, status_text)
-               VALUES ('xray', 'enabled', 'managed', 'running', 'clean', 'Acceptance-owned Xray process')"""
-        )
-        # Mihomo's host dataplane is deliberately absent in this profile. The
-        # Xray API test permits blocked egress explicitly; it does not assert
-        # traffic availability or a verified proxy path.
-        connection.execute(
-            """INSERT OR REPLACE INTO modules
-               (module_name, desired_state, lifecycle_mode, runtime_state, apply_state, status_text)
-               VALUES ('vpn', 'disabled', 'managed', 'stopped', 'clean', 'Acceptance scope has no host dataplane')"""
-        )
     # Mirror the normal startup source-of-truth read. Reconciliation fingerprints
     # the singleton row, so it must exist before the isolated native runtime is
     # started and before any candidate generation begins.
     from fwrouter_api.services.bootstrap import _read_persisted_global_routing_intent
     _read_persisted_global_routing_intent()
+    return db_session
+
+
+def _register_native_owners(native: NativeXrayProcess, db_session) -> None:
+    """Only the isolated children that passed their readiness probes are managed."""
+    with db_session() as connection:
+        for name, child in (("xray", native.process), ("vpn", native.mihomo_process)):
+            if child is None or child.poll() is not None:
+                pytest.fail(f"{name} exited before acceptance worker startup")
+            connection.execute(
+                """INSERT INTO modules
+                   (module_name, desired_state, lifecycle_mode, runtime_state, apply_state, status_text)
+                   VALUES (?, 'enabled', 'managed', 'running', 'clean', ?)
+                   ON CONFLICT(module_name) DO UPDATE SET
+                       desired_state=excluded.desired_state, lifecycle_mode=excluded.lifecycle_mode,
+                       runtime_state=excluded.runtime_state, apply_state=excluded.apply_state,
+                       status_text=excluded.status_text
+                   WHERE modules.lifecycle_mode IN ('none', 'managed')""",
+                (name, f"Acceptance-owned {name} process"),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                pytest.fail(f"unexpected external owner for {name} in acceptance database")
 
 
 def _free_loopback_port() -> int:
@@ -515,7 +523,7 @@ def acceptance_stack(request):
     mihomo_config_path.parent.mkdir(mode=0o700)
     mihomo_fixture = Path(__file__).with_name("fixtures") / "mihomo.initial.yaml"
     shutil.copyfile(mihomo_fixture, mihomo_config_path)
-    _prepare_db(state)
+    db_session = _prepare_db(state)
 
     rpc_socket = state / "run" / "xray.sock"
     if len(str(rpc_socket).encode()) >= 100:
@@ -530,8 +538,19 @@ def acceptance_stack(request):
     request.config._fwrouter_startup_failures = startup_failures
     provider_bridge: ProviderHttpTestBridge | None = None
     setup_complete = False
+    rescue_index = None
     try:
+        # The router survives an API restart. Recreating the LAN fixture in
+        # each worker changes its kernel identity and invalidates Core proof.
+        if profile.get("profile") == "hosted-kernel-packet" and request.node.nodeid in {
+            _MIHOMO_PREWARM_NODEID,
+            "tests/application_acceptance/test_packet_dataplane.py::"
+            "test_fixed_legacy_admission_survives_two_normal_startups",
+        }:
+            from .worker import _create_packet_rescue
+            rescue_index = _create_packet_rescue(profile)
         native.start()
+        _register_native_owners(native, db_session)
         packet_endpoint = profile.get("profile") == "hosted-kernel-packet"
         mihomo_probe_address = (
             profile["mihomo_handoff"]["address"]
@@ -568,6 +587,8 @@ def acceptance_stack(request):
                 "FWROUTER_CHROMIUM_BINARY": profile["chromium"]["path"],
                 "HOME": str(suite_root), "TMPDIR": str(suite_root),
             }
+            if rescue_index is not None:
+                env["FWROUTER_ACCEPTANCE_RESCUE_INDEX"] = str(rescue_index)
             if (not owned_workers and request.node.nodeid == _MIHOMO_PREWARM_NODEID
                     and profile.get("profile") == "hosted-kernel-packet"):
                 env["FWROUTER_ACCEPTANCE_MIHOMO_PREWARM_PROBE"] = "1"
@@ -752,7 +773,31 @@ def acceptance_stack(request):
             }
             failure["phase_diagnostics_after_stop"] = _startup_phase_diagnostics(log_path)
             startup_failures.append(failure)
-            pytest.fail("owned API worker did not become ready within the qualified startup deadline")
+            # A completed but rejected recovery is different from a timeout.
+            # Only fixed phase names and machine codes cross the JUnit boundary.
+            labels = [str(failure["failure"])]
+            observation = last_bootstrap_observation or {}
+            for section in ("live_recovery", "apply_reconcile"):
+                phases = observation.get(section)
+                if not isinstance(phases, dict):
+                    continue
+                for name in ("live_routing", "selector", "intended_routing", "scoped_subject_routing",
+                             "xray_subscription_profiles", "dnsmasq_reconcile"):
+                    phase = phases.get(name)
+                    if not isinstance(phase, dict):
+                        continue
+                    for part in (phase, *phase.values()):
+                        if not isinstance(part, dict):
+                            continue
+                        code = part.get("error_code")
+                        if part.get("ok") is False or code or part.get("status") in ("failed", "blocked", "error"):
+                            labels.append("startup=" + name)
+                            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
+                                labels.append(code)
+                            reason = part.get("reason")
+                            if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,63}", reason):
+                                labels.append("startup=" + reason)
+            pytest.fail("owned API worker startup failed " + " ".join(dict.fromkeys(labels)))
 
         worker, api = start_worker()
         stack = {
@@ -809,6 +854,12 @@ def acceptance_stack(request):
             for failure in startup_failures:
                 if failure.get("worker_pid") == owned_worker.pid:
                     failure["fixture_cleanup"] = cleanup_outcome
+        if rescue_index is not None:
+            from .worker import _release_packet_rescue
+            try:
+                _release_packet_rescue(profile, rescue_index)
+            except Exception:
+                cleanup_errors.append("owned rescue0 teardown could not be verified")
         # Snapshot bounded diagnostics before the isolated per-test tree is removed.
         worker_logs = []
         for log_path in sorted(suite_root.glob("uvicorn-*.log")):

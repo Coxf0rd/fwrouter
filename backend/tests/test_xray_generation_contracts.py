@@ -26,7 +26,7 @@ def _configure_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _admission_checkpoint(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema": 1,
-        "operation_mode": "proof_only_legacy_admission",
+        "operation_mode": "proof_only_generation_admission",
         "operation_id": "a" * 32,
         "phase": "proof_started",
         "candidate_digest": "b" * 64,
@@ -51,9 +51,9 @@ def test_checkpoint_reader_preserves_schema_allowlist_and_phase_contract(tmp_pat
     payload = _admission_checkpoint(phase="proof_complete", require_native_proof=True)
     _write_checkpoint(path, payload)
 
-    assert service._legacy_admission_checkpoint_payload(path) == payload
-    assert xray_generation_checkpoint._legacy_admission_checkpoint_payload(path) == payload
-    assert service._legacy_admission_checkpoint_payload(path.with_name("missing.json")) is None
+    assert service._generation_admission_checkpoint_payload(path) == payload
+    assert xray_generation_checkpoint._generation_admission_checkpoint_payload(path) == payload
+    assert service._generation_admission_checkpoint_payload(path.with_name("missing.json")) is None
 
     for invalid in (
         {**payload, "unapproved": "extension"},
@@ -64,7 +64,7 @@ def test_checkpoint_reader_preserves_schema_allowlist_and_phase_contract(tmp_pat
         {**payload, "candidate_revision": True},
     ):
         _write_checkpoint(path, invalid)
-        assert service._legacy_admission_checkpoint_payload(path) is None
+        assert service._generation_admission_checkpoint_payload(path) is None
 
 
 def test_checkpoint_reader_rejects_symlink_and_unsafe_file_modes(tmp_path: Path) -> None:
@@ -77,16 +77,16 @@ def test_checkpoint_reader_rejects_symlink_and_unsafe_file_modes(tmp_path: Path)
     unsafe_path = unsafe_parent / "generation-checkpoint.json"
     _write_checkpoint(unsafe_path, _admission_checkpoint())
     unsafe_parent.chmod(0o755)
-    assert service._legacy_admission_checkpoint_payload(unsafe_path) is None
+    assert service._generation_admission_checkpoint_payload(unsafe_path) is None
 
     link = private / "checkpoint-link.json"
     link.symlink_to(path)
-    assert service._legacy_admission_checkpoint_payload(link) is None
+    assert service._generation_admission_checkpoint_payload(link) is None
 
 
 def test_checkpoint_mode_selection_and_fence_dto_compatibility() -> None:
     assert service._checkpoint_operation_mode({}) is None
-    assert service._checkpoint_operation_mode({"operation_mode": "proof_only_legacy_admission"}) == "proof_only_legacy_admission"
+    assert service._checkpoint_operation_mode({"operation_mode": "proof_only_generation_admission"}) == "proof_only_generation_admission"
     with pytest.raises(ValueError, match="XRAY_GENERATION_CHECKPOINT_MODE_UNSUPPORTED"):
         service._checkpoint_operation_mode({"operation_mode": "unrecognized"})
     with pytest.raises(ValueError, match="XRAY_GENERATION_CHECKPOINT_INVALID"):
@@ -137,21 +137,185 @@ def test_config_candidate_readers_preserve_byte_identity_and_fail_closed_bounds(
     }
     active_xray.write_text(json.dumps(xray), encoding="utf-8")
     candidate_xray.write_text(json.dumps(xray), encoding="utf-8")
-    assert service._legacy_xray_candidate_matches_active(active_xray, candidate_xray) is True
-    assert xray_admission_config_proof._legacy_xray_candidate_matches_active(active_xray, candidate_xray) is True
+    assert service._xray_candidate_matches_active(active_xray, candidate_xray) is True
+    assert xray_admission_config_proof._xray_candidate_matches_active(active_xray, candidate_xray) is True
 
     xray_symlink = tmp_path / "xray-link.json"
     xray_symlink.symlink_to(active_xray)
-    assert service._legacy_xray_candidate_matches_active(xray_symlink, candidate_xray) is False
+    assert service._xray_candidate_matches_active(xray_symlink, candidate_xray) is False
 
     active_mihomo = tmp_path / "active-mihomo.yaml"
     candidate_mihomo = tmp_path / "candidate-mihomo.yaml"
     active_mihomo.write_text("mixed-port: 7890\n", encoding="utf-8")
     candidate_mihomo.write_bytes(active_mihomo.read_bytes())
-    assert service._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
-    assert xray_admission_config_proof._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
+    assert service._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
+    assert xray_admission_config_proof._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is True
     candidate_mihomo.write_text("mixed-port: [\n", encoding="utf-8")
-    assert service._legacy_mihomo_candidate_matches(active_mihomo, candidate_mihomo) is False
+    assert service._mihomo_candidate_matches(active_mihomo, candidate_mihomo) is False
+
+
+def _listener_history_yaml(history: str) -> bytes:
+    return (
+        "listeners:\n"
+        "  - {name: fwrouter-mixed, port: 5201}\n"
+        "  - {name: fwrouter-xray-egress-test, port: 5202}\n"
+        "rules: [one, two]\n"
+        "label: yes\n"
+        "number: 0123\n"
+        "fwrouter:\n"
+        "  removed_unsupported_inbound_keys: []\n"
+        f"  sanitized_managed_listeners: {history}\n"
+    ).encode()
+
+
+def test_fixed_history_requires_exact_provenance_and_typed_runtime(tmp_path: Path) -> None:
+    from fwrouter_api.services.mihomo_config_yaml import compare_mihomo_yaml_files
+
+    active, candidate = tmp_path / "active.yaml", tmp_path / "candidate.yaml"
+    old = _listener_history_yaml("[fwrouter-mixed]")
+    new = _listener_history_yaml("[fwrouter-mixed, fwrouter-xray-egress-test]")
+    active.write_bytes(old)
+    candidate.write_bytes(new)
+    match = xray_admission_config_proof._fixed_listener_history_match
+    assert not compare_mihomo_yaml_files(active, candidate)
+    assert match(active, candidate) is not None
+    for changed in (
+        new.replace(b"5202", b"5203"), new.replace(b"one, two", b"two, one"),
+        new + b"new-runtime-key: true\n", new.replace(b": yes", b": true"),
+        new.replace(b": 0123", b": 83"), new.replace(b": yes", b": 'yes'"),
+        _listener_history_yaml("[invented]"), _listener_history_yaml("[42]"),
+        new.replace(b"keys: []", b"keys: [port]"), new.replace(b"  sanitized_managed_listeners", b"  missing"),
+    ):
+        candidate.write_bytes(changed)
+        assert match(active, candidate) is None
+    candidate.write_bytes(new)
+    for changed in (
+        old.replace(b"keys: []", b"keys: [port]"), old.replace(b"  sanitized_managed_listeners", b"  missing"),
+        _listener_history_yaml("[42]"), _listener_history_yaml("[" + "x" * 513 + "]"),
+        _listener_history_yaml("[" + "x, " * 4096 + "x]"),
+    ):
+        active.write_bytes(changed)
+        assert match(active, candidate) is None
+    active.write_bytes(old + b"mixed-port: 7890\n")
+    candidate.write_bytes(new + b"mixed-port: 7890\n")
+    assert match(active, candidate) is None
+
+
+@pytest.mark.parametrize("case", [
+    "history", "stale", "receipt_changed", "active_changed", "candidate_changed",
+    "receipt_and_candidate_changed", "bad_copy", "union", "equal",
+])
+def test_fixed_history_reuse_requires_runtime_and_exact_stage_fences(monkeypatch, tmp_path: Path, case: str) -> None:
+    from types import SimpleNamespace
+    from fwrouter_api.services import (
+        artifacts, mihomo_config, mihomo_config_inbounds, mihomo_config_paths, mihomo_reconcile, mihomo_runtime,
+        subscription_pipeline, xray_generation_staging as staging,
+    )
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services.mihomo_config_yaml import parse_mihomo_yaml_mapping
+
+    active = tmp_path / "active.yaml"
+    before = _listener_history_yaml("[fwrouter-mixed]")
+    rendered = before if case == "equal" else _listener_history_yaml("[fwrouter-mixed, fwrouter-xray-egress-test]")
+    active.write_bytes(before)
+    receipt = tmp_path / "state.json"
+    for owner in (mihomo_config_paths, mihomo_config, fingerprints):
+        monkeypatch.setattr(owner, "_resolved_base_config_path", lambda: str(active))
+    monkeypatch.setattr(fingerprints, "_state_path", lambda: receipt)
+    monkeypatch.setattr(fingerprints, "_current_runtime_incarnation", lambda: "current")
+    monkeypatch.setattr(fingerprints, "current_mihomo_input_fingerprint", lambda *_: {"hash": "1" * 64})
+    monkeypatch.setattr(mihomo_config_inbounds, "_candidate_base_config_paths", lambda: [active])
+    state = {
+        "version": fingerprints.FINGERPRINT_VERSION, "udp_policy_version": fingerprints.UDP_POLICY_RECEIPT_VERSION,
+        "active_config_hash": fingerprints.active_config_hash(), "fingerprint_hash": "2" * 64,
+        "runtime_incarnation": "old" if case == "stale" else "current", "native_top_level_rules_match": True,
+        "native_selector_membership_match": True, "subrule_config_guard_match": True,
+    }
+    receipt.write_text(json.dumps(state), encoding="utf-8")
+    transition = tmp_path / ".generation" / "mihomo-transition.candidate.yaml"
+
+    def readback():
+        if case in {"receipt_changed", "receipt_and_candidate_changed"}:
+            receipt.write_text(json.dumps({**state, "updated_at": "changed"}), encoding="utf-8")
+        if case == "active_changed":
+            active.write_bytes(before + b"# changed\n")
+        if case in {"candidate_changed", "receipt_and_candidate_changed"}:
+            transition.write_bytes(rendered + b"# changed\n")
+        return {"ok": True, "native_top_level_rules_match": True,
+                "selector_membership_matches": True, "guarded_rules_match": True}
+
+    def render(*, candidate_path, **_):
+        candidate_path.write_bytes(rendered)
+        return {"_candidate_config": parse_mihomo_yaml_mapping(rendered)}
+
+    def validate(*, candidate_path, candidate_config, **_):
+        if case == "receipt_and_candidate_changed":
+            pytest.fail("refused reuse must reject the changed render before validation")
+        assert candidate_config == parse_mihomo_yaml_mapping(candidate_path.read_bytes())
+        return {"ok": True}
+
+    def prepare():
+        return staging.prepare_native_candidates(
+            adapter=SimpleNamespace(config_path=tmp_path / "xray.json",
+                                    stage_subscription_generation=lambda **_: SimpleNamespace(ok=True, details={})),
+            desired_clients=[], managed_email_prefixes=[], bindings=[], client_modes=[], assignments=[],
+            routing_snapshot={"server_mode": "fixed"},
+            ordinary_fixed_context={"selection_snapshot": {"selection_revision": 1}},
+        )
+
+    previous = [{"selected_server_id": "old"}] if case == "union" else []
+    monkeypatch.setattr(staging, "write_technical_log", lambda **_: None)
+    monkeypatch.setattr(staging, "_applied_handoff_assignments", lambda: previous)
+    monkeypatch.setattr(staging, "_fixed_xray_generation_context_matches", lambda *a, **kw: True)
+    monkeypatch.setattr(mihomo_reconcile, "_native_udp_policy_proof", readback)
+    monkeypatch.setattr(mihomo_config, "write_mihomo_candidate_config", render)
+    monkeypatch.setattr(mihomo_config, "validate_mihomo_candidate_config", validate)
+    monkeypatch.setattr(subscription_pipeline, "resolve_mihomo_validator_image_id", lambda: None)
+    monkeypatch.setattr(subscription_pipeline, "validate_mihomo_candidate_config", lambda _: {"ok": True})
+    if case == "bad_copy":
+        monkeypatch.setattr(artifacts, "atomic_copy_file", lambda src, dst: dst.write_bytes(b"bad: copy\n"))
+    if case in {"candidate_changed", "bad_copy"}:
+        error = "INPUTS_CHANGED_BEFORE_COPY" if case == "candidate_changed" else "CANDIDATE_COPY_MISMATCH"
+        with pytest.raises(ValueError, match=error):
+            prepare()
+        return
+    result = prepare()
+    if case == "receipt_and_candidate_changed":
+        assert not result["ok"] and result["error_code"] == "MIHOMO_STAGE_CANDIDATE_COPY_MISMATCH"
+        assert result["stage"] == "mihomo_transition_candidate" and active.read_bytes() == before
+        return
+    if case == "active_changed":
+        assert not result["ok"] and result["error_code"] == "MIHOMO_STAGE_INPUTS_CHANGED_AFTER_VALIDATION"
+        assert transition.read_bytes() == rendered
+        return
+    assert result["ok"]
+    first, final = (result["native_validation"][key] for key in ("transition", "final"))
+    assert first["runtime_noop_proof_required"] is (case in {"history", "equal"})
+    assert final["runtime_noop_proof_required"] is (case == "history")
+    assert (final["write"].get("effective_candidate_reused") is True) is (case == "history")
+    if case != "history":
+        assert transition.read_bytes() == rendered
+        return
+    assert first["write"].get("effective_candidate_reused") is not True
+    assert "_candidate_config" not in first["write"] and "_candidate_config" not in final["write"]
+    assert transition.read_bytes() == Path(final["candidate_path"]).read_bytes() == before
+    assert first["candidate_sha256"] == final["candidate_sha256"] == state["active_config_hash"]
+    assert final["validation"]["local_validation_reused"] is True
+
+    # Neither a different incarnation nor drift after transition permits an overwrite.
+    monkeypatch.setattr(mihomo_config, "_resolved_candidate_config_path", lambda: str(tmp_path / "next.yaml"))
+    monkeypatch.setattr(mihomo_config, "promote_mihomo_candidate_config", lambda **_: pytest.fail("unexpected promotion"))
+    monkeypatch.setattr(mihomo_runtime, "restart_mihomo_container", lambda **_: pytest.fail("unexpected restart"))
+    for data, incarnation in ((before, "old"), (before + b"# drift\n", "current")):
+        active.write_bytes(data)
+        rejected = service._apply_staged_mihomo_candidate(
+            final["candidate_path"], final["candidate_sha256"],
+            candidate_input_fingerprint=result["mihomo_input_fingerprint"],
+            runtime_noop_proof_required=final["runtime_noop_proof_required"],
+            runtime_noop_transition_proof={"sha256": first["candidate_sha256"], "incarnation": incarnation},
+        )
+        assert not rejected["ok"] and rejected["error_code"] == "MIHOMO_SEMANTIC_NOOP_RUNTIME_UNVERIFIED"
+        assert active.read_bytes() == data
 
 
 def test_source_fingerprint_session_boundaries_and_legacy_callback_seam(
@@ -160,20 +324,20 @@ def test_source_fingerprint_session_boundaries_and_legacy_callback_seam(
     _configure_db(monkeypatch, tmp_path)
     with db_session() as connection:
         expected_generation = service._generation_source_fingerprint(connection)
-        expected_legacy = service._legacy_admission_source_fingerprint(connection)
+        expected_legacy = service._generation_admission_source_fingerprint(connection)
         assert expected_generation == "65c1793f3450c8a58a289a2c3e19cbdab4b3ea1015eba7b29403c806f9cf354d"
         assert expected_legacy == "1c7aee0c0c29abd443bba0c1a5820d08ae5b87eb9a60ca9be1982b8ae154a4e7"
         assert xray_generation_fingerprint.generation_source_fingerprint(connection) == expected_generation
-        assert xray_generation_fingerprint.legacy_admission_source_fingerprint(
+        assert xray_generation_fingerprint.generation_admission_source_fingerprint(
             connection, generation_fingerprint=lambda _connection: expected_generation,
         ) == expected_legacy
 
     assert service._generation_source_fingerprint() == expected_generation
-    assert service._legacy_admission_source_fingerprint() == expected_legacy
+    assert service._generation_admission_source_fingerprint() == expected_legacy
 
     with db_session() as connection:
         monkeypatch.setattr(service, "_generation_source_fingerprint", lambda _connection=None: "patched-source")
-        legacy = service._legacy_admission_source_fingerprint(connection)
+        legacy = service._generation_admission_source_fingerprint(connection)
         assert legacy != expected_legacy
 
 
@@ -239,7 +403,7 @@ def test_source_hashing_stays_outside_owned_session_after_projection_reads(
 
     monkeypatch.setattr(xray_generation_fingerprint, "source_projection_sha256", fail_on_legacy_serialization)
     with pytest.raises(ValueError, match="serialization failure"):
-        service._legacy_admission_source_fingerprint()
+        service._generation_admission_source_fingerprint()
     assert events.index("hash-in-session") < events.index("commit") < events.index("exit")
     assert events[-3:] == ["commit", "exit", "hash-after-session"]
     assert events.count("rollback") == 0
@@ -250,10 +414,10 @@ def test_core_projection_and_identity_reference_keep_baseline_golden_vectors(
 ) -> None:
     _configure_db(monkeypatch, tmp_path)
     with db_session() as connection:
-        assert xray_generation_fingerprint.legacy_admission_core_runtime_snapshot(connection) == (
-            service._legacy_admission_core_runtime_snapshot(connection)
+        assert xray_generation_fingerprint.generation_admission_core_runtime_snapshot(connection) == (
+            service._generation_admission_core_runtime_snapshot(connection)
         )
-        assert service._legacy_admission_core_runtime_snapshot(connection) == [
+        assert service._generation_admission_core_runtime_snapshot(connection) == [
             {"apply_state": "clean", "desired_state": "enabled", "lifecycle_mode": "managed",
              "module_name": "core", "runtime_state": "not_configured"},
             {"apply_state": "clean", "desired_state": "enabled", "lifecycle_mode": "managed",
@@ -264,7 +428,7 @@ def test_core_projection_and_identity_reference_keep_baseline_golden_vectors(
              "module_name": "watchdog", "runtime_state": "not_configured"},
             {"core_intent_revision": 0},
         ]
-        assert service._legacy_admission_core_runtime_fingerprint(connection) == (
+        assert service._generation_admission_core_runtime_fingerprint(connection) == (
             "70cdcf04d46eaa37fe327cbd2718c8ff2b46973c55351dc3959287cfdf91a8e2"
         )
         assert service._identity_projection_reference_sha256(connection) == (
@@ -299,9 +463,10 @@ def test_identity_projection_reference_hash_tracks_subject_and_snapshot_rows(
 
 
 @pytest.mark.parametrize("changed_name", [
+    "xray_inventory_admission.py", "xray_identity_migration.py",
     "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
     "xray_generation_fingerprint.py", "xray_profile_planning.py",
-    "xray_generation_observation.py", "xray_generation_views.py",
+    "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",
     "xray_generation_staging.py", "module_attribute_aliases.py", "artifacts.py",
 ])
 def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
@@ -313,9 +478,10 @@ def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
     service_dir = tmp_path / "services"
     service_dir.mkdir()
     names = (
+        "xray_inventory_admission.py", "xray_identity_migration.py",
         "xray_admission_config_proof.py", "xray_generation_checkpoint.py",
         "xray_generation_fingerprint.py", "xray_profile_planning.py",
-        "xray_generation_observation.py", "xray_generation_views.py",
+        "xray_generation_observation.py", "xray_generation_views.py", "core_native_proof.py",
         "xray_generation_staging.py", "module_attribute_aliases.py", "artifacts.py",
     )
     for name in names:
@@ -328,3 +494,26 @@ def test_extracted_executable_bytes_remain_in_mihomo_source_fence(
     after = fingerprint._source_fingerprint()
     assert after[changed_name] == hashlib.sha256(b"changed-source-bytes").hexdigest()
     assert {name for name in before if before[name] != after[name]} == {changed_name}
+
+
+@pytest.mark.parametrize("filename", [
+    "managed_components.py", "container_identity.py", "mihomo_common.py", "mihomo_http.py",
+    "xray_common.py", "xray_real.py",
+])
+def test_split_adapter_source_changes_invalidate_mihomo_receipts(monkeypatch, tmp_path, filename):
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprint
+
+    monkeypatch.setattr(fingerprint, "__file__", str(tmp_path / "services/mihomo_reconcile_fingerprint.py"))
+    path = tmp_path / "adapters" / filename
+    path.parent.mkdir()
+    key = f"adapters/{filename}"
+    absent = fingerprint._source_fingerprint()
+    assert absent[key] is None
+    path.write_bytes(b"first")
+    installed = fingerprint._source_fingerprint()
+    assert installed[key] is not None
+    path.write_bytes(b"second")
+    updated = fingerprint._source_fingerprint()
+    assert {name for name in installed if installed[name] != updated[name]} == {key}
+    path.rename(path.with_suffix(".removed"))
+    assert fingerprint._source_fingerprint() == absent

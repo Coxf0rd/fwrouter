@@ -1,7 +1,9 @@
+import { defaultLocale, supported } from "../locales/index.js";
+
 const storageKey = "fwrouter-demo";
 const readOnly = document.documentElement.dataset.readOnly === "true";
 export const state = {
-  locale: "ru",
+  locale: defaultLocale,
   mode: readOnly ? null : "SELECTIVE",
   server: 0,
   serverSelectionMode: null,
@@ -14,9 +16,8 @@ export const state = {
 };
 try {
   const saved = JSON.parse(localStorage.getItem(storageKey)) || {};
-  if (readOnly) {
-    if (saved.locale === "ru" || saved.locale === "en") state.locale = saved.locale;
-  } else Object.assign(state, saved);
+  if (!readOnly) Object.assign(state, saved);
+  state.locale = supported(saved.locale) ? saved.locale : defaultLocale;
 } catch {
   /* Storage may be unavailable in an embedded preview. */
 }

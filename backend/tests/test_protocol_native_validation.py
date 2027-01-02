@@ -10,12 +10,13 @@ import yaml
 
 from fwrouter_api.adapters.protocol_integration import normalize_protocol_proxy
 from fwrouter_api.adapters.subscription import parse_subscription_payload
-from fwrouter_api.adapters.stealthsurf_protocols import profile_for
-from fwrouter_api.adapters import stealthsurf_protocols
+from _example_provider import FAMILIES, WIRE_VARIANTS, parse_material, provider_catalog as provider_catalog
 from fwrouter_api.services import mihomo_config as mihomo_config_service
 from fwrouter_api.services.subscription import _upsert_subscription_servers
 from fwrouter_api.services.provider_managed import _normalized_refresh
 
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
 
 FIXTURES = Path(__file__).parent / "fixtures" / "protocol_adapters"
 MIHOMO = Path(os.environ.get("FWROUTER_TEST_MIHOMO_BINARY", "/tmp/fwrouter-mihomo-v1.19.31/mihomo"))
@@ -51,17 +52,17 @@ def _run_native_config(config_path: Path) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize(
     "selection_key,wire_id,family",
     [
-        ("vless_variant_2410", "vless-2410", "vless"),
-        ("trojan_variant_2901", "trojan-2901", "trojan"),
+        ("vless_variant_a", "vless-a", "vless"),
+        ("trojan_variant_b", "trojan-b", "trojan"),
     ],
 )
 def test_documented_provider_aliases_map_to_family_without_implied_transport_or_security(
     selection_key: str, wire_id: str, family: str
 ) -> None:
-    profile = profile_for(selection_key)
-
-    assert profile.wire_id == wire_id
-    assert profile.family == family
+    assert WIRE_VARIANTS[selection_key] == wire_id
+    assert FAMILIES[selection_key] == family
+    parsed = parse_material(selection_key, {"connection_url": f"{family}://fixture@server.test:443?security=tls"})
+    assert parsed.servers[0].protocol == family
 
 
 
@@ -95,19 +96,24 @@ def _provider_material(proxy: dict, format_name: str) -> dict:
             "AllowedIPs = 0.0.0.0/0", "PersistentKeepalive = 25"]
     return {"awg_config": "\n".join(interface + peer)}
 
+# Keep the four historical CI node IDs stable across changes to the synthetic provider labels.
 @pytest.mark.parametrize(
     "fixture_name,expected_type,provider_variant,material_format",
     [
         ("fixture-vless-reality", "vless", "vless", "yaml"),
-        ("fixture-vless-reality", "vless", "vless_variant_2410", "yaml"),
+        pytest.param("fixture-vless-reality", "vless", "vless_variant_a", "yaml",
+                     id="fixture-vless-reality-vless-vless_variant_2410-yaml"),
         ("fixture-trojan-tls", "trojan", "trojan", "yaml"),
-        ("fixture-trojan-tls", "trojan", "trojan_variant_2901", "yaml"),
+        pytest.param("fixture-trojan-tls", "trojan", "trojan_variant_b", "yaml",
+                     id="fixture-trojan-tls-trojan-trojan_variant_2901-yaml"),
         ("fixture-hysteria2", "hysteria2", "hysteria2", "yaml"),
         ("fixture-shadowsocks-2022", "ss", "shadowsocks2022", "yaml"),
         ("fixture-wireguard", "wireguard", "wireguard", "yaml"),
         ("fixture-amneziawg-v2", "wireguard", "amneziawg2", "yaml"),
-        ("fixture-vless-reality", "vless", "vless_variant_2410", "json"),
-        ("fixture-trojan-tls", "trojan", "trojan_variant_2901", "json"),
+        pytest.param("fixture-vless-reality", "vless", "vless_variant_a", "json",
+                     id="fixture-vless-reality-vless-vless_variant_2410-json"),
+        pytest.param("fixture-trojan-tls", "trojan", "trojan_variant_b", "json",
+                     id="fixture-trojan-tls-trojan-trojan_variant_2901-json"),
         ("fixture-hysteria2", "hysteria2", "hysteria2", "uri"),
         ("fixture-shadowsocks-2022", "ss", "shadowsocks2022", "uri"),
         ("fixture-wireguard", "wireguard", "wireguard", "ini"),
@@ -127,13 +133,13 @@ def test_parsed_protocol_generates_config_accepted_by_pinned_mihomo(
     _assert_pinned_binary()
     server = parsed_family_servers[fixture_name]
     material = _provider_material(server.raw, material_format)
-    binding = {"provider_id": "stealthsurf", "protocol": provider_variant,
+    binding = {"provider_id": "example", "protocol": provider_variant,
                "logical_server_id": "provider:" + fixture_name, "source_ref": fixture_name}
     server = _normalized_refresh(binding, {**material, "protocol": provider_variant,
                                           "server_id": 1456}).servers[0]
     assert server.raw.get("type") == expected_type
     if provider_variant is not None:
-        assert profile_for(provider_variant).family == expected_type
+        assert FAMILIES[provider_variant] == expected_type
     if fixture_name == "fixture-amneziawg-v2":
         assert server.raw["amnezia-wg-option"]["version"] == 2
         assert not any(key in server.raw["amnezia-wg-option"] for key in (
@@ -143,7 +149,7 @@ def test_parsed_protocol_generates_config_accepted_by_pinned_mihomo(
         assert "network" not in server.raw
         assert server.raw.get("tls", True) is True
 
-    _upsert_subscription_servers([server])
+    _upsert_subscription_servers([server], servers_by_url={"https://one.example/sub": [server]})
     monkeypatch.setattr(mihomo_config_service, "_collect_xray_handoff_assignments", lambda: [])
     monkeypatch.setattr(
         mihomo_config_service,
@@ -179,56 +185,26 @@ def test_parsed_protocol_generates_config_accepted_by_pinned_mihomo(
     assert "configuration file" in completed.stdout.lower() or "configuration file" in completed.stderr.lower()
 
 
-def test_stealthsurf_vless_server_envelope_generates_native_grpc_reality_without_sni_or_seed(tmp_path, monkeypatch):
+def test_provider_vless_generates_native_grpc_reality_without_sni_or_seed(tmp_path, monkeypatch):
     _assert_pinned_binary()
     identity = "11111111-2222-4333-8444-555555555555"
     public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     short_id = "a1b2c3d4"
     seed = "0123456789abcdef"
-    core = {
-        "dns": {"queryStrategy": "UseIP", "servers": []},
-        "inbounds": [{
-            "port": 443, "protocol": "vless",
-            "settings": {"decryption": "none", "clients": [{"id": identity, "email": "fixture", "seed": seed}]},
-            "streamSettings": {
-                "network": "grpc", "security": "reality",
-                "grpcSettings": {"authority": "", "multiMode": False, "serviceName": "grpc"},
-                "realitySettings": {"privateKey": "fixture-server-private-key", "serverNames": [""],
-                                    "shortIds": [short_id], "show": False},
-            },
-        }],
-        "log": {"loglevel": "warning"},
-        "outbounds": [{"protocol": "freedom", "tag": "direct"}, {"protocol": "blackhole", "tag": "block"}],
-        "policy": {"levels": {}, "system": {}},
-        "routing": {"domainStrategy": "AsIs", "rules": [
-            {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
-            {"type": "field", "domain": ["domain:gemini.example"], "outboundTag": "direct"},
-        ]},
-    }
-    wrapper = {
-        "custom_dns_url": None, "dns_preset": None, "is_block_bittorrent": False,
-        "is_family_filter_enabled": False, "is_fingerprint_randomized": False,
-        "is_grpc_enabled": True, "is_grpc_multi_enabled": False, "is_loopbacks_enabled": False,
-        "is_pass_all_traffic_through_vpn": False, "is_reality_disabled": False,
-        "is_sni_changed": False, "is_sni_disabled": True, "is_warp_enabled": False,
-        "is_xhttp_enabled": False, "port": 443, "public_key": public_key,
-        "random_id": "fixture-random-id", "xray_config": core,
-    }
     uri = (f"vless://{identity}@127.0.0.1:443?security=reality&type=grpc&pbk={public_key}"
            f"&sid={short_id}&serviceName=grpc&spx=%2F&seed={seed}&fp=chrome#fixture")
-    material = {"protocol": "vless", "server_id": 1456, "is_extended_settings_enabled": True,
-                "xray_config": json.dumps(wrapper), "connection_url": uri}
-    binding = {"provider_id": "stealthsurf", "protocol": "vless",
-               "logical_server_id": "provider:stealthsurf-fixture", "source_ref": "stealthsurf-fixture"}
-    parsed = stealthsurf_protocols.parse_material("vless", material)
+    material = {"protocol": "vless", "server_id": 1456, "connection_url": uri}
+    binding = {"provider_id": "example", "protocol": "vless",
+               "logical_server_id": "provider:example-fixture", "source_ref": "example-fixture"}
+    parsed = parse_material("vless", material)
     assert parsed.ok and len(parsed.servers) == 1
     server = _normalized_refresh(binding, material).servers[0]
-    _upsert_subscription_servers([server])
+    _upsert_subscription_servers([server], servers_by_url={"https://one.example/sub": [server]})
     monkeypatch.setattr(mihomo_config_service, "_collect_xray_handoff_assignments", lambda: [])
     monkeypatch.setattr(mihomo_config_service, "_resolve_transparent_bind_address",
                         lambda: mihomo_config_service.TRANSPARENT_BIND_ADDRESS)
     result = mihomo_config_service.write_mihomo_candidate_config(
-        include_internal_config=True, candidate_path=tmp_path / "stealthsurf.yaml", xray_handoff_assignments=[])
+        include_internal_config=True, candidate_path=tmp_path / "example.yaml", xray_handoff_assignments=[])
     generated = result["_candidate_config"]
     selected = next(proxy for proxy in generated["proxies"] if proxy.get("server") == "127.0.0.1")
     assert selected["type"] == "vless" and selected["network"] == "grpc"

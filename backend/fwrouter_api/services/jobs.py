@@ -8,9 +8,8 @@ from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import get_db_path
-from fwrouter_api.db.connection import db_session
-from fwrouter_api.jobs.base import JobStatus, utc_now
+from fwrouter_api.db.connection import db_session, get_db_path, readonly_db_session_scope
+from fwrouter_api.jobs.base import PUBLIC_JOB_TYPES, JobStatus, utc_now
 from fwrouter_api.services.event_contract import isolated_event_context, sanitize_value
 from fwrouter_api.services.api_client_attribution import (
     attribution_from_snapshot,
@@ -330,7 +329,16 @@ def find_active_lock_conflict(
         return None
 
     cleanup_stale_running_jobs()
+    with db_session() as connection:
+        return _find_active_lock_conflict(connection, wanted_tokens, exclude_job_id=exclude_job_id)
 
+
+def _find_active_lock_conflict(
+    connection: sqlite3.Connection,
+    wanted_tokens: set[str],
+    *,
+    exclude_job_id: str | None = None,
+) -> dict[str, Any] | None:
     query = """
         SELECT *
         FROM jobs
@@ -347,8 +355,7 @@ def find_active_lock_conflict(
 
     query += " ORDER BY created_at ASC"
 
-    with db_session() as connection:
-        rows = connection.execute(query, tuple(params)).fetchall()
+    rows = connection.execute(query, tuple(params)).fetchall()
 
     for row in rows:
         active_job = _row_to_job(row)
@@ -370,22 +377,22 @@ def create_job(
 ) -> dict[str, Any]:
     """Create a queued job in SQLite and return its DTO.
 
-    If lock_key is set, another queued/running job with the same lock_key blocks
-    creation and raises JobLockConflictError.
+    A queued or running job holding any requested lock scope blocks creation
+    and raises JobLockConflictError.
     """
 
     cleanup_stale_running_jobs()
-
-    if lock_key:
-        active_lease = get_active_lock_lease(lock_key)
-        if active_lease is not None:
-            active_job = get_job_without_cleanup(str(active_lease["owner_job_id"])) or active_lease
-            raise JobLockConflictError(lock_key, active_job)
-
+    wanted_tokens = _lock_tokens(lock_key)
     job_id = str(uuid4())
 
     try:
         with db_session() as connection:
+            if lock_key and wanted_tokens:
+                connection.execute("BEGIN IMMEDIATE")
+                active_job = _find_active_lock_conflict(connection, wanted_tokens)
+                if active_job is not None:
+                    raise JobLockConflictError(lock_key, active_job)
+
             connection.execute(
                 """
                 INSERT INTO jobs (
@@ -457,10 +464,11 @@ def list_jobs(
     limit: int = 50,
     job_type: str | None = None,
     status: str | None = None,
+    summary: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return recent jobs, newest first."""
-
-    cleanup_stale_running_jobs()
+    """Read persisted summaries without cleanup. Preserve legacy full-list semantics."""
+    if not summary:
+        cleanup_stale_running_jobs()
 
     safe_limit = max(1, min(limit, 200))
 
@@ -476,6 +484,24 @@ def list_jobs(
         params.append(status)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+
+    if summary:
+        # Keep payloads, actor attribution, lock keys and diagnostics out of
+        # this query. Reading the queue must never expire a job or emit events.
+        with readonly_db_session_scope(), db_session() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT job_id, job_type, status, created_at
+                FROM jobs {where_sql}
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (*params, safe_limit),
+            ).fetchall()
+        return [
+            {**dict(row), "job_type": row["job_type"] if row["job_type"] in PUBLIC_JOB_TYPES else "other"}
+            for row in rows
+        ]
 
     with db_session() as connection:
         rows = connection.execute(

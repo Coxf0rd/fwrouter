@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
+
+from ..registry import CONTRACT_VERSION, AdapterContractError, AdapterManifest
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class ProtocolValidationIssue:
 
 @dataclass(frozen=True)
 class ProtocolHookResult:
-    """Sanitized result from a format parser or projection hook."""
+    """Private parser or projection payload. Only issues may be exposed."""
 
     handled: bool
     proxy: dict[str, Any] | None = None
@@ -52,6 +54,25 @@ class ProtocolIntegration:
     parse_xray_outbound: Callable[[dict[str, Any]], ProtocolHookResult] | None = None
     parse_ini: Callable[[str], ProtocolHookResult] | None = None
     project_mihomo: Callable[[dict[str, Any]], ProtocolHookResult] | None = None
+
+    contract_version: int = CONTRACT_VERSION
+
+    project_xray: Callable[[dict[str, Any]], ProtocolHookResult] | None = None
+
+    def __post_init__(self) -> None:
+        status = "per_entry" if self.project_xray is not None else "not_implemented"
+        object.__setattr__(self, "capabilities", replace(
+            self.capabilities, native_xray_egress_projection=status,
+        ))
+
+    def manifest(self) -> AdapterManifest:
+        required = frozenset({"matcher", "normalizer", "validator"})
+        optional = frozenset(name for name in (
+            "parse_uri", "parse_xray_outbound", "parse_ini", "project_mihomo", "project_xray",
+        ) if getattr(self, name) is not None)
+        if not all(callable(getattr(self, name)) for name in required | optional):
+            raise AdapterContractError("ADAPTER_HOOK_INVALID")
+        return AdapterManifest("protocol", self.capabilities.protocol, required, optional, self.contract_version)
 
     def matches(self, proxy: dict[str, Any]) -> bool:
         return self.matcher(proxy)

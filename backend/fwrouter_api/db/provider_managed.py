@@ -367,6 +367,17 @@ def set_credential(conn: sqlite3.Connection, source_ref: str, api_key: str) -> N
     conn.execute("INSERT INTO provider_credentials(source_ref,api_key) VALUES (?,?) ON CONFLICT(source_ref) DO UPDATE SET api_key=excluded.api_key", (source_ref, api_key.strip()))
 
 
+def get_bound_credential(conn: sqlite3.Connection, source_ref: str, provider_id: str) -> tuple[str, int] | None:
+    """Resolve the enabled binding and its credential in one read snapshot."""
+    row = conn.execute(
+        """SELECT credential.api_key, binding.binding_revision FROM provider_credentials AS credential
+           JOIN provider_bindings AS binding ON binding.source_ref = credential.source_ref
+           WHERE credential.source_ref = ? AND binding.provider_id = ? AND binding.enabled = 1""",
+        (source_ref, provider_id),
+    ).fetchone()
+    return (str(row[0]), row[1]) if row else None
+
+
 def get_credential(conn: sqlite3.Connection, source_ref: str) -> str | None:
     row = conn.execute("SELECT api_key FROM provider_credentials WHERE source_ref=?", (source_ref,)).fetchone()
     return str(row[0]) if row else None

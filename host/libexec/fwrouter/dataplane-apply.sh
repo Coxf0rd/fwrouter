@@ -88,12 +88,26 @@ if [ "$PREVIOUS_STATE" != "present" ] && [ "$PREVIOUS_STATE" != "missing" ]; the
     exit 1
 fi
 
+if [ "$RESTORE_MISSING_CORE_TABLE" = true ] && [ "$PREVIOUS_STATE" != missing ]; then
+    echo '{"ok":false,"operation":"apply","stage":"snapshot","adapter":"nft-owned-table","error_code":"NFT_RESTORE_PRECONDITION_CHANGED","message":"The owned table appeared before startup recovery."}'
+    exit 1
+fi
+
 # The helper validates the snapshot fence and applies delete+candidate in one
 # native nft batch. It never exposes a separate delete/load window.
 if ! APPLY_RESULT="$(python3 "$SNAPSHOT_HELPER" apply-candidate "$CANDIDATE_PATH" "$SNAPSHOT_PATH" "$SNAPSHOT_STATE_PATH")"; then
     printf '%s\n' "$APPLY_RESULT"
     exit 1
 fi
+
+# The successful batch alone is not a readback of the live chain set.
+TABLE_OUTPUT="$(nft list table inet fwrouter_v2 2>/dev/null)" || TABLE_OUTPUT=""
+for chain in prerouting input output forward postrouting fwrouter_classify fwrouter_direct fwrouter_vpn fwrouter_vpn_full; do
+    if ! owned_chain_present "$chain"; then
+        echo '{"ok":false,"operation":"apply","stage":"verify","adapter":"nft-owned-table","error_code":"NFT_REQUIRED_CHAIN_MISSING","message":"Incomplete owned table after apply."}'
+        exit 1
+    fi
+done
 
 VPN_CONTRACT_READY=false
 VPN_EXTERNAL_VERIFIED=false

@@ -10,22 +10,23 @@ from fwrouter_api.services.ui_state_common import (
     _domain_category_for_inventory_role,
     _effective_state_by_subject_for_ui,
     _human_xray_email,
+    _implementation_label_for_kind,
     _inventory_role_for_kind,
     _latest_text,
     _localpart,
     _populate_traffic,
     _row_bool,
     _subject_health_by_subject_for_ui,
-    _subscription_client_for_group,
+    _subscription_clients_by_group,
     _subscription_client_map,
     _subscription_client_recent,
     _traffic_maps,
     _xray_group_mode,
     _xray_internal,
-    _xray_legacy_subscription_shadow,
-    _xray_opaque_subscription_label,
+    _xray_subscription_shadow,
     _xray_service_subject,
     _xray_subscription_group,
+    _subscription_group_label,
 )
 from fwrouter_api.services.ui_state_settings import get_ui_display_settings
 
@@ -34,6 +35,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     total_map, month_map, month_breakdown_map = _traffic_maps()
     subscription_map = _subscription_client_map()
+    group_clients = _subscription_clients_by_group(subscription_map)
     effective_state_by_subject = _effective_state_by_subject_for_ui()
     health_by_subject = _subject_health_by_subject_for_ui()
 
@@ -64,7 +66,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             """
         ).fetchall()
 
-        tailscale_rows = connection.execute(
+        external_rows = connection.execute(
             """
             SELECT
                 s.subject_id,
@@ -81,7 +83,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 s.last_seen_at,
                 s.last_traffic_at,
                 json_extract(s.metadata_json, '$.detail.provider_ip') AS provider_ip,
-                json_extract(s.metadata_json, '$.detail.tailscale_ip') AS legacy_provider_ip,
                 json_extract(s.metadata_json, '$.detail.ip_address') AS ip_address,
                 json_extract(s.metadata_json, '$.detail.hostname') AS hostname,
                 json_extract(s.metadata_json, '$.detail.user_name') AS user_name,
@@ -143,6 +144,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "global").upper(),
                 "desired_mode": str(row["desired_mode"] or "global").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "global").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -153,7 +155,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             }
         )
 
-    for row in tailscale_rows:
+    for row in external_rows:
         subject_id = str(row["subject_id"])
         effective_state = effective_state_by_subject.get(subject_id, {})
         clients.append(
@@ -162,10 +164,11 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "kind": "external_network_source",
                 "inventory_role": str(row["subject_role"] or "external_network_source"),
                 "implementation_kind": str(row["implementation_kind"] or row["subject_type"] or "external_network_client"),
-                "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or row["provider_ip"] or row["ip_address"] or row["legacy_provider_ip"] or subject_id),
+                "implementation_label": _implementation_label_for_kind(row["implementation_kind"]),
+                "display_name": str(row["alias"] or row["display_name"] or row["hostname"] or row["provider_ip"] or row["ip_address"] or subject_id),
                 "alias": row["alias"],
                 "hostname": row["hostname"],
-                "ip_address": row["ip_address"] or row["provider_ip"] or row["legacy_provider_ip"],
+                "ip_address": row["ip_address"] or row["provider_ip"],
                 "mac_address": None,
                 "user_name": row["user_name"],
                 "online": _row_bool(row, "online"),
@@ -174,6 +177,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "global").upper(),
                 "desired_mode": str(row["desired_mode"] or "global").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "global").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -192,7 +196,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
         email = str(row["email"] or "")
         if _xray_service_subject(email):
             continue
-        if _xray_legacy_subscription_shadow(email, subscription_map):
+        if _xray_subscription_shadow(email, subscription_map):
             continue
         token = _localpart(email)
         subscription_client: dict[str, Any] = {}
@@ -206,10 +210,16 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
         )
         last_seen_at = subscription_client.get("last_seen_at") or row["last_seen_at"]
         group = _xray_subscription_group(row)
+        if group is None and _xray_internal(email):
+            continue
         if group is not None:
-            group_subject_id, group_label = group
-            subscription_client = _subscription_client_for_group(group_subject_id, subscription_map)
-            group_label = str(subscription_client.get("display_name") or "").strip() or group_label
+            group_subject_id = group[0]
+            subscription_client = group_clients.get(group_subject_id)
+            if not subscription_client:
+                continue
+            group_label = _subscription_group_label(subscription_client, group)
+            if not group_label:
+                continue
             last_seen_at = subscription_client.get("last_seen_at") or row["last_seen_at"]
             bucket = grouped_xray.setdefault(
                 group_subject_id,
@@ -253,7 +263,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             bucket["effective_mode_values"].append(effective_state.get("effective_mode") or row["desired_mode"] or "enabled")
             bucket["desired_mode_values"].append(row["desired_mode"] or "enabled")
             bucket["applied_mode_values"].append(row["applied_mode"] or row["desired_mode"] or "enabled")
-            bucket["apply_state_values"].append(row["apply_state"] or "clean")
+            bucket["apply_state_values"].append(row["apply_state"])
             bucket["runtime_state_values"].append(row["runtime_state"])
             bucket["health_values"].append(health_by_subject.get(subject_id, {"state": "unknown"}).get("state"))
             bucket["is_active"] = bool(bucket["is_active"]) or _row_bool(row, "is_active")
@@ -284,6 +294,7 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": str(row["desired_mode"] or "enabled").upper(),
                 "desired_mode": str(row["desired_mode"] or "enabled").upper(),
                 "applied_mode": str(row["applied_mode"] or row["desired_mode"] or "enabled").upper(),
+                "recorded_applied_mode": str(row["applied_mode"] or "").upper() or None,
                 "apply_state": str(row["apply_state"] or "clean"),
                 "runtime_state": row["runtime_state"],
                 "health": health_by_subject.get(subject_id, {"state": "unknown"}),
@@ -311,8 +322,6 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
         )
 
     for bucket in grouped_xray.values():
-        if _xray_opaque_subscription_label(bucket["display_name"]):
-            continue
         subject_id = str(bucket["subject_id"])
         group_runtime_present = bool(bucket["is_active"])
         group_last_seen_at = _latest_text(bucket["last_seen_values"])
@@ -326,6 +335,12 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
             subscription_recent=group_subscription_recent,
             subscription_client=bucket["subscription_client"],
             subscription_group=True,
+        )
+        apply_states = {str(item or "").lower() for item in bucket["apply_state_values"]}
+        group_apply_state = (
+            "failed" if "failed" in apply_states
+            else "pending" if apply_states & {"pending", "applying"}
+            else "clean" if apply_states == {"clean"} else None
         )
         clients.append(
             {
@@ -346,7 +361,9 @@ def list_ui_clients(*, display_settings: dict[str, Any] | None = None) -> list[d
                 "committed_desired_mode": _xray_group_mode(bucket["desired_mode_values"], "enabled"),
                 "desired_mode": _xray_group_mode(bucket["desired_mode_values"], "enabled"),
                 "applied_mode": _xray_group_mode(bucket["applied_mode_values"], "enabled"),
-                "apply_state": "failed" if "failed" in {str(item or "").lower() for item in bucket["apply_state_values"]} else "clean",
+                # The legacy display group is not proof of the profile's applied mode.
+                "recorded_applied_mode": None,
+                "apply_state": group_apply_state,
                 "runtime_state": _latest_text(bucket["runtime_state_values"]),
                 "health": _aggregate_subject_health(bucket["health_values"]),
                 **group_activity,
@@ -457,6 +474,7 @@ def _ui_client_stats(
 
 def _list_ui_client_presence() -> list[dict[str, Any]]:
     subscription_map = _subscription_client_map()
+    group_clients = _subscription_clients_by_group(subscription_map)
 
     with db_session() as connection:
         basic_rows = connection.execute(
@@ -515,13 +533,19 @@ def _list_ui_client_presence() -> list[dict[str, Any]]:
         email = str(row["email"] or "")
         if _xray_service_subject(email):
             continue
-        if _xray_legacy_subscription_shadow(email, subscription_map):
+        if _xray_subscription_shadow(email, subscription_map):
             continue
         group = _xray_subscription_group(row)
+        if group is None and _xray_internal(email):
+            continue
         if group is not None:
-            group_subject_id, group_label = group
-            subscription_client = _subscription_client_for_group(group_subject_id, subscription_map)
-            group_label = str(subscription_client.get("display_name") or "").strip() or group_label
+            group_subject_id = group[0]
+            subscription_client = group_clients.get(group_subject_id)
+            if not subscription_client:
+                continue
+            group_label = _subscription_group_label(subscription_client, group)
+            if not group_label:
+                continue
             bucket = grouped_xray.setdefault(
                 group_subject_id,
                 {
@@ -562,11 +586,7 @@ def _list_ui_client_presence() -> list[dict[str, Any]]:
             }
         )
 
-    items.extend(
-        bucket
-        for bucket in grouped_xray.values()
-        if not _xray_opaque_subscription_label(bucket.get("display_name"))
-    )
+    items.extend(grouped_xray.values())
     return items
 
 

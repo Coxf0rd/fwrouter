@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+from hashlib import sha256
 from collections import Counter
 from collections.abc import Iterable as Iterable
 from functools import lru_cache
-from hashlib import sha256
 from pathlib import Path
 import re
 from typing import Any
@@ -598,10 +598,9 @@ def _known_legacy_schema27_profile(
     return None
 
 
+
 def inspect_database_schema(
-    connection: sqlite3.Connection,
-    *,
-    allow_legacy_schema27_profiles: bool = True,
+    connection: sqlite3.Connection, *, allow_legacy_schema27_profiles: bool = False,
 ) -> dict[str, Any]:
     schema_version = _load_schema_version(connection)
     tables: dict[str, Any] = {}
@@ -716,16 +715,6 @@ def inspect_database_schema(
                 }
             )
 
-    version_ok = schema_version == EXPECTED_SCHEMA_VERSION
-    if not version_ok:
-        problems.append(
-            {
-                "code": "SCHEMA_VERSION_MISMATCH",
-                "expected": EXPECTED_SCHEMA_VERSION,
-                "actual": schema_version,
-            }
-        )
-
     legacy_profile = None
     if allow_legacy_schema27_profiles and schema_version == EXPECTED_SCHEMA_VERSION:
         legacy_profile = _known_legacy_schema27_profile(
@@ -736,6 +725,16 @@ def inspect_database_schema(
                 if table_name in tables:
                     tables[table_name] = {**tables[table_name], "ok": True}
             problems = []
+
+    version_ok = schema_version == EXPECTED_SCHEMA_VERSION
+    if not version_ok:
+        problems.append(
+            {
+                "code": "SCHEMA_VERSION_MISMATCH",
+                "expected": EXPECTED_SCHEMA_VERSION,
+                "actual": schema_version,
+            }
+        )
 
     ok = version_ok and not problems
     result = {
@@ -767,10 +766,4 @@ def summarize_schema_state(schema_state: dict[str, Any]) -> dict[str, Any]:
             if isinstance(table_state, dict) and not bool(table_state.get("ok"))
         ],
     }
-    profile = schema_state.get("compatibility_profile")
-    if isinstance(profile, str):
-        summary["compatibility_profile"] = profile
-        notes = schema_state.get("compatibility_notes")
-        if isinstance(notes, list):
-            summary["compatibility_notes"] = [str(note) for note in notes]
     return summary

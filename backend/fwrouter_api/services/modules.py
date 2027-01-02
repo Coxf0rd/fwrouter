@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
@@ -10,7 +11,7 @@ from fwrouter_api.services.events import write_audit_event
 from fwrouter_api.jobs.manager import get_default_job_manager
 from fwrouter_api.services.external_ingress import probe_external_ingress_runtime
 from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
-from fwrouter_api.services.subject_taxonomy import external_ingress_contract_by_module
+from fwrouter_api.services.subject_taxonomy import external_ingress_contract_by_module, external_ingress_contracts
 
 
 VALID_DESIRED_STATES = {"enabled", "disabled"}
@@ -19,7 +20,6 @@ MODULE_LIFECYCLE_ALLOWED = {
     "core": {"managed"},
     "vpn": {"none", "managed", "external"},
     "xray": {"none", "managed", "external"},
-    "tailscale": {"none", "external"},
     "watchdog": {"managed"},
     "selector": {"managed"},
     "subscription": {"managed"},
@@ -32,14 +32,20 @@ OPTIONAL_MODULE_DEFAULTS = {
         "apply_state": "clean",
         "status_text": "Xray module registered by explicit operation.",
     },
-    "tailscale": {
+}
+for _contract in external_ingress_contracts():
+    _module = _contract.get("module_concept") or _contract["provider"]
+    if _module in MODULE_LIFECYCLE_ALLOWED:
+        raise ValueError("External ingress module conflicts with an existing module.")
+    MODULE_LIFECYCLE_ALLOWED[_module] = {"none", "external"}
+    OPTIONAL_MODULE_DEFAULTS[_module] = {
         "desired_state": "disabled",
         "lifecycle_mode": "external",
         "runtime_state": "not_configured",
         "apply_state": "clean",
         "status_text": "External ingress module registered by explicit operation.",
-    },
-}
+    }
+
 MANAGED_INSTALL_MARKERS = {
     "core": (Path("/opt/fwrouter-api"),),
     "vpn": (Path("/opt/fwrouter-mihomo/docker-compose.yml"),),
@@ -73,6 +79,8 @@ def require_managed_module(module_name: str) -> dict[str, Any]:
             "create runtime files, restart services, or reload containers for them."
         )
 
+    if not managed_component_available(module_name):
+        raise ModuleStateError("Managed runtime adapter is absent from this backend package.")
     return current
 
 
@@ -84,55 +92,33 @@ def managed_runtime_operation_blocked(
 ) -> dict[str, Any] | None:
     """Return a common blocked-operation payload unless module is managed."""
 
-    _ensure_optional_module_for_explicit_operation(module_name)
+    if managed_component_available(module_name):
+        _ensure_optional_module_for_explicit_operation(module_name)
+    details: dict[str, Any] = {"module_name": module_name, "operation": operation}
     try:
         require_managed_module(module_name)
     except ModuleNotFoundError as exc:
+        module = None
+        error_code = "MODULE_NOT_FOUND"
         message = str(exc)
-        return {
-            "ok": False,
-            "status": "blocked",
-            "stage": "lifecycle",
-            "operation": operation,
-            "module": None,
-            "error_code": "MODULE_NOT_FOUND",
-            "error_message": message,
-            "error": {
-                "code": "MODULE_NOT_FOUND",
-                "message": message,
-            },
-            "result": {
-                "error_code": "MODULE_NOT_FOUND",
-                "message": message,
-                "details": {"module_name": module_name, "operation": operation},
-            },
-        }
     except ModuleStateError as exc:
         module = get_module_state(module_name)
         message = str(exc)
-        return {
-            "ok": False,
-            "status": "blocked",
-            "stage": "lifecycle",
-            "operation": operation,
-            "module": module,
-            "error_code": error_code,
-            "error_message": message,
-            "error": {
-                "code": error_code,
-                "message": message,
-            },
-            "result": {
-                "error_code": error_code,
-                "message": message,
-                "details": {
-                    "module_name": module_name,
-                    "operation": operation,
-                    "lifecycle_mode": (module or {}).get("lifecycle_mode"),
-                },
-            },
-        }
-    return None
+        details["lifecycle_mode"] = (module or {}).get("lifecycle_mode")
+    else:
+        return None
+
+    return {
+        "ok": False,
+        "status": "blocked",
+        "stage": "lifecycle",
+        "operation": operation,
+        "module": module,
+        "error_code": error_code,
+        "error_message": message,
+        "error": {"code": error_code, "message": message},
+        "result": {"error_code": error_code, "message": message, "details": details},
+    }
 
 
 def _apply_config_runtime_overrides(module: dict[str, Any]) -> dict[str, Any]:
@@ -157,6 +143,8 @@ def _module_installed(module_name: str, lifecycle_mode: str) -> bool:
         return False
     if lifecycle_mode == "external":
         return True
+    if not managed_component_available(module_name):
+        return False
     markers = MANAGED_INSTALL_MARKERS.get(module_name, ())
     return bool(markers) and all(marker.exists() for marker in markers)
 
@@ -233,11 +221,26 @@ def get_module_state(module_name: str) -> dict[str, Any] | None:
     return find_module(fetch_modules(), module_name)
 
 
-def _ensure_optional_module_for_explicit_operation(module_name: str) -> dict[str, Any] | None:
+def _ensure_optional_module_for_explicit_operation(
+    module_name: str, *, initial_lifecycle: str | None = None,
+) -> dict[str, Any] | None:
     current = get_module_state(module_name)
     if current is not None:
         return current
     defaults = OPTIONAL_MODULE_DEFAULTS.get(module_name)
+    if not managed_component_available(module_name) and initial_lifecycle != "external":
+        # Neither disabling a missing runtime nor selecting "none" should
+        # create a managed owner in a separate transaction.
+        return None
+    if ((module_name == "vpn" and initial_lifecycle in {"managed", "external"})
+            or (module_name == "xray" and initial_lifecycle in {"external", "none"})):
+        # A first registration must not activate managed ownership if the
+        # subsequent lifecycle change is interrupted.
+        defaults = {
+            "desired_state": "disabled", "lifecycle_mode": "none",
+            "runtime_state": "not_configured", "apply_state": "clean",
+            "status_text": f"{module_name} module registered by explicit operation.",
+        }
     if defaults is None:
         return None
     with db_session() as connection:
@@ -273,6 +276,8 @@ def _update_module_state(
     error_code: str | None = None,
     error_message: str | None = None,
     audit_requested_by: str | None = None,
+    expected_lifecycle: str | None = None,
+    expected_desired: str | None = None,
 ) -> dict[str, Any]:
     """Update one module state and return the updated module DTO."""
 
@@ -302,10 +307,17 @@ def _update_module_state(
         if module_name == "core":
             from fwrouter_api.services.core_intent import advance_core_intent_revision
             advance_core_intent_revision(connection)
+        if expected_lifecycle is not None:
+            connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
-            "SELECT desired_state FROM modules WHERE module_name = ?",
+            "SELECT desired_state, lifecycle_mode FROM modules WHERE module_name = ?",
             (module_name,),
         ).fetchone()
+        if expected_lifecycle is not None and (
+            previous is None or previous["lifecycle_mode"] != expected_lifecycle
+            or (expected_desired is not None and previous["desired_state"] != expected_desired)
+        ):
+            raise ModuleStateError("Module ownership or desired state changed during the operation.")
         connection.execute(
             f"""
             UPDATE modules
@@ -329,6 +341,8 @@ def _update_module_state(
                 connection=connection,
             )
 
+    if module_name in {"xray", "vpn"}:
+        clear_live_probe_cache()
     module = get_module_state(module_name)
     if module is None:
         raise ModuleNotFoundError(f"Module not found: {module_name}")
@@ -349,7 +363,9 @@ def set_module_lifecycle_mode(
     if normalized_mode not in VALID_LIFECYCLE_MODES:
         raise ModuleStateError(f"Invalid lifecycle mode: {lifecycle_mode}")
 
-    current = _ensure_optional_module_for_explicit_operation(module_name)
+    if normalized_mode == "managed" and not managed_component_available(module_name):
+        raise ModuleStateError("Managed runtime adapter is absent from this backend package.")
+    current = _ensure_optional_module_for_explicit_operation(module_name, initial_lifecycle=normalized_mode)
     if current is None:
         raise ModuleNotFoundError(f"Module not found: {module_name}")
 
@@ -374,10 +390,22 @@ def set_module_lifecycle_mode(
         if module_name == "core":
             from fwrouter_api.services.core_intent import advance_core_intent_revision
             advance_core_intent_revision(connection)
+        elif module_name in {"xray", "vpn"}:
+            connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
-            "SELECT lifecycle_mode FROM modules WHERE module_name = ?",
+            "SELECT lifecycle_mode, desired_state, runtime_state, apply_state FROM modules WHERE module_name = ?",
             (module_name,),
         ).fetchone()
+        if module_name in {"xray", "vpn"} and previous is not None:
+            if previous["lifecycle_mode"] != normalized_mode:
+                # The previous owner's observations do not prove this runtime.
+                runtime_state = "not_configured"
+                apply_state = (
+                    "pending" if normalized_mode == "managed" and previous["desired_state"] == "enabled"
+                    else "clean"
+                )
+            elif normalized_mode != "none":
+                runtime_state, apply_state = previous["runtime_state"], previous["apply_state"]
         connection.execute(
             """
             UPDATE modules
@@ -408,10 +436,57 @@ def set_module_lifecycle_mode(
                 connection=connection,
             )
 
+    if module_name in {"xray", "vpn"}:
+        clear_live_probe_cache()
     module = get_module_state(module_name)
     if module is None:
         raise ModuleNotFoundError(f"Module not found: {module_name}")
     return module
+
+
+def _probe_external_ingress_connections(
+    provider: str,
+    connections: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Probe every active ingress instance before declaring the module healthy.
+
+    A provider may have multiple independently scoped connections. Health must
+    represent the aggregate, and one failed instance must remain visible.
+    """
+    probes: list[dict[str, Any]] = []
+    for connection in connections:
+        connection_id = str(connection.get("connection_id") or "").strip()
+        try:
+            probe = probe_external_ingress_runtime(
+                provider,
+                connection_id=connection_id,
+                collector_config=(
+                    connection.get("collector_config")
+                    if isinstance(connection.get("collector_config"), dict)
+                    else {}
+                ),
+            )
+        except Exception:
+            probe = {
+                "ok": False,
+                "connection_id": connection_id,
+                "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
+                "error_message": "External ingress status is unavailable.",
+            }
+        if not isinstance(probe, dict):
+            probe = {
+                "ok": False,
+                "connection_id": connection_id,
+                "error_code": "EXTERNAL_INGRESS_PROBE_INVALID",
+                "error_message": "External ingress probe returned an invalid result.",
+            }
+        probes.append(probe)
+    failed = next((probe for probe in probes if probe.get("ok") is not True), None)
+    return {
+        "ok": bool(probes) and failed is None,
+        "probes": probes,
+        "failure": failed,
+    }
 
 
 def set_module_desired_state(
@@ -430,9 +505,26 @@ def set_module_desired_state(
     if desired_state not in VALID_DESIRED_STATES:
         raise ModuleStateError(f"Invalid desired state: {desired_state}")
 
+    if desired_state == "enabled" and not managed_component_available(module_name):
+        existing = get_module_state(module_name)
+        if not existing or existing.get("lifecycle_mode") != "external":
+            raise ModuleStateError("Managed runtime adapter is absent from this backend package.")
     current = _ensure_optional_module_for_explicit_operation(module_name)
     if current is None:
         raise ModuleNotFoundError(f"Module not found: {module_name}")
+
+    lifecycle = current["lifecycle_mode"] if module_name in {"vpn", "xray"} else None
+    if lifecycle == "none" and desired_state == "enabled":
+        raise ModuleStateError("Select an integration lifecycle before enabling the module.")
+    if lifecycle == "external":
+        # FWRouter can record participation, but only the external owner can
+        # start the runtime or publish a managed configuration.
+        module = _update_module_state(
+            module_name, desired_state=desired_state, expected_lifecycle=lifecycle,
+            apply_state="clean", audit_requested_by=requested_by,
+            status_text=f"External integration {desired_state}. Runtime lifecycle remains user-managed.",
+        )
+        return {"module": module, "job": None}
 
     automation_status: tuple[str, str] | None = None
     if module_name in {"selector", "subscription"}:
@@ -463,6 +555,7 @@ def set_module_desired_state(
         ),
         status_text=status_text,
         audit_requested_by=requested_by,
+        expected_lifecycle=lifecycle,
     )
 
     if module_name == "vpn" and desired_state == "enabled":
@@ -486,7 +579,7 @@ def set_module_desired_state(
         if job.get("status") == "success":
             module = _update_module_state(
                 module_name,
-                desired_state=desired_state,
+                desired_state=desired_state, expected_lifecycle="managed", expected_desired="enabled",
                 runtime_state="running",
                 apply_state="clean",
                 status_text=(
@@ -497,7 +590,7 @@ def set_module_desired_state(
         elif job.get("status") == "running":
             module = _update_module_state(
                 module_name,
-                desired_state=desired_state,
+                desired_state=desired_state, expected_lifecycle="managed", expected_desired="enabled",
                 apply_state="pending",
                 status_text="VPN module enable job is still running. Poll job status for completion.",
                 error_code=None,
@@ -506,7 +599,7 @@ def set_module_desired_state(
         elif run_now:
             module = _update_module_state(
                 module_name,
-                desired_state=desired_state,
+                desired_state=desired_state, expected_lifecycle="managed", expected_desired="enabled",
                 apply_state="failed",
                 status_text="VPN module enable failed during subscription refresh.",
                 error_code=job.get("error_code") or "VPN_MODULE_ENABLE_FAILED",
@@ -543,14 +636,13 @@ def set_module_desired_state(
         label = str(external_ingress_contract.get("display_label") or provider)
         subject_type = str(external_ingress_contract["subject_type"])
         if desired_state == "enabled":
-            from fwrouter_api.services.external_connections_registry import list_external_connections
+            from fwrouter_api.services.external_source_observations import enabled_ingress_connections, ingress_probe_enabled
             from fwrouter_api.jobs.extended_handlers import register_extended_handlers
 
             ingress_connections = [
-                connection
-                for connection in list_external_connections(enabled_only=True)
-                if str(connection.get("connection_type") or "") == "external_network_source"
-                and str(connection.get("runtime_type") or "").strip().lower() == provider
+                connection for connection in enabled_ingress_connections().values()
+                if ingress_probe_enabled(connection)
+                and str(connection["runtime_type"]).strip().lower() == provider
             ]
             if not ingress_connections:
                 return _update_module_state(
@@ -601,18 +693,12 @@ def set_module_desired_state(
                         (sync_result.get("synced_counts") or {}).get(subject_type, 0) or 0
                     )
 
-                probe_connection = ingress_connections[0]
-                provider_probe = probe_external_ingress_runtime(
-                    provider,
-                    connection_id=str(probe_connection.get("connection_id") or ""),
-                    collector_config=(
-                        probe_connection.get("collector_config")
-                        if isinstance(probe_connection.get("collector_config"), dict)
-                        else {}
-                    ),
+                provider_probes = _probe_external_ingress_connections(provider, ingress_connections)
+                provider_probe = provider_probes["failure"] or (
+                    provider_probes["probes"][0] if provider_probes["probes"] else {}
                 )
 
-                if job.get("status") == "success" and provider_probe["ok"] and not warnings:
+                if job.get("status") == "success" and provider_probes["ok"] and not warnings:
                     module = _update_module_state(
                         module_name,
                         desired_state=desired_state,

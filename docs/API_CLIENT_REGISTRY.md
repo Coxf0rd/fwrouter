@@ -6,6 +6,31 @@ migration qualification. Installing backend source does not authorize cutover.
 This package does not add audit attribution fields, tags to user-visible logs,
 request logging, retention changes, a web integration manager or a new service.
 
+## Request limits
+
+Each registered client receives **120 requests per minute** by default in the
+single API process. To change the allowance for all registered clients, set
+`FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE` to an integer from 1 through 100000. No leading zeroes or whitespace
+are accepted. Invalid configuration returns HTTP 503 for otherwise authorized
+registry requests. This setting does not activate the registry.
+
+The GET and POST forms of `/api/v2/events/secure/recent` and PATCH on
+`/api/v2/ui/settings/client-list` share a counter per stable client ID. The
+compatibility PUT on `/api/v2/ui/settings/display` shares this budget when
+`show_inactive` is present or a malformed body carries authorization. Ordinary
+display updates outside that admission path are unaffected. Credential
+rotation and scope changes do not create a new allowance. Authentication, scope,
+origin and transport checks precede counting. An admitted request counts even
+if later validation or a write fails. A full window returns HTTP 429 with
+`API_CLIENT_RATE_LIMITED` before the read or write grant. Wait up to one minute
+and refresh preconditions before retrying a write.
+
+Windows are fixed 60-second intervals on the process monotonic clock. Counters
+reset on restart. At most 128 distinct clients can be counted per interval.
+If registry churn fills that table, new IDs receive HTTP 503 until rollover.
+The legacy verifier and uncredentialed local routes are outside this quota.
+This does not provide a multi-worker or public network rate limit.
+
 ## Ownership and authority
 
 The root administrator owns client registrations, credential issuance and policy

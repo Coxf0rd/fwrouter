@@ -42,6 +42,19 @@ contract; they do not promise a lossless export of imported provider REALITY
 endpoints. Canonical health and latency become applicable only after the
 endpoint is applied through the active VPN runtime adapter.
 
+For otherwise valid generic VLESS URI imports (plain or base64), there is no
+blanket query allowlist. The parser retains the raw query in private
+`_fwrouter_uri_query`; `_project_native_proxy` strips private fields, so
+unmapped parameters are neither passed to Mihomo nor explicitly reported.
+StealthSurf's provider-material validation separately rejects unknown VLESS
+URI parameters. This is an open reporting boundary, not a native support
+claim. A future advisory should come only from the trusted parser or
+transformation, without returning parameter names, values, or the URI.
+Persisting it with source metadata or raw config can affect save/fingerprint
+and CAS; turning it into a validation issue would refuse otherwise compatible
+input. An advisory must not change admission, selection, or identity, or be
+inferred from a stored success.
+
 Hysteria2 is registered for `hysteria2://` and `hy2://` URI imports plus
 Mihomo/Clash YAML entries. Its importer maps URI userinfo to Mihomo
 `password`, authority host/port to `server`/`port`, `sni` to `sni`, and the

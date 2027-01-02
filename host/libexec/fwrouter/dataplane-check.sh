@@ -54,15 +54,15 @@ HAS_VPN_FULL=false
 VPN_CONTRACT_READY=false
 
 if [ "$TABLE_EXISTS" = true ]; then
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain prerouting' && HAS_PREROUTING=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain input' && HAS_INPUT=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain output' && HAS_OUTPUT=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain forward' && HAS_FORWARD=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain postrouting' && HAS_POSTROUTING=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain fwrouter_classify' && HAS_CLASSIFY=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain fwrouter_direct' && HAS_DIRECT=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain fwrouter_vpn' && HAS_VPN=true || true
-    printf '%s\n' "$TABLE_OUTPUT" | grep -q 'chain fwrouter_vpn_full' && HAS_VPN_FULL=true || true
+    owned_chain_present prerouting && HAS_PREROUTING=true || true
+    owned_chain_present input && HAS_INPUT=true || true
+    owned_chain_present output && HAS_OUTPUT=true || true
+    owned_chain_present forward && HAS_FORWARD=true || true
+    owned_chain_present postrouting && HAS_POSTROUTING=true || true
+    owned_chain_present fwrouter_classify && HAS_CLASSIFY=true || true
+    owned_chain_present fwrouter_direct && HAS_DIRECT=true || true
+    owned_chain_present fwrouter_vpn && HAS_VPN=true || true
+    owned_chain_present fwrouter_vpn_full && HAS_VPN_FULL=true || true
     if printf '%s\n' "$TABLE_OUTPUT" | grep -Eq 'fwrouter (global vpn contract|vpn policy contract required) v1'; then
         VPN_CONTRACT_READY=true
     fi
@@ -123,5 +123,5 @@ if [ "$TABLE_EXISTS" = true ] && { [ "$ROUTING_MODE" = "vpn" ] || [ "$ROUTING_MO
 fi
 
 cat <<EOF
-{"ok":true,"operation":"check","stage":"check","adapter":"nft-owned-table","dataplane_capability":"nft_owned_table","capability":"nft_owned_table","enforcement_level":"owned_table_ready","traffic_enforcement_guaranteed":false,"owned_table":"inet fwrouter_v2","routing_mode":"$ROUTING_MODE","table_exists":$TABLE_EXISTS,"required_chains":{"prerouting":$HAS_PREROUTING,"input":$HAS_INPUT,"output":$HAS_OUTPUT,"forward":$HAS_FORWARD,"postrouting":$HAS_POSTROUTING,"fwrouter_classify":$HAS_CLASSIFY,"fwrouter_direct":$HAS_DIRECT,"fwrouter_vpn":$HAS_VPN,"fwrouter_vpn_full":$HAS_VPN_FULL},"vpn_policy_required":$VPN_CONTRACT_REQUIRED,"vpn_contract_ready":$VPN_CONTRACT_READY,"vpn_external_path_verified":$VPN_EXTERNAL_VERIFIED,"vpn_selector_name":"$VPN_SELECTOR","vpn_redir_port":${REDIR_PORT:-null},"vpn_tproxy_port":${TPROXY_PORT:-null},"vpn_fwmark_hex":"$FWMARK_HEX","message":"FWRouter-owned nftables contour is readable and candidate validation passed."}
+{"ok":true,"operation":"check","stage":"check","adapter":"nft-owned-table","dataplane_capability":"nft_owned_table","capability":"nft_owned_table","enforcement_level":"owned_table_ready","traffic_enforcement_guaranteed":false,"owned_table":"inet fwrouter_v2","routing_mode":"$ROUTING_MODE","table_exists":$TABLE_EXISTS,"restore_missing_core_table":$RESTORE_MISSING_CORE_TABLE,"required_chains":{"prerouting":$HAS_PREROUTING,"input":$HAS_INPUT,"output":$HAS_OUTPUT,"forward":$HAS_FORWARD,"postrouting":$HAS_POSTROUTING,"fwrouter_classify":$HAS_CLASSIFY,"fwrouter_direct":$HAS_DIRECT,"fwrouter_vpn":$HAS_VPN,"fwrouter_vpn_full":$HAS_VPN_FULL},"vpn_policy_required":$VPN_CONTRACT_REQUIRED,"vpn_contract_ready":$VPN_CONTRACT_READY,"vpn_external_path_verified":$VPN_EXTERNAL_VERIFIED,"vpn_selector_name":"$VPN_SELECTOR","vpn_redir_port":${REDIR_PORT:-null},"vpn_tproxy_port":${TPROXY_PORT:-null},"vpn_fwmark_hex":"$FWMARK_HEX","message":"FWRouter-owned nftables contour is readable and candidate validation passed."}
 EOF

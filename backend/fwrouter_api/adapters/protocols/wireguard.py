@@ -8,6 +8,7 @@ from io import StringIO
 from typing import Any
 from urllib.parse import urlparse
 
+from . import xray
 from .base import ProtocolHookResult, ProtocolIntegration, ProtocolValidationIssue, capabilities
 
 
@@ -162,7 +163,56 @@ def _parse_ini(value: str) -> ProtocolHookResult:
     return ProtocolHookResult(True, proxy=proxy)
 
 
+def _project_xray(proxy: dict[str, Any]) -> ProtocolHookResult:
+    if str(proxy.get("type") or proxy.get("protocol")).lower() != "wireguard":
+        raise ValueError
+    peer_fields = {"server", "port", "public-key", "pre-shared-key", "allowed-ips", "persistent-keepalive"}
+    xray.check_fields(proxy, {"private-key", "ip", "ipv6", "mtu", "reserved", "peers"} | peer_fields)
+    addresses = [str(ipaddress.ip_interface(xray.string(proxy[k]))) for k in ("ip", "ipv6") if k in proxy]
+    if not addresses:
+        raise ValueError
+    peers = proxy.get("peers", [proxy])
+    if not isinstance(peers, list) or not peers or ("peers" in proxy and peer_fields & proxy.keys()):
+        raise ValueError
+    targets = []
+    for peer in peers:
+        if peer is not proxy and peer.keys() - peer_fields:
+            raise ValueError
+        server = xray.endpoint(peer)
+        host = server["address"]
+        if ":" in host:
+            host = f"[{ipaddress.IPv6Address(host.strip('[]'))}]"
+        target = {"endpoint": f"{host}:{server['port']}", "publicKey": xray.string(peer["public-key"])}
+        if "pre-shared-key" in peer:
+            target["preSharedKey"] = xray.string(peer["pre-shared-key"])
+        if "allowed-ips" in peer:
+            allowed = peer["allowed-ips"]
+            if not isinstance(allowed, list) or not allowed:
+                raise ValueError
+            target["allowedIPs"] = [str(ipaddress.ip_network(xray.string(item))) for item in allowed]
+        if "persistent-keepalive" in peer:
+            interval = peer["persistent-keepalive"]
+            if type(interval) is not int or not 0 <= interval <= 65535:
+                raise ValueError
+            target["keepAlive"] = interval
+        targets.append(target)
+    settings = {"secretKey": xray.string(proxy["private-key"]), "address": addresses,
+                "peers": targets, "noKernelTun": True}
+    if "mtu" in proxy:
+        if type(proxy["mtu"]) is not int or not 0 < proxy["mtu"] <= 65535:
+            raise ValueError
+        settings["mtu"] = proxy["mtu"]
+    if "reserved" in proxy:
+        reserved = proxy["reserved"]
+        if (not isinstance(reserved, list) or len(reserved) != 3
+                or not all(type(value) is int and 0 <= value <= 255 for value in reserved)):
+            raise ValueError
+        settings["reserved"] = list(reserved)
+    return xray.output("wireguard", settings)
+
+
 INTEGRATION = ProtocolIntegration(
+    project_xray=_project_xray,
     capabilities=capabilities("wireguard", "wireguard_or_amnezia_v2", ("clash_yaml", "wireguard_ini"), transport="WireGuard and AmneziaWG v2 fields; Mihomo v1.19.31 native validation required"),
     matcher=_matches, normalizer=_normalize, validator=_validate, parse_ini=_parse_ini,
     project_mihomo=lambda proxy: ProtocolHookResult(True, _normalize(proxy)),

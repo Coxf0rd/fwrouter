@@ -40,7 +40,7 @@ def test_api_xray_client_create_delete_has_native_loaded_readback(acceptance_sta
         connection.close()
     assert routing_after == routing_before, {"before": routing_before, "after": routing_after}
 
-    before_incarnation = native.rpc("runtime_inspect", {"container_id": f"{native.process.pid:x}"})
+    before_incarnation = native.rpc("runtime_inspect", {"container_id": native.xray_process_id})
     assert before_incarnation.get("ok") is True, before_incarnation
 
     code, created = http_json(
@@ -95,7 +95,7 @@ def test_api_xray_client_create_delete_has_native_loaded_readback(acceptance_sta
     assert {(client_id, email), (second_id, second_email)}.issubset(set(loaded_identities(native)))
 
     current_config = stack["state"] / "xray" / "config.json"
-    archive = native.rpc("runtime_config_archive", {"container_id": f"{native.process.pid:x}"})
+    archive = native.rpc("runtime_config_archive", {"container_id": native.xray_process_id})
     assert archive.get("ok") is True, archive
     archive_bytes = archive["details"]["archive_bytes"]
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
@@ -105,7 +105,7 @@ def test_api_xray_client_create_delete_has_native_loaded_readback(acceptance_sta
         launched_config = stream.read() if stream is not None else b""
     assert json.loads(launched_config)["inbounds"][1]["settings"]["clients"]
     assert hashlib.sha256(launched_config).hexdigest() == hashlib.sha256(current_config.read_bytes()).hexdigest()
-    after_incarnation = native.rpc("runtime_inspect", {"container_id": f"{native.process.pid:x}"})
+    after_incarnation = native.rpc("runtime_inspect", {"container_id": native.xray_process_id})
     assert after_incarnation.get("ok") is True, after_incarnation
     assert after_incarnation["details"]["stdout"] != before_incarnation["details"]["stdout"]
 

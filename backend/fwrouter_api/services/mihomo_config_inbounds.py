@@ -17,7 +17,7 @@ from fwrouter_api.services.mihomo_config_paths import (
     FULL_VPN_REDIR_LISTENER_NAME,
     FULL_VPN_RULE_NAME,
     FULL_VPN_TPROXY_LISTENER_NAME,
-    LEGACY_INBOUND_KEYS,
+    UNSUPPORTED_INBOUND_KEYS,
     MAX_BASE_CONFIG_BYTES,
     TRANSPARENT_BIND_ADDRESS,
     TRANSPARENT_REDIR_LISTENER_NAME,
@@ -253,9 +253,9 @@ def _resolve_transparent_redir_port() -> int:
     transparent = contours.get("transparent_vpn") if isinstance(contours, dict) else None
     redir_port = transparent.get("redir_port") if isinstance(transparent, dict) else None
     if not isinstance(redir_port, int) or redir_port <= 0:
-        legacy_tproxy_port = transparent.get("tproxy_port") if isinstance(transparent, dict) else None
-        if isinstance(legacy_tproxy_port, int) and legacy_tproxy_port > 0:
-            redir_port = legacy_tproxy_port
+        unsupported_tproxy_port = transparent.get("tproxy_port") if isinstance(transparent, dict) else None
+        if isinstance(unsupported_tproxy_port, int) and unsupported_tproxy_port > 0:
+            redir_port = unsupported_tproxy_port
         else:
             redir_port = DEFAULT_TRANSPARENT_TCP_REDIR_PORT
     return int(redir_port)
@@ -313,72 +313,64 @@ def _build_managed_transparent_listeners(bind_address: str) -> list[dict[str, An
 
 
 def _ensure_fwrouter_sniffer(base_config: dict[str, Any]) -> None:
-    """Force a sniffer profile that can recover transparent TCP destinations.
+    """Keep sniffed names for policy without dialing an ECH outer name.
 
-    Transparent LAN TCP arrives at the redir listener as a local socket. When
-    Mihomo cannot recover the original destination address from the redirect
-    contour, it must still sniff pure-IP/TLS traffic and rewrite the target
-    from the observed hostname (HTTP Host / TLS SNI). Without these flags
-    selective transparent VPN traffic can materialize as `127.0.0.1:5202`
-    instead of the intended upstream domain.
+    REDIR and TPROXY supply the destination. TLS and QUIC can expose a shared
+    cover name instead of the requested host. Only plain HTTP may recover
+    the target from its Host header.
     """
+    previous = base_config.get("sniffer")
+    sniffer = dict(previous) if isinstance(previous, dict) else {}
+    protocols = sniffer.get("sniff")
+    sniff = dict(protocols) if isinstance(protocols, dict) else {}
 
-    sniffer = base_config.get("sniffer")
-    if not isinstance(sniffer, dict):
-        sniffer = {}
-    else:
-        sniffer = dict(sniffer)
+    # Mihomo folds protocol names to uppercase. A second spelling with an
+    # old override would otherwise win or lose according to Go map order.
+    for name in list(sniff):
+        canonical = str(name).upper()
+        if canonical in ("HTTP", "TLS", "QUIC") and name != canonical:
+            options = sniff.pop(name)
+            sniff.setdefault(canonical, options)
 
-    sniff = sniffer.get("sniff")
-    if not isinstance(sniff, dict):
-        sniff = {}
-    else:
-        sniff = dict(sniff)
-
-    http_config = sniff.get("HTTP")
-    if not isinstance(http_config, dict):
-        http_config = {}
-    else:
-        http_config = dict(http_config)
-    http_config["ports"] = [80, 8080]
-    http_config["override-destination"] = True
-
-    tls_config = sniff.get("TLS")
-    if not isinstance(tls_config, dict):
-        tls_config = {}
-    else:
-        tls_config = dict(tls_config)
-    tls_config["ports"] = [443, 8443]
-    tls_config["override-destination"] = True
-
-    quic_config = sniff.get("QUIC")
-    if not isinstance(quic_config, dict):
-        quic_config = {}
-    else:
-        quic_config = dict(quic_config)
-    quic_config["ports"] = [443, 8443]
-    quic_config["override-destination"] = True
-
-    sniff["HTTP"] = http_config
-    sniff["TLS"] = tls_config
-    sniff["QUIC"] = quic_config
+    for name, ports in (("HTTP", [80, 8080]), ("TLS", [443, 8443]), ("QUIC", [443, 8443])):
+        options = sniff.get(name)
+        entry = dict(options) if isinstance(options, dict) else {}
+        entry["ports"] = ports
+        entry["override-destination"] = name == "HTTP"
+        sniff[name] = entry
 
     sniffer["enable"] = True
     sniffer["force-dns-mapping"] = True
     sniffer["parse-pure-ip"] = True
-    sniffer["override-destination"] = True
+    sniffer["override-destination"] = False
     sniffer["sniff"] = sniff
     base_config["sniffer"] = sniffer
 
 
+def _sniffer_preserves_destination(config: dict[str, Any]) -> bool:
+    """Reject stale candidates that can still replace TLS or QUIC targets."""
+    sniffer = config.get("sniffer")
+    if not isinstance(sniffer, dict) or not sniffer.get("enable"):
+        return True
+    default = sniffer.get("override-destination", True)
+    protocols = sniffer.get("sniff")
+    if not isinstance(protocols, dict) or not protocols:
+        return default is False
+    for name, options in protocols.items():
+        if str(name).upper() in ("TLS", "QUIC"):
+            if not isinstance(options, dict) or options.get("override-destination", default) is not False:
+                return False
+    return True
+
+
 def _sanitize_fwrouter_managed_inbounds(base_config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Remove legacy/managed inbound state that must not leak from base config."""
+    """Remove unsupported inbound state that must not leak from base config."""
 
     removed_top_level_keys: list[str] = []
-    for legacy_key in LEGACY_INBOUND_KEYS:
-        if legacy_key in base_config:
-            removed_top_level_keys.append(legacy_key)
-            base_config.pop(legacy_key, None)
+    for unsupported_key in UNSUPPORTED_INBOUND_KEYS:
+        if unsupported_key in base_config:
+            removed_top_level_keys.append(unsupported_key)
+            base_config.pop(unsupported_key, None)
 
     existing_listeners = base_config.get("listeners") if isinstance(base_config.get("listeners"), list) else []
     preserved_listeners: list[dict[str, Any]] = []

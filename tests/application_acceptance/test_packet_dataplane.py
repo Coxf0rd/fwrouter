@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import ipaddress
 import ctypes
 import hashlib
@@ -12,6 +13,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,7 +30,7 @@ from .http_support import http_json
 from .joined_support import await_core_job
 from .native_runner import _redact_diagnostic
 from .synthetic_subscription import SyntheticSubscriptionSource
-from .test_core_provider_mihomo import _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source
+from .test_core_provider_mihomo import _configure_provider, _seed_source
 from .test_xray_generation import (
     _safe_mihomo_reconcile_diagnostics_since,
     _snapshot_provider_worker_logs,
@@ -67,6 +69,26 @@ ROUTER_GUARD_TABLE = "fwrouter_packet_guard"
 MAX_CORE_NFT_JSON = 1024 * 1024
 MAX_PHASE_DIAGNOSTIC_BYTES = 4096
 _DIAGNOSTIC_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>]+")
+
+
+def _mihomo_receipt_versions() -> tuple[int, int]:
+    """Read the selected source's version declarations without importing backend code."""
+    source = (Path(__file__).resolve().parents[2] / "backend" / "fwrouter_api" / "services"
+              / "mihomo_reconcile_fingerprint.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    names = ("FINGERPRINT_VERSION", "UDP_POLICY_RECEIPT_VERSION")
+    values: dict[str, int] = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names):
+            name = node.targets[0].id
+            if (name in values or not isinstance(node.value, ast.Constant)
+                    or type(node.value.value) is not int or node.value.value < 1):
+                raise AssertionError("Invalid Mihomo receipt version declaration")
+            values[name] = node.value.value
+    if set(values) != set(names):
+        raise AssertionError("Missing Mihomo receipt version declaration")
+    return values[names[0]], values[names[1]]
 
 
 def _xray_bindings_startup_projection(payload: Any) -> tuple[dict[str, Any], list[tuple[str, datetime]]]:
@@ -949,7 +971,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
             payload={"urls": [source.url], "requested_by": "hosted-acceptance-synthetic"}, timeout=90,
         )
         assert code == 200 and imported.get("ok") is True, imported
-        assert source.snapshot_requests() == 2, {
+        assert source.snapshot_requests() == 1, {
             "import_owner_synthetic_source_requests": source.snapshot_requests(),
         }
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
@@ -1000,7 +1022,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
             )
             assert preference_code == 200 and preference.get("ok") is True, preference
         enable_vpn_from_synthetic_subscription(api, state, source.url)
-        assert source.snapshot_requests() == 4, {
+        assert source.snapshot_requests() == 2, {
             "managed_vpn_owner_additional_synthetic_source_requests": source.snapshot_requests(),
         }
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
@@ -1378,9 +1400,9 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert source_bridge.snapshot_calls() == provider_calls_before_fixture, {
             "provider_bridge_calls_changed_during_fixture_setup": True,
         }
-        # The adapter uses two bounded request profiles for each owner refresh;
-        # the import and managed-VPN enable account for all four loopback GETs.
-        assert source.snapshot_requests() == 4, {
+        # The single client-compatible profile issues one loopback GET on
+        # import and one on managed VPN enable. No other refresh is permitted.
+        assert source.snapshot_requests() == 2, {
             "synthetic_source_requests_during_fixture_setup": source.snapshot_requests(),
         }
 
@@ -1426,7 +1448,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
                 and dns_fixture.get("daemon_running") is False
                 and dns_fixture.get("nftset_support") is True
                 and isinstance(dns_fixture.get("dnsmasq_version"), str)
-                and dns_fixture["dnsmasq_version"].startswith("Dnsmasq version 2.90")), dns_fixture
+                and dns_fixture["dnsmasq_version"].startswith("Dnsmasq version 2.93-fwrouter1 ")), dns_fixture
 
         # Capture Xray state only after the real managed lifecycle established
         # its bindings. Seed the rules artifact through its owner; these
@@ -1666,7 +1688,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         finally:
             connection.close()
         digest_code, digest_result = http_json(
-            f"{api}/__acceptance/subscription/legacy-inventory-digest",
+            f"{api}/__acceptance/subscription/generation-inventory-digest",
         )
         expected_digest = digest_result.get("digest")
         assert digest_code == 200 and digest_result.get("ok") is True
@@ -1742,7 +1764,7 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         calls_before_admission = source_bridge.snapshot_calls()
         requests_before_admission = source.snapshot_requests()
         admission_code, admission = http_json(
-            f"{api}/__acceptance/subscription/admit-legacy-inventory", method="POST",
+            f"{api}/__acceptance/subscription/admit-generation-inventory", method="POST",
             payload={"expected_digest": expected_digest}, timeout=90,
         )
         assert admission_code == 200 and admission.get("ok") is True, admission
@@ -1761,21 +1783,69 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert (state / "xray" / ".generation" / "generation-checkpoint.json").exists() is False
         receipt_path = state / "generated" / "mihomo" / "reconcile-state.json"
 
-        def mihomo_receipt_semantics() -> dict[str, Any]:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        def mihomo_receipt_semantics() -> tuple[str, ...]:
+            from fwrouter_api.db.connection import db_session, get_db_path, readonly_db_session_scope
+            from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+            from fwrouter_api.services import native_proof, subscription, xray_generation_observation
+
+            if (get_db_path() != state / "fwrouter.db" or fingerprints._state_path() != receipt_path
+                    or receipt_path.resolve(strict=True) != receipt_path
+                    or (state / "xray" / ".generation" / "generation-checkpoint.json").exists()):
+                raise AssertionError("startup receipt paths or checkpoint state differ from the packet fixture")
+            raw = receipt_path.read_bytes()
+            receipt = json.loads(raw)
             incarnation = native.rpc("mihomo_incarnation", {}).get("details", {}).get("stdout", "").strip()
-            return {
-                "active_config_hash": receipt.get("active_config_hash"),
-                "runtime_incarnation": receipt.get("runtime_incarnation"),
-                "version": receipt.get("version"),
-                "udp_policy_version": receipt.get("udp_policy_version"),
-                "native_proof": (
-                    receipt.get("native_top_level_rules_match"),
-                    receipt.get("native_selector_membership_match"),
-                    receipt.get("subrule_config_guard_match"),
-                ),
-                "runtime_incarnation_readback": incarnation,
-            }
+            active = hashlib.sha256((receipt_path.parent / "config.yaml").read_bytes()).hexdigest()
+            if (not incarnation or receipt.get("runtime_incarnation") != incarnation
+                    or receipt.get("active_config_hash") != active
+                    or type(receipt.get("version")) is not int or receipt["version"] != fingerprints.FINGERPRINT_VERSION
+                    or type(receipt.get("udp_policy_version")) is not int
+                    or receipt["udp_policy_version"] != fingerprints.UDP_POLICY_RECEIPT_VERSION
+                    or receipt.get("native_top_level_rules_match") is not True
+                    or receipt.get("native_selector_membership_match") is not True
+                    or receipt.get("subrule_config_guard_match") is not True):
+                raise AssertionError("startup Mihomo receipt does not attest the loaded configuration")
+
+            # Recompute the proof-only input, not a profile selected by the receipt.
+            # The process fixture may lack Docker attestation; a present tuple must be valid.
+            with readonly_db_session_scope(), db_session() as connection:
+                selection = xray_generation_observation.capture_generation_selection()
+                routing = selection["routing"]
+                if len(routing) != 10 or routing["server_mode"] != ("fixed" if fixed_target else "auto"):
+                    raise AssertionError("unexpected startup generation routing profile")
+                current = fingerprints.current_mihomo_input_fingerprint(routing)["hash"]
+                recorded = receipt.get("fingerprint_hash")
+                row = connection.execute(
+                    "SELECT value_json, updated_at FROM settings WHERE key=?",
+                    (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,),
+                ).fetchone()
+                if (row is None or not re.fullmatch(r"[0-9a-f]{64}", current) or current != recorded
+                        or selection != xray_generation_observation.capture_generation_selection()
+                        or receipt_path.read_bytes() != raw):
+                    raise AssertionError("startup Mihomo input and runtime receipt do not match")
+                marker = json.loads(row["value_json"])
+                if "native_proof" in marker:
+                    proof = marker["native_proof"]
+                    if (not native_proof._valid_native_generation_proof(
+                            proof, generation=marker, inventory_digest=expected_digest)
+                            or proof["mihomo"]["input_fingerprint_sha256"] != current
+                            or proof["mihomo"]["runtime_receipt_fingerprint_sha256"] != recorded
+                            or proof["mihomo"]["config_sha256"] != active
+                            or proof["mihomo"]["runtime_receipt_config_sha256"] != active):
+                        raise AssertionError("startup native generation receipt does not match Mihomo")
+                return current, recorded, active, incarnation, row["value_json"], row["updated_at"]
+
+        def assert_staged_startup(recovery: dict[str, Any]) -> None:
+            if (recovery.get("status") != "success" or recovery.get("inventory_authority") != "persisted_success"
+                    or recovery.get("staged_publication_receipt") != {"schema": 1, "staged_native_publication_complete": True}
+                    or recovery.get("generation_apply", {}).get("final_mihomo", {}).get("ok") is not True
+                    or recovery.get("final_mihomo_reconcile") != {
+                        "ok": True, "skipped": True, "reason": "staged_publication_native_proof_complete",
+                    }):
+                raise AssertionError("normal startup did not complete staged publication")
+            # Do not let pytest display private receipt or marker values on mismatch.
+            if mihomo_receipt_semantics() != receipt_before_startup:
+                raise AssertionError("normal startup changed the admitted generation or its input profile")
 
         receipt_before_startup = mihomo_receipt_semantics()
         before_startup_native, before_startup_bindings = startup_native_snapshot()
@@ -1828,15 +1898,6 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert source.snapshot_requests() == requests_before_admission
         assert_native_matches_active(native, state / "xray" / "config.json")
         assert_mihomo_launch_matches_active(native, state / "generated" / "mihomo" / "config.yaml")
-        assert mihomo_receipt_semantics() == receipt_before_startup
-        receipt_after_startup = mihomo_receipt_semantics()
-        assert receipt_after_startup.get("active_config_hash") == hashlib.sha256(
-            (state / "generated" / "mihomo" / "config.yaml").read_bytes()
-        ).hexdigest(), receipt_after_startup
-        assert receipt_after_startup.get("runtime_incarnation") == receipt_after_startup.get(
-            "runtime_incarnation_readback",
-        ), receipt_after_startup
-        assert receipt_after_startup.get("native_proof") == (True, True, True), receipt_after_startup
         report_code, bootstrap_report = http_json(
             f"{restarted_api}/__acceptance/bootstrap/report",
         )
@@ -1855,11 +1916,15 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert selector.get("changed") is False and selector.get("skipped") is False, selector
         assert (intended.get("mode_matches") is True and intended.get("reapply_required") is False
                 and intended.get("reapplied") is False), intended
-        assert (scoped.get("classify_probe_ok") is True and scoped.get("reapply_required") is False
-                and scoped.get("reapplied") is False and scoped.get("persisted_scoped_subjects_count") == 0), scoped
+        assert intended.get("global_chain_read") is True, intended
+        assert (scoped.get("classify_probe_skipped") is True and scoped.get("classify_probe_ok") is False
+                and scoped.get("reapply_required") is False and scoped.get("reapplied") is False
+                and scoped.get("persisted_scoped_subjects_count") == 0
+                and scoped.get("missing_scoped_subjects_count") == 0), scoped
         assert (xray_recovery.get("ok") is True
                 and xray_recovery.get("status") in {"success", "noop", "skipped"}
                 and xray_recovery.get("error_code") is None), xray_recovery
+        assert_staged_startup(xray_recovery)
         assert (isinstance(profile_promotion, dict)
                 and type(profile_promotion.get("profiles_count")) is int
                 and profile_promotion.get("profiles_count") >= 0
@@ -1926,12 +1991,15 @@ def _run_verified_legacy_startup_lifecycle(stack, *, fixed_target: bool, record_
         assert second_selector.get("changed") is False and second_selector.get("skipped") is False
         assert (second_intended.get("mode_matches") is True and second_intended.get("reapply_required") is False
                 and second_intended.get("reapplied") is False), second_intended
-        assert (second_scoped.get("classify_probe_ok") is True and second_scoped.get("reapply_required") is False
-                and second_scoped.get("reapplied") is False
-                and second_scoped.get("persisted_scoped_subjects_count") == 0), second_scoped
+        assert second_intended.get("global_chain_read") is True, second_intended
+        assert (second_scoped.get("classify_probe_skipped") is True and second_scoped.get("classify_probe_ok") is False
+                and second_scoped.get("reapply_required") is False and second_scoped.get("reapplied") is False
+                and second_scoped.get("persisted_scoped_subjects_count") == 0
+                and second_scoped.get("missing_scoped_subjects_count") == 0), second_scoped
         assert (second_xray.get("ok") is True
                 and second_xray.get("status") in {"success", "noop", "skipped"}
                 and second_xray.get("error_code") is None), second_xray
+        assert_staged_startup(second_xray)
         assert (isinstance(second_profile_promotion, dict)
                 and type(second_profile_promotion.get("profiles_count")) is int
                 and second_profile_promotion.get("profiles_count") >= 0
@@ -2003,6 +2071,16 @@ def _role_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None 
             _record_dns53_flow_failure(failure_record_property, value.get("dns53_flow_failure"))
         else:
             _record_dns53_probe_failure(failure_record_property, value.get("dns53_failure"))
+    if code == 502 and url.endswith("/probe/dns-negative") and isinstance(value, dict):
+        # Expose only fixed categories. Never print a role response, address or query.
+        error = value.get("error")
+        category = {
+            "TimeoutError": "timeout",
+            "FixtureError": "invalid_nxdomain",
+            "ConnectionRefusedError": "refused",
+            "OSError": "socket_error",
+        }.get(error, "unknown") if isinstance(error, str) else "unknown"
+        raise AssertionError({"status": code, "probe": "dns-negative", "reason": category})
     assert code == 200 and isinstance(value, dict), {"status": code, "shape": type(value).__name__}
     return value
 
@@ -2203,7 +2281,8 @@ def _packet_refresh_native_proof(stack: dict[str, Any]) -> dict[str, Any]:
                         and hashlib.sha256(receipt["runtime_incarnation"].strip().encode("utf-8")).hexdigest()
                         == proof.get("native_incarnation_sha256")
                     ),
-                    "version_supported": receipt.get("udp_policy_version") == 1,
+                    "version_supported": (type(receipt.get("udp_policy_version")) is int
+                                          and receipt["udp_policy_version"] == _mihomo_receipt_versions()[1]),
                 }
     except (OSError, ValueError, TypeError):
         pass
@@ -3722,6 +3801,7 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                 incarnation_sha256 = hashlib.sha256(raw_incarnation.strip().encode("utf-8")).hexdigest()
         except Exception:
             pass
+        expected_fingerprint_version, expected_udp_policy_version = _mihomo_receipt_versions()
         reconcile_state = {
             "receipt_present": False,
             "shape_valid": False,
@@ -3774,8 +3854,8 @@ def _mihomo_packet_path_proof(stack: dict[str, Any]) -> dict[str, Any]:
                                 runtime_shape and hashlib.sha256(runtime_incarnation.strip().encode("utf-8")).hexdigest()
                                 == incarnation_sha256
                             ),
-                            "version_matches": (version_shape and fingerprint_version == 2
-                                                and udp_policy_version == 1),
+                            "version_matches": (version_shape and fingerprint_version == expected_fingerprint_version
+                                                and udp_policy_version == expected_udp_policy_version),
                             "native_top_level_rules_match": native_flags[0] is True,
                             "native_selector_membership_match": native_flags[1] is True,
                             "subrule_config_guard_match": native_flags[2] is True,
@@ -4091,6 +4171,27 @@ def _bounded_reconcile_summary(response: Any) -> dict[str, Any]:
     }
 
 
+def _negative_dns_counts() -> dict[str, int] | None:
+    try:
+        counts = _role_json(f"{ENDPOINT_CONTROL}/dns-negative-observations")
+    except AssertionError:
+        return None
+    if all(type(counts.get(k)) is int and 0 <= counts[k] <= 2**31 for k in ("received", "sent")):
+        return {k: counts[k] for k in ("received", "sent")}
+    return None
+
+
+def _probe_negative_dns(label: str) -> dict[str, Any]:
+    before = _negative_dns_counts()
+    try:
+        return _role_json(f"{CLIENT_CONTROL}/probe/dns-negative", method="POST")
+    except AssertionError as exc:
+        after = _negative_dns_counts()
+        delta = {k: after[k] - before[k] for k in before} if before and after else None
+        # Keep the original bounded reason even when endpoint telemetry is unavailable.
+        raise AssertionError({"phase": label, "negative_dns_delta": delta, "failure": exc.args[0]}) from exc
+
+
 def _probe_phase(stack: dict[str, Any], expected_peer: str, label: str,
                  core_before: dict[str, int], record_property: Any, source_ref: str) -> dict[str, Any]:
     selection_before = _provider_selection_snapshot(source_ref)
@@ -4098,7 +4199,7 @@ def _probe_phase(stack: dict[str, Any], expected_peer: str, label: str,
     tcp = _role_json(f"{CLIENT_CONTROL}/probe/tcp", method="POST")
     udp = _role_json(f"{CLIENT_CONTROL}/probe/udp", method="POST")
     dns = _role_json(f"{CLIENT_CONTROL}/probe/dns", method="POST")
-    negative = _role_json(f"{CLIENT_CONTROL}/probe/dns-negative", method="POST")
+    negative = _probe_negative_dns(label)
     leak = _role_json(f"{CLIENT_CONTROL}/probe/leak", method="POST")
     after = _endpoint_observations()
     selection_after = _provider_selection_snapshot(source_ref)
@@ -4338,6 +4439,54 @@ def _probe_vpn_tcp_regression(stack: dict[str, Any], label: str,
     assert diagnostic["vpn_proxy_capture_delta"] > 0 and diagnostic["endpoint_http_delta"] > 0, diagnostic
     assert direct == {"client": 0, "mihomo": 0}, diagnostic
     return diagnostic
+
+
+def _probe_secure_browser(mode: str) -> list[str]:
+    """Collect both origins independently. Never accept partial browser evidence."""
+    assert mode in {"direct", "vpn", "blocked"}
+    failures = []
+    for hidden in (False, True):
+        label = "hidden" if hidden else "plain"
+        issues = _probe_browser_origin(mode, hidden)
+        if issues:
+            failures.append(f"ech={mode}.{label}." + ",".join(issues))
+    return failures
+
+
+def _probe_browser_origin(mode: str, hidden: bool) -> list[str]:
+    relay = _role_json(f"{CLIENT_CONTROL}/secure")
+    before = _role_json(f"{ENDPOINT_CONTROL}/secure")
+    counters = _core_counter_snapshot()
+    request = {"config": before["config"], "pin": before["pin"], "blocked": mode == "blocked", "hidden": hidden}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(Path(__file__).with_name("secure_browser.py"))],
+            input=json.dumps(request).encode("ascii"), capture_output=True, timeout=35,
+            env={"PATH": "/usr/bin:/bin", "FWROUTER_ENVIRONMENT": os.environ["FWROUTER_ENVIRONMENT"]},
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("browser worker did not terminate within the isolation deadline", pytrace=False)
+    report = result.stdout.strip()
+    if result.returncode or not re.fullmatch(rb"[a-z_]{1,24}(?:,[a-z_]{1,24}){0,6}", report):
+        return ["launch"]
+    issues = [] if report == b"ok" else report.decode("ascii").split(",")
+    sent = _role_json(f"{CLIENT_CONTROL}/secure")
+    for leg in ("tcp", "udp", "reply"):
+        if sent[leg] <= relay[leg] and (leg != "reply" or mode != "blocked"):
+            issues.append("no_" + leg)
+    after = _role_json(f"{ENDPOINT_CONTROL}/secure")
+    delta = _core_counter_delta(counters, _core_counter_snapshot())
+    for proto in ("tcp", "udp"):
+        counts = [end - start for start, end in zip(before[proto], after[proto], strict=True)]
+        assert len(counts) == 3 and all(value >= 0 for value in counts), "invalid browser counter snapshot"
+        if [value > 0 for value in counts] != [mode == "direct", mode == "vpn", False]:
+            issues.append(proto + ("_wrong_peer" if any(counts) else "_missing"))
+    if mode != "direct":
+        if delta["vpn_tcp_classified"] <= 0:
+            issues.append("redir")
+        if delta["vpn_udp_handoff_packets"] <= 0:
+            issues.append("tproxy")
+    return issues
 
 
 def _probe_vpn_tcp_empty_pool(stack: dict[str, Any], record_property: Any) -> dict[str, Any]:
@@ -5443,7 +5592,6 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
     assert isinstance(xray, dict) and xray.get("running") is True
     assert xray.get("binary_sha256") == profile.get("xray", {}).get("sha256")
 
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _set_packet_provider_capability(bridge, "true")
     _configure_provider(api, source_ref)
@@ -5524,6 +5672,7 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
     }
     assert all(count > 0 for count in direct_flows.values()), {"phase": "direct-before-vpn", "flows": direct_flows}
 
+    browser_failures = _probe_secure_browser("direct")
     _apply_global_mode(api, "vpn", stack=stack, record_property=record_property)
     _assert_packet_runtime(stack, mode="vpn", policy_required=True)
     supported_capability = _packet_capability_state(stack, source_ref, logical_id, "supported", True)
@@ -5549,6 +5698,7 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
         "phase": "vpn", "vless_endpoint_packets": vpn_flow, "direct_client_leaks": vpn_direct_leaks,
     }
 
+    browser_failures.extend(_probe_secure_browser("vpn"))
     unknown_capability = _refresh_packet_capability(
         stack, api, bridge, source_ref, None, "unknown", logical_id, original_member_id, record_property,
     )
@@ -5601,6 +5751,9 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
         expect_success=False, expect_active_server=False,
     )
     empty_pool_tcp_phase = _probe_vpn_tcp_empty_pool(stack, record_property)
+    browser_failures.extend(_probe_secure_browser("blocked"))
+    if browser_failures:
+        record_property("browser_path_failures", " ".join(browser_failures))
     fence_after_empty_probe = _read_packet_selection_fence()
     assert (fence_before_empty_probe.get("active_server_id") == fence_after_empty_probe.get("active_server_id")
             and fence_before_empty_probe.get("provenance_server_id") == fence_after_empty_probe.get("provenance_server_id")
@@ -6204,3 +6357,5 @@ def test_core_vpn_emergency_direct_reentry_forwards_owned_tcp_udp_dns_without_le
                                "router_guard": reentry_phase["router_guard"]},
         "vpn_after_selector_change": selector_packet_diagnostic,
     })
+    if browser_failures:
+        pytest.fail(" ".join(browser_failures), pytrace=False)

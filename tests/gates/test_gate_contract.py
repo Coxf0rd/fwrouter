@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,7 @@ import textwrap
 import unittest
 import zipfile
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -86,8 +88,12 @@ class GateContractTests(unittest.TestCase):
             self.assertEqual(source_sha, plan["source_commit"])
             self.assertEqual(gate.canonical_digest(manifest), plan["manifest_digest"])
             self.assertTrue(plan["mandatory_suite_required"])
-            self.assertEqual(216, len(plan["selected_files"]))
-            self.assertEqual(217, len({row["path"] for row in manifest["test_files"]}))
+            self.assertEqual(228, len(plan["selected_files"]))
+            self.assertIn("installer/tests/test_component_recovery.py", plan["selected_files"])
+            self.assertIn("backend/tests/test_private_adapters.py", plan["selected_files"])
+            self.assertIn("backend/tests/test_fixed_mode_source_contracts.py", plan["selected_files"])
+            self.assertIn("backend/tests/test_fixed_mode_recovery.py", plan["selected_files"])
+            self.assertEqual(229, len({row["path"] for row in manifest["test_files"]}))
             self.assertEqual({row["path"] for row in safe_rows}, set(plan["selected_files"]))
 
     def test_parallel_cli_mode_entrypoint_rejects_invalid_dispatch_context(self) -> None:
@@ -164,7 +170,7 @@ class GateContractTests(unittest.TestCase):
     def test_manifest_v2_runner_registry_and_suite_identity_are_closed(self) -> None:
         self.assertEqual(2, self.manifest["schema_version"])
         self.assertEqual(gate.RUNNER_CONTRACTS, self.manifest["runner_contracts"])
-        self.assertEqual(217, len(self.manifest["test_files"]))
+        self.assertEqual(229, len(self.manifest["test_files"]))
         adapters = {gate.runner_adapter(row, self.manifest) for row in self.manifest["test_files"]}
         self.assertEqual({"pytest-nodeid", "node-tap", "declared-shell-case",
                           "qualified-scenario-nodeid"}, adapters)
@@ -413,7 +419,19 @@ class GateContractTests(unittest.TestCase):
         old_manifest = json.loads(original)
         old_rows = {row["path"]: row for row in old_manifest["test_files"]}
         new_rows = {row["path"]: row for row in self.manifest["test_files"]}
-        self.assertEqual(set(old_rows) | {host_path}, set(new_rows))
+        expected_additions = {
+            host_path,
+            "backend/tests/test_dns_events_contract.py",
+            "integrations/fw-metrics/tests/test_client_metrics.py",
+            "integrations/fw-metrics/tests/test_host_counters.py",
+            "integrations/fw-metrics/tests/test_inputs.py",
+            "integrations/fw-metrics/tests/test_publisher.py",
+            "backend/tests/test_adapter_extension_points.py",
+            "backend/tests/test_external_service_roles.py",
+            "backend/tests/test_xray_docker_unavailable.py",
+        }
+        self.assertEqual(set(old_rows) | expected_additions, set(new_rows))
+        self.assertTrue(expected_additions <= set(ordinary["selected_files"]))
         for path, old in old_rows.items():
             current = new_rows[path]
             for field in ("runner", "execution_group", "execution_profile", "primary_level", "domain",
@@ -571,6 +589,160 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual("tests/uncollected.py::test_case",
                          gate_plugin._exact_repo_nodeid("tests/uncollected.py::test_case"))
 
+    def test_sqlite_wal_diagnostic_requires_exact_pass_and_valid_numeric_sample(self) -> None:
+        path = "backend/tests/test_database_backup.py"
+        node = path + "::test_schema27_wal_jobs_snapshot_visibility"
+        key = "sqlite_wal_v1"
+        sample = [4096, 4152, 4152, 150, 300, 1, 0, 1]
+        props = [(key, sample)]
+        plugin = gate_plugin
+        self.addCleanup(plugin.pytest_sessionstart, None)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "nodes.json"
+
+            def project(status="passed", suite=path):
+                result = gate.node_report_from_plugin(report, 1048576)
+                execution = {"status": status, "path": suite}
+                gate._attach_sqlite_wal_sample(execution, result)
+                return execution.get(key)
+
+            def emit(properties, exact=node, failed=False):
+                session = SimpleNamespace(items=[SimpleNamespace(nodeid=exact, path=gate.ROOT / path)])
+                plugin.pytest_sessionstart(session)
+                plugin.pytest_collection_finish(session)
+                plugin.pytest_runtest_logstart(exact, (path, 0, "test"))
+                for phase in ("call", "teardown"):
+                    error = failed and phase == "teardown"
+                    plugin.pytest_runtest_logreport(SimpleNamespace(
+                        nodeid=exact, when=phase, passed=not error, failed=error, skipped=False,
+                        user_properties=properties,
+                    ))
+                with mock.patch.dict(os.environ, {"FWROUTER_GATE_NODE_REPORT": str(report)}):
+                    plugin.pytest_sessionfinish(session, int(failed))
+
+            emit(props)
+            self.assertEqual(project(), {
+                "page_bytes": 4096, "wal_before_bytes": 4152, "wal_after_bytes": 4152,
+                "list_jobs_median_us": 150, "list_jobs_max_us": 300,
+                "plan_scans": 1, "plan_searches": 0, "plan_temp_sorts": 1,
+            })
+            self.assertIsNone(project(status="failed"))
+            self.assertIsNone(project(suite="backend/tests/test_other.py"))
+            payload = json.loads(report.read_text())
+            for bad in (sample[:-1], [True] + sample[1:], [2**31] + sample[1:],
+                        [5000] + sample[1:], sample[:3] + [501] + sample[4:]):
+                payload["node_executions"][node][key] = bad
+                report.write_text(json.dumps(payload))
+                self.assertIsNone(project())
+            payload["node_executions"][node]["call_report_count"] = 2
+            report.write_text(json.dumps(payload))
+            with self.assertRaises(gate.GateError):
+                project()
+            for properties, exact, failed in (([], node, False), (props * 2, node, False),
+                                             (props, node + "_other", False), (props, node, True),
+                                             ([(key, ["raw"] + sample[1:])], node, False)):
+                emit(properties, exact, failed)
+                self.assertIsNone(project())
+                self.assertNotIn('"raw"', report.read_text())
+
+    def test_installer_progress_tracks_phases_not_outcomes_or_parameters(self) -> None:
+        path = "installer/tests/test_local_deployment.py"
+        item = SimpleNamespace(nodeid="test_local_deployment.py::test_example[secret::value]", path=gate.ROOT / path)
+        exact = path + "::test_example[secret::value]"
+        digest = hashlib.sha256(exact.encode()).hexdigest()[:12]
+        session = SimpleNamespace(items=[item])
+        self.addCleanup(gate_plugin.pytest_sessionstart, session)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
+            "FWROUTER_GATE_NODE_REPORT": str(Path(temp) / "nodes.json"),
+            "FWROUTER_GATE_INSTALLER_DEADLINE_MS": "400000",
+        }), mock.patch.object(gate_plugin, "time") as clock:
+            clock.monotonic.side_effect = [100, 101, 103, 106, 110]
+
+            def progress():
+                return gate._installer_timeout_progress(Path(temp), 300)
+
+            gate_plugin.pytest_sessionstart(session)
+            self.assertIn("phase=collection", progress())
+            gate_plugin.pytest_collection_finish(session)
+            gate_plugin.pytest_runtest_setup(item)
+            self.assertIn("phase=setup phase_ms=299000", progress())
+            gate_plugin.pytest_runtest_call(item)
+            self.assertIn("phase=call phase_ms=297000", progress())
+            gate_plugin.pytest_runtest_teardown(item)
+            self.assertIn("completed=0 phase=teardown phase_ms=294000", progress())
+            gate_plugin.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=item.nodeid, when="teardown", failed=True, skipped=False))
+            self.assertEqual(f"node=1/1 name=test_example id_sha256={digest} completed=1 phase=between "
+                             "phase_ms=290000 setup_ms=2000 call_ms=3000 teardown_ms=4000 longest=1:teardown:4000ms",
+                             progress())
+            self.assertEqual("failed", gate_plugin._NODE_STATUSES[exact])
+            self.assertNotIn(b"secret", (Path(temp) / "installer.progress").read_bytes())
+            self.assertFalse((Path(temp) / "nodes.json").exists())
+
+    def test_installer_progress_rejects_missing_unsafe_or_malformed_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "installer.progress"
+            valid = b"setup test_example 0123456789ab 1 1 0 3000 0 0 0 0 - 0"
+
+            def unavailable():
+                self.assertEqual("progress unavailable", gate._installer_timeout_progress(path.parent, 300))
+
+            unavailable()
+            for content in (b"", b"x" * 513, b"\xff", valid + b"\nsecret", valid.replace(b"1 1", b"2 1"),
+                            valid.replace(b"example", b"example[secret]"), valid.replace(b"3000", b"300001")):
+                path.write_bytes(content)
+                path.chmod(0o600)
+                unavailable()
+            path.write_bytes(valid)
+            self.assertIn("phase=setup", gate._installer_timeout_progress(path.parent, 300))
+            target = path.rename(path.with_suffix(".other"))
+            path.symlink_to(target)
+            unavailable()
+            path.unlink()
+            os.mkfifo(path, mode=0o600)
+            unavailable()
+
+    def test_installer_timeout_diagnostic_is_separate_from_shard_evidence(self) -> None:
+        deployment = "installer/tests/test_local_deployment.py"
+        for path, code in ((deployment, 124), (deployment, 1), (deployment, 0),
+                           ("installer/tests/test_host_publication.py", 124)):
+            row = next(item for item in self.manifest["test_files"] if item["path"] == path)
+            plan = {"source_commit": "a" * 40, "plan_digest": "b" * 64, "include_native": False,
+                    "manifest_digest": gate.canonical_digest(self.manifest), "selected_files": [path],
+                    "required_levels": [row["primary_level"]]}
+            with self.subTest(path=path, code=code), tempfile.TemporaryDirectory() as temp:
+                plan_path = Path(temp) / "plan.json"
+                plan_path.write_text(json.dumps(plan))
+                args = SimpleNamespace(manifest=gate.MANIFEST, plan=plan_path, manual_full_suite=False,
+                                       manual_subset=False, include_native=False, output=None,
+                                       shard_group="installer-startup")
+                output, errors = StringIO(), StringIO()
+
+                def runner(*args, env, **kwargs):
+                    self.assertEqual(path == deployment, "FWROUTER_GATE_INSTALLER_DEADLINE_MS" in env)
+                    snapshot = Path(env["FWROUTER_GATE_NODE_REPORT"]).with_name("installer.progress")
+                    snapshot.write_bytes(b"call test_example 0123456789ab 2 3 1 8000 1000 500 100 900 setup 1")
+                    snapshot.chmod(0o600)
+                    return code, "secret", False
+
+                with mock.patch.object(gate, "ensure_plan"), \
+                     mock.patch.object(gate, "run_process", side_effect=runner), \
+                     redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(1, gate.command_run(args))  # No authoritative node report, even for code 0.
+                report = json.loads(output.getvalue())
+                self.assertEqual("failed", report["status"])
+                self.assertEqual([], report["executed_node_ids"])
+                self.assertEqual(code, report["executions"][0]["exit_code"])
+                self.assertEqual(0, report["executions"][0]["node_count"])
+                self.assertNotIn("secret", output.getvalue())
+                self.assertNotIn("test_example", output.getvalue())
+                if path == deployment and code == 124:
+                    self.assertEqual(1, len(errors.getvalue().splitlines()))
+                    self.assertIn("Installer timeout: node=2/3 name=test_example", errors.getvalue())
+                    self.assertNotIn("secret", errors.getvalue())
+                else:
+                    self.assertEqual("", errors.getvalue())
+
     def test_installer_fixture_cleanup_rejects_symlink_without_touching_target(self) -> None:
         source = (gate.ROOT / "installer/test-install.sh").read_text(encoding="utf-8")
         start = source.index("cleanup_test_root() {")
@@ -611,6 +783,23 @@ class GateContractTests(unittest.TestCase):
             self.assertGreaterEqual(result["readonly_directories_restored"], 1)
             self.assertFalse(root.exists())
             self.assertEqual("outside the owned root", sentinel.read_text(encoding="utf-8"))
+
+    def test_gate_owned_temp_cleanup_removes_owned_fifo_and_socket_leaves(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="f-") as temp:
+            root = Path(temp) / "g"
+            root.mkdir()
+            fifo = root / "probe.fifo"
+            os.mkfifo(fifo, 0o600)
+            unix_socket = root / "probe.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                listener.bind(str(unix_socket))
+                result = gate.cleanup_owned_temp(root)
+            finally:
+                listener.close()
+
+            self.assertEqual("removed", result["status"])
+            self.assertFalse(root.exists())
 
     def test_gate_owned_temp_cleanup_reports_bounded_metadata_without_file_contents(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fwrouter-gate-cleanup-report-") as temp:
@@ -779,9 +968,17 @@ class GateContractTests(unittest.TestCase):
             with self.subTest(ref=ref, ack=ack, expected=expected), self.assertRaises(parallel_ci.gate.GateError):
                 resolve('workflow_dispatch', ref, acknowledge=ack, expected_sha=expected, actual_sha=sha)
         base = _first_parent_with_different_tree()
-        legacy_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
-        prepr_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
+        # created_utc participates in the digest. Give both plans the same
+        # clock input even when Git reads straddle a second boundary.
+        instant = gate.datetime(2026, 1, 1, tzinfo=gate.timezone.utc)
+        with mock.patch.object(gate, "datetime", wraps=gate.datetime) as clock:
+            clock.now.return_value = instant
+            legacy_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
+            prepr_full = gate.make_mandatory_suite_plan(base, self.manifest, None)
         self.assertEqual(legacy_full, prepr_full)
+        self.assertEqual(legacy_full["created_utc"], instant.isoformat())
+        self.assertEqual(legacy_full["plan_digest"], gate.canonical_digest(
+            {key: value for key, value in legacy_full.items() if key != "plan_digest"}))
         self.assertTrue(legacy_full['mandatory_suite_required'])
         self.assertFalse(gate.make_plan(base, self.manifest, None, include_native=True)['mandatory_suite_required'])
         with mock.patch.object(parallel_ci.gate, 'git', return_value='ci:full-acceptance'):
@@ -1539,7 +1736,7 @@ class GateContractTests(unittest.TestCase):
             gate.validate_manifest(invalid)
 
     def test_fixed_unit_fixture_cohort_is_exact_catalogued_and_non_native(self) -> None:
-        self.assertEqual(24, len(gate.UNIT_FIXTURE_PATHS))
+        self.assertEqual(23, len(gate.UNIT_FIXTURE_PATHS))
         self.assertEqual(len(gate.UNIT_FIXTURE_PATHS), len(set(gate.UNIT_FIXTURE_PATHS)))
         self.assertEqual(
             {
@@ -1688,8 +1885,164 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual(0, completed.returncode, completed.stderr)
 
 
+    def test_split_runtime_projects_pin_exact_implementations_without_overlay(self):
+        import runpy
+        import tomllib
+
+        module = runpy.run_path(str(gate.ROOT / "installer/backend_packages.py"))
+        stage = module["stage_projects"]
+        with tempfile.TemporaryDirectory() as work:
+            destination = Path(work) / "staging"
+            version = stage(destination)
+            with self.assertRaises(FileExistsError):
+                stage(destination)
+            self.assertEqual({p.name for p in destination.iterdir()}, {"core", "mihomo", "xray"})
+            core = destination / "core"
+            adapters = core / "fwrouter_api/adapters"
+            binding = adapters / "managed_components.py"
+            for family in ("metrics", "dns_events"):
+                descriptor = Path("fwrouter_api/adapters") / family / "fw_metrics.json"
+                self.assertEqual((core / descriptor).read_bytes(),
+                                 (gate.ROOT / "backend" / descriptor).read_bytes())
+            self.assertEqual(tomllib.loads((core / "pyproject.toml").read_text())["project"]["version"], version)
+            self.assertTrue((core / "fwrouter_api/db/schema.sql").is_file())
+            self.assertFalse((core / "tests").exists())
+            self.assertFalse((core / ".env").exists())
+            expected_files = {
+                path.relative_to(gate.ROOT / "backend")
+                for path in (gate.ROOT / "backend/fwrouter_api").rglob("*.py")
+            }
+            expected_files.add(Path("fwrouter_api_maintenance.py"))
+            self.assertEqual((core / "fwrouter_api_maintenance.py").read_bytes(),
+                             (gate.ROOT / "backend/fwrouter_api_maintenance.py").read_bytes())
+            core_files = {path.relative_to(core) for path in core.rglob("*.py")}
+            runtime_files = set()
+            for name, filename in (("xray", "xray_real.py"), ("mihomo", "mihomo_http.py")):
+                project = destination / name
+                pyproject = tomllib.loads((project / "pyproject.toml").read_text())["project"]
+                self.assertEqual(pyproject["dependencies"], ["fwrouter-api==" + version])
+                self.assertEqual(pyproject["version"], version)
+                relative = Path("fwrouter_api/adapters") / filename
+                self.assertEqual([p.relative_to(project) for p in project.rglob("*.py")], [relative])
+                runtime_files.add(relative)
+                self.assertFalse((core / relative).exists())
+                self.assertEqual((project / relative).read_bytes(), (gate.ROOT / "backend" / relative).read_bytes())
+            self.assertEqual(core_files | runtime_files, expected_files)
+            self.assertFalse(core_files & runtime_files)
+            for xray, mihomo in ((False, False), (True, False), (True, True), (False, True), (False, False)):
+                for name, active, filename in (("xray", xray, "xray_real.py"), ("mihomo", mihomo, "mihomo_http.py")):
+                    installed = adapters / filename
+                    if active:
+                        shutil.copyfile(destination / name / "fwrouter_api/adapters" / filename, installed)
+                    elif installed.exists():
+                        installed.write_bytes(b"raise AssertionError()")
+                availability = runpy.run_path(str(binding))
+                self.assertIs(availability["XRAY_AVAILABLE"], xray)
+                self.assertIs(availability["MIHOMO_AVAILABLE"], mihomo)
+
+    def test_split_runtime_wheel_rejects_mixed_payload_and_unpinned_core(self):
+        import base64
+        import runpy
+        module = runpy.run_path(str(gate.ROOT / "installer/backend_packages.py"))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            version = module["stage_projects"](root / "stage")
+            name = "fwrouter_managed_xray-" + version
+            path = root / (name + "-py3-none-any.whl")
+            project = root / "stage/xray"
+            relative = "fwrouter_api/adapters/xray_real.py"
+            data = (project / relative).read_bytes()
+            for case in ("valid", "normalized", "duplicate", "stale", "overlay", "unpinned",
+                         "relocated", "foreign-record", "bad-hash", "layout"):
+                with self.subTest(case=case):
+                    dependency = "fwrouter-api" if case == "unpinned" else "fwrouter-api==" + version
+                    if case == "normalized":
+                        dependency = "FWRouter_API==" + version
+                    if case == "duplicate":
+                        dependency += "\nRequires-Dist: " + dependency
+                    with zipfile.ZipFile(path, "w") as archive:
+                        archive.writestr(relative, data if case != "stale" else b"stale")
+                        if case == "overlay":
+                            archive.writestr("fwrouter_api/__init__.py", b"")
+                        if case == "relocated":
+                            archive.writestr(name + ".data/purelib/fwrouter_api/other.py", b"")
+                        prefix = name + ".dist-info/"
+                        archive.writestr(prefix + "METADATA", (
+                            "Metadata-Version: 2.4\nName: fwrouter-managed-xray\n"
+                            f"Version: {version}\nRequires-Python: >=3.11\nRequires-Dist: {dependency}\n\n"
+                        ))
+                        pure = "false" if case == "layout" else "true"
+                        archive.writestr(prefix + "WHEEL", (
+                            f"Wheel-Version: 1.0\nRoot-Is-Purelib: {pure}\nTag: py3-none-any\n"
+                        ))
+                        records = []
+                        for member in archive.namelist():
+                            raw = archive.read(member)
+                            checksum = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
+                            records.append(f"{member},sha256={checksum},{len(raw)}")
+                        if case == "foreign-record":
+                            records.append("fwrouter_api/__init__.py,,")
+                        if case == "bad-hash":
+                            records[0] = relative + ",sha256=stale,1"
+                        records.append(prefix + "RECORD,,")
+                        archive.writestr(prefix + "RECORD", "\n".join(records) + "\n")
+                    if case in ("valid", "normalized"):
+                        self.assertEqual(module["_verify_wheel"](path, project, version),
+                                         hashlib.sha256(path.read_bytes()).hexdigest())
+                    else:
+                        with self.assertRaises(ValueError):
+                            module["_verify_wheel"](path, project, version)
+
+    def test_fw_metrics_readers_run_with_only_standalone_contracts(self) -> None:
+        project = gate.ROOT / "integrations/fw-metrics"
+        with tempfile.TemporaryDirectory() as temp:
+            sandbox = Path(temp)
+            sdk = sandbox / "fwrouter_api/adapters"
+            sdk.mkdir(parents=True)
+            for name in ("metrics_contract.py", "dns_events_contract.py"):
+                shutil.copyfile(gate.ROOT / "backend/fwrouter_api/adapters" / name, sdk / name)
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", "-m", "unittest", "discover", "-s", "tests"],
+                cwd=project, env={"PYTHONPATH": str(sandbox)}, stdin=subprocess.DEVNULL,
+                text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Ran 0 tests", result.stderr)
+
+    def test_independent_metrics_example_runs_with_only_the_two_sdk_modules(self) -> None:
+        # Backend tests deliberately prohibit subprocesses. This packaging check
+        # runs the example without site-packages, credentials or Core imports.
+        backend = gate.ROOT / "backend"
+        fixture = Path("tests/fixtures/independent_metrics.py")
+        with tempfile.TemporaryDirectory() as temp:
+            sandbox = Path(temp)
+            for relative in (fixture, Path("fwrouter_api/adapters/registry.py"),
+                             Path("fwrouter_api/adapters/metrics_contract.py")):
+                target = sandbox / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(backend / relative, target)
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", str(fixture)], cwd=sandbox, env={},
+                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10,
+            )
+        bundle = json.loads(result.stdout)
+        descriptor = bundle["descriptor"]
+        self.assertEqual(descriptor["runtime_type"], "meter_v1")
+        current = bundle[descriptor["snapshot_path"]]
+        monthly = bundle[descriptor["monthly_path"]]
+        for data in (current, monthly):
+            self.assertEqual(data["source"], descriptor["source"])
+            self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(current["snapshot_id"], monthly["snapshot_id"])
+        self.assertEqual(current["traffic_samples"][0]["rx_bytes"], 17)
+        self.assertEqual(monthly["traffic_monthly"][0]["direct_rx_bytes"], 17)
+
     def test_wheel_verifier_checks_identity_exact_payload_and_single_wheel(self) -> None:
+        descriptor = "fwrouter_api/adapters/metrics/test.json"
+        dns = "fwrouter_api/adapters/dns_events/test.json"
         source_payload = {
+            dns: b'{"events_format":"dns_events_v1"}',
+            descriptor: b'{"schema_version":1}',
             "fwrouter_api/__init__.py": b"\"\"\"Synthetic package.\"\"\"\n",
             "fwrouter_api/module.py": b"VALUE = 'source'\n",
         }
@@ -1714,6 +2067,7 @@ class GateContractTests(unittest.TestCase):
                 (backend / "pyproject.toml").write_text(
                     '[project]\nname = "fwrouter-api"\nversion = "1.2.3"\n', encoding="utf-8")
                 for relative, content in source_payload.items():
+                    (backend / relative).parent.mkdir(parents=True, exist_ok=True)
                     (backend / relative).write_bytes(content)
                 wheel_dir = root / "wheels"
                 wheel_dir.mkdir()
@@ -1729,6 +2083,16 @@ class GateContractTests(unittest.TestCase):
         self.assertTrue(summary["wheels"][0]["matches_current_source"])
 
         negative_cases = (
+            ("missing DNS adapter", lambda d: write_wheel(
+                d, "missing-dns.whl", payload={k: v for k, v in source_payload.items() if k != dns})),
+            ("missing adapter", lambda d: write_wheel(
+                d, "missing.whl", payload={k: v for k, v in source_payload.items() if k != descriptor})),
+            ("stale adapter", lambda d: write_wheel(
+                d, "stale.whl", payload={**source_payload, descriptor: b'{"schema_version":2}'})),
+            ("unexpected adapter", lambda d: write_wheel(
+                d, "extra.whl", payload={**source_payload, "fwrouter_api/adapters/metrics/extra.json": b"{}"})),
+            ("example in package", lambda d: write_wheel(
+                d, "example.whl", payload={**source_payload, "tests/fixtures/independent_metrics.py": b""})),
             ("wrong PyPI identity", lambda d: write_wheel(
                 d, "backend-0.2.4.1-py3-none-any.whl", name="backend", version="0.2.4.1")),
             ("stale payload", lambda d: write_wheel(
@@ -2475,17 +2839,92 @@ class GateContractTests(unittest.TestCase):
         self.assertEqual(124, code)
         self.assertLess(gate.time.monotonic() - start, 3)
 
+    def test_runner_drains_final_chunk_enqueued_just_after_wait_times_out(self) -> None:
+        # The reader publishes the last block and EOF between get() timing out
+        # and the main thread observing that the child and reader have exited.
+        proc = mock.Mock()
+        proc.poll.return_value = proc.wait.return_value = 0
+        chunks = mock.Mock()
+        chunks.get.side_effect = [gate.queue.Empty(), b'{"reason":"invalid_json"}', None]
+        with (
+            mock.patch.object(gate.queue, "Queue", return_value=chunks),
+            mock.patch.object(gate.subprocess, "Popen", return_value=proc),
+            mock.patch.object(gate.threading, "Thread") as thread,
+        ):
+            thread.return_value.is_alive.return_value = False
+            result = gate.run_process(["synthetic-runner"], timeout=5, output_limit=1024)
+        self.assertEqual((0, '{"reason":"invalid_json"}', False), result)
+
+    def test_runner_enforces_shutdown_deadlines_without_empty_output_queue(self) -> None:
+        for timeout, block_size, stop_code, capped, first_stop in (
+            (2, 24, 124, True, 2),   # Output exceeds the cap after timeout.
+            (20, 24, 125, True, 3),  # Output exceeds the cap before timeout.
+            (2, 1, 124, False, 2),   # Timeout alone with continuing output.
+        ):
+            with self.subTest(timeout=timeout, block_size=block_size):
+                output_limit = 64
+                blocks: list[bytes] = []
+                terminations: list[tuple[int, bool]] = []
+                proc = SimpleNamespace(stdout=mock.Mock(), wait=mock.Mock(return_value=-9))
+
+                def receive(*, timeout):
+                    self.assertLess(len(blocks), 12, "runner kept draining after its shutdown deadline")
+                    block = bytes([ord("a") + len(blocks)]) * block_size
+                    blocks.append(block)
+                    return block
+
+                def terminate(target, force=False):
+                    self.assertIs(target, proc)
+                    terminations.append((len(blocks), force))
+
+                with (
+                    mock.patch.object(gate, "os", SimpleNamespace(name="posix")),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: len(blocks))),
+                    mock.patch.object(gate.queue, "Queue", return_value=SimpleNamespace(get=receive)),
+                    mock.patch.object(gate.subprocess, "Popen", return_value=proc),
+                    mock.patch.object(gate.threading, "Thread"),
+                    mock.patch.object(gate, "_terminate_process_group", side_effect=terminate),
+                ):
+                    code, output, exceeded = gate.run_process(["synthetic-runner"], timeout, output_limit)
+
+                self.assertEqual(stop_code, code)
+                self.assertIs(exceeded, capped)
+                self.assertEqual([(first_stop, False), (first_stop + 5, True), (first_stop + 7, True)], terminations)
+                self.assertLessEqual(len(output.encode()), output_limit)
+                if capped:
+                    self.assertIn("\n...[bounded output omitted]...\n", output)
+                    self.assertTrue(output.startswith(blocks[0][:1].decode()))
+                    self.assertTrue(output.endswith(blocks[-1][-1:].decode()))
+                else:
+                    self.assertEqual(b"".join(blocks).decode(), output)
+
+                with (
+                    mock.patch.object(gate, "validate_python_paths"),
+                    mock.patch.object(gate, "ruff_executable", return_value=("synthetic-ruff", None)),
+                    mock.patch.object(gate, "clean_test_environment", return_value={}),
+                    mock.patch.object(gate, "time", SimpleNamespace(monotonic=lambda: 0)),
+                    mock.patch.object(gate, "run_process", return_value=(code, output, exceeded)),
+                ):
+                    for check, scope in (
+                        (gate.check_ruff_paths, ""),
+                        (gate.check_ruff_paths_batched, "aggregate "),
+                    ):
+                        problems = check(["synthetic.py"], Path("synthetic"), rules="F821", label="F821")
+                        expected = scope + ("30 second timeout" if stop_code == 124 else "output bound")
+                        self.assertEqual(1, len(problems))
+                        self.assertIn(expected, problems[0])
+
     def test_clean_runner_environment_drops_inherited_secrets_and_test_selection_overrides(self) -> None:
         import os
         with tempfile.TemporaryDirectory() as temp:
             with mock.patch.dict(os.environ, {
-                "FWROUTER_STEALTHSURF_API_KEY": "do-not-forward",
+                "FWROUTER_EXAMPLE_API_KEY": "do-not-forward",
                 "HTTP_PROXY": "http://user:pass@example.invalid",
                 "AWS_SECRET_ACCESS_KEY": "do-not-forward",
                 "PYTHONPATH": "/opt/fwrouter-api",
             }):
                 env = gate.clean_test_environment(Path(temp))
-        self.assertNotIn("FWROUTER_STEALTHSURF_API_KEY", env)
+        self.assertNotIn("FWROUTER_EXAMPLE_API_KEY", env)
         self.assertNotIn("HTTP_PROXY", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("PYTHONPATH", env)

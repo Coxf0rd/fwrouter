@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fwrouter_api.adapters import mihomo as mihomo_module
+from fwrouter_api.adapters import mihomo_http as mihomo_module
 from fwrouter_api.adapters.mihomo import MihomoHttpAdapter
 from fwrouter_api.services import mihomo_config_yaml
 

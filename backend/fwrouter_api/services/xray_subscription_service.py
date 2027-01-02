@@ -9,8 +9,10 @@ import stat
 import tempfile as tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
+
+from fwrouter_api.adapters.managed_components import managed_component_available
 
 # Canonical implementations; historical coordinator names remain compatibility seams.
 from fwrouter_api.services import xray_profile_planning as _d2_xray_profile_planning
@@ -19,12 +21,12 @@ from fwrouter_api.services.xray_profile_planning import (
     prepare_profile_bindings as _prospective_profile_bindings,
 )
 from fwrouter_api.services import xray_generation_observation as _d2_xray_generation_observation
+_generation_admission_source_fingerprint = _d2_xray_generation_observation.generation_admission_source_fingerprint
+_generation_admission_core_runtime_fingerprint = _d2_xray_generation_observation.generation_core_runtime_fingerprint
+_generation_admission_runtime_fences_match = _d2_xray_generation_observation.generation_runtime_fences_match
 from fwrouter_api.services.xray_generation_observation import (
     generation_source_fingerprint as _generation_source_fingerprint,
-    legacy_admission_source_fingerprint as _legacy_admission_source_fingerprint,
-    legacy_core_runtime_fingerprint as _legacy_admission_core_runtime_fingerprint,
-    legacy_core_unavailable_reason as _legacy_admission_core_unavailable_reason,
-    legacy_runtime_fences_match as _legacy_admission_runtime_fences_match,
+    generation_core_unavailable_reason as _generation_admission_core_unavailable_reason,
     fixed_routing_projection as _fixed_xray_routing_projection,
     fixed_routing_snapshot_matches as _fixed_xray_routing_snapshot_matches,
     capture_ordinary_fixed_context as _capture_ordinary_fixed_xray_context,
@@ -33,9 +35,9 @@ from fwrouter_api.services.xray_generation_observation import (
     verify_generation_selection as _verify_generation_selection_readback,
     ordinary_fixed_checkpoint_context_matches as _ordinary_fixed_checkpoint_context_matches,
 )
-_legacy_admission_core_runtime_snapshot = _d2_xray_generation_observation.legacy_core_runtime_snapshot
-_collect_legacy_admission_core_native_proof = _d2_xray_generation_observation.collect_core_native_proof
-_legacy_admission_runtime_fence_facts = _d2_xray_generation_observation.legacy_runtime_fence_facts
+_generation_admission_core_runtime_snapshot = _d2_xray_generation_observation.generation_core_runtime_snapshot
+_collect_generation_admission_core_native_proof = _d2_xray_generation_observation.collect_core_native_proof
+_generation_admission_runtime_fence_facts = _d2_xray_generation_observation.generation_runtime_fence_facts
 _ordinary_fixed_xray_context_matches = _d2_xray_generation_observation.ordinary_fixed_context_matches
 from fwrouter_api.services import xray_generation_views as _d2_xray_generation_views
 from fwrouter_api.services.xray_generation_views import (
@@ -48,9 +50,9 @@ from fwrouter_api.services.xray_generation_views import (
 )
 _supersession_alias_owns = _d2_xray_generation_views.supersession_alias_owns
 from fwrouter_api.services import xray_generation_staging as _d2_xray_generation_staging
+_collect_inventory_native_proof = _d2_xray_generation_staging.collect_inventory_proof
 from fwrouter_api.services.xray_generation_staging import (
     prepare_native_candidates as _stage_profile_native_candidates,
-    collect_legacy_inventory_proof as _collect_legacy_inventory_native_proof,
     validate_mihomo_preimage as _validate_rollback_mihomo_preimage,
 )
 _safe_mihomo_input_context_summary = _d2_xray_generation_staging.summarize_input_context
@@ -68,14 +70,15 @@ from fwrouter_api.services.module_attribute_aliases import (
 from fwrouter_api.services import xray_generation_fingerprint as xray_generation_fingerprint
 _xray_generation_fingerprint = xray_generation_fingerprint
 from fwrouter_api.services.xray_admission_config_proof import (
-    _legacy_mihomo_candidate_matches as _legacy_mihomo_candidate_matches,
-    _legacy_xray_candidate_matches_active as _legacy_xray_candidate_matches_active,
+    _mihomo_candidate_matches as _mihomo_candidate_matches,
+    _xray_candidate_matches_active as _xray_candidate_matches_active,
 )
 from fwrouter_api.services.xray_generation_checkpoint import (
-    _AdmissionFenceView,
+    _AdmissionFenceView as _AdmissionFenceView,
+    generation_checkpoint_state,
     _checkpoint_operation_mode,
     _checkpoint_selection_for_recovery,
-    _legacy_admission_checkpoint_payload,
+    _generation_admission_checkpoint_payload,
     _xray_generation_checkpoint_path,
 )
 from fwrouter_api.services.xray_generation_fingerprint import (
@@ -185,60 +188,50 @@ def _vpn_auto_xray_client_email(server_id: str) -> str:
     return f"vpn-auto-{digest}@fwrouter.local"
 
 
-def _admit_legacy_profile_witness(
-    *, server_id: str, stored_raw: dict[str, Any], profile: dict[str, Any],
-    expected_provenance: dict[str, Any],
-) -> bool:
-    """Prove a schema-24 JSON-profile target from its exact stored raw projection.
+def _projected_credentials(
+    connection: sqlite3.Connection, *, active_only: bool = False,
+    native_clients: list[Any] | None = None,
+) -> dict[str, str]:
+    """Read canonical credentials before first retention, preferring local records."""
+    from fwrouter_api.services.subscription_node_identity import IdentityConflict
 
-    Older rows predate persisted profile provenance. Reparse the operator's
-    canonical witness with the current pure parser and require its complete
-    normalized proxy projection to match the stored row. Only the two fields
-    introduced for this migration flow may be absent/ignored.
-    """
-    if not isinstance(profile, dict) or server_id != "sub:" + str(expected_provenance.get("content") or ""):
-        return False
-    marker = stored_raw.get("_fwrouter_identity_migration_required")
-    if marker is not None and marker is not True:
-        return False
-    if (
-        stored_raw.get("_fwrouter_raw_identity_sha256") != expected_provenance.get("content")
-        or stored_raw.get("_fwrouter_parser_format") != "json_profile"
-        or stored_raw.get("_fwrouter_server_id") != server_id
-    ):
-        return False
-    try:
-        from fwrouter_api.adapters.subscription import _servers_from_json_profile
-
-        parsed_servers, _diagnostics = _servers_from_json_profile(profile)
-    except Exception:
-        return False
-    if len(parsed_servers) != 1:
-        return False
-    parsed = parsed_servers[0]
-    if (
-        parsed.server_id != server_id
-        or parsed.parser_format != "json_profile"
-        or hashlib.sha256(str(parsed.raw_identity or "").encode("utf-8")).hexdigest()
-        != expected_provenance.get("content")
-        or parsed.raw.get("_fwrouter_profile_provenance") != expected_provenance
-    ):
-        return False
-    expected_raw = dict(parsed.raw)
-    expected_raw.pop("_fwrouter_profile_provenance", None)
-    expected_raw.pop("_fwrouter_identity_migration_required", None)
-    normalized_stored = dict(stored_raw)
-    normalized_stored.pop("_fwrouter_profile_provenance", None)
-    normalized_stored.pop("_fwrouter_identity_migration_required", None)
-    return normalized_stored == expected_raw
+    persisted: dict[str, str] = {}
+    query = (
+        "SELECT json_extract(metadata_json, '$.detail.email') AS email, "
+        "json_extract(metadata_json, '$.detail.client_uuid') AS client_uuid "
+        "FROM subjects WHERE implementation_kind='xray' AND is_deleted=0"
+    )
+    if active_only:
+        query += " AND is_active=1"
+    for row in connection.execute(query):
+        if not row["email"]:
+            continue
+        if not isinstance(row["client_uuid"], str) or not row["client_uuid"].strip():
+            raise IdentityConflict("IDENTITY_LOCAL_PROJECTION_INVALID")
+        email, value = str(row["email"]), str(row["client_uuid"])
+        if email in persisted and persisted[email] != value:
+            raise IdentityConflict("IDENTITY_LOCAL_PROJECTION_CONFLICT")
+        persisted[email] = value
+    native: dict[str, str] = {}
+    for client in native_clients or ():
+        email = str(getattr(client, "email", "") or "")
+        value = str(getattr(client, "client_uuid", "") or "")
+        if not email or email in persisted:
+            continue
+        if not value:
+            raise IdentityConflict("IDENTITY_NATIVE_PROJECTION_INVALID")
+        if email in native and native[email] != value:
+            raise IdentityConflict("IDENTITY_NATIVE_PROJECTION_CONFLICT")
+        native[email] = value
+    return persisted | native
 
 
 def _prepare_durable_profile_credentials(*, include_vpn_auto: bool,
-                                         legacy_native_clients: list[Any] | None = None) -> dict[str, Any]:
+                                         native_clients: list[Any] | None = None) -> dict[str, Any]:
     """Persist credential intent before taking the generation source fence.
 
-    Adopt local durable identities, never the possibly partially applied native
-    candidate. Each node's original legacy seed is retained after aliasing.
+    Retain existing credentials (including revoked ones). For new entries,
+    prefer the local projection to a possibly partially applied candidate.
     """
     if not xray_writer_guard_is_held():
         raise RuntimeError("XRAY_IDENTITY_WRITER_REQUIRED")
@@ -290,30 +283,14 @@ def _prepare_durable_profile_credentials(*, include_vpn_auto: bool,
             "SELECT c.token FROM subscription_clients c JOIN subscription_accounts a "
             "ON a.account_id=c.account_id WHERE c.enabled=1 AND a.enabled=1 ORDER BY c.token"
         )]
-        persisted: dict[str, str] = {}
-        for row in connection.execute(
-            "SELECT json_extract(metadata_json, '$.detail.email') AS email, "
-            "COALESCE(json_extract(metadata_json, '$.detail.client_uuid'), "
-            "json_extract(metadata_json, '$.detail.client_id')) AS client_uuid "
-            "FROM subjects WHERE implementation_kind='xray' AND is_deleted=0"
-        ):
-            if not row["email"] or not row["client_uuid"]:
-                continue
-            email, value = str(row["email"]), str(row["client_uuid"])
-            if email in persisted and persisted[email] != value:
-                raise IdentityConflict("IDENTITY_LOCAL_PROJECTION_CONFLICT")
-            persisted[email] = value
-        native_by_email: dict[str, str] = {}
-        for client in legacy_native_clients or []:
-            email = str(getattr(client, "email", "") or "")
-            value = str(getattr(client, "client_uuid", "") or getattr(client, "client_id", "") or "")
-            if not email or not value or email in persisted:
-                continue
-            if email in native_by_email and native_by_email[email] != value:
-                raise IdentityConflict("IDENTITY_NATIVE_PROJECTION_CONFLICT")
-            native_by_email[email] = value
-        for email, value in native_by_email.items():
-            persisted.setdefault(email, value)
+        projection: dict[str, str] | None = None
+
+        def initial_uuid(email: str) -> str | None:
+            nonlocal projection
+            if projection is None:
+                projection = _projected_credentials(connection, native_clients=native_clients)
+            return projection.get(email)
+
         origins: dict[str, str] = {}
         active_identity_owners: dict[str, str] = {}
         for server in [*servers, *auto_servers]:
@@ -331,24 +308,20 @@ def _prepare_durable_profile_credentials(*, include_vpn_auto: bool,
             for server in servers:
                 server_id = str(server["server_id"])
                 if server_id in retained:
-                    if retained[server_id]["revoked"]:
-                        continue
                     continue
                 origin = origins[server_id]
                 email = _subscription_email(token, origin)
                 retain_credentials(connection, scope="subscription:" + token, server_id=server_id,
                                    client_email=email,
-                                   client_uuid=persisted.get(email) or _subscription_uuid(token, origin))
+                                   client_uuid=initial_uuid(email) or _subscription_uuid(token, origin))
         retained_auto = credentials_for_scope(connection, "vpn-auto")
         for server in auto_servers:
             server_id = str(server["server_id"])
             if server_id in retained_auto:
-                if retained_auto[server_id]["revoked"]:
-                    continue
                 continue
             email = _vpn_auto_xray_client_email(origins[server_id])
             retain_credentials(connection, scope="vpn-auto", server_id=server_id,
-                               client_email=email, client_uuid=persisted.get(email) or str(uuid4()))
+                               client_email=email, client_uuid=initial_uuid(email) or str(uuid4()))
         journal["identities"] = [
             dict(row) for row in connection.execute(
                 "SELECT * FROM subscription_node_identities ORDER BY identity_id"
@@ -497,189 +470,6 @@ def _discard_unapplied_profile_identity_intent(
         return {"ok": True, "removed": len(identities) + len(aliases) + len(credentials)}
     except Exception:
         return {"ok": False, "reason": "compensation_error"}
-
-
-@xray_writer_guarded
-def migrate_subscription_profile_identities(
-    mappings: list[dict[str, Any]], *, expected_selection_revision: int | None = None,
-    expected_identity_digest: str | None = None, apply: bool = False,
-    expected_plan_sha256: str | None = None, checkpoint_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Preview or install reviewed identity continuity without native changes.
-
-    Preview is rollback-only. Apply requires the exact digest returned by a
-    preview so source ownership, identity preimage, and selection revision are
-    revalidated under the shared writer reservation.
-    """
-    from fwrouter_api.services.subscription_node_identity import (
-        migrate_profile_identity, retain_credentials, origin_server_id_for_server,
-        credentials_for_scope, IdentityConflict, canonical_digest, profile_provenance,
-    )
-    from fwrouter_api.services.subscription_profiles import _subscription_email
-    from fwrouter_api.services.vpn_auto_selection_state import (
-        read_selection_revision, advance_selection_revision,
-    )
-    if not mappings or len(mappings) > 256:
-        raise IdentityConflict("IDENTITY_MIGRATION_MANIFEST_INVALID")
-    if checkpoint_sha256 is not None and (
-        len(checkpoint_sha256) != 64 or any(char not in "0123456789abcdef" for char in checkpoint_sha256)
-    ):
-        raise IdentityConflict("IDENTITY_MIGRATION_CHECKPOINT_DIGEST_INVALID")
-    from fwrouter_api.db.connection import get_db_path
-    from fwrouter_api.db.schema_state import EXPECTED_SCHEMA_VERSION, inspect_database_schema
-    db_path = get_db_path()
-    if not db_path.is_file():
-        raise IdentityConflict("IDENTITY_DATABASE_UNAVAILABLE")
-    schema_connection = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
-    schema_connection.row_factory = sqlite3.Row
-    try:
-        schema_state = inspect_database_schema(schema_connection)
-    finally:
-        schema_connection.close()
-    if schema_state.get("actual_schema_version") != EXPECTED_SCHEMA_VERSION:
-        raise IdentityConflict("IDENTITY_SCHEMA_UPGRADE_REQUIRED")
-    checkpoint_path = _xray_generation_checkpoint_path(_xray_adapter())
-    if checkpoint_path.exists() and checkpoint_sha256 is None:
-        raise IdentityConflict("IDENTITY_MIGRATION_CHECKPOINT_DIGEST_REQUIRED")
-    if checkpoint_sha256 is not None and not checkpoint_path.is_file():
-        raise IdentityConflict("IDENTITY_MIGRATION_CHECKPOINT_UNAVAILABLE")
-    if checkpoint_sha256 is not None:
-        try:
-            actual_checkpoint_sha256 = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise IdentityConflict("IDENTITY_MIGRATION_CHECKPOINT_UNAVAILABLE") from exc
-        if actual_checkpoint_sha256 != checkpoint_sha256:
-            raise IdentityConflict("IDENTITY_MIGRATION_CHECKPOINT_STALE")
-    old_ids = [str(item.get("old_server_id") or "") for item in mappings]
-    new_ids = [str(item.get("new_server_id") or "") for item in mappings]
-    if len(set(old_ids)) != len(old_ids) or len(set(new_ids)) != len(new_ids):
-        raise IdentityConflict("IDENTITY_MIGRATION_AMBIGUOUS")
-    with db_session() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        current_revision = read_selection_revision(connection)
-        persisted: dict[str, str] = {}
-        for row in connection.execute(
-            "SELECT json_extract(metadata_json, '$.detail.email') AS email, "
-            "COALESCE(json_extract(metadata_json, '$.detail.client_uuid'), "
-            "json_extract(metadata_json, '$.detail.client_id')) AS client_uuid "
-            "FROM subjects WHERE implementation_kind='xray' AND is_deleted=0 AND is_active=1"
-        ):
-            if row["email"] and row["client_uuid"]:
-                email, value = str(row["email"]), str(row["client_uuid"])
-                if email in persisted and persisted[email] != value:
-                    raise IdentityConflict("IDENTITY_LOCAL_PROJECTION_CONFLICT")
-                persisted[email] = value
-        identity_digest = canonical_digest(sorted((value, key) for key, value in persisted.items()))
-        if expected_selection_revision is not None and current_revision != expected_selection_revision:
-            raise IdentityConflict("IDENTITY_MIGRATION_SELECTION_STALE")
-        if expected_identity_digest is not None and identity_digest != expected_identity_digest:
-            raise IdentityConflict("IDENTITY_MIGRATION_PREIMAGE_STALE")
-        source_preimage = {
-            "identities": [dict(row) for row in connection.execute(
-                "SELECT * FROM subscription_node_identities ORDER BY identity_id")],
-            "aliases": [dict(row) for row in connection.execute(
-                "SELECT * FROM subscription_node_aliases ORDER BY server_id")],
-            "credentials": [dict(row) for row in connection.execute(
-                "SELECT * FROM subscription_node_credentials ORDER BY scope, identity_id")],
-            "credential_history": [dict(row) for row in connection.execute(
-                "SELECT * FROM subscription_node_credential_history ORDER BY client_uuid")],
-            "memberships": [dict(row) for row in connection.execute(
-                "SELECT source_id, server_id, is_active FROM subscription_server_memberships "
-                "ORDER BY source_id, server_id")],
-            "servers": [dict(row) for row in connection.execute(
-                "SELECT server_id, inventory_state, raw_json FROM servers ORDER BY server_id")],
-        }
-        plan_sha256 = canonical_digest({
-            "manifest_sha256": canonical_digest(mappings),
-            "selection_revision": current_revision,
-            "identity_preimage_sha256": identity_digest,
-            "source_preimage_sha256": canonical_digest(source_preimage),
-            "checkpoint_sha256": checkpoint_sha256,
-        })
-        if apply and not expected_plan_sha256:
-            raise IdentityConflict("IDENTITY_MIGRATION_PLAN_DIGEST_REQUIRED")
-        if expected_plan_sha256 is not None and expected_plan_sha256 != plan_sha256:
-            raise IdentityConflict("IDENTITY_MIGRATION_PLAN_STALE")
-        tokens = [str(row["token"]) for row in connection.execute(
-            "SELECT c.token FROM subscription_clients c JOIN subscription_accounts a "
-            "ON a.account_id=c.account_id WHERE c.enabled=1 AND a.enabled=1 ORDER BY c.token"
-        )]
-        changed = 0
-        inventory_changed = False
-        for item in mappings:
-            old_id = str(item["old_server_id"])
-            origin_id = origin_server_id_for_server(connection, old_id)
-            target_id = str(item["new_server_id"])
-            target_row = connection.execute(
-                "SELECT raw_json, inventory_state FROM servers WHERE server_id=?", (target_id,),
-            ).fetchone()
-            if not target_row or target_row["inventory_state"] != "active":
-                raise IdentityConflict("IDENTITY_MIGRATION_SERVER_UNAVAILABLE")
-            target_raw = json.loads(target_row["raw_json"] or "{}")
-            expected_provenance = profile_provenance(item["new_profile"])
-            if "_fwrouter_profile_provenance" in target_raw:
-                if target_raw.get("_fwrouter_profile_provenance") != expected_provenance:
-                    raise IdentityConflict("IDENTITY_MIGRATION_STORED_WITNESS_MISMATCH")
-            else:
-                if not _admit_legacy_profile_witness(
-                    server_id=target_id, stored_raw=target_raw,
-                    profile=item["new_profile"], expected_provenance=expected_provenance,
-                ):
-                    raise IdentityConflict("IDENTITY_MIGRATION_STORED_WITNESS_MISMATCH")
-            for scope, email in [
-                *(("subscription:" + token, _subscription_email(token, origin_id)) for token in tokens),
-                ("vpn-auto", _vpn_auto_xray_client_email(origin_id)),
-            ]:
-                retained_scope = credentials_for_scope(connection, scope)
-                existing = retained_scope.get(old_id)
-                if existing and existing["revoked"]:
-                    continue
-                if email not in persisted:
-                    raise IdentityConflict("IDENTITY_MIGRATION_CREDENTIAL_PREIMAGE_MISSING")
-                retain_credentials(connection, scope=scope, server_id=old_id,
-                                   client_uuid=persisted[email], client_email=email)
-            prior = connection.execute("SELECT identity_id FROM subscription_node_aliases WHERE server_id=?",
-                                       (str(item["new_server_id"]),)).fetchone()
-            migrate_profile_identity(
-                connection, old_server_id=old_id, new_server_id=str(item["new_server_id"]),
-                old_profile=item["old_profile"], new_profile=item["new_profile"],
-                expected_revision=int(item["expected_identity_revision"]),
-                allow_profile_change=True,
-                operator_plan_sha256=plan_sha256,
-                checkpoint_sha256=checkpoint_sha256,
-            )
-            target_raw.pop("_fwrouter_identity_migration_required", None)
-            target_raw["_fwrouter_profile_provenance"] = expected_provenance
-            target_raw_json = json.dumps(
-                target_raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-            )
-            inventory_changed = inventory_changed or target_raw_json != str(target_row["raw_json"] or "")
-            connection.execute(
-                "UPDATE servers SET raw_json=? WHERE server_id=? AND inventory_state='active'",
-                (target_raw_json, target_id),
-            )
-            changed += int(prior is None)
-        revision = current_revision
-        if changed:
-            revision = advance_selection_revision(connection, expected_revision=current_revision)
-            if revision is None:
-                raise IdentityConflict("IDENTITY_MIGRATION_SELECTION_STALE")
-        if apply and inventory_changed:
-            # The reviewed migration changes exact raw_json bytes covered by
-            # the inventory digest. Advance its admission marker in this same
-            # transaction, but never treat the new generation as applied.
-            from fwrouter_api.services.subscription import _write_subscription_inventory_candidate
-
-            _write_subscription_inventory_candidate(connection, force_pending=True)
-        if not apply:
-            connection.rollback()
-    return {"ok": True, "status": "applied" if apply else "dry_run",
-            "mappings_count": len(mappings), "changed_count": changed,
-            "preserved_identity_count": len(persisted), "selection_revision": revision,
-            "identity_preimage_sha256": identity_digest, "plan_sha256": plan_sha256,
-            "checkpoint_sha256": checkpoint_sha256,
-            "native_applied": False, "public_snapshots_changed": False,
-            "fresh_generation_required": True}
 
 
 def _is_subscription_profile_email(email: str) -> bool:
@@ -832,18 +622,20 @@ def _batch_materialize_xray_subject_bindings(
         subjects = connection.execute(
             """
             SELECT subject_id, alias,
-                   json_extract(metadata_json, '$.detail.client_id') AS client_id,
                    json_extract(metadata_json, '$.detail.client_uuid') AS client_uuid
             FROM subjects
             WHERE implementation_kind = 'xray' AND is_deleted = 0
             """
         ).fetchall()
-        subject_by_identity = {
-            str(value): row
-            for row in subjects
-            for value in (row["client_id"], row["client_uuid"])
-            if value
-        }
+        subject_by_identity = {}
+        for row in subjects:
+            credential = row["client_uuid"]
+            if not credential:
+                continue
+            if credential in subject_by_identity:
+                return {"ok": False, "stage": "profile_subject_lookup",
+                        "error_code": "XRAY_SUB_PROFILE_SUBJECT_AMBIGUOUS"}
+            subject_by_identity[credential] = row
         server_ids = {
             str(row["server_id"])
             for row in connection.execute(
@@ -853,9 +645,9 @@ def _batch_materialize_xray_subject_bindings(
             ).fetchall()
         }
         subject_ids = [
-            str(subject_by_identity[str(node.get("client_uuid") or node.get("client_id"))]["subject_id"])
+            str(subject_by_identity[str(node.get("client_uuid") or "")]["subject_id"])
             for node in nodes
-            if str(node.get("client_uuid") or node.get("client_id")) in subject_by_identity
+            if str(node.get("client_uuid") or "") in subject_by_identity
         ]
         existing_overrides = {}
         if subject_ids:
@@ -869,7 +661,7 @@ def _batch_materialize_xray_subject_bindings(
             }
         updated_aliases = inserted_overrides = updated_overrides = 0
         for node in nodes:
-            client_uuid = str(node.get("client_uuid") or node.get("client_id"))
+            client_uuid = str(node.get("client_uuid") or "")
             subject = subject_by_identity.get(client_uuid)
             if subject is None:
                 return {
@@ -1379,608 +1171,6 @@ def _atomic_write_private_checkpoint(path: Path, text: str) -> None:
             pass
 
 
-def _legacy_admission_checkpoint_parent_ready(path: Path) -> bool:
-    """Create a new private checkpoint parent safely, without following or chmodding it."""
-    parent = path.parent
-    try:
-        try:
-            before = parent.lstat()
-        except FileNotFoundError:
-            ancestor = parent.parent.lstat()
-            if not stat.S_ISDIR(ancestor.st_mode) or stat.S_ISLNK(ancestor.st_mode) or ancestor.st_uid != os.geteuid():
-                return False
-            try:
-                os.mkdir(parent, 0o700)
-            except FileExistsError:
-                pass
-            before = parent.lstat()
-        if (
-            not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(before.st_mode)
-            or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) & 0o077
-            or stat.S_IMODE(before.st_mode) & 0o700 != 0o700
-        ):
-            return False
-        descriptor = os.open(
-            parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-        try:
-            opened = os.fstat(descriptor)
-        finally:
-            os.close(descriptor)
-        after = parent.lstat()
-        return bool(
-            stat.S_ISDIR(opened.st_mode) and opened.st_uid == os.geteuid()
-            and stat.S_IMODE(opened.st_mode) & 0o077 == 0
-            and (before.st_dev, before.st_ino) == (opened.st_dev, opened.st_ino)
-            and (after.st_dev, after.st_ino) == (opened.st_dev, opened.st_ino)
-        )
-    except OSError:
-        return False
-
-
-_PROOF_ONLY_LEGACY_ADMISSION_CONFIRMATION = "PROOF_ONLY_LEGACY_ADMISSION"
-
-
-
-
-def _legacy_admission_durable_fences_match(
-    *, expected_digest: str, expected_source: str, selection_revision: int,
-    selection_decision_id: str | None, expected_status: str, expected_revision: int,
-    expected_core_runtime_fingerprint: str,
-) -> bool:
-    """Recheck the admission tuple in one immediate transaction before closure."""
-    try:
-        from fwrouter_api.services.subscription import _read_subscription_native_generation, _subscription_inventory_digest
-        from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
-        with db_session() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            digest, count = _subscription_inventory_digest(connection)
-            source = _legacy_admission_source_fingerprint(connection)
-            selection = read_selection_fence(connection)
-            generation = _read_subscription_native_generation(connection)
-            return bool(
-                digest == expected_digest and count > 0 and source == expected_source
-                and selection.get("revision") == selection_revision
-                and selection.get("decision_id") == selection_decision_id
-                and _legacy_admission_core_runtime_fingerprint(connection)
-                == expected_core_runtime_fingerprint
-                and _legacy_admission_core_unavailable_reason(connection) is None
-                and generation.get("status") == expected_status
-                and generation.get("candidate_digest") == expected_digest
-                and generation.get("candidate_revision") == expected_revision
-                and (expected_status != "verified" or (
-                    generation.get("verified_digest") == expected_digest
-                    and generation.get("verified_revision") == expected_revision
-                ))
-            )
-    except Exception:
-        return False
-
-
-def _publish_legacy_admission_mihomo_receipt(proof: dict[str, Any], operation_id: str) -> bool:
-    if not isinstance(proof, dict) or proof.get("mihomo_native_policy_match") is not True:
-        return False
-    try:
-        fence_view = _AdmissionFenceView(
-            proof_only_source_fingerprint=str(proof["source_fingerprint"]),
-            proof_only_core_runtime_fingerprint=str(proof["core_runtime_fingerprint"]),
-            proof_only_selection_revision=int(proof["selection_revision"]),
-            proof_only_selection_decision_id=proof.get("selection_decision_id"),
-            proof_only_selection_snapshot=proof["selection_snapshot"],
-            proof_only_routing_snapshot=proof["routing_snapshot"],
-            proof_only_xray_incarnation=str(proof["xray_runtime_incarnation"]),
-            proof_only_mihomo_incarnation=str(proof["mihomo_runtime_incarnation"]),
-            proof_only_xray_config_sha256=str(proof["xray_config_sha256"]),
-            proof_only_mihomo_config_sha256=str(proof["mihomo_config_sha256"]),
-            proof_only_mihomo_fingerprint_hash=str(proof["mihomo_fingerprint_hash"]),
-            proof_only_core_manifest_hash=str(proof["core_dataplane_proof"]["manifest_hash"]),
-            proof_only_core_apply_id=str(proof["core_dataplane_proof"]["apply_id"]),
-            proof_only_core_enforcement_level=str(proof["core_dataplane_proof"]["enforcement_level"]),
-            proof_only_core_live_mode=str(proof["core_dataplane_proof"]["live_global_mode"]),
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
-    return _publish_mihomo_udp_receipt_with_owner(
-        expected_mihomo_runtime=str(proof.get("mihomo_runtime_incarnation") or ""),
-        expected_mihomo_sha=str(proof.get("mihomo_config_sha256") or ""),
-        reconcile_reason="proof_only_legacy_admission",
-        operation_id=operation_id,
-        routing_snapshot=proof.get("routing_snapshot"),
-        owner_matches=lambda fingerprint_hash: (
-            fingerprint_hash == proof.get("mihomo_fingerprint_hash")
-            and _legacy_admission_source_fingerprint() == proof.get("source_fingerprint")
-            and _legacy_admission_runtime_fences_match(fence_view)
-        ),
-    )
-
-
-def _stale_proof_checkpoint_can_rebase(
-    checkpoint: dict[str, Any], generation: dict[str, Any], *, digest: str,
-    selection: dict[str, Any], require_native_proof: bool,
-) -> bool:
-    """Allow a fresh proof attempt only for the exact already-verified generation."""
-    revision = checkpoint.get("candidate_revision")
-    return bool(
-        require_native_proof
-        and checkpoint.get("operation_mode") == "proof_only_legacy_admission"
-        and checkpoint.get("require_native_proof") is True
-        and checkpoint.get("phase") in {"proof_started", "proof_complete"}
-        and checkpoint.get("candidate_digest") == digest
-        and type(revision) is int
-        and generation.get("status") == "verified"
-        and generation.get("candidate_digest") == digest
-        and generation.get("verified_digest") == digest
-        and generation.get("candidate_revision") == revision
-        and generation.get("verified_revision") == revision
-        and checkpoint.get("selection_revision") == selection.get("revision")
-        and checkpoint.get("selection_decision_id") == selection.get("decision_id")
-    )
-
-
-def admit_legacy_subscription_inventory(
-    *, expected_digest: str, operator_confirmation: str, require_native_proof: bool = False,
-) -> dict[str, Any]:
-    """Explicitly admit an unmarked legacy inventory after fresh native proof.
-
-    Generic startup/recovery does not invoke this operation. It is intentionally
-    operator-confirmed, exact-digest-bound, and unable to mutate providers,
-    credentials, or native runtime. Failures retain the private owner checkpoint
-    so only this same explicit operation can retry.
-    """
-    import re
-    if operator_confirmation != _PROOF_ONLY_LEGACY_ADMISSION_CONFIRMATION:
-        return {"ok": False, "status": "blocked", "reason": "operator_confirmation_required"}
-    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
-        return {"ok": False, "status": "blocked", "reason": "inventory_digest_invalid"}
-    try:
-        with xray_writer_guard(timeout_seconds=30.0):
-            adapter = _xray_adapter()
-            checkpoint_path = _xray_generation_checkpoint_path(adapter)
-            from fwrouter_api.services.subscription import (
-                SUBSCRIPTION_NATIVE_GENERATION_KEY, _read_subscription_native_generation,
-                _subscription_inventory_digest, _write_subscription_inventory_candidate,
-                _claim_subscription_inventory_admission, _promote_subscription_inventory_generation,
-            )
-            from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
-            with db_session() as connection:
-                from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
-                if _admission_fixed_workflow_pending(connection):
-                    return {"ok": False, "status": "blocked", "reason": "fixed_server_workflow_pending"}
-                digest, count = _subscription_inventory_digest(connection)
-                state = _read_subscription_native_generation(connection)
-                marker_row = connection.execute(
-                    "SELECT value_json FROM settings WHERE key=?", (SUBSCRIPTION_NATIVE_GENERATION_KEY,),
-                ).fetchone()
-                source_fingerprint = _legacy_admission_source_fingerprint(connection)
-                selection = read_selection_fence(connection)
-                core_unavailable = _legacy_admission_core_unavailable_reason(connection)
-                if digest != expected_digest or count <= 0:
-                    return {"ok": False, "status": "blocked", "reason": "inventory_digest_mismatch"}
-                if core_unavailable is not None:
-                    return {"ok": False, "status": "blocked", "reason": core_unavailable}
-                if require_native_proof and state.get("status") != "verified":
-                    return {"ok": False, "status": "blocked", "reason": "native_proof_refresh_requires_verified_generation"}
-
-            checkpoint_entry_exists = checkpoint_path.exists() or checkpoint_path.is_symlink()
-            checkpoint = _legacy_admission_checkpoint_payload(checkpoint_path) if checkpoint_entry_exists else None
-            if checkpoint_entry_exists and checkpoint is None:
-                return {"ok": False, "status": "blocked", "reason": "checkpoint_unverifiable"}
-            if checkpoint is not None:
-                checkpoint_requires_native_proof = checkpoint.get("require_native_proof", False)
-                if type(checkpoint_requires_native_proof) is not bool:
-                    return {"ok": False, "status": "blocked", "reason": "checkpoint_unverifiable"}
-                if checkpoint_requires_native_proof is not require_native_proof:
-                    return {"ok": False, "status": "blocked", "reason": "checkpoint_proof_requirement_mismatch"}
-                if checkpoint.get("candidate_digest") != expected_digest:
-                    return {"ok": False, "status": "blocked", "reason": "checkpoint_inventory_mismatch"}
-                if checkpoint.get("source_fingerprint") != source_fingerprint:
-                    if not _stale_proof_checkpoint_can_rebase(
-                        checkpoint, state, digest=expected_digest, selection=selection,
-                        require_native_proof=require_native_proof,
-                    ):
-                        return {"ok": False, "status": "blocked", "reason": "legacy_admission_fence_changed"}
-                    # Preserve the completed attempt as evidence, then let the
-                    # existing proof path capture current source/runtime state.
-                    checkpoint_raw = checkpoint_path.read_bytes()
-                    _archive_checkpoint_exact(checkpoint_path, hashlib.sha256(checkpoint_raw).hexdigest())
-                    checkpoint = {
-                        "schema": 1,
-                        "operation_mode": "proof_only_legacy_admission",
-                        "operation_id": uuid4().hex,
-                        "phase": "proof_started",
-                        "candidate_digest": expected_digest,
-                        "candidate_revision": checkpoint["candidate_revision"],
-                        "source_fingerprint": source_fingerprint,
-                        "selection_revision": selection.get("revision"),
-                        "selection_decision_id": selection.get("decision_id"),
-                        "created_at": time.time(),
-                        "require_native_proof": True,
-                    }
-                    _atomic_write_private_checkpoint(
-                        checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-                    )
-                if checkpoint.get("selection_revision") != selection.get("revision") or checkpoint.get(
-                    "selection_decision_id"
-                ) != selection.get("decision_id"):
-                    return {"ok": False, "status": "blocked", "reason": "selection_fence_changed"}
-                expected_revision = checkpoint["candidate_revision"]
-                if state.get("status") == "pending" and (
-                    state.get("candidate_digest") != expected_digest
-                    or state.get("candidate_revision") != expected_revision
-                ):
-                    return {"ok": False, "status": "blocked", "reason": "inventory_generation_stale"}
-                if state.get("status") == "verified" and (
-                    state.get("candidate_digest") != expected_digest
-                    or state.get("candidate_revision") != expected_revision
-                    or state.get("verified_digest") != expected_digest
-                    or state.get("verified_revision") != expected_revision
-                ):
-                    return {"ok": False, "status": "blocked", "reason": "inventory_generation_stale"}
-                if state.get("status") not in {"unknown", "pending", "verified"}:
-                    return {"ok": False, "status": "blocked", "reason": "inventory_generation_unexpected"}
-            else:
-                if marker_row is not None:
-                    # Pending/unknown markers and malformed state are owned by
-                    # their existing lifecycle; admission cannot appropriate it.
-                    # A verified exact marker may be re-proved idempotently.
-                    if not (
-                        state.get("status") == "verified"
-                        and state.get("candidate_digest") == expected_digest
-                        and state.get("verified_digest") == expected_digest
-                        and type(state.get("candidate_revision")) is int
-                        and state.get("candidate_revision") == state.get("verified_revision")
-                    ):
-                        return {"ok": False, "status": "blocked", "reason": "generation_marker_already_present"}
-                    candidate_revision = int(state["candidate_revision"])
-                else:
-                    if state.get("status") != "unknown" or state.get("reason") != "verified_generation_missing":
-                        return {"ok": False, "status": "blocked", "reason": "legacy_inventory_not_admissible"}
-                    candidate_revision = 1
-                checkpoint = {
-                    "schema": 1,
-                    "operation_mode": "proof_only_legacy_admission",
-                    "operation_id": uuid4().hex,
-                    "phase": "proof_started",
-                    "candidate_digest": expected_digest,
-                    "candidate_revision": candidate_revision,
-                    "source_fingerprint": source_fingerprint,
-                    "selection_revision": selection.get("revision"),
-                    "selection_decision_id": selection.get("decision_id"),
-                    "created_at": time.time(),
-                }
-                if require_native_proof:
-                    checkpoint["require_native_proof"] = True
-                if not _legacy_admission_checkpoint_parent_ready(checkpoint_path):
-                    return {"ok": False, "status": "blocked", "reason": "checkpoint_directory_untrusted"}
-                _atomic_write_private_checkpoint(
-                    checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-                )
-            assert checkpoint is not None
-            required_truths = (
-                "xray_config_match", "xray_loaded_users_match", "xray_bindings_match",
-                "xray_modes_match", "core_selection_match", "mihomo_candidate_match",
-                "mihomo_native_policy_match", "core_native_policy_match",
-            )
-
-            def collect_current_proof() -> tuple[dict[str, Any] | None, str | None]:
-                current_proof = _collect_legacy_inventory_native_proof(
-                    adapter, expected_digest=expected_digest,
-                    source_fingerprint=source_fingerprint, checkpoint_path=checkpoint_path,
-                )
-                if (current_proof.get("ok") is not True
-                        or any(current_proof.get(key) is not True for key in required_truths)):
-                    reason = current_proof.get("reason")
-                    return None, reason if isinstance(reason, str) else "native_proof_incomplete"
-                if current_proof.get("source_fingerprint") != source_fingerprint:
-                    return None, "legacy_admission_fence_changed"
-                current_selection = _capture_generation_auto_selection()
-                if (current_selection.get("selection_revision") != checkpoint.get("selection_revision")
-                        or current_selection.get("selection_decision_id") != checkpoint.get("selection_decision_id")):
-                    return None, "selection_fence_changed"
-                with db_session() as connection:
-                    current_inventory_digest, current_inventory_count = _subscription_inventory_digest(connection)
-                    current_source_fingerprint = _legacy_admission_source_fingerprint(connection)
-                    core_unavailable = _legacy_admission_core_unavailable_reason(connection)
-                    current_core_runtime_fingerprint = _legacy_admission_core_runtime_fingerprint(connection)
-                    current_generation = _read_subscription_native_generation(connection)
-                if (current_inventory_digest != expected_digest or current_inventory_count <= 0
-                        or current_source_fingerprint != source_fingerprint or core_unavailable is not None
-                        or current_core_runtime_fingerprint != current_proof.get("core_runtime_fingerprint")):
-                    return None, "legacy_admission_fence_changed"
-                generation_status = current_generation.get("status")
-                if generation_status == "unknown":
-                    if (current_generation.get("reason") != "verified_generation_missing"
-                            or current_generation.get("candidate_revision") is not None
-                            or checkpoint.get("candidate_revision") != 1):
-                        return None, "inventory_generation_stale"
-                elif generation_status in {"pending", "verified"}:
-                    if (current_generation.get("candidate_digest") != expected_digest
-                            or current_generation.get("candidate_revision")
-                            != checkpoint.get("candidate_revision")):
-                        return None, "inventory_generation_stale"
-                else:
-                    return None, "inventory_generation_stale"
-                return current_proof, None
-
-            def record_proof_complete(current_proof: dict[str, Any]) -> None:
-                # This phase means a fresh native proof was collected. It does
-                # not mean that a receipt or verified generation was published.
-                checkpoint.update({
-                    "phase": "proof_complete",
-                    "proof_summary": {key: True for key in required_truths},
-                    "xray_runtime_incarnation": current_proof["xray_runtime_incarnation"],
-                    "mihomo_runtime_incarnation": current_proof["mihomo_runtime_incarnation"],
-                    "xray_config_sha256": current_proof["xray_config_sha256"],
-                    "mihomo_config_sha256": current_proof["mihomo_config_sha256"],
-                    "mihomo_fingerprint_hash": current_proof["mihomo_fingerprint_hash"],
-                })
-                _atomic_write_private_checkpoint(
-                    checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-                )
-
-            proof, proof_error = collect_current_proof()
-            if proof is None:
-                return {"ok": False, "status": "blocked", "reason": proof_error or "native_proof_incomplete",
-                        "last_good_retained": True}
-            # Keep this checkpoint resumable across the marker-write crash
-            # window. A resume always gathers fresh proof before receipt/promotion.
-            record_proof_complete(proof)
-
-            # Close the missing-marker crash window by publishing a pending
-            # generation only after proof, under the same immediate SQLite
-            # transaction that verifies every durable source and selection
-            # fence. Existing verified exact-generation retries do not bump it.
-            if state.get("status") == "verified":
-                verified_fences = _AdmissionFenceView(
-                    proof_only_source_fingerprint=source_fingerprint,
-                    proof_only_core_runtime_fingerprint=str(proof["core_runtime_fingerprint"]),
-                    proof_only_selection_revision=int(proof["selection_revision"]),
-                    proof_only_selection_decision_id=proof.get("selection_decision_id"),
-                    proof_only_selection_snapshot=proof["selection_snapshot"],
-                    proof_only_routing_snapshot=proof["routing_snapshot"],
-                    proof_only_xray_incarnation=str(proof["xray_runtime_incarnation"]),
-                    proof_only_mihomo_incarnation=str(proof["mihomo_runtime_incarnation"]),
-                    proof_only_xray_config_sha256=str(proof["xray_config_sha256"]),
-                    proof_only_mihomo_config_sha256=str(proof["mihomo_config_sha256"]),
-                    proof_only_mihomo_fingerprint_hash=str(proof["mihomo_fingerprint_hash"]),
-                    proof_only_core_manifest_hash=str(proof["core_dataplane_proof"]["manifest_hash"]),
-                    proof_only_core_apply_id=str(proof["core_dataplane_proof"]["apply_id"]),
-                    proof_only_core_enforcement_level=str(proof["core_dataplane_proof"]["enforcement_level"]),
-                    proof_only_core_live_mode=str(proof["core_dataplane_proof"]["live_global_mode"]),
-                )
-                if (
-                    not _legacy_admission_runtime_fences_match(verified_fences)
-                    or not _legacy_admission_durable_fences_match(
-                        expected_digest=expected_digest, expected_source=source_fingerprint,
-                        selection_revision=int(proof["selection_revision"]),
-                        selection_decision_id=proof.get("selection_decision_id"),
-                        expected_status="verified", expected_revision=int(state["candidate_revision"]),
-                        expected_core_runtime_fingerprint=str(proof["core_runtime_fingerprint"]),
-                    )
-                ):
-                    return {"ok": False, "status": "blocked", "reason": "legacy_admission_fence_changed",
-                            "last_good_retained": True}
-            if state.get("status") == "unknown":
-                with db_session() as connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    current_digest, current_count = _subscription_inventory_digest(connection)
-                    current_marker = connection.execute(
-                        "SELECT 1 FROM settings WHERE key=?", (SUBSCRIPTION_NATIVE_GENERATION_KEY,),
-                    ).fetchone()
-                    current_selection = read_selection_fence(connection)
-                    if (
-                        current_marker is not None or current_digest != expected_digest or current_count <= 0
-                        or _legacy_admission_source_fingerprint(connection) != source_fingerprint
-                        or current_selection.get("revision") != selection.get("revision")
-                        or current_selection.get("decision_id") != selection.get("decision_id")
-                    ):
-                        return {"ok": False, "status": "blocked", "reason": "legacy_admission_fence_changed",
-                                "last_good_retained": True}
-                    _write_subscription_inventory_candidate(connection, force_pending=True)
-                    current = _read_subscription_native_generation(connection)
-                    if current.get("status") != "pending" or current.get("candidate_digest") != expected_digest:
-                        return {"ok": False, "status": "blocked", "reason": "pending_generation_publish_failed",
-                                "last_good_retained": True}
-                    if current.get("candidate_revision") != checkpoint.get("candidate_revision"):
-                        checkpoint["candidate_revision"] = current.get("candidate_revision")
-                        _atomic_write_private_checkpoint(
-                            checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-                        )
-                    # Subsequent capability/receipt work belongs to the
-                    # pending generation, not the stale pre-marker snapshot.
-                    state = current
-                # Publishing the generation marker changes Mihomo's input
-                # fingerprint. Re-prove that exact pending generation before
-                # writing a receipt, so promotion consumes the same fence.
-                proof, proof_error = collect_current_proof()
-                if proof is None:
-                    return {"ok": False, "status": "blocked", "reason": proof_error or "native_proof_incomplete",
-                            "last_good_retained": True}
-                record_proof_complete(proof)
-            admission = _claim_subscription_inventory_admission(
-                allow_verified_proof_refresh=state.get("status") == "verified",
-                expected_digest=expected_digest,
-                expected_revision=checkpoint.get("candidate_revision"),
-            )
-            if admission is None:
-                return {"ok": False, "status": "blocked", "reason": "inventory_generation_admission_missing",
-                        "last_good_retained": True}
-            from dataclasses import replace
-            admission = replace(
-                admission,
-                proof_only_source_fingerprint=source_fingerprint,
-                proof_only_core_runtime_fingerprint=str(proof["core_runtime_fingerprint"]),
-                proof_only_selection_revision=int(proof["selection_revision"]),
-                proof_only_selection_decision_id=proof.get("selection_decision_id"),
-                proof_only_selection_snapshot=proof["selection_snapshot"],
-                proof_only_routing_snapshot=proof["routing_snapshot"],
-                proof_only_xray_incarnation=str(proof["xray_runtime_incarnation"]),
-                proof_only_mihomo_incarnation=str(proof["mihomo_runtime_incarnation"]),
-                proof_only_xray_config_sha256=str(proof["xray_config_sha256"]),
-                proof_only_mihomo_config_sha256=str(proof["mihomo_config_sha256"]),
-                proof_only_mihomo_fingerprint_hash=str(proof["mihomo_fingerprint_hash"]),
-                proof_only_core_manifest_hash=str(proof["core_dataplane_proof"]["manifest_hash"]),
-                proof_only_core_apply_id=str(proof["core_dataplane_proof"]["apply_id"]),
-                proof_only_core_enforcement_level=str(proof["core_dataplane_proof"]["enforcement_level"]),
-                proof_only_core_live_mode=str(proof["core_dataplane_proof"]["live_global_mode"]),
-            )
-            if not _publish_legacy_admission_mihomo_receipt(proof, str(checkpoint["operation_id"])):
-                return {"ok": False, "status": "blocked", "reason": "native_receipt_unverified",
-                        "last_good_retained": True}
-            if state.get("status") == "verified" and not require_native_proof:
-                # Preserve the established verified-legacy reproof contract:
-                # this owner refreshes the Mihomo receipt and closes its
-                # checkpoint, but does not require or rewrite the newer full
-                # Native Generation proof tuple. Operators can explicitly opt
-                # into that stronger persisted-proof refresh when needed.
-                checkpoint["phase"] = "verified"
-                _atomic_write_private_checkpoint(
-                    checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-                )
-                checkpoint_path.unlink(missing_ok=True)
-                _fsync_directory(checkpoint_path.parent)
-                return {"ok": True, "status": "verified", "digest": expected_digest,
-                        "revision": state.get("candidate_revision"), "already_admitted": True,
-                        "proof_receipt_written": True}
-            promoted = _promote_subscription_inventory_generation(admission)
-            if not promoted.get("ok"):
-                return {"ok": False, "status": "blocked", "reason": promoted.get("reason") or "inventory_promotion_failed",
-                        "last_good_retained": True,
-                        **({"native_proof_reason": promoted["native_proof_reason"]}
-                           if isinstance(promoted.get("native_proof_reason"), str) else {})}
-            checkpoint["phase"] = "verified"
-            _atomic_write_private_checkpoint(
-                checkpoint_path, json.dumps(checkpoint, sort_keys=True, separators=(",", ":")),
-            )
-            checkpoint_path.unlink(missing_ok=True)
-            _fsync_directory(checkpoint_path.parent)
-            return {"ok": True, "status": "verified", "digest": expected_digest,
-                    "revision": promoted.get("revision", admission.revision),
-                    "already_admitted": promoted.get("already_promoted") is True,
-                    "proof_receipt_written": True}
-    except Exception as exc:
-        name = type(exc).__name__
-        safe_name = name if name.isascii() and name.isalnum() and name.endswith(("Error", "Exception")) else "admission_error"
-        return {"ok": False, "status": "blocked", "reason": safe_name,
-                "last_good_retained": True}
-
-
-def inspect_legacy_subscription_inventory_admission(*, require_native_proof: bool = False) -> dict[str, Any]:
-    """Return a read-only operator plan without native reads or state writes."""
-    try:
-        from fwrouter_api.db.connection import get_db_path
-        from fwrouter_api.services.subscription import (
-            SUBSCRIPTION_NATIVE_GENERATION_KEY, _read_subscription_native_generation,
-            _subscription_inventory_digest,
-        )
-        from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
-        from fwrouter_api.adapters.xray_common import _default_xray_config_path
-        checkpoint_path = Path(_default_xray_config_path()).parent / ".generation" / "generation-checkpoint.json"
-        db_path = get_db_path().resolve(strict=True)
-        readonly_uri = db_path.as_uri() + "?mode=ro"
-        connection = sqlite3.connect(readonly_uri, uri=True, timeout=2.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            digest, count = _subscription_inventory_digest(connection)
-            generation = _read_subscription_native_generation(connection)
-            marker = connection.execute(
-                "SELECT 1 FROM settings WHERE key=?", (SUBSCRIPTION_NATIVE_GENERATION_KEY,),
-            ).fetchone()
-            source_fingerprint = _legacy_admission_source_fingerprint(connection)
-            selection = read_selection_fence(connection)
-            core_unavailable = _legacy_admission_core_unavailable_reason(connection)
-        finally:
-            connection.close()
-        checkpoint_entry_exists = checkpoint_path.exists() or checkpoint_path.is_symlink()
-        checkpoint = _legacy_admission_checkpoint_payload(checkpoint_path) if checkpoint_entry_exists else None
-        if checkpoint_entry_exists and checkpoint is None:
-            checkpoint_mode, checkpoint_phase = "unknown", "unknown"
-        else:
-            checkpoint_mode = checkpoint.get("operation_mode") if checkpoint else None
-            checkpoint_phase = checkpoint.get("phase") if checkpoint else None
-        action, reason = "blocked", None
-        if not count or digest != generation.get("inventory_digest"):
-            reason = "inventory_digest_unavailable_or_mismatched"
-        elif core_unavailable is not None:
-            reason = core_unavailable
-        elif checkpoint_entry_exists and checkpoint is None:
-            reason = "checkpoint_unverifiable"
-        elif checkpoint is not None:
-            checkpoint_requires_native_proof = checkpoint.get("require_native_proof", False)
-            if type(checkpoint_requires_native_proof) is not bool:
-                reason = "checkpoint_unverifiable"
-            elif checkpoint_requires_native_proof is not require_native_proof:
-                reason = "checkpoint_proof_requirement_mismatch"
-            elif checkpoint.get("candidate_digest") != digest:
-                reason = "checkpoint_inventory_mismatch"
-            elif checkpoint.get("source_fingerprint") != source_fingerprint:
-                if _stale_proof_checkpoint_can_rebase(
-                    checkpoint, generation, digest=digest, selection=selection,
-                    require_native_proof=require_native_proof,
-                ):
-                    action = "reprove_verified"
-                else:
-                    reason = "legacy_admission_fence_changed"
-            elif (checkpoint.get("selection_revision") != selection.get("revision")
-                  or checkpoint.get("selection_decision_id") != selection.get("decision_id")):
-                reason = "selection_fence_changed"
-            elif generation.get("status") == "unknown" and marker is None:
-                if (checkpoint.get("candidate_revision") == 1
-                        and generation.get("reason") == "verified_generation_missing"
-                        and checkpoint.get("phase") != "verified"):
-                    action = "resume_proof_only"
-                else:
-                    reason = "checkpoint_generation_state_mismatch"
-            elif generation.get("status") == "pending" and (
-                generation.get("candidate_digest") == digest
-                and generation.get("candidate_revision") == checkpoint.get("candidate_revision")
-                and checkpoint.get("phase") in {"proof_complete", "verified"}
-            ):
-                action = "resume_proof_only"
-            elif generation.get("status") == "verified" and (
-                generation.get("candidate_digest") == digest
-                and generation.get("verified_digest") == digest
-                and generation.get("candidate_revision") == checkpoint.get("candidate_revision")
-                and generation.get("verified_revision") == checkpoint.get("candidate_revision")
-            ):
-                action = "reprove_verified"
-            else:
-                reason = "checkpoint_generation_state_mismatch"
-        elif marker is None and generation.get("status") == "unknown" and (
-            generation.get("reason") == "verified_generation_missing"
-        ):
-            action = "fresh_admission"
-        elif marker is not None and generation.get("status") == "verified" and (
-            generation.get("candidate_digest") == digest
-            and generation.get("verified_digest") == digest
-            and type(generation.get("candidate_revision")) is int
-            and generation.get("candidate_revision") == generation.get("verified_revision")
-        ):
-            action = "reprove_verified"
-        else:
-            reason = "generation_marker_not_admissible"
-        if require_native_proof and action != "reprove_verified":
-            if reason is None and generation.get("status") != "verified":
-                reason = "native_proof_refresh_requires_verified_generation"
-            action = "blocked"
-        eligible = action != "blocked"
-        return {
-            "ok": True, "status": "plan", "eligible": eligible,
-            "action": action, "reason": reason, "native_proof_required": True,
-            "native_generation_proof_refresh": require_native_proof,
-            "inventory_digest": digest, "inventory_count": count,
-            "generation_status": generation.get("status"),
-            "generation_reason": generation.get("reason"),
-            "checkpoint_mode": checkpoint_mode, "checkpoint_phase": checkpoint_phase,
-            "source_fingerprint": source_fingerprint,
-        }
-    except Exception as exc:
-        name = type(exc).__name__
-        safe_name = name if name.isascii() and name.isalnum() and name.endswith(("Error", "Exception")) else "inspection_error"
-        return {"ok": False, "status": "unavailable", "reason": safe_name}
-
-
 def _current_inventory_generation_binding() -> dict[str, Any]:
     from fwrouter_api.services.subscription import get_subscription_native_generation_state
     state = get_subscription_native_generation_state()
@@ -2013,6 +1203,33 @@ def _checkpoint_inventory_generation_matches(checkpoint_path: Path) -> bool:
 
 
 
+def _generation_vpn_owner_block() -> dict[str, Any] | None:
+    """A staged Xray generation also writes Mihomo candidates and rollback state."""
+    if not managed_component_available("vpn"):
+        return {"ok": False, "status": "blocked", "stage": "generation_recovery",
+                "error_code": "MIHOMO_ADAPTER_UNAVAILABLE", "last_good_retained": True}
+    vpn = _module_state("vpn") or {}
+    if vpn.get("lifecycle_mode") != "managed" or vpn.get("desired_state") != "enabled":
+        return {"ok": False, "status": "blocked", "stage": "lifecycle",
+                "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
+                "last_good_retained": True}
+    return None
+
+
+def _generation_recovery_block(marker: str, *, managed_enabled: bool) -> dict[str, Any] | None:
+    """Never start rollback or supersession without its installed runtime owners."""
+    if marker == "unsafe":
+        code = "XRAY_GENERATION_CHECKPOINT_UNAVAILABLE"
+    elif (managed_enabled or marker == "present") and not managed_component_available("xray"):
+        code = "XRAY_ADAPTER_UNAVAILABLE"
+    elif marker == "present":
+        return _generation_vpn_owner_block()
+    else:
+        return None
+    return {"ok": False, "status": "blocked", "stage": "generation_recovery",
+            "error_code": code, "last_good_retained": True}
+
+
 def _resolve_existing_xray_generation_checkpoint(adapter: Any, checkpoint_path: Path) -> dict[str, Any]:
     """Resolve an existing generation marker using the normal proof contracts.
 
@@ -2020,15 +1237,19 @@ def _resolve_existing_xray_generation_checkpoint(adapter: Any, checkpoint_path: 
     the refresh preflight so provider inventory cannot supersede an unresolved
     checkpoint before its bound generation is recovered.
     """
-    if not checkpoint_path.exists():
+    marker = generation_checkpoint_state(checkpoint_path)
+    if marker == "absent":
         return {"ok": True, "status": "skipped", "reason": "no_checkpoint"}
+    blocked = _generation_recovery_block(marker, managed_enabled=True)
+    if blocked:
+        return blocked
     try:
         from fwrouter_api.services.server_state import get_routing_global_state
 
         checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         mode = _checkpoint_operation_mode(checkpoint)
-        if mode == "proof_only_legacy_admission":
-            return {"ok": False, "status": "pending", "stage": "proof_only_legacy_admission",
+        if mode == "proof_only_generation_admission":
+            return {"ok": False, "status": "pending", "stage": "proof_only_generation_admission",
                     "reason": "proof_only_operation_requires_explicit_resume",
                     "error_code": "XRAY_PROOF_ONLY_ADMISSION_REQUIRES_OPERATOR"}
         checkpoint_phase = str(checkpoint.get("phase") or "") if isinstance(checkpoint, dict) else "invalid"
@@ -2166,8 +1387,12 @@ def recover_xray_generation_checkpoint_before_inventory_refresh() -> dict[str, A
                 str(module.get("desired_state") or "disabled") == "enabled"
                 and str(module.get("lifecycle_mode") or "none") == "managed"
             )
+            marker = generation_checkpoint_state(checkpoint_path)
+            blocked = _generation_recovery_block(marker, managed_enabled=managed_enabled)
+            if blocked:
+                return blocked
             if not managed_enabled:
-                if checkpoint_path.exists():
+                if marker != "absent":
                     return {
                         "ok": False, "status": "blocked", "stage": "lifecycle",
                         "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
@@ -2188,7 +1413,7 @@ def subscription_inventory_checkpoint_write_gate() -> dict[str, Any]:
     try:
         adapter = _xray_adapter()
         checkpoint_path = _xray_generation_checkpoint_path(adapter)
-        if not checkpoint_path.exists() and not checkpoint_path.is_symlink():
+        if generation_checkpoint_state(checkpoint_path) == "absent":
             return {"ok": True, "status": "clear"}
         return {"ok": False, "status": "pending", "stage": "generation_recovery",
                 "error_code": "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED",
@@ -2309,7 +1534,7 @@ def _write_xray_generation_checkpoint(
     if checkpoint_path.exists():
         try:
             existing_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if _checkpoint_operation_mode(existing_checkpoint) == "proof_only_legacy_admission":
+            if _checkpoint_operation_mode(existing_checkpoint) == "proof_only_generation_admission":
                 raise RuntimeError("XRAY_PROOF_ONLY_CHECKPOINT_CANNOT_BE_SUPERSEDED")
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             if isinstance(exc, RuntimeError):
@@ -2358,7 +1583,7 @@ def _write_xray_generation_checkpoint(
                     or selection_fence.get("decision_id") != ordinary_selection.get("selection_decision_id")
                     or _fixed_xray_routing_projection(dict(routing_row) if routing_row else None)
                         != fixed_routing_snapshot
-                    or _legacy_admission_core_unavailable_reason(connection) is not None):
+                    or _generation_admission_core_unavailable_reason(connection) is not None):
                 raise RuntimeError("FIXED_XRAY_ROUTING_SNAPSHOT_STALE")
         snapshots: dict[str, dict[str, Any] | None] = {}
         for token in tokens:
@@ -2584,7 +1809,7 @@ def _recover_checkpoint_from_current_projection(adapter: Any, checkpoint_path: P
         attempt_path = _generation_recovery_attempt_path(checkpoint_path, checkpoint_digest)
         checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         mode = _checkpoint_operation_mode(checkpoint)
-        if mode == "proof_only_legacy_admission":
+        if mode == "proof_only_generation_admission":
             return {"ok": False, "recovered": "proof_only_admission_pending",
                     "reason": "proof_only_operation_requires_explicit_resume"}
         phase = str(checkpoint.get("phase") or "")
@@ -2644,11 +1869,11 @@ def _recover_checkpoint_from_current_projection(adapter: Any, checkpoint_path: P
         modes = collect_xray_client_mode_directives()
         expected = sorted((str(a), str(b)) for a, b in projection["identities"])
         binding_identities = {
-            (str(item.get("client_uuid") or item.get("client_id") or "").strip(),
+            (str(item.get("client_uuid") or "").strip(),
              str(item.get("client_email") or "").strip()) for item in bindings
         }
         mode_identities = {
-            (str(item.get("client_uuid") or item.get("client_id") or "").strip(),
+            (str(item.get("client_uuid") or "").strip(),
              str(item.get("client_email") or "").strip()) for item in modes
         }
         if (not expected or (binding_identities | mode_identities) != set(expected)
@@ -3032,10 +2257,133 @@ def _record_xray_generation_snapshot_postimage(checkpoint_path: Path) -> None:
     _atomic_write_private_checkpoint(checkpoint_path, json.dumps(data, sort_keys=True))
 
 
+def _pin_staged_receipt_profile(
+    pending: dict[str, Any], checkpoint: dict[str, Any],
+) -> Callable[[], dict[str, Any] | None] | None:
+    """Keep the routed input form on an exact no-op, never reuse the proof."""
+    from fwrouter_api.services.mihomo_reconcile_fingerprint import (
+        FINGERPRINT_VERSION, UDP_POLICY_RECEIPT_VERSION, _load_state, current_mihomo_input_fingerprint,
+    )
+    from fwrouter_api.services.servers import get_routing_global_state
+    from fwrouter_api.services.subscription import _read_subscription_native_generation
+    from fwrouter_api.services.xray_vpn_auto_pending import _admission_fixed_workflow_pending
+
+    binding = checkpoint.get("subscription_inventory_generation")
+    if (pending.get("inventory_admission") is not None or not binding or binding.get("revision") is None
+            or checkpoint.get("phase") != "projections_cleaned" or checkpoint.get("selection_verification_required")
+            or checkpoint.get("operation_mode") is not None or "supersession" in checkpoint
+            or checkpoint.get("fixed_workflow_revision") is not None
+            or checkpoint.get("fixed_origin_selection_revision") is not None):
+        return None
+    fixed = checkpoint.get("fixed_routing_snapshot")
+    selection = checkpoint["auto_selection_before"]
+    routing = selection["routing"]
+    if (not routing or routing.get("apply_state") != "clean" or routing["desired_mode"] != routing["applied_mode"]
+            or selection != checkpoint["auto_selection_after"]
+            or selection["selection_revision"] != checkpoint["selection_revision"]):
+        return None
+    if fixed is not None:
+        target = routing.get("desired_fixed_server_id")
+        if (routing.get("server_mode") != "fixed" or not isinstance(target, str) or not target.strip()
+                or routing["applied_fixed_server_id"] != target or not routing["fixed_server_until"]
+                or fixed != _fixed_xray_routing_projection(routing)
+                or set(routing) != set(fixed) | {"active_auto_server_id", "updated_at"}
+                or type(selection["selection_revision"]) is not int or type(binding["revision"]) is not int
+                or checkpoint.get("selection_operation_id") != checkpoint["generation_id"]
+                or checkpoint.get("source_fingerprint") != checkpoint["derived_source_fingerprint"]):
+            return None
+    elif (routing.get("server_mode") != "auto" or not routing.get("active_auto_server_id")
+            or routing["desired_fixed_server_id"] is not None or routing["applied_fixed_server_id"] is not None):
+        return None
+    values = pending["result_values"]
+    for name, stage in (("transition", values["applied_transition"]), ("final", values["applied_final_mihomo"])):
+        if (stage.get("ok") is not True or stage.get("stage") != "unchanged"
+                or stage.get("runtime_verified") is False
+                or stage.get("selection_revision") not in (None, checkpoint["selection_revision"])
+                or stage["container"].get("ok") is not True or stage["container"].get("action") != "none"):
+            return None
+        if fixed is not None:
+            semantic = values["staged_generation"]["native_validation"][name].get("runtime_noop_proof_required")
+            if (type(stage.get("selection_revision")) is not int or type(semantic) is not bool
+                    or "runtime_verified" not in stage
+                    or (semantic and stage["runtime_verified"] is not True)
+                    or (not semantic and stage["runtime_verified"] is not None)):
+                return None
+    applied = values["applied_xray"]
+    details = applied.details
+    staged = checkpoint["staged_generation"]
+    if (applied.ok is not True or details.get("stage") != "unchanged"
+            or details.get("runtime_action") != "none" or details.get("mounted_config_verified") is not True
+            or not (details["runtime_incarnation"] == checkpoint["xray_runtime_incarnation_before"]
+                    == checkpoint["xray_runtime_incarnation_after"])
+            or not (staged["xray_candidate_sha256"] == checkpoint["xray_mounted_config_sha256_before"]
+                    == checkpoint["xray_mounted_config_sha256_after"])
+            or staged["mihomo_transition_sha256"] != staged["mihomo_final_sha256"]):
+        return None
+
+    receipt = _load_state()
+    if (not receipt or type(receipt.get("version")) is not int or receipt["version"] != FINGERPRINT_VERSION
+            or type(receipt.get("udp_policy_version")) is not int or receipt["udp_policy_version"] != UDP_POLICY_RECEIPT_VERSION
+            or receipt.get("native_top_level_rules_match") is not True
+            or receipt.get("native_selector_membership_match") is not True
+            or receipt.get("subrule_config_guard_match") is not True
+            or receipt.get("runtime_incarnation") != checkpoint["mihomo_runtime_incarnation"]
+            or receipt.get("active_config_hash") != staged["mihomo_final_sha256"]):
+        return None
+    with db_session() as connection:
+        generation = _read_subscription_native_generation(connection)
+    if receipt.get("fingerprint_hash") != current_mihomo_input_fingerprint(routing)["hash"]:
+        return None
+
+    # Only the input form is pinned. Compare the internal marker opaquely;
+    # strict native generation proof (including the backend) stays separate.
+    def read_pinned_profile() -> dict[str, Any] | None:
+        if fixed is not None:
+            # UDP membership alone cannot attest the selected fixed peer. Close
+            # the owner fences again after this extra native read, on both passes.
+            readback = _verify_generation_selection_readback(selection)
+            expected = readback.get("expected_effective_target")
+            if (readback.get("ok") is not True or readback.get("mode") != "fixed"
+                    or readback.get("logical_server_id") != target
+                    or not isinstance(expected, str) or not expected.strip()
+                    or readback.get("effective_target") != expected
+                    or not _ordinary_fixed_checkpoint_context_matches(
+                        checkpoint, expected_source=checkpoint["derived_source_fingerprint"],
+                        expected_revision=checkpoint["selection_revision"],
+                    )):
+                return None
+            for name in ("xray", "vpn"):
+                module = _module_state(name) or {}
+                if module.get("desired_state") != "enabled" or module.get("lifecycle_mode") != "managed":
+                    return None
+            if (current_mihomo_input_fingerprint(fixed)["hash"]
+                    != values["staged_generation"]["mihomo_input_fingerprint"]["hash"]):
+                return None
+        fingerprint = current_mihomo_input_fingerprint(routing)
+        api = get_routing_global_state(expire_ttl=False)
+        with db_session() as connection:
+            current_generation = _read_subscription_native_generation(connection)
+            if fixed is not None and _admission_fixed_workflow_pending(connection):
+                return None
+        if (fingerprint["hash"] != receipt["fingerprint_hash"]
+                or generation != current_generation
+                or generation["status"] != "verified" or not generation["inventory_count"]
+                or binding != {"digest": generation["verified_digest"], "revision": generation["verified_revision"]}
+                or _capture_generation_auto_selection() != selection
+                or not api or any(api[key] != value for key, value in routing.items())
+                or json.loads(Path(pending["checkpoint_path"]).read_text(encoding="utf-8")) != checkpoint
+                or _load_state() != receipt):
+            return None
+        return fingerprint
+
+    return read_pinned_profile
+
+
 def _publish_mihomo_udp_receipt_with_owner(
     *, expected_mihomo_runtime: str, expected_mihomo_sha: str,
     reconcile_reason: str, operation_id: str, owner_matches: Any,
     routing_snapshot: dict[str, Any] | None = None,
+    read_staged_profile: Callable[[], dict[str, Any] | None] | None = None,
 ) -> bool:
     """Share native proof and durable receipt persistence across fenced owners."""
     from fwrouter_api.services.mihomo_reconcile import _native_udp_policy_proof
@@ -3055,6 +2403,8 @@ def _publish_mihomo_udp_receipt_with_owner(
         fingerprint_hash = str(fingerprint.get("hash") or "")
         if not fingerprint_hash or not owner_matches(fingerprint_hash):
             return False
+        if read_staged_profile is not None and read_staged_profile() is None:
+            return False
         native_proof = _native_udp_policy_proof()
         if not native_proof.get("ok") or not owner_matches(fingerprint_hash):
             return False
@@ -3064,6 +2414,10 @@ def _publish_mihomo_udp_receipt_with_owner(
             and native_proof.get("guarded_rules_match") is True
         ):
             return False
+        if read_staged_profile is not None:
+            fingerprint = read_staged_profile()
+            if fingerprint is None:
+                return False
         return bool(write_mihomo_reconcile_fingerprint_state(
             fingerprint=fingerprint,
             result={"ok": True, "reconcile_reason": reconcile_reason, "operation_id": operation_id},
@@ -3078,6 +2432,7 @@ def _publish_mihomo_udp_receipt_with_owner(
 def _publish_xray_generation_mihomo_udp_receipt(
     *, checkpoint_path: Path, verification: dict[str, Any], expected_source: str,
     expected_revision: int, expected_mihomo_runtime: str, expected_mihomo_sha: str,
+    staged_publication: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> bool:
     """Publish a Mihomo receipt only while this staged generation still owns runtime state."""
     from fwrouter_api.services import mihomo_config
@@ -3161,6 +2516,9 @@ def _publish_xray_generation_mihomo_udp_receipt(
             operation_id=generation_id,
             owner_matches=owned,
             routing_snapshot=routing_snapshot,
+            read_staged_profile=(
+                _pin_staged_receipt_profile(*staged_publication) if staged_publication is not None else None
+            ),
         )
     except Exception:
         return False
@@ -3373,6 +2731,7 @@ def _finalize_xray_profile_publication(pending: dict[str, Any], verification: di
         expected_revision=expected_revision,
         expected_mihomo_runtime=expected_mihomo_runtime,
         expected_mihomo_sha=expected_mihomo_sha,
+        staged_publication=(pending, checkpoint),
     ):
         return pending_failure("mihomo_udp_policy_receipt", "MIHOMO_UDP_POLICY_RECEIPT_UNCONFIRMED")
     if not publication_context_matches():
@@ -3471,7 +2830,7 @@ def _restore_xray_generation_checkpoint(adapter: Any, checkpoint_path: Path) -> 
 
     data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
     mode = _checkpoint_operation_mode(data)
-    if mode == "proof_only_legacy_admission":
+    if mode == "proof_only_generation_admission":
         return {"ok": False, "recovered": "proof_only_admission_pending",
                 "reason": "proof_only_operation_requires_explicit_resume"}
     if type(data.get("fixed_workflow_revision")) is int:
@@ -4350,6 +3709,19 @@ def reconcile_xray_subscription_profile_nodes(
     if not isinstance(pending, dict):
         return result
 
+    from fwrouter_api.services.xray_vpn_auto_pending import managed_generation_owners_enabled
+
+    # Native pending records opt into the owner fence. Direct compatibility DTOs
+    # used by isolated callers retain their established verification contract.
+    enforce_owner_fence = pending.get("enforce_owner_fence") is True
+
+    # Verification runs without the writer lock. The historical generation
+    # digest excludes module ownership. Recheck it before publication or
+    # rollback without invalidating existing durable checkpoint digests.
+    def ownership_changed() -> dict[str, Any]:
+        return {"ok": False, "status": "pending", "stage": "generation_publication_revalidation",
+                "error_code": "XRAY_GENERATION_OWNERSHIP_CHANGED", "runtime_verified": False}
+
     if pending.get("staged_generation") is False:
         callback = pending["verification_callback"]
         operation_id = str(pending["operation_id"])
@@ -4367,6 +3739,8 @@ def reconcile_xray_subscription_profile_nodes(
             from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
             from fwrouter_api.services import mihomo_config
             with db_session() as connection:
+                if enforce_owner_fence and not managed_generation_owners_enabled(connection):
+                    return ownership_changed()
                 fence = read_selection_fence(connection)
             active_path = Path(mihomo_config._resolved_base_config_path())
             try:
@@ -4422,6 +3796,8 @@ def reconcile_xray_subscription_profile_nodes(
         from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         with db_session() as connection:
+            if enforce_owner_fence and not managed_generation_owners_enabled(connection):
+                return ownership_changed()
             fence = read_selection_fence(connection)
         current_incarnation = get_mihomo_runtime_incarnation()
         try:
@@ -4497,15 +3873,38 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
 ) -> dict[str, Any]:
     adapter = _xray_adapter()
     checkpoint_path = _xray_generation_checkpoint_path(adapter)
+    marker = generation_checkpoint_state(checkpoint_path)
+    # Check the marker before the lifecycle gate can register a managed module.
+    recovery_block = _generation_recovery_block(marker, managed_enabled=False)
+    if recovery_block:
+        return recovery_block
+    existing = _module_state("xray")
+    if marker == "present" and existing is None:
+        # A previous generation cannot grant itself a new owner by triggering
+        # the registration normally allowed on an explicit first operation.
+        return {"ok": False, "status": "blocked", "stage": "lifecycle",
+                "error_code": "XRAY_GENERATION_RECOVERY_REQUIRES_MANAGED_RUNTIME",
+                "last_good_retained": True}
+    can_stage = existing is None or (
+        existing.get("desired_state") == "enabled" and existing.get("lifecycle_mode") == "managed"
+    )
+    if (marker == "absent" and can_stage and managed_component_available("xray")
+            and callable(getattr(adapter, "stage_subscription_generation", None))):
+        # Admission precedes first-use registration as well as native staging.
+        vpn_block = _generation_vpn_owner_block()
+        if vpn_block:
+            return vpn_block
     blocked = _xray_managed_runtime_blocked("xray_subscription_profile_reconcile")
     module = _module_state("xray") or {}
     managed_enabled = (
-        blocked is None
-        and str(module.get("desired_state") or "") == "enabled"
+        str(module.get("desired_state") or "") == "enabled"
         and str(module.get("lifecycle_mode") or "none") == "managed"
     )
-    if not managed_enabled:
-        if checkpoint_path.exists():
+    recovery_block = _generation_recovery_block(marker, managed_enabled=managed_enabled)
+    if recovery_block:
+        return recovery_block
+    if blocked is not None or not managed_enabled:
+        if marker != "absent":
             return {
                 "ok": False,
                 "status": "blocked",
@@ -4548,7 +3947,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
                 code = "XRAY_SUPERSESSION_ADMISSION_FAILED"
             return {"ok": False, "status": "failed", "stage": "generation_supersession_admission",
                     "error_code": code}
-    if checkpoint_path.exists() and supersession is None:
+    if marker == "present" and supersession is None:
         checkpoint_result = _resolve_existing_xray_generation_checkpoint(adapter, checkpoint_path)
         if not checkpoint_result.get("ok"):
             return checkpoint_result
@@ -4603,7 +4002,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
     )
     identity_intent_journal = _prepare_durable_profile_credentials(
         include_vpn_auto=include_vpn_auto and token_or_slug is None,
-        legacy_native_clients=existing_clients,
+        native_clients=existing_clients,
     )
     if not isinstance(identity_intent_journal, dict) or any(
         not isinstance(identity_intent_journal.get(key), list)
@@ -5079,6 +4478,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
             _atomic_write_private_checkpoint(checkpoint_path, json.dumps(checkpoint_data, sort_keys=True))
             return {"_pending_generation": {
                 "verification_callback": verification_callback,
+                "enforce_owner_fence": True,
                 "inventory_admission": _inventory_admission,
                 "checkpoint_path": str(checkpoint_path),
                 "adapter": adapter,
@@ -5113,6 +4513,7 @@ def _reconcile_xray_subscription_profile_nodes_guarded(
             active_hash = hashlib.sha256(active_path.read_bytes()).hexdigest() if active_path.is_file() else None
             return {"_pending_generation": {
                 "staged_generation": False,
+                "enforce_owner_fence": True,
                 "inventory_admission": _inventory_admission,
                 "verification_callback": verification_callback,
                 "operation_id": uuid4().hex,
@@ -5252,8 +4653,8 @@ def _subscription_delete_account_supported(account_id: int, slug: str) -> bool:
 def _proof_only_empty_profile_is_absent(token: str, account_id: int, adapter: Any) -> bool:
     """Prove a disabled empty profile has no durable or currently loaded Xray identity."""
     try:
-        checkpoint = _legacy_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
-        if not isinstance(checkpoint, dict) or checkpoint.get("operation_mode") != "proof_only_legacy_admission":
+        checkpoint = _generation_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
+        if not isinstance(checkpoint, dict) or checkpoint.get("operation_mode") != "proof_only_generation_admission":
             return False
         from fwrouter_api.services.subscription_node_identity import origin_server_id_for_server
         from fwrouter_api.services.subscription_profiles import _subscription_servers, _subscription_uuid
@@ -5356,10 +4757,10 @@ def delete_xray_subscription_profile(
         proof_only_checkpoint = False
         if checkpoint_gate.get("error_code") == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED":
             try:
-                checkpoint = _legacy_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
+                checkpoint = _generation_admission_checkpoint_payload(_xray_generation_checkpoint_path(adapter))
                 proof_only_checkpoint = (
                     isinstance(checkpoint, dict)
-                    and checkpoint.get("operation_mode") == "proof_only_legacy_admission"
+                    and checkpoint.get("operation_mode") == "proof_only_generation_admission"
                 )
             except Exception:
                 pass
@@ -5382,6 +4783,21 @@ def delete_xray_subscription_profile(
                 "error_message": "A verified Xray generation recovery is required before deleting subscription profiles.",
                 "last_good_retained": True,
             }
+    from fwrouter_api.services.xray_profile_owner import ProfileOwnerConflict, owned_profile_client
+
+    try:
+        linked_client = owned_profile_client(token, list(adapter.list_clients()), account_id=account_id, deleting=True)
+    except ProfileOwnerConflict:
+        code = "SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN"
+        write_operational_log(
+            event_type="external_client.delete_failed", level="warning", subject_id=None,
+            message="Subscription client ownership could not be verified.",
+            details={"subscription_ref": "sub-profile:" + hashlib.sha256(token.encode()).hexdigest(),
+                     "requested_by": safe_actor_identifier(requested_by),
+                     "stage": "verify_profile_owner", "error_code": code},
+        )
+        return {"ok": False, "status": "blocked", "stage": "verify_profile_owner",
+                "error_code": code, "error_message": "Subscription client ownership could not be verified."}
     disabled = disable_subscription_identity(token_or_slug, account_id=account_id, requested_by=requested_by)
     if not disabled.get("ok"):
         return {
@@ -5392,12 +4808,8 @@ def delete_xray_subscription_profile(
             "error_message": disabled.get("error_message") or "Subscription profile delete failed.",
             "result": disabled,
         }
-    deleted_compat_clients: list[dict[str, Any]] = []
-    for client in list(adapter.list_clients()):
-        email = str(client.email or "").strip().lower()
-        if email not in {token, f"{token}@fwrouter.local"}:
-            continue
-        result = adapter.delete_client(client.client_id or client.client_uuid)
+    if linked_client is not None:
+        result = adapter.delete_client(linked_client.client_id)
         if not result.ok:
             write_operational_log(
                 event_type="external_client.delete_failed",
@@ -5407,27 +4819,19 @@ def delete_xray_subscription_profile(
                 details={
                     "subscription_ref": "sub-profile:" + hashlib.sha256(token.encode("utf-8")).hexdigest(),
                     "requested_by": safe_actor_identifier(requested_by),
-                    "stage": "delete_compatibility_client",
-                    "error_code": result.error_code or "SUBSCRIPTION_PROFILE_COMPAT_DELETE_FAILED",
+                    "stage": "delete_linked_client",
+                    "error_code": result.error_code or "SUBSCRIPTION_PROFILE_CLIENT_DELETE_FAILED",
                 },
             )
             return {
                 "ok": False,
                 "status": "failed",
-                "stage": "delete_compatibility_client",
-                "error_code": result.error_code or "SUBSCRIPTION_PROFILE_COMPAT_DELETE_FAILED",
+                "stage": "delete_linked_client",
+                "error_code": result.error_code or "SUBSCRIPTION_PROFILE_CLIENT_DELETE_FAILED",
                 "error_message": result.message,
                 "subscription_profile": disabled,
                 "details": _strip_raw_payload(result.details),
             }
-        deleted_compat_clients.append(
-            {
-                "client_id": client.client_id,
-                "client_uuid": client.client_uuid,
-                "email": client.email,
-            }
-        )
-    if deleted_compat_clients:
         _sync_xray_inventory(requested_by)
 
     disabled_account = disabled.get("account") if isinstance(disabled.get("account"), dict) else {}
@@ -5453,7 +4857,7 @@ def delete_xray_subscription_profile(
         account_id is not None
         or bool(account.get("was_enabled"))
         or int(account.get("enabled_clients_count") or 0) > 0
-        or bool(deleted_compat_clients)
+        or linked_client is not None
         or int(cleanup.get("subjects_deleted") or 0) > 0
         or int(cleanup.get("server_overrides_deleted") or 0) > 0
         or int(cleanup.get("user_overrides_deleted") or 0) > 0
@@ -5549,7 +4953,7 @@ def delete_xray_subscription_profile(
         "status": "success",
         "stage": "completed" if changed else "noop",
         "subscription_ref": "sub-profile:" + hashlib.sha256(token.encode("utf-8")).hexdigest(),
-        "deleted_compatibility_clients_count": len(deleted_compat_clients),
+        "deleted_linked_clients_count": int(linked_client is not None),
         "reconcile": {"nodes_count": int(reconcile.get("nodes_count") or 0), "created_count": int(reconcile.get("created_count") or 0), "deleted_count": int(reconcile.get("deleted_count") or 0)},
         "cleanup": {key: value for key, value in cleanup.items() if key != "subject_ids"},
         "noop": not changed,
@@ -5565,7 +4969,7 @@ def delete_xray_subscription_profile(
                 "requested_by": safe_actor_identifier(requested_by),
                 "result": "success",
                 "subjects_deleted": int(cleanup.get("subjects_deleted") or 0),
-                "deleted_compatibility_clients": len(deleted_compat_clients),
+                "deleted_linked_clients": int(linked_client is not None),
             },
         )
     else:
@@ -5579,7 +4983,7 @@ def delete_xray_subscription_profile(
                 "requested_by": safe_actor_identifier(requested_by),
                 "result": "noop",
                 "subjects_deleted": int(cleanup.get("subjects_deleted") or 0),
-                "deleted_compatibility_clients": len(deleted_compat_clients),
+                "deleted_linked_clients": int(linked_client is not None),
             },
         )
     return {
@@ -5900,7 +5304,7 @@ _D2_COMPAT_ALIASES: _AttributeAliases = {
     '_applied_handoff_assignments': ((_D2_COMPAT_NAMESPACE, '_applied_handoff_assignments'), (_d2_xray_profile_planning.__dict__, '_applied_handoff_assignments'), (_d2_xray_generation_staging.__dict__, '_applied_handoff_assignments'),),
     '_build_binding_for_subject': ((_D2_COMPAT_NAMESPACE, '_build_binding_for_subject'), (_d2_xray_profile_planning.__dict__, '_build_binding_for_subject'),),
     '_capture_generation_auto_selection': ((_D2_COMPAT_NAMESPACE, '_capture_generation_auto_selection'), (_d2_xray_generation_observation.__dict__, '_capture_generation_auto_selection'), (_d2_xray_generation_views.__dict__, '_capture_generation_auto_selection'), (_d2_xray_generation_staging.__dict__, '_capture_generation_auto_selection'),),
-    '_collect_legacy_admission_core_native_proof': ((_D2_COMPAT_NAMESPACE, '_collect_legacy_admission_core_native_proof'), (_d2_xray_generation_observation.__dict__, '_collect_legacy_admission_core_native_proof'), (_d2_xray_generation_staging.__dict__, '_collect_legacy_admission_core_native_proof'),),
+    '_collect_generation_admission_core_native_proof': ((_D2_COMPAT_NAMESPACE, '_collect_generation_admission_core_native_proof'), (_d2_xray_generation_observation.__dict__, '_collect_generation_admission_core_native_proof'), (_d2_xray_generation_staging.__dict__, '_collect_generation_admission_core_native_proof'),),
     '_current_bindings_artifact_parity': ((_D2_COMPAT_NAMESPACE, '_current_bindings_artifact_parity'), (_d2_xray_generation_staging.__dict__, '_current_bindings_artifact_parity'),),
     '_current_projection_fingerprint': ((_D2_COMPAT_NAMESPACE, '_current_projection_fingerprint'), (_d2_xray_generation_staging.__dict__, '_current_projection_fingerprint'),),
     '_current_xray_projection_snapshot': ((_D2_COMPAT_NAMESPACE, '_current_xray_projection_snapshot'), (_d2_xray_generation_views.__dict__, '_current_xray_projection_snapshot'), (_d2_xray_generation_staging.__dict__, '_current_xray_projection_snapshot'),),
@@ -5909,13 +5313,13 @@ _D2_COMPAT_ALIASES: _AttributeAliases = {
     '_fixed_xray_routing_snapshot_matches': ((_D2_COMPAT_NAMESPACE, '_fixed_xray_routing_snapshot_matches'), (_d2_xray_generation_observation.__dict__, '_fixed_xray_routing_snapshot_matches'), (_d2_xray_generation_staging.__dict__, '_fixed_xray_routing_snapshot_matches'),),
     '_generation_source_fingerprint': ((_D2_COMPAT_NAMESPACE, '_generation_source_fingerprint'), (_d2_xray_generation_observation.__dict__, '_generation_source_fingerprint'), (_d2_xray_generation_views.__dict__, '_generation_source_fingerprint'),),
     '_is_xray_supported_server_config': ((_D2_COMPAT_NAMESPACE, '_is_xray_supported_server_config'), (_d2_xray_profile_planning.__dict__, '_is_xray_supported_server_config'),),
-    '_legacy_admission_core_runtime_fingerprint': ((_D2_COMPAT_NAMESPACE, '_legacy_admission_core_runtime_fingerprint'), (_d2_xray_generation_observation.__dict__, '_legacy_admission_core_runtime_fingerprint'), (_d2_xray_generation_staging.__dict__, '_legacy_admission_core_runtime_fingerprint'),),
-    '_legacy_admission_core_runtime_snapshot': ((_D2_COMPAT_NAMESPACE, '_legacy_admission_core_runtime_snapshot'), (_d2_xray_generation_observation.__dict__, '_legacy_admission_core_runtime_snapshot'),),
-    '_legacy_admission_core_unavailable_reason': ((_D2_COMPAT_NAMESPACE, '_legacy_admission_core_unavailable_reason'), (_d2_xray_generation_observation.__dict__, '_legacy_admission_core_unavailable_reason'), (_d2_xray_generation_staging.__dict__, '_legacy_admission_core_unavailable_reason'),),
-    '_legacy_admission_runtime_fence_facts': ((_D2_COMPAT_NAMESPACE, '_legacy_admission_runtime_fence_facts'), (_d2_xray_generation_observation.__dict__, '_legacy_admission_runtime_fence_facts'),),
-    '_legacy_admission_source_fingerprint': ((_D2_COMPAT_NAMESPACE, '_legacy_admission_source_fingerprint'), (_d2_xray_generation_staging.__dict__, '_legacy_admission_source_fingerprint'),),
-    '_legacy_mihomo_candidate_matches': ((_D2_COMPAT_NAMESPACE, '_legacy_mihomo_candidate_matches'), (_d2_xray_generation_staging.__dict__, '_legacy_mihomo_candidate_matches'),),
-    '_legacy_xray_candidate_matches_active': ((_D2_COMPAT_NAMESPACE, '_legacy_xray_candidate_matches_active'), (_d2_xray_generation_staging.__dict__, '_legacy_xray_candidate_matches_active'),),
+    '_generation_admission_core_runtime_fingerprint': ((_D2_COMPAT_NAMESPACE, '_generation_admission_core_runtime_fingerprint'), (_d2_xray_generation_observation.__dict__, '_generation_admission_core_runtime_fingerprint'), (_d2_xray_generation_staging.__dict__, '_generation_admission_core_runtime_fingerprint'),),
+    '_generation_admission_core_runtime_snapshot': ((_D2_COMPAT_NAMESPACE, '_generation_admission_core_runtime_snapshot'), (_d2_xray_generation_observation.__dict__, '_generation_admission_core_runtime_snapshot'),),
+    '_generation_admission_core_unavailable_reason': ((_D2_COMPAT_NAMESPACE, '_generation_admission_core_unavailable_reason'), (_d2_xray_generation_observation.__dict__, '_generation_admission_core_unavailable_reason'), (_d2_xray_generation_staging.__dict__, '_generation_admission_core_unavailable_reason'),),
+    '_generation_admission_runtime_fence_facts': ((_D2_COMPAT_NAMESPACE, '_generation_admission_runtime_fence_facts'), (_d2_xray_generation_observation.__dict__, '_generation_admission_runtime_fence_facts'),),
+    '_generation_admission_source_fingerprint': ((_D2_COMPAT_NAMESPACE, '_generation_admission_source_fingerprint'), (_d2_xray_generation_staging.__dict__, '_generation_admission_source_fingerprint'),),
+    '_mihomo_candidate_matches': ((_D2_COMPAT_NAMESPACE, '_mihomo_candidate_matches'), (_d2_xray_generation_staging.__dict__, '_mihomo_candidate_matches'),),
+    '_xray_candidate_matches_active': ((_D2_COMPAT_NAMESPACE, '_xray_candidate_matches_active'), (_d2_xray_generation_staging.__dict__, '_xray_candidate_matches_active'),),
     '_log_mihomo_input_context_change': ((_D2_COMPAT_NAMESPACE, '_log_mihomo_input_context_change'), (_d2_xray_generation_staging.__dict__, '_log_mihomo_input_context_change'),),
     '_module_state': ((_D2_COMPAT_NAMESPACE, '_module_state'), (_d2_xray_generation_staging.__dict__, '_module_state'),),
     '_ordinary_fixed_xray_context_matches': ((_D2_COMPAT_NAMESPACE, '_ordinary_fixed_xray_context_matches'), (_d2_xray_generation_observation.__dict__, '_ordinary_fixed_xray_context_matches'),),

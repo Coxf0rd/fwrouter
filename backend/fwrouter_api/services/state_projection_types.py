@@ -16,7 +16,7 @@ class StateIntentDTO(BaseModel):
 
 class StateExecutionDTO(BaseModel):
     state: str = "unknown"
-    legacy_apply_state: str | None = None
+    apply_state: str | None = None
     applied_mode: str | None = None
     job_id: str | None = None
     apply_id: str | None = None
@@ -59,4 +59,3 @@ class EntityStateProjectionDTO(BaseModel):
     projection: StateProjectionDTO = Field(default_factory=StateProjectionDTO)
     effective: dict[str, Any] = Field(default_factory=dict)
     reason: dict[str, Any] = Field(default_factory=dict)
-    legacy: dict[str, Any] = Field(default_factory=dict)

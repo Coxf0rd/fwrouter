@@ -19,7 +19,7 @@ from fwrouter_api.adapters.mihomo import (
     MihomoHttpAdapter,
     MihomoRuntimeState,
 )
-from fwrouter_api.adapters import mihomo as mihomo_module
+from fwrouter_api.adapters import mihomo_http as mihomo_module
 
 _REAL_HTTPX_CLIENT = httpx.Client
 
@@ -504,7 +504,7 @@ def test_mihomo_health_reuses_only_config_analysis_and_rereads_native_policy_eac
 
 
 def test_config_analysis_cache_preserves_streaming_fallback_above_rule_budget(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.adapters import mihomo as adapter_module
+    from fwrouter_api.adapters import mihomo_http as adapter_module
     monkeypatch.setattr(adapter_module, "MAX_CACHED_POLICY_RULE_COUNT", 2)
     adapter = MihomoHttpAdapter(config_path=tmp_path / "config.yaml")
     text = yaml.safe_dump({"rules": ["DOMAIN,a.test,DIRECT", "DOMAIN,b.test,DIRECT", "MATCH,DIRECT"]})
@@ -517,7 +517,7 @@ def test_config_analysis_cache_preserves_streaming_fallback_above_rule_budget(mo
 
 
 def test_config_analysis_cache_bounds_expanded_yaml_scalar_aliases(monkeypatch, tmp_path: Path) -> None:
-    from fwrouter_api.adapters import mihomo as adapter_module
+    from fwrouter_api.adapters import mihomo_http as adapter_module
     rule = "DOMAIN," + "a" * 100 + ".test,DIRECT"
     text = "rules:\n  - &owned " + rule + "\n  - *owned\n  - *owned\n"
     monkeypatch.setattr(adapter_module, "MAX_CACHED_POLICY_CONFIG_BYTES", len(text.encode("utf-8")))
@@ -1017,10 +1017,12 @@ def test_mihomo_zero_history_is_healthy_only_when_native_alive_and_well_formed(t
         assert members[name]["latency_ms"] is None
 
 
-def test_mihomo_group_probe_accepts_zero_and_preserves_last_good_for_invalid_samples() -> None:
+@pytest.mark.parametrize("strict_recovery", [False, True])
+def test_mihomo_group_probe_accepts_zero_and_preserves_last_good_for_invalid_samples(strict_recovery) -> None:
     checked_at = "2026-10-10T12:00:00+00:00"
     snapshot = {
         "ok": True,
+        "effective_member_runtime_identity": "bad",
         "members": [
             {"runtime_identity": "zero", "status": "unknown", "latency_ms": None, "checked_at": None},
             {"runtime_identity": "positive", "status": "unknown", "latency_ms": None, "checked_at": None},
@@ -1031,11 +1033,16 @@ def test_mihomo_group_probe_accepts_zero_and_preserves_last_good_for_invalid_sam
 
     result = MihomoHttpAdapter._apply_probe_delays(
         snapshot,
-        {"zero": 0, "positive": 23, "bad": True},
+        {"zero": 0, "positive": 23, "bad": True, "foreign": 11},
         checked_at=checked_at,
+        strict_recovery=strict_recovery,
     )
+    assert result["ok"] is True and result["observed_at"] == checked_at
     members = {item["runtime_identity"]: item for item in result["members"]}
 
+    assert set(members) == {"zero", "positive", "bad", "missing"}
+    assert members["zero"]["checked_at"] == members["positive"]["checked_at"] == checked_at
+    assert members[result["effective_member_runtime_identity"]]["checked_at"] == "previous"
     assert (members["zero"]["status"], members["zero"]["latency_ms"]) == ("healthy", 0)
     assert (members["positive"]["status"], members["positive"]["latency_ms"]) == ("healthy", 23)
     assert members["bad"] == snapshot["members"][2]

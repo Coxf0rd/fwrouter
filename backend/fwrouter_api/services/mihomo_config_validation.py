@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
 from typing import Any
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.services.mihomo_config_inbounds import (
     _load_contours,
     _transparent_bind_address_valid,
@@ -12,7 +11,7 @@ from fwrouter_api.services.mihomo_config_paths import (
     EXPLICIT_MIXED_LISTENER_BIND as EXPLICIT_MIXED_LISTENER_BIND,
     EXPLICIT_MIXED_LISTENER_NAME,
     EXPLICIT_MIXED_LISTENER_PORT as EXPLICIT_MIXED_LISTENER_PORT,
-    LEGACY_INBOUND_KEYS,
+    UNSUPPORTED_INBOUND_KEYS,
     TRANSPARENT_REDIR_LISTENER_NAME,
     TRANSPARENT_TPROXY_LISTENER_NAME,
     TRANSPARENT_TPROXY_PROXY_NAME,
@@ -29,7 +28,7 @@ from fwrouter_api.services.mihomo_config_rules import (
 from fwrouter_api.services.mihomo_config_proxies import (
     _ensure_selector_groups,
     _fixed_routing_server_id,
-    _fixed_targetless_direct_compat,
+    _fixed_direct_mode,
     _fixed_runtime_target,
     _runtime_proxy_inventory_count,
 )
@@ -65,35 +64,15 @@ def _candidate_group_names(candidate_config: dict[str, Any]) -> set[str]:
 
 
 def _validate_candidate_with_binary(candidate_path: str) -> dict[str, Any]:
-    for binary_name in ("mihomo", "clash-meta", "clash"):
-        binary_path = shutil.which(binary_name)
-        if not binary_path:
-            continue
-        completed = subprocess.run(
-            [binary_path, "-t", "-f", candidate_path],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        stdout_tail = (completed.stdout or "")[-4000:]
-        stderr_tail = (completed.stderr or "")[-4000:]
+    if not managed_component_available("vpn"):
         return {
-            "available": True,
-            "binary": binary_path,
-            "ok": completed.returncode == 0,
-            "returncode": completed.returncode,
-            "stdout_tail": stdout_tail,
-            "stderr_tail": stderr_tail,
+            "available": False, "binary": None, "ok": False, "returncode": 1,
+            "stdout_tail": "", "stderr_tail": "Mihomo adapter is absent.",
+            "error_code": "MIHOMO_ADAPTER_UNAVAILABLE",
         }
+    from fwrouter_api.adapters.mihomo_http import validate_candidate_with_binary
 
-    return {
-        "available": False,
-        "binary": None,
-        "ok": True,
-        "returncode": 0,
-        "stdout_tail": "",
-        "stderr_tail": "",
-    }
+    return validate_candidate_with_binary(candidate_path)
 
 
 def _validate_candidate_structure(
@@ -119,7 +98,7 @@ def _validate_candidate_structure(
     allow_lan_enabled = bool(candidate_config.get("allow-lan"))
     routing_mark_value = int(candidate_config.get("routing-mark") or 0)
     expected_routing_mark_value = _resolve_proxy_bypass_mark_value()
-    legacy_inbound_keys_present = [key for key in LEGACY_INBOUND_KEYS if key in candidate_config]
+    unsupported_inbound_keys_present = [key for key in UNSUPPORTED_INBOUND_KEYS if key in candidate_config]
     managed_redir_port = candidate_config.get("redir-port")
     if isinstance(managed_redir_port, str) and managed_redir_port.isdigit():
         managed_redir_port = int(managed_redir_port)
@@ -159,7 +138,7 @@ def _validate_candidate_structure(
     vpn_global_targets = group_by_name.get("vpn-global", {}).get("proxies", [])
     fixed_server_id = _fixed_routing_server_id(routing)
     fixed_mode = str((routing or {}).get("server_mode") or "auto").strip().lower() == "fixed"
-    fixed_targetless_direct_compat = _fixed_targetless_direct_compat(routing)
+    fixed_direct_mode = _fixed_direct_mode(routing)
     fixed_target_required = bool(fixed_server_id)
     fixed_runtime_target = _fixed_runtime_target(routing) if fixed_server_id else None
     fixed_global_membership_ok = bool(
@@ -167,7 +146,7 @@ def _validate_candidate_structure(
         and fixed_runtime_target
         and vpn_global_targets == ["REJECT", fixed_runtime_target]
     )
-    fixed_targetless_intent_supported = bool(not fixed_mode or fixed_target_required or fixed_targetless_direct_compat)
+    fixed_targetless_intent_supported = bool(not fixed_mode or fixed_target_required or fixed_direct_mode)
     selector_groups_ok = selector_groups_ok and (
         isinstance(vpn_auto_targets, list)
         and bool(vpn_auto_targets)
@@ -180,7 +159,7 @@ def _validate_candidate_structure(
             fixed_global_membership_ok
             if fixed_target_required
             else False
-            if fixed_mode and not fixed_targetless_direct_compat
+            if fixed_mode and not fixed_direct_mode
             else vpn_global_targets[-1] == "REJECT" and "vpn-auto" in vpn_global_targets
         )
     )
@@ -332,13 +311,13 @@ def _validate_candidate_structure(
         "allow_lan_enabled": allow_lan_enabled,
         "routing_mark_value": routing_mark_value,
         "expected_routing_mark_value": expected_routing_mark_value,
-        "legacy_inbound_keys_present": legacy_inbound_keys_present,
+        "unsupported_inbound_keys_present": unsupported_inbound_keys_present,
         "vpn_auto_present": vpn_auto_present,
         "vpn_global_present": vpn_global_present,
         "vpn_global_has_vpn_auto": vpn_global_has_vpn_auto,
         "fixed_global_membership_ok": fixed_global_membership_ok,
         "fixed_global_membership_required": fixed_target_required,
-        "fixed_targetless_direct_compat": fixed_targetless_direct_compat,
+        "fixed_direct_mode": fixed_direct_mode,
         "fixed_targetless_intent_supported": fixed_targetless_intent_supported,
         "selector_groups_ok": selector_groups_ok,
         "mixed_listener_count": len(mixed_listeners),

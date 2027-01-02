@@ -9,9 +9,12 @@ from fwrouter_api.db.connection import db_session, validate_existing_database_fo
 from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.services.control_plane_import_files import prepare_rules_files, RECEIPT_PREFIX
 from fwrouter_api.services.control_plane_transfer_common import (
+    TRAFFIC_FIELDS,
+    local_owner_conflict,
     _detail_table_for_subject_type,
     _insert_rows,
     _state_from_snapshot,
+    subscription_memberships_for_import,
 )
 from fwrouter_api.services.control_plane_transfer_validation import validate_control_plane_snapshot
 from fwrouter_api.services.control_plane_import_admission import (
@@ -21,7 +24,13 @@ from fwrouter_api.services.control_plane_import_admission import (
 from fwrouter_api.services.logs import write_operational_log
 from fwrouter_api.services.rules import get_rules_state
 from fwrouter_api.services.runtime import get_scoped_egress_runtime_summary
-from fwrouter_api.services.subject_taxonomy import normalize_subject_type
+from fwrouter_api.services.subject_taxonomy import (
+    normalize_subject_type,
+)
+from fwrouter_api.services.subscription import (
+    _subscription_inventory_checkpoint_write_gate,
+    normalize_subscription_registry,
+)
 from fwrouter_api.services.system_summary import build_system_summary
 
 
@@ -59,84 +68,17 @@ def _normalized_routing_row(row: dict[str, Any] | None, *, normalize_runtime_sta
 
 def _normalized_subject_row(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
     normalized = dict(row)
-    subject_id = str(normalized.get("subject_id") or "")
-    raw_subject_type = str(normalized.get("stored_subject_type") or normalized.get("subject_type") or "")
-    subject_type = normalize_subject_type(raw_subject_type)
-    normalized["subject_type"] = subject_type
-    if raw_subject_type in {"tailscale", "tailscale_node"}:
-        normalized["subject_role"] = "external_network_source"
-        normalized["implementation_kind"] = "tailscale"
-    elif raw_subject_type == "xray":
-        normalized["subject_role"] = "vless_client"
-        normalized["implementation_kind"] = "xray"
-
-    if subject_id == "fwrouter:global" or subject_type == "fwrouter":
+    normalized["subject_type"] = normalize_subject_type(
+        str(normalized.get("subject_type") or "").strip()
+    )
+    if normalized["subject_type"] == "fwrouter":
         normalized["desired_mode"] = "direct"
         normalized["applied_mode"] = None if normalize_runtime_state else "direct"
         normalized["apply_state"] = "pending" if normalize_runtime_state else "clean"
         return normalized
-
     if not normalize_runtime_state:
         return normalized
-    return {
-        **normalized,
-        "applied_mode": None,
-        "apply_state": "pending",
-    }
-
-
-def _merge_metadata_detail(subject: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
-    metadata = subject.get("metadata") if isinstance(subject.get("metadata"), dict) else {}
-    current_detail = metadata.get("detail") if isinstance(metadata.get("detail"), dict) else {}
-    subject["metadata"] = {
-        **metadata,
-        "detail": {
-            **current_detail,
-            **{key: value for key, value in detail.items() if value is not None},
-        },
-    }
-    return subject
-
-
-def _merge_legacy_provider_detail_rows(subjects: list[dict[str, Any]], state: dict[str, Any]) -> None:
-    subjects_by_id = {str(row.get("subject_id") or ""): row for row in subjects}
-    for row in (state.get("subject_tailscale") or []):
-        if not isinstance(row, dict):
-            continue
-        subject = subjects_by_id.get(str(row.get("subject_id") or ""))
-        if subject is None:
-            continue
-        _merge_metadata_detail(
-            subject,
-            {
-                "node_id": row.get("node_id"),
-                "provider_node_id": row.get("node_id"),
-                "tailscale_ip": row.get("tailscale_ip"),
-                "ip_address": row.get("tailscale_ip"),
-                "hostname": row.get("hostname"),
-                "user_name": row.get("user_name"),
-                "online": bool(row.get("online")),
-                "source": row.get("source"),
-            },
-        )
-    for row in (state.get("subject_xray") or []):
-        if not isinstance(row, dict):
-            continue
-        subject = subjects_by_id.get(str(row.get("subject_id") or ""))
-        if subject is None:
-            continue
-        _merge_metadata_detail(
-            subject,
-            {
-                "client_id": row.get("client_id"),
-                "client_uuid": row.get("client_uuid"),
-                "email": row.get("email"),
-                "subscription_path": row.get("subscription_path"),
-                "last_subscription_at": row.get("last_subscription_at"),
-                "enabled": bool(row.get("enabled", True)),
-                "source": row.get("source"),
-            },
-        )
+    return {**normalized, "applied_mode": None, "apply_state": "pending"}
 
 
 def _normalized_subject_server_override(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
@@ -156,48 +98,10 @@ def _normalized_subject_server_override(row: dict[str, Any], *, normalize_runtim
 def _normalized_subscription_state(row: dict[str, Any], *, normalize_runtime_state: bool) -> dict[str, Any]:
     normalized = dict(row)
     if normalize_runtime_state:
-        normalized["status"] = "idle" if normalized.get("url") else "not_configured"
-        normalized["error_code"] = None
-        normalized["error_message"] = None
-
-    url = str(normalized.get("url") or "").strip()
-    if not url:
-        return normalized
-
-    metadata = normalized.get("metadata") if isinstance(normalized.get("metadata"), dict) else {}
-    subscriptions = metadata.get("subscriptions") if isinstance(metadata.get("subscriptions"), dict) else {}
-    items = subscriptions.get("items") if isinstance(subscriptions.get("items"), list) else []
-    existing_urls = {
-        str(item.get("url") or "").strip()
-        for item in items
-        if isinstance(item, dict)
-    }
-    if url in existing_urls:
-        return {**normalized, "metadata": metadata}
-
-    next_items = [
-        item
-        for item in items
-        if isinstance(item, dict) and str(item.get("url") or "").strip()
-    ]
-    next_items.append(
-        {
-            "url": url,
-            "enabled": True,
-            "status": normalized.get("status") or "idle",
-            "last_refresh_at": normalized.get("last_refresh_at"),
-            "last_success_at": normalized.get("last_success_at"),
-            "servers_count": 0,
-        }
-    )
-    normalized["metadata"] = {
-        **metadata,
-        "subscriptions": {
-            **subscriptions,
-            "version": subscriptions.get("version") or 1,
-            "items": next_items,
-        },
-    }
+        normalized.update(status="idle", error_code=None, error_message=None)
+    normalized = normalize_subscription_registry(normalized)
+    if normalize_runtime_state and not normalized.get("url"):
+        normalized["status"] = "not_configured"
     return normalized
 
 
@@ -306,6 +210,10 @@ def _import_control_plane_snapshot_validated(
                     "receipt_scope": "historical_operation"}
         if connection.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone():
             return {"ok": False, "imported": False, "error_code": "IMPORT_ACTIVE_JOB_CONFLICT"}
+        gate = _subscription_inventory_checkpoint_write_gate()
+        if not gate.get("ok"):
+            return {"ok": False, "imported": False,
+                    "error_code": gate.get("error_code") or "XRAY_GENERATION_RECOVERY_REQUIRED"}
         count = connection.execute("SELECT count(*) FROM settings WHERE key GLOB ?", (RECEIPT_PREFIX + "*",)).fetchone()[0]
         if count >= 4096:
             return {"ok": False, "imported": False, "error_code": "IMPORT_RECEIPT_CAPACITY_REACHED"}
@@ -374,6 +282,10 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             "error_code": "VPN_AUTO_SELECTION_IMPORT_REQUIRES_RECONCILE",
             "error_message": "Snapshot omits the locally selected vpn-auto server; import was not applied.",
         }
+    conflict = local_owner_conflict(connection, snapshot)
+    if conflict:
+        return {"ok": False, "validation": validation, "imported": False, "error_code": conflict,
+                "error_message": "Import conflicts with local client ownership or traffic history."}
     rules_snapshot = state.get("rules") if isinstance(state.get("rules"), dict) else {}
     rules_file_paths = _write_rules_files_from_snapshot(rules_snapshot)
 
@@ -395,7 +307,6 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         for row in (state.get("subjects") or [])
         if isinstance(row, dict)
     ]
-    _merge_legacy_provider_detail_rows(subjects, state)
     subject_user_overrides = [
         dict(row) for row in (state.get("subject_user_overrides") or []) if isinstance(row, dict)
     ]
@@ -414,10 +325,16 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         advance_selection_revision, read_selection_revision, selection_pool_signature,
         update_imported_routing_intent,
     )
-    settings_rows = [row for row in settings_rows if not str(row.get("key") or "").startswith(RECEIPT_PREFIX) and str(row.get("key") or "") not in {
+    # Native client ownership is local evidence, never authority supplied by a snapshot.
+    local_keys = {
         SELECTION_PROVENANCE_KEY, SELECTION_REVISION_KEY,
         "core.intent_revision", "subscriptions.native_generation.v1",
-    }]
+    }
+    settings_rows = [
+        row for row in settings_rows
+        if not str(row.get("key") or "").startswith((RECEIPT_PREFIX, "xray.profile_owner.v1."))
+        and str(row.get("key") or "") not in local_keys
+    ]
     servers = [dict(row) for row in (state.get("servers") or []) if isinstance(row, dict)]
     custom_https_proxy_rows = [
         dict(row) for row in (state.get("server_custom_https_proxy") or []) if isinstance(row, dict)
@@ -471,7 +388,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         "server_ping_state",
         "server_preferences",
         "server_custom_https_proxy",
-        "subjects",
+        "subscription_server_memberships",
         "servers",
         "subscription_state",
         "rules_metadata",
@@ -480,7 +397,9 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
     ):
         connection.execute(f"DELETE FROM {table}")
     connection.execute(
-        "DELETE FROM settings WHERE key NOT IN (?, ?, ?, ?) AND key NOT GLOB 'maintenance.import.receipt.*'",
+        """DELETE FROM settings WHERE key NOT IN (?, ?, ?, ?)
+           AND key NOT GLOB 'maintenance.import.receipt.*'
+           AND key NOT GLOB 'xray.profile_owner.v1.*'""",
         (SELECTION_PROVENANCE_KEY, SELECTION_REVISION_KEY, "core.intent_revision", "subscriptions.native_generation.v1"),
     )
 
@@ -534,6 +453,14 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in modules
         ],
     )
+    # Retain accounted parent rows in place. DELETE would cascade monthly
+    # totals and SET NULL on the installation's live counter baselines.
+    connection.execute(
+        """DELETE FROM subjects WHERE subject_id NOT IN (
+               SELECT subject_id FROM traffic_monthly
+               UNION SELECT subject_id FROM traffic_counter_snapshots WHERE subject_id IS NOT NULL
+           )"""
+    )
     _insert_rows(
         connection,
         """
@@ -561,6 +488,24 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             updated_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        ON CONFLICT(subject_id) DO UPDATE SET
+            subject_role=excluded.subject_role,
+            display_name=excluded.display_name,
+            alias=excluded.alias,
+            desired_mode=excluded.desired_mode,
+            applied_mode=excluded.applied_mode,
+            apply_state=excluded.apply_state,
+            runtime_state=excluded.runtime_state,
+            is_active=excluded.is_active,
+            is_deleted=excluded.is_deleted,
+            first_seen_at=excluded.first_seen_at,
+            last_seen_at=excluded.last_seen_at,
+            last_traffic_at=excluded.last_traffic_at,
+            inactive_since=excluded.inactive_since,
+            deleted_at=excluded.deleted_at,
+            metadata_json=excluded.metadata_json,
+            created_at=excluded.created_at,
+            updated_at=excluded.updated_at
         """,
         [
             (
@@ -592,6 +537,17 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         ],
     )
 
+    _insert_rows(
+        connection,
+        """INSERT INTO traffic_monthly (
+               subject_id, period_month, direct_rx_bytes, direct_tx_bytes, vpn_rx_bytes, vpn_tx_bytes,
+               blocked_rx_bytes, blocked_tx_bytes, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(subject_id, period_month) DO NOTHING""",
+        [(row["subject_id"], row["period_month"], *(row[key] for key in TRAFFIC_FIELDS), row["updated_at"])
+         for row in state.get("traffic_monthly", [])],
+    )
+
     subject_detail_rows: dict[str, list[dict[str, Any]]] = {
         "subject_lan": [],
         "subject_docker": [],
@@ -605,7 +561,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         table = _detail_table_for_subject_type(str(subject["subject_type"]))
         if table is None:
             continue
-        subject_detail_rows[table].append({"subject_id": subject["subject_id"], **detail})
+        subject_detail_rows[table].append({**detail, "subject_id": subject["subject_id"]})
 
     _insert_rows(
         connection,
@@ -760,6 +716,31 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in servers
         ],
     )
+    # Rebuild derived member rows from the same material used on refresh.
+    # Health observations and active selection are not portable proof.
+    from fwrouter_api.services.logical_topology import sync_logical_topology
+
+    membership_rows = subscription_memberships_for_import(state)
+    linked_ids = {row[1] for row in membership_rows}
+    material = []
+    for server in servers:
+        if server["server_id"] not in linked_ids or not server.get("raw_json"):
+            continue
+        raw = json.loads(server["raw_json"])
+        if isinstance(raw, dict) and raw:
+            material.append({"server_id": server["server_id"], "raw": raw})
+    sync_logical_topology(connection, material)
+    _insert_rows(
+        connection,
+        """
+        INSERT INTO subscription_server_memberships (
+            source_id, server_id, source_url, entry_identity_hash, parser_format, display_name,
+            first_seen_at, last_seen_at, updated_at, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP),
+                  COALESCE(?, CURRENT_TIMESTAMP), 1)
+        """,
+        membership_rows,
+    )
     _insert_rows(
         connection,
         """
@@ -821,7 +802,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
                 row["server_id"],
                 row.get("vpn_auto", 0),
                 row.get("vpn_auto_priority", 0),
-                row.get("vpn_auto_priority_origin") or "legacy",
+                row.get("vpn_auto_priority_origin") or "imported",
                 row.get("global_list", 1),
                 row.get("remembered_until"),
                 row.get("manually_deleted_at"),
@@ -1045,6 +1026,8 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
             for row in rules_metadata_rows
         ],
     )
+    from fwrouter_api.services.system_subject_migration import migrate_subject_identities
+    migrate_subject_identities(connection)
     after_pool_signature = selection_pool_signature(connection)
     if before_pool_signature != after_pool_signature:
         if advance_selection_revision(connection, expected_revision=local_revision) is None:
@@ -1076,7 +1059,7 @@ def _import_in_transaction(snapshot: dict[str, Any], *, normalize_runtime_state:
         "selection_reconcile_status": "required" if selection_reconcile_required else "not_requested",
         "normalize_runtime_state": normalize_runtime_state,
         "summary": {
-            "subjects_count": len(subjects),
+            "subjects_count": connection.execute("SELECT COUNT(*) FROM subjects").fetchone()[0],
             "servers_count": len(servers),
             "modules_count": len(modules),
             "settings_count": len(settings_rows),

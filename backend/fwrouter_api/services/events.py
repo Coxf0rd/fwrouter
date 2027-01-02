@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from fwrouter_api.services.event_contract import (
     EVENT_SCHEMA_VERSION,
     bounded_event_message,
     database_timestamp,
+    decode_journal_details,
     event_context_from_details,
     normalize_event_details,
     sanitize_value,
@@ -52,10 +54,12 @@ CORE_EVENT_CODE_CATALOG: dict[str, EventCategory] = {
     "subscription.configuration_changed": "audit",
     "subscription.provider_configuration_changed": "audit",
     "subscription.identity_disabled": "audit",
+    "external_connection.registry_changed": "audit",
     "core.bypass_enabled": "audit",
     "core.bypass_disabled": "audit",
     "rules.manual_draft_changed": "audit",
     "rules.manual_set_activated": "audit",
+    "rules.external_sources_applied": "audit",
     "routing.global_mode_changed": "audit",
     "routing.selective_default_changed": "audit",
     "routing.server_mode_changed": "audit",
@@ -222,18 +226,6 @@ def _json_dumps(value: dict[str, Any] | None) -> str | None:
     if value is None:
         return None
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
-def _json_loads(value: str | None) -> dict[str, Any]:
-    if not value:
-        return {}
-    try:
-        loaded = json.loads(value)
-    except json.JSONDecodeError:
-        return {"raw": value}
-    if isinstance(loaded, dict):
-        return loaded
-    return {"value": loaded}
 
 
 def _parse_timestamp(value: Any) -> datetime:
@@ -459,9 +451,8 @@ def known_event_category_for_retention(
 ) -> EventCategory | None:
     """Classify only categories grounded in the existing event contract.
 
-    Normal event reads retain their legacy fallback behavior. Retention instead
-    holds unknown or malformed records because they cannot safely be assumed to
-    be ordinary operational diagnostics.
+    Hold unknown or malformed records rather than assuming they are ordinary
+    operational diagnostics.
     """
     supplied = details if isinstance(details, dict) else {}
     code = str(event_code or supplied.get("event_code") or "").strip()
@@ -537,9 +528,10 @@ def _insert_operational_row(
     details: dict[str, Any],
     timestamp: str | None = None,
     connection: Any | None = None,
-) -> dict[str, Any]:
+) -> sqlite3.Row:
     timestamp = timestamp or _utc_timestamp()
-    def insert_row(target: Any) -> Any:
+
+    def insert_row(target: sqlite3.Connection) -> sqlite3.Row:
         target.execute(
             """
             INSERT INTO operational_logs (
@@ -563,20 +555,10 @@ def _insert_operational_row(
             """,
             (event_id,),
         ).fetchone()
-    if connection is None:
-        with db_session() as target:
-            row = insert_row(target)
-    else:
-        row = insert_row(connection)
-    return {
-        "event_id": row["event_id"],
-        "level": row["level"],
-        "event_type": row["event_type"],
-        "subject_id": row["subject_id"],
-        "message": row["message"],
-        "details": _json_loads(row["details_json"]),
-        "created_at": row["created_at"],
-    }
+    if connection is not None:
+        return insert_row(connection)
+    with db_session() as target:
+        return insert_row(target)
 
 
 def write_audit_event(
@@ -650,7 +632,7 @@ def write_audit_event(
         timestamp=timestamp,
         connection=connection,
     )
-    return _audit_from_legacy(row)
+    return _audit_event(row, sanitize_value(enriched))
 
 
 def write_operational_event(
@@ -704,7 +686,7 @@ def write_operational_event(
         details=enriched,
         timestamp=timestamp,
     )
-    return _operational_from_legacy(row)
+    return _operational_event(row, sanitize_value(enriched))
 
 
 def write_diagnostic_event(
@@ -825,72 +807,79 @@ def _mark_legacy_event_code(
         details["event_code_compatibility"] = "legacy_event_type"
 
 
-def _audit_from_legacy(event: dict[str, Any]) -> AuditEvent:
-    details = sanitize_value(event.get("details") if isinstance(event.get("details"), dict) else {})
-    legacy_event_type = str(event.get("event_type") or details.get("action") or "")
-    _mark_legacy_event_code(
-        details, event_code=details.get("event_code"), event_type=legacy_event_type,
-        schema_version=details.get("schema_version"),
-    )
-    context = _context_from_details(subject_id=event.get("subject_id"), details=details)
+def _stored_fields(row: sqlite3.Row, details: dict[str, Any]) -> dict[str, Any]:
+    # History must never inherit correlation IDs from the request reading it.
+    nested = details.get("event_context")
+    nested = nested if isinstance(nested, dict) else {}
+    fields = {
+        "event_id": row["event_id"], "timestamp": row["created_at"],
+        "event_code": details["event_code"], "schema_version": details["schema_version"],
+        "entity_type": details.get("entity_type") or ("subject" if row["subject_id"] else None),
+        "component": str(details.get("component") or "fwrouter-api"), "details": details,
+    }
+    for key in EventContext.model_fields:
+        value = details.get(key) or nested.get(key)
+        if value is not None:
+            fields[key] = str(value).strip()[:256]
+    for key, value in (
+        ("entity_id", row["subject_id"]), ("job_id", details.get("last_apply_job_id")),
+        ("server_id", details.get("selected_server_id")), ("recovery_attempt_id", details.get("attempt_id")),
+    ):
+        if value and not fields.get(key):
+            fields[key] = str(value).strip()[:256]
+    return fields
+
+
+def _audit_event(row: sqlite3.Row, details: dict[str, Any]) -> AuditEvent:
     return AuditEvent(
-        event_id=str(event.get("event_id") or _stable_legacy_event_id(event)),
-        timestamp=str(event.get("created_at") or event.get("timestamp") or ""),
+        **_stored_fields(row, details),
         actor=details.get("actor") or details.get("requested_by"),
-        actor_attribution=details.get("actor_attribution"),
-        source=details.get("source"),
-        request_id=context.request_id,
-        action=str(details.get("action") or event.get("event_type") or ""),
-        entity_type=details.get("entity_type") or ("subject" if event.get("subject_id") else None),
-        entity_id=context.entity_id,
+        actor_attribution=details.get("actor_attribution"), source=details.get("source"),
+        action=str(details.get("action") or row["event_type"]),
         result=str(details.get("result") or "unknown"),
-        previous_value=details.get("previous_value"),
-        new_value=details.get("new_value"),
-        job_id=context.job_id,
-        apply_id=context.apply_id,
-        server_id=context.server_id,
-        connection_id=context.connection_id,
-        component=str(details.get("component") or "fwrouter-api"),
-        event_code=details.get("event_code") or event.get("event_type"),
-        schema_version=int(details.get("schema_version") or EVENT_SCHEMA_VERSION),
-        workflow_id=context.workflow_id,
-        causation_id=context.causation_id,
-        details=details,
+        previous_value=details.get("previous_value"), new_value=details.get("new_value"),
     )
 
 
-def _operational_from_legacy(event: dict[str, Any]) -> OperationalEvent:
-    details = sanitize_value(event.get("details") if isinstance(event.get("details"), dict) else {})
-    legacy_event_type = str(event.get("event_type") or "")
-    _mark_legacy_event_code(
-        details, event_code=details.get("event_code"), event_type=legacy_event_type,
-        schema_version=details.get("schema_version"),
-    )
-    context = _context_from_details(subject_id=event.get("subject_id"), details=details)
-    return OperationalEvent(
-        event_id=str(event.get("event_id") or _stable_legacy_event_id(event)),
-        timestamp=str(event.get("created_at") or event.get("timestamp") or ""),
-        severity=_safe_severity(event.get("level")),
-        event_type=str(event.get("event_type") or ""),
-        entity_type=details.get("entity_type") or ("subject" if event.get("subject_id") else None),
-        entity_id=context.entity_id,
-        job_id=context.job_id,
-        apply_id=context.apply_id,
-        request_id=context.request_id,
-        server_id=context.server_id,
-        connection_id=context.connection_id,
-        component=str(details.get("component") or "fwrouter-api"),
-        event_code=details.get("event_code") or event.get("event_type"),
-        schema_version=int(details.get("schema_version") or EVENT_SCHEMA_VERSION),
-        operation=details.get("operation"),
-        outcome=details.get("outcome"),
-        workflow_id=context.workflow_id,
-        causation_id=context.causation_id,
-        recovery_attempt_id=context.recovery_attempt_id,
-        reconcile_state=details.get("reconcile_state"),
-        message=bounded_event_message(event.get("message")),
-        details=details,
-    )
+def _message_fields(row: sqlite3.Row, details: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **_stored_fields(row, details),
+        "severity": row["level"], "event_type": row["event_type"],
+        "operation": details.get("operation"), "outcome": details.get("outcome"),
+        "message": bounded_event_message(row["message"]),
+    }
+
+
+def _operational_event(row: sqlite3.Row, details: dict[str, Any]) -> OperationalEvent:
+    return OperationalEvent(**_message_fields(row, details), reconcile_state=details.get("reconcile_state"))
+
+
+def _sqlite_event(row: sqlite3.Row) -> AuditEvent | OperationalEvent | DiagnosticEvent | None:
+    """Decode a persisted record without inferring identity or category from its label."""
+    if not row["event_id"]:
+        return None
+    try:
+        details = decode_journal_details(row["details_json"])
+        if not isinstance(details, dict) or type(details.get("schema_version")) is not int:
+            return None
+        if details["schema_version"] != EVENT_SCHEMA_VERSION:
+            return None
+        if "event_code" not in details:
+            return None
+        details = sanitize_value(details)
+        category = details.get("event_category")
+        if category == "audit":
+            return _audit_event(row, details)
+        if category == "operational":
+            return _operational_event(row, details)
+        if category == "diagnostic":
+            fields = _message_fields(row, details)
+            fields["component"] = _safe_component(details.get("component") or "operational_logs")
+            return DiagnosticEvent(**fields)
+    except (ValueError, RecursionError, TypeError):
+        # A damaged record stays in SQLite and cannot suppress the rest of the journal.
+        return None
+    return None
 
 
 def _diagnostic_from_technical(event: dict[str, Any]) -> DiagnosticEvent:
@@ -932,26 +921,6 @@ def _stable_legacy_event_id(event: dict[str, Any]) -> str:
     return "legacy:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def adapt_legacy_event(event: dict[str, Any]) -> AuditEvent | OperationalEvent | DiagnosticEvent:
-    details = event.get("details") if isinstance(event.get("details"), dict) else {}
-    category = classify_event(str(event.get("event_type") or ""), details=details)
-    if category == "audit":
-        return _audit_from_legacy(event)
-    if category == "diagnostic":
-        return _diagnostic_from_technical(
-            {
-                "event_id": event.get("event_id"),
-                "timestamp": event.get("created_at"),
-                "level": event.get("level"),
-                "event_type": event.get("event_type"),
-                "component": details.get("component") or "operational_logs",
-                "message": event.get("message"),
-                "details": details,
-            }
-        )
-    return _operational_from_legacy(event)
-
-
 def _read_operational_rows(
     *,
     limit: int,
@@ -959,9 +928,9 @@ def _read_operational_rows(
     severity: str | None = None,
     entity_id: str | None = None,
     since: str | None = None,
-) -> list[dict[str, Any]]:
+) -> list[AuditEvent | OperationalEvent | DiagnosticEvent]:
     safe_limit = max(1, min(limit, 500))
-    where: list[str] = []
+    where = ["event_id IS NOT NULL", "event_id <> ''"]
     params: list[Any] = []
     if severity:
         where.append("level = ?")
@@ -973,40 +942,26 @@ def _read_operational_rows(
         where.append("created_at >= ?")
         params.append(since)
     if event_category:
-        where.append("fwrouter_event_category(event_type, details_json) = ?")
+        where.append("CASE WHEN json_valid(details_json) THEN json_extract(details_json, '$.event_category') END = ?")
         params.append(event_category)
-    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    result = []
     with db_session() as connection:
-        def category_for_row(event_type: str | None, details_json: str | None) -> str:
-            try:
-                details = json.loads(details_json or "{}")
-            except (TypeError, json.JSONDecodeError):
-                details = {}
-            return classify_event(str(event_type or ""), details=details if isinstance(details, dict) else {})
-
-        connection.create_function("fwrouter_event_category", 2, category_for_row, deterministic=True)
         rows = connection.execute(
             f"""
             SELECT event_id, level, event_type, subject_id, message, details_json, created_at
             FROM operational_logs
-            {where_sql}
-            ORDER BY created_at DESC
-            LIMIT ?
+            WHERE {' AND '.join(where)}
+            ORDER BY created_at DESC, rowid DESC
             """,
-            (*params, safe_limit),
-        ).fetchall()
-    return [
-        {
-            "event_id": row["event_id"],
-            "level": row["level"],
-            "event_type": row["event_type"],
-            "subject_id": row["subject_id"],
-            "message": row["message"],
-            "details": _json_loads(row["details_json"]),
-            "created_at": row["created_at"],
-        }
-        for row in rows
-    ]
+            params,
+        )
+        for row in rows:
+            event = _sqlite_event(row)
+            if event is not None:
+                result.append(event)
+                if len(result) == safe_limit:
+                    break
+    return result
 
 
 def _read_technical_events(
@@ -1054,31 +1009,11 @@ def get_event_by_id(event_id: str) -> dict[str, Any] | None:
             (candidate,),
         ).fetchone()
         if row is not None:
-            raw = {
-                "event_id": row["event_id"], "level": row["level"],
-                "event_type": row["event_type"], "subject_id": row["subject_id"],
-                "message": row["message"], "details": _json_loads(row["details_json"]),
-                "created_at": row["created_at"],
-            }
-            event = adapt_legacy_event(raw).model_dump(mode="json")
-            event["details"] = {**event.get("details", {}), "record_source": "operational_sqlite"}
-            return event
-        # Legacy rows without stored IDs use a deterministic ID over the canonical
-        # reader representation. Search them directly so they remain addressable.
-        rows = connection.execute(
-            """SELECT event_id, level, event_type, subject_id, message, details_json, created_at
-               FROM operational_logs WHERE event_id IS NULL OR event_id = ''"""
-        ).fetchall()
-    for row in rows:
-        raw = {
-            "event_id": row["event_id"], "level": row["level"],
-            "event_type": row["event_type"], "subject_id": row["subject_id"],
-            "message": row["message"], "details": _json_loads(row["details_json"]),
-            "created_at": row["created_at"],
-        }
-        event = adapt_legacy_event(raw).model_dump(mode="json")
-        if event.get("event_id") == candidate:
-            event["details"] = {**event.get("details", {}), "record_source": "operational_sqlite"}
+            record = _sqlite_event(row)
+            if record is None:
+                return None
+            event = record.model_dump(mode="json")
+            event["details"]["record_source"] = "operational_sqlite"
             return event
     for path in sorted(get_settings().paths.technical_log_dir.glob("*.jsonl")):
         try:
@@ -1112,14 +1047,13 @@ def list_recent_events(
     audit: list[AuditEvent] = []
     operational: list[OperationalEvent] = []
     diagnostic: list[DiagnosticEvent] = []
-    for row in _read_operational_rows(
+    for event in _read_operational_rows(
         limit=limit,
         event_category=event_category,
         severity=severity,
         entity_id=entity_id,
         since=since,
     ):
-        event = adapt_legacy_event(row)
         if isinstance(event, AuditEvent):
             audit.append(event)
         elif isinstance(event, DiagnosticEvent):
@@ -1153,25 +1087,8 @@ def list_recent_events(
 
 def summarize_events(events: dict[str, list[dict[str, Any]]] | None = None) -> EventSummary:
     events = events or list_recent_events(limit=500)
-    # Rows predating the typed contract keep their historical event_type as the
-    # compatibility code when projected into the now-required model field.
-    def operational_payload(event: dict[str, Any]) -> dict[str, Any]:
-        payload = dict(event)
-        if not payload.get("event_code"):
-            payload["event_code"] = payload.get("event_type") or "legacy.unknown"
-            details = dict(payload.get("details") or {})
-            details["event_code_compatibility"] = "legacy_event_type"
-            payload["details"] = details
-        return payload
-
-    operational = [
-        OperationalEvent(**operational_payload(event))
-        for event in events.get("operational", [])
-    ]
-    audit = [
-        AuditEvent(**{**event, "event_code": event.get("event_code") or event.get("action") or "legacy.unknown"})
-        for event in events.get("audit", [])
-    ]
+    operational = [OperationalEvent.model_validate(event) for event in events.get("operational", [])]
+    audit = [AuditEvent.model_validate(event) for event in events.get("audit", [])]
     last_error = next((event for event in operational if event.severity == "error"), None)
     last_drift = next(
         (

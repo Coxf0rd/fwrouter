@@ -1211,6 +1211,16 @@ def test_stale_backend_export_entry_blocks_resume_before_dependents_start(
     assert gateway not in systemd.active
 
 
+def test_nested_private_adapters_block_backend_exchange_before_copy(tmp_path: Path) -> None:
+    source, _ = _paths(tmp_path)
+    local = source / "fwrouter_api/.private/site.py"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"LOCAL = True")
+    with pytest.raises(lifecycle.LifecycleError, match="private adapters"):
+        lifecycle._backend_manifest(source)
+    assert local.read_bytes() == b"LOCAL = True"
+
+
 def test_installer_exclusions_do_not_count_as_stale_backend_export(tmp_path: Path) -> None:
     gateway = "fwrouter-xray-sub-gateway.service"
     systemd = FakeSystemd({"fwrouter-api.service", gateway})
@@ -1456,3 +1466,142 @@ def test_normalize_legacy_timers_resumes_after_partial_failure(legacy_timer_mode
         with pytest.raises(lifecycle.LifecycleError, match="injected failure"):
             lifecycle._normalize_legacy_timer_modes()
     assert lifecycle._normalize_legacy_timer_modes()["normalized_timers"] == list(lifecycle.PERSISTENT_TIMERS[1:])
+
+
+def test_freeze_checks_handoff_before_stopping_dev_but_preserves_interrupted_recovery(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import sys
+
+    state = tmp_path / "rollout"
+    state.mkdir(mode=0o700)
+    digest = "a" * 64
+    last = {"mode": "DEV", "acceptance": {"status": "VERIFIED"}, "native_proof": {"status": "PASS"},
+            "installed_content": {"backend_sha256": digest}}
+    calls = []
+
+    def unavailable(*_):
+        calls.append("check")
+        raise RuntimeError("stale updater")
+
+    deploy = SimpleNamespace(Paths=lambda: None, DeploymentError=RuntimeError,
+                             _configuration_component_lock=lambda *a, **kw: nullcontext(),
+                             _stable_service_state=lambda *_: None,
+                             _read_identity=lambda _: {"last_verified_install": last},
+                             _database_switch_updater=unavailable)
+    monkeypatch.setitem(sys.modules, "local_deploy", deploy)
+    monkeypatch.setitem(sys.modules, lifecycle.__name__, lifecycle)
+    monkeypatch.setattr(lifecycle, "DEFAULT_STATE_DIR", state)
+    monkeypatch.setattr(lifecycle, "_validate_state_dir", lambda path: path)
+    checkpoint = {"status": "complete"}
+    monkeypatch.setattr(lifecycle, "_read_checkpoint", lambda _: checkpoint)
+    monkeypatch.setattr(lifecycle, "_database_switch", lambda *_: calls.append("switch"))
+    args = ["freeze-db", "--expected-current-manifest-sha256", digest]
+    with patch.object(lifecycle.os, "geteuid", return_value=0):
+        with pytest.raises(lifecycle.LifecycleError, match="stale updater"):
+            lifecycle.run_command(args)
+        assert calls == ["check"]
+        checkpoint["status"] = "pending"
+        lifecycle.run_command(args)
+        assert calls == ["check", "switch"]
+
+
+def test_database_switch_replays_after_replace_and_preserves_return_point(tmp_path, monkeypatch):
+    from contextlib import closing
+    import hashlib
+    import sqlite3
+
+    backend = TOOL.parents[1] / "backend"
+    monkeypatch.syspath_prepend(str(backend))
+    from fwrouter_api.services import maintenance_lifecycle_admission as admission
+
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    state = root / "state/controlled-rollout"
+    state.mkdir(parents=True, mode=0o700)
+    active = root / "fwrouter.db"
+    active.touch(mode=0o600)
+    with closing(sqlite3.connect(active)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript((backend / "fwrouter_api/db/schema.sql").read_text())
+    source, target = _paths(tmp_path)
+    _install_fixture(source, target)
+    systemd = FakeSystemd({lifecycle.API_UNIT})
+    monkeypatch.setattr(lifecycle, "SOURCE_BACKEND", source)
+    monkeypatch.setattr(lifecycle, "TARGET_BACKEND", target)
+    monkeypatch.setattr(lifecycle.subprocess, "run", systemd.run)
+    monkeypatch.setattr(lifecycle, "_require_maintenance_compatible_api_unit", lambda: None)
+    monkeypatch.setattr(admission, "TRUSTED_HOST_UID", os.geteuid())
+    old = lifecycle._manifest_digest(lifecycle._backend_manifest(target))
+    lifecycle._stop(state)
+    marker = state / "pending.json"
+    initial = lifecycle._read_checkpoint(marker)
+    lifecycle._atomic_write(marker, {**initial, "status": "complete"})
+    systemd.active.add(lifecycle.API_UNIT)
+    (source / "module.py").write_text("NEXT = True\n")
+    new = lifecycle._manifest_digest(lifecycle._backend_manifest(source))
+    args = SimpleNamespace(expected_current_manifest_sha256=old, restore_operation_id=None, file_path=None)
+
+    def call(command):
+        args.command = command
+        fd = lifecycle._locked(state)
+        try:
+            return lifecycle._database_switch(args, state, fd)
+        finally:
+            os.close(fd)
+
+    frozen = call("freeze-db")
+    assert frozen == call("freeze-db")
+    assert not admission.startup_allowed(root)
+    args.expected_operation_id = frozen["operation_id"]
+    args.expected_backup_sha256 = frozen["backup_sha256"]
+    backup = state / frozen["backup"]
+    candidate = root / "candidate.db"
+    candidate.write_bytes(backup.read_bytes())
+    candidate.chmod(0o600)
+    with closing(sqlite3.connect(candidate)) as db, db:
+        db.execute("INSERT INTO settings(key, value_json) VALUES ('fixture.changed','true')")
+    args.file_path = str(candidate)
+    args.expected_database_sha256 = "0" * 64
+    with pytest.raises(lifecycle.LifecycleError, match="digest mismatch"):
+        call("activate-db")
+    args.expected_database_sha256 = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    systemd.active.add(lifecycle.API_UNIT)
+    with pytest.raises(lifecycle.LifecycleError, match="must be stopped"):
+        call("activate-db")
+    systemd.active.clear()
+    replace = os.replace
+
+    def crash(src, dst):
+        replace(src, dst)
+        if dst == active:
+            raise OSError("interrupted after exchange")
+
+    with patch.object(lifecycle.os, "replace", side_effect=crash), pytest.raises(OSError):
+        call("activate-db")
+    assert not admission.startup_allowed(root)
+    assert call("activate-db")["status"] == "activated"
+    assert active.read_bytes() == candidate.read_bytes()
+    args.expected_new_manifest_sha256 = new
+    assert call("release-db")["status"] == "transferred"
+    assert call("release-db")["status"] == "already_transferred"
+    assert lifecycle._read_checkpoint(marker)["backend_manifest_sha256"] == new
+    # Model completion of the normal source transfer, then a later return.
+    (target / "module.py").write_bytes((source / "module.py").read_bytes())
+    lifecycle._atomic_write(marker, {**lifecycle._read_checkpoint(marker), "status": "complete"})
+    systemd.active.add(lifecycle.API_UNIT)
+    args.expected_current_manifest_sha256 = new
+    second = call("freeze-db")
+    args.expected_operation_id = second["operation_id"]
+    args.expected_backup_sha256 = second["backup_sha256"]
+    args.restore_operation_id = frozen["operation_id"]
+    args.expected_database_sha256 = frozen["backup_sha256"]
+    args.expected_new_manifest_sha256 = old
+    args.file_path = None
+    assert call("activate-db")["status"] == "activated"
+    assert active.read_bytes() == backup.read_bytes()
+    assert call("release-db")["status"] == "transferred"
+    assert lifecycle._read_checkpoint(marker)["backend_manifest_sha256"] == old
+    assert (state / second["backup"]).is_file()
+    assert call("rollback-db")["status"] == "rolled_back"
+    assert active.read_bytes() == (state / second["backup"]).read_bytes()
+    assert lifecycle._read_checkpoint(marker)["backend_manifest_sha256"] == new

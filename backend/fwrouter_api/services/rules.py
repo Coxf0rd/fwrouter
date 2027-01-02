@@ -352,10 +352,12 @@ def get_rules_summary() -> dict[str, Any]:
     return impl()
 
 
-def save_manual_draft(text: str, *, requested_by: str = "api") -> dict[str, Any]:
+def save_manual_draft(
+    text: str, *, requested_by: str = "api", expected_draft_version: str | None = None,
+) -> dict[str, Any]:
     from fwrouter_api.services.rules_state import save_manual_draft as impl
 
-    return impl(text, requested_by=requested_by)
+    return impl(text, requested_by=requested_by, expected_draft_version=expected_draft_version)
 
 
 def get_effective_rules() -> dict[str, Any]:
@@ -364,10 +366,10 @@ def get_effective_rules() -> dict[str, Any]:
     return impl()
 
 
-def prepare_manual_rules_candidate(*, job_id: str) -> dict[str, Any]:
+def prepare_manual_rules_candidate(*, job_id: str, texts: dict[str, Any] | None = None) -> dict[str, Any]:
     from fwrouter_api.services.rules_artifacts import prepare_manual_rules_candidate as impl
 
-    return impl(job_id=job_id)
+    return impl(job_id=job_id, texts=texts)
 
 
 def finalize_manual_rules_apply(

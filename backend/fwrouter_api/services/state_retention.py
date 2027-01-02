@@ -205,18 +205,37 @@ def _cleanup_generated_tmp_files(*, dry_run: bool) -> dict[str, Any]:
     }
 
 
+def _retained_files(root: Path, pattern: str) -> list[Path]:
+    # Never follow a redirected transfer/backup root or recursively remove a
+    # directory that happens to match a generated filename.
+    if root.is_symlink() or not root.is_dir():
+        return []
+    return [path for path in root.glob(pattern) if not path.is_symlink() and path.is_file()]
+
+
+def _protected_rebuild_backups(state_root: Path, backups: list[Path]) -> set[str]:
+    from fwrouter_api.services.maintenance_lifecycle_admission import MaintenanceAdmissionError, _read_checkpoint
+
+    candidates = {path.name for path in backups if path.name.startswith("fwrouter.db.rebuild-")}
+    if not candidates:
+        return set()
+    try:
+        checkpoint = _read_checkpoint(state_root)
+    except (MaintenanceAdmissionError, OSError, RecursionError):
+        return candidates
+    # A crash can happen between backup creation and recording its exact pin.
+    # Retain rebuild files until the lifecycle owner clears the operation.
+    return candidates if checkpoint is not None and checkpoint.get("status") == "pending" else set()
+
+
 def cleanup_state_retention(*, dry_run: bool = True) -> dict[str, Any]:
     settings = get_settings()
     snapshots_root = settings.paths.state_dir / "last-good" / "dataplane" / "snapshots"
     snapshot_dirs = [path for path in snapshots_root.iterdir() if path.is_dir()] if snapshots_root.exists() else []
     transfer_root = settings.paths.state_dir / "transfer"
-    transfer_files = (
-        list(transfer_root.glob("control-plane-snapshot.*.json"))
-        if transfer_root.exists()
-        else []
-    )
+    transfer_files = _retained_files(transfer_root, "control-plane-snapshot.*.json")
     backups_root = settings.paths.state_dir / "backups"
-    backup_files = list(backups_root.glob("*.bak")) if backups_root.exists() else []
+    backup_files = _retained_files(backups_root, "*.bak")
     debug_root = settings.paths.state_dir / "debug"
     debug_entries = list(debug_root.iterdir()) if debug_root.exists() else []
 
@@ -241,6 +260,7 @@ def cleanup_state_retention(*, dry_run: bool = True) -> dict[str, Any]:
         "database_backups": _cleanup_path_set(
             backups_root,
             paths=backup_files,
+            protected_names=_protected_rebuild_backups(settings.paths.state_dir, backup_files),
             retention_days=DATABASE_BACKUP_RETENTION_DAYS,
             max_count=DATABASE_BACKUP_MAX_COUNT,
             dry_run=dry_run,

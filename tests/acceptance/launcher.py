@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from functools import lru_cache
 import hashlib
 import ipaddress
 import json
@@ -42,7 +43,7 @@ DOCKER_ROOT_AFTER_RUN_MIN_FREE_BYTES = 512 * 1024 ** 2
 DOCKER_ROOT_AFTER_CLEANUP_MIN_FREE_BYTES = 256 * 1024 ** 2
 KERNEL_PACKET_TOOL_PACKAGE_VERSIONS = {
     "nftables": "1.0.6-2+deb12u2", "iproute2": "6.1.0-3", "tcpdump": "4.99.3-1",
-    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.90-4~deb12u2", "iptables": "1.8.9-2",
+    "libpcap0.8": "1.10.3-1", "dnsmasq-base": "2.93-0+fwrouter1~deb12u1", "iptables": "1.8.9-2",
     "bind9-dnsutils": "1:9.18.49-1~deb12u1",
 }
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024
@@ -79,6 +80,7 @@ PRODUCTION_MARKERS = (
     Path("/opt/fwrouter-api"), Path("/opt/fwrouter-xray"),
     Path("/opt/fwrouter-mihomo"), Path("/var/lib/fwrouter-v2"),
     Path("/run/fwrouter-v2"), Path("/etc/systemd/system/fwrouter-api.service"),
+    Path("/etc/fwrouter"), Path("/opt/fw-metrics"), Path("/var/lib/fw-metrics"),
 )
 BASE_IMAGE_RE = re.compile(r"^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -87,7 +89,7 @@ _PUBLIC_SECRET = re.compile(
     r"pre[_-]?shared[_-]?key|client[_-]?secret|credential)\b[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
-_PUBLIC_BEARER = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]+")
+_PUBLIC_BEARER = re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+")
 _PUBLIC_PEM = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL)
 _PUBLIC_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\b")
 _PUBLIC_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -210,7 +212,7 @@ PACKET_DNS_UPSTREAM = "1.1.1.1/32"
 PACKET_DNS_VPN_VIP = "198.51.100.77/32"
 PACKET_LIBPCAP_PACKAGE_VERSION = "1.10.3-1"
 PACKET_LIBPCAP_API_VERSION_PREFIX = "libpcap version 1.10.3"
-PACKET_DNSMASQ_BASE_VERSION = "2.90-4~deb12u2"
+PACKET_DNSMASQ_BASE_VERSION = "2.93-0+fwrouter1~deb12u1"
 PACKET_BIND9_DNSUTILS_VERSION = "1:9.18.49-1~deb12u1"
 PACKET_IPTABLES_VERSION = "1.8.9-2"
 PACKET_CAPTURE_LIMIT = 2048
@@ -229,9 +231,10 @@ def _safe_env_field_names(values: Any, *, limit: int = 24) -> list[str]:
 
 def _redact_public(value: bytes | str, *, limit: int = 16 * 1024) -> str:
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
-    text = _PUBLIC_SECRET.sub(r"\1[REDACTED]", text)
-    text = _PUBLIC_BEARER.sub(r"\1[REDACTED]", text)
     text = _PUBLIC_PEM.sub("[REDACTED PEM]", text)
+    text = _PUBLIC_BEARER.sub(r"\1[REDACTED]", text)
+    text = _PUBLIC_SECRET.sub(r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(/s/)[^/?#\s\"'<>]+", r"\1[REDACTED]", text)
     text = _PUBLIC_UUID.sub("[UUID]", text)
     text = _PUBLIC_EMAIL.sub("[EMAIL]", text)
     encoded = text.encode("utf-8", "replace")
@@ -472,17 +475,23 @@ def _under(child: Path, parent: Path) -> bool:
         return False
 
 
+def hosted_node_name(value: object) -> bool:
+    # Each entrypoint also runs standalone, before the project is importable.
+    import runpy
+    policy = Path(__file__).resolve().parents[2] / "tests/acceptance/host_identity.py"
+    return runpy.run_path(str(policy))["hosted_node_name"](value)
+
+
 def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path, ...] = PRODUCTION_MARKERS) -> list[str]:
     """Check runner layout and real host facts; CI env values alone do not qualify."""
     reasons: list[str] = []
     if env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_ENVIRONMENT") != "github-hosted":
         reasons.append("runner is not explicitly identified as GitHub-hosted")
-    if facts.get("uid") in (None, 0):
+    if type(facts.get("uid")) is not int or facts["uid"] <= 0:
         reasons.append("root or unknown uid is not an eligible hosted runner")
-    hostname = str(facts.get("hostname") or "").lower()
-    if hostname == "minisk" or hostname.startswith("minisk."):
-        reasons.append("minisk host identity is refused")
-    if facts.get("pid1_comm") == "systemd" and facts.get("machine_id_matches_production") is True:
+    if not hosted_node_name(facts.get("hostname")):
+        reasons.append("unrecognized hosted runner identity")
+    if facts.get("machine_id_matches_production") is True:
         reasons.append("host matches the production machine identity")
     workspace = Path(env.get("GITHUB_WORKSPACE", "/nonexistent"))
     runner_temp = Path(env.get("RUNNER_TEMP", "/nonexistent"))
@@ -503,7 +512,13 @@ def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path
     except OSError:
         reasons.append("runner workspace or temp does not exist")
     for marker in markers:
-        if marker.exists():
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reasons.append("production marker check failed")
+        else:
             reasons.append(f"production marker exists: {marker}")
     if facts.get("workspace_temp_same_device") is not True:
         reasons.append("runner-owned workspace/temp device relationship was not verified")
@@ -511,6 +526,13 @@ def qualify_host(env: dict[str, str], facts: dict[str, Any], markers: tuple[Path
         reasons.append("known hosted-runner image marker is missing")
     if env.get("DOCKER_HOST"):
         reasons.append("remote Docker daemon endpoint is forbidden")
+    # Diagnose new hosted VM naming patterns without exposing a machine name.
+    name = facts.get("hostname")
+    if (reasons == ["unrecognized hosted runner identity"] and isinstance(name, str)
+            and re.fullmatch(r"[a-zA-Z0-9-]{1,63}", name)):
+        prefix = next((p for p in ("runnervm", "runner", "fv-az", "ip-10-") if name.lower().startswith(p)), "")
+        shape = re.sub("[a-z]", "a", re.sub("[0-9]", "0", name[len(prefix):].lower()))
+        reasons[0] += f" (shape={prefix}{shape})"
     return reasons
 
 
@@ -1914,6 +1936,7 @@ try:
         if process.poll() is not None and not raw: raise RuntimeError("worker_exited_before_readiness")
     selector.close()
     worker_stderr=stderr_bytes.decode("utf-8","replace")
+    worker_stderr=re.sub(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+",r"\1[REDACTED]",worker_stderr)
     worker_stderr=re.sub(r"(?i)(password|passwd|secret|token|authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+",r"\1=[REDACTED]",worker_stderr)
     worker_stderr=re.sub(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b","[UUID]",worker_stderr)
     worker_stderr=re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b","[EMAIL]",worker_stderr)
@@ -2356,6 +2379,8 @@ rules=[
  'add rule inet fwrouter_packet_guard output meta nfproto ipv6 oifname != "lo" counter name router_ipv6_output_drop drop comment "fwrouter packet guard ipv6 output deny v1"',
  'add rule inet fwrouter_packet_guard output oifname "lo" accept comment "fwrouter packet guard loopback allow v1"',
  'add rule inet fwrouter_packet_guard output ct state {{ established, related }} accept comment "fwrouter packet guard established output allow v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 10.240.0.2 tcp dport 8081 accept comment "fwrouter packet guard client control allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.18.240.2 tcp dport 8082 accept comment "fwrouter packet guard endpoint control allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.18.240.2 tcp dport 5301 accept comment "fwrouter packet guard vless allow v1"',
@@ -2365,6 +2390,8 @@ rules=[
  'add rule inet fwrouter_packet_guard output ip daddr 1.1.1.1 udp dport 53 counter name router_dns_udp_output accept comment "fwrouter packet guard owned dns udp upstream allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.51.100.77 tcp dport 9080 counter name router_dns_vpn_direct_output accept comment "fwrouter packet guard dns-selected vpn direct-route observation v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 198.51.100.77 udp dport 9081 counter name router_dns_vpn_direct_output accept comment "fwrouter packet guard dns-selected vpn direct-route observation v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ 'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard vip tcp allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 203.0.113.53 udp dport {{ 9081, 5353 }} accept comment "fwrouter packet guard vip udp allow v1"',
  'add rule inet fwrouter_packet_guard output ip daddr 10.250.240.2 tcp dport 9080 counter name router_protected_tcp_output accept comment "fwrouter packet guard protected tcp exact allow v1"',
@@ -2373,6 +2400,8 @@ rules=[
  'add rule inet fwrouter_packet_guard input iifname "lo" accept comment "fwrouter packet guard loopback input allow v1"',
  'add rule inet fwrouter_packet_guard input meta nfproto ipv6 iifname != "lo" counter name router_ipv6_input_drop drop comment "fwrouter packet guard ipv6 input deny v1"',
  'add rule inet fwrouter_packet_guard input ct state {{ established, related }} accept comment "fwrouter packet guard established input allow v1"',
+ f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan vip tcp input allow v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport {{{{ 9081, 5353 }}}} accept comment "fwrouter packet guard lan vip udp input allow v1"',
  f'add rule inet fwrouter_packet_guard input iifname "{{lan}}" ip saddr 10.240.0.2 ip daddr 10.240.0.1 tcp dport {{{{ 5202, 5204 }}}} accept comment "fwrouter packet guard lan tproxy tcp input allow v1"',
@@ -2383,6 +2412,8 @@ rules=[
  'add rule inet fwrouter_packet_guard input counter name router_input_drop drop comment "fwrouter packet guard input deny v1"',
  'add rule inet fwrouter_packet_guard forward meta nfproto ipv6 counter name router_ipv6_forward_drop drop comment "fwrouter packet guard ipv6 forward deny v1"',
  'add rule inet fwrouter_packet_guard forward ct state {{ established, related }} accept comment "fwrouter packet guard established forward allow v1"',
+ f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 443 accept comment "fwrouter packet guard browser tcp dport 443 v1"',
+ f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport 8443 accept comment "fwrouter packet guard browser udp dport 8443 v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan vip tcp forward allow v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.2 ip daddr 203.0.113.53 udp dport {{{{ 9081, 5353 }}}} accept comment "fwrouter packet guard lan vip udp forward allow v1"',
  f'add rule inet fwrouter_packet_guard forward iifname "{{lan}}" oifname "{{wan}}" ip saddr 10.240.0.3 ip daddr 203.0.113.53 tcp dport 9080 accept comment "fwrouter packet guard lan secondary vip tcp forward allow v1"',
@@ -2656,6 +2687,98 @@ def _browser_resource_diagnostic(case: ET.Element, nodeid: str) -> dict[str, Any
             "samples": projected}
 
 
+def _admin_autolist_sample(case: ET.Element) -> dict[str, int] | None:
+    properties = case.findall("properties/property[@name='admin_autolist_v1']")
+    if len(properties) != 1:
+        return None
+    raw = properties[0].get("value", "")
+    if len(raw) > 64 or not raw.isascii():
+        return None
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        return None
+    if (not isinstance(values, list) or len(values) != 3
+            or not all(type(n) is int and 0 <= n < 2**31 for n in values)):
+        return None
+    return dict(zip(("click_to_candidate_visible_ms", "api_gets", "dom_rows"), values, strict=True))
+
+
+@lru_cache(maxsize=1)
+def _backend_error_literals() -> frozenset[str]:
+    literals = set()
+    for directory in ("services", "adapters", "jobs", "routes"):
+        for path in (ROOT / "backend/fwrouter_api" / directory).glob("*.py"):
+            if path.is_file() and not path.is_symlink():
+                literals.update(re.findall(r"""["']([A-Z][A-Z0-9]{1,24}_[A-Z0-9_]{2,80})["']""",
+                                           path.read_text(encoding="utf-8")))
+    return frozenset(literals)
+
+
+def _failure_sites(case: ET.Element) -> dict[str, list[str]]:
+    """Publish only known test locations and fixed categories, never assertion values."""
+    text = "\n".join(child.text or "" for child in case if child.tag in {"failure", "error"})
+    matches = re.findall(r"(?m)^(?:/workspace/)?tests/application_acceptance/([a-zA-Z0-9_]+\.py):([1-9][0-9]{0,4}):", text)
+    # Pytest embeds whole test functions in the traceback. Those include
+    # every expected error code, even when none of them actually occurred.
+    failures = [child for child in case if child.tag in {"failure", "error"}]
+    details = []
+    for failure in failures:
+        trace = failure.text or ""
+        errors = re.findall(r"(?m)^E +(.+)$", trace)
+        details.append(failure.get("message", ""))
+        details.extend(errors or [trace])
+    for prop in case.findall("./properties/property[@name='fixed_generation_failure']"):
+        details.append(prop.get("value", ""))
+    text = "\n".join(details)
+    known = {p.name for p in (ROOT / "tests/application_acceptance").glob("*.py")}
+    categories = {
+        "AssertionError", "AttributeError", "KeyError", "TypeError", "ValueError", "TimeoutError",
+        "PermissionError", "RuntimeError", "FileNotFoundError", "ConnectionRefusedError", "OperationalError",
+    }
+    # Match only error literals shipped in the reviewed backend. Never
+    # propagate arbitrary values from an HTTP response or assertion message.
+    candidates = set(re.findall(r"\b[A-Z][A-Z0-9]{1,24}_[A-Z0-9_]{2,80}\b", text))
+    if candidates:
+        categories.update(candidates & _backend_error_literals())
+    modes = re.findall(r"'(mode|applied_mode|live_global_mode)': '(direct|vpn|selective|unknown)'", text)
+    categories.update({
+        "startup_recovery_failed", "startup_recovery_not_completed", "readiness_deadline_exceeded",
+        "worker_exited_before_readiness", "invalid_readiness_timing",
+    })
+    for name in ("live_routing", "selector", "intended_routing", "scoped_subject_routing",
+                 "xray_subscription_profiles", "dnsmasq_reconcile", "fixed_owner_pending",
+                 "fixed_routing_state_unverified", "fixed_server_ttl_unverified",
+                 "fixed_generation_context_changed_during_proof", "core_apply_state_unverified",
+                 "core_applied_generation_unowned", "core_native_readback_unavailable",
+                 "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready"):
+        if f"startup={name}" in text:
+            categories.add(f"startup={name}")
+    browser_errors = {
+        "profile", "launch", "dns", "name_not_resolved", "no_a", "no_https", "address_unreachable",
+        "negotiation", "response", "unexpected", "timeout", "timed_out", "certificate", "resolver",
+        "no_ech_evidence", "https_order",
+        "quic_response", "connection", "empty_response", "tls", "cert", "ssl", "ech", "http",
+        "blocked", "aborted", "network", "tcp_missing", "udp_missing", "tcp_wrong_peer",
+        "ssl_protocol_error", "ssl_version", "ssl_bad_record",
+        "udp_wrong_peer", "redir", "tproxy", "no_tcp", "no_udp", "no_reply",
+    }
+    for prop in case.findall("./properties/property[@name='browser_path_failures']"):
+        text += "\n" + prop.get("value", "")
+    for mode, origin, codes in re.findall(r"ech=(direct|vpn|blocked)\.(hidden|plain)\.([a-z_,]{1,180})", text):
+        safe = sorted(browser_errors.intersection(codes.split(",")))
+        if safe:
+            categories.add(f"ech={mode}.{origin}." + ",".join(safe))
+    if modes:
+        categories.update(f"{key}={value}" for key, value in modes)
+    if "'live_global_mode': None" in text:
+        categories.add("live_global_mode=None")
+    return {
+        "frames": [f"{file}:{line}" for file, line in matches if file in known][-5:],
+        "categories": sorted(item for item in categories if item in text or "=" in item)[:16],
+    }
+
+
 def validate_junit(path: Path, suite: str) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_RECEIPT_BYTES:
         raise NotRun("acceptance JUnit receipt is missing or exceeds its bound")
@@ -2672,6 +2795,7 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
     nodeids: list[str] = []
     statuses: dict[str, str] = {}
     browser_resources: dict[str, Any] = {}
+    admin_sample = None
     for case in cases:
         module = case.get("classname", "").strip()
         name = case.get("name", "").strip()
@@ -2685,13 +2809,22 @@ def validate_junit(path: Path, suite: str) -> dict[str, Any]:
         diagnostic = _browser_resource_diagnostic(case, nodeid)
         if diagnostic is not None:
             browser_resources[nodeid] = diagnostic
+        if (suite == "provider-cohort" and statuses[nodeid] == "passed"
+                and nodeid == "tests/application_acceptance/test_browser_locale.py::"
+                              "test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate"):
+            admin_sample = _admin_autolist_sample(case)
     expected = expected_acceptance_nodeids(suite)
     if len(nodeids) != len(set(nodeids)) or set(nodeids) != expected:
         raise NotRun("JUnit acceptance node IDs do not match the selected suite contract")
     result = {"tests": len(cases), "failures": failures, "errors": errors,
               "skipped": skipped, "nodeids": sorted(nodeids), "node_status": statuses}
+    if failures or errors:
+        result["failure_sites"] = {key: _failure_sites(case) for key, case in zip(nodeids, cases, strict=True)
+                                   if statuses[key] == "failed"}
     if browser_resources:
         result["browser_resource_diagnostics"] = browser_resources
+    if admin_sample is not None:
+        result["admin_autolist_v1"] = admin_sample
     return result
 
 
@@ -2763,7 +2896,7 @@ if kernel_mode:
     assert set(k) == {"host_netns_inode_sha256", "dataplane_scripts", "tool_package_versions"}
     assert k["tool_package_versions"] == {
       "nftables":"1.0.6-2+deb12u2", "iproute2":"6.1.0-3", "tcpdump":"4.99.3-1",
-      "libpcap0.8":"1.10.3-1", "dnsmasq-base":"2.90-4~deb12u2", "iptables":"1.8.9-2",
+      "libpcap0.8":"1.10.3-1", "dnsmasq-base":"2.93-0+fwrouter1~deb12u1", "iptables":"1.8.9-2",
       "bind9-dnsutils":"1:9.18.49-1~deb12u1"}
     own_ns_hash = hashlib.sha256(str(os.stat("/proc/self/ns/net").st_ino).encode()).hexdigest()
     assert own_ns_hash != k["host_netns_inode_sha256"]
@@ -2813,10 +2946,10 @@ if kernel_mode:
         assert len(api_version) == len(capture["libpcap_api_version_prefix"]) or api_version[len(capture["libpcap_api_version_prefix"])].isspace()
         dns=p["dns_runtime"]
         assert set(dns)=={"dnsmasq_base_package_version","bind9_dnsutils_package_version","iptables_package_version","dnsmasq_version_prefix","dnsmasq_nftset_required"}
-        assert dns["dnsmasq_base_package_version"]=="2.90-4~deb12u2"
+        assert dns["dnsmasq_base_package_version"]=="2.93-0+fwrouter1~deb12u1"
         assert dns["bind9_dnsutils_package_version"]=="1:9.18.49-1~deb12u1"
         assert dns["iptables_package_version"]=="1.8.9-2"
-        assert dns["dnsmasq_version_prefix"]=="Dnsmasq version 2.90" and dns["dnsmasq_nftset_required"] is True
+        assert dns["dnsmasq_version_prefix"]=="Dnsmasq version 2.93-fwrouter1" and dns["dnsmasq_nftset_required"] is True
         for package,version in (("dnsmasq-base",dns["dnsmasq_base_package_version"]),
                                 ("bind9-dnsutils",dns["bind9_dnsutils_package_version"]),
                                 ("iptables",dns["iptables_package_version"])):
@@ -2826,7 +2959,7 @@ if kernel_mode:
         dnsmasq=subprocess.run(["/usr/sbin/dnsmasq","--version"],capture_output=True,timeout=5,
             stdin=subprocess.DEVNULL,env={"PATH":"/usr/sbin:/usr/bin:/bin","LANG":"C.UTF-8","TZ":"UTC"})
         dnsmasq_text=dnsmasq.stdout.decode("ascii")
-        assert dnsmasq.returncode==0 and dnsmasq_text.startswith(dns["dnsmasq_version_prefix"])
+        assert dnsmasq.returncode==0 and dnsmasq_text.startswith(dns["dnsmasq_version_prefix"] + " ")
         assert "nftset" in dnsmasq_text.splitlines()[1].split()
         dig=subprocess.run(["/usr/bin/dig","-v"],capture_output=True,timeout=5,stdin=subprocess.DEVNULL,
             env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","TZ":"UTC"})
@@ -3855,7 +3988,7 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
                 "dnsmasq_base_package_version": PACKET_DNSMASQ_BASE_VERSION,
                 "bind9_dnsutils_package_version": PACKET_BIND9_DNSUTILS_VERSION,
                 "iptables_package_version": PACKET_IPTABLES_VERSION,
-                "dnsmasq_version_prefix": "Dnsmasq version 2.90",
+                "dnsmasq_version_prefix": "Dnsmasq version 2.93-fwrouter1",
                 "dnsmasq_nftset_required": True,
             }
         required_versions = [profile["xray"]["version"], profile["mihomo"]["version"],
@@ -4222,15 +4355,14 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
         command_env = dict(docker_env)
         command_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         command_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        code, output, elapsed = _run_acceptance_tests(command, cwd=ROOT, env=command_env, output_path=output_host)
+        code, _, elapsed = _run_acceptance_tests(command, cwd=ROOT, env=command_env, output_path=output_host)
         if dependency_profile:
             record_docker_root_sample(
                 receipt["image_measurements"], "after_tests", docker=docker,
                 cwd=ROOT, env=docker_env,
                 minimum_free=DOCKER_ROOT_AFTER_RUN_MIN_FREE_BYTES)
         receipt.update({"pytest_exit_code": code, "pytest_elapsed_seconds": elapsed,
-                        "pytest_output_bytes": output_host.stat().st_size,
-                        "pytest_output_tail": output[-8192:]})
+                        "pytest_output_bytes": output_host.stat().st_size})
         copy_result = _docker_copy_capture(docker, container_id, junit_in, junit_host, env=docker_env)
         (artifact_dir / "junit-export.json").write_text(json.dumps(copy_result, sort_keys=True, indent=2) + "\n")
         if not copy_result["copied"]:
@@ -4514,13 +4646,11 @@ def run_hosted_acceptance(env: dict[str, str], facts: dict[str, Any], *, suite: 
 
 def host_facts() -> dict[str, Any]:
     # Root/production refusal is based on live host facts, never caller labels.
-    hostname = subprocess.run(["hostname"], text=True, capture_output=True, timeout=3, check=True).stdout.strip()
-    pid1 = Path("/proc/1/comm").read_text(encoding="ascii").strip()
+    hostname = os.uname().nodename
     temp = Path(os.environ.get("RUNNER_TEMP", "/nonexistent"))
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", "/nonexistent"))
     return {
-        "uid": os.getuid(), "hostname": hostname, "pid1_comm": pid1,
-        "machine_id_matches_production": False,
+        "uid": os.getuid(), "hostname": hostname,
         "workspace_temp_same_device": temp.exists() and workspace.exists() and temp.stat().st_dev == workspace.stat().st_dev,
         "hosted_image_marker": Path("/imagegeneration").is_dir() or Path("/etc/runner-image").is_file(),
     }

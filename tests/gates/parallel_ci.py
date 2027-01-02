@@ -170,8 +170,9 @@ NOT_MEASURED_PHASES = ['workflow.checkout', 'workflow.dependencies',
                        'workflow.artifact_transfer', 'launcher.cleanup']
 
 
-def identity(plan):
-    run_id, attempt = os.environ.get('GITHUB_RUN_ID', ''), os.environ.get('GITHUB_RUN_ATTEMPT', '')
+def identity(plan, *, attempt: str | None = None):
+    run_id = os.environ.get('GITHUB_RUN_ID', '')
+    attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '') if attempt is None else str(attempt)
     if not run_id.isdigit() or not attempt.isdigit():
         raise gate.GateError('workflow run/attempt identity is required')
     return {'source_commit': plan['source_commit'], 'plan_digest': plan['plan_digest'],
@@ -243,13 +244,21 @@ def seal(root, role, plan, outcome):
     return value
 
 
-def verify_producer(root, role, plan):
+def verify_producer(root, role, plan, *, allow_prior_attempt: bool = False):
     value = strict.read_json(Path(root) / 'producer.json')
     strict.verify_digest(value, 'producer_digest', 'producer envelope')
+    expected = identity(plan)
+    if allow_prior_attempt:
+        expected = {**expected, 'run_attempt': str(value.get('run_attempt') or '')}
     if (value.get('schema') != 'fwrouter-parallel-producer/v1'
             or value.get('role') != role or value.get('outcome') != 'success'
-            or any(value.get(k) != v for k, v in identity(plan).items())):
-        raise gate.GateError(f'{role}: producer identity/status does not match this workflow attempt')
+            or any(value.get(k) != v for k, v in expected.items())):
+        raise gate.GateError(f'{role}: producer identity/status does not match this workflow run')
+    try:
+        if int(value['run_attempt']) > int(os.environ['GITHUB_RUN_ATTEMPT']):
+            raise gate.GateError(f'{role}: producer attempt is newer than the aggregate attempt')
+    except (KeyError, TypeError, ValueError):
+        raise gate.GateError(f'{role}: producer attempt is malformed')
     if value.get('files') != file_inventory(root):
         raise gate.GateError(f'{role}: missing, duplicated, extra or modified producer files')
     if 'measurements.json' in value['files']:
@@ -257,7 +266,8 @@ def verify_producer(root, role, plan):
         validate_measurement_receipt(
             measurement, plan, role,
             shard_group=measurement.get('shard_group'),
-            native_profile=measurement.get('native_profile'))
+            native_profile=measurement.get('native_profile'),
+            expected_attempt=(value.get('run_attempt') if allow_prior_attempt else None))
         if role == 'unit':
             shard_report = strict.read_json(Path(root) / 'shard.json')
             if measurement.get('shard_group') != shard_report.get('shard_group'):
@@ -403,9 +413,15 @@ def measurement_receipt(plan: dict[str, Any], role: str, phases: list[dict[str, 
     return value
 
 
-def validate_measurement_receipt(value: Any, plan: dict[str, Any], role: str, *,
-                                 shard_group: str | None = None,
-                                 native_profile: str | None = None) -> None:
+def validate_measurement_receipt(
+    value: Any,
+    plan: dict[str, Any],
+    role: str,
+    *,
+    shard_group: str | None = None,
+    native_profile: str | None = None,
+    expected_attempt: str | None = None,
+) -> None:
     if role == 'unit':
         context_valid = shard_group in gate.ROUTINE_SHARD_GROUPS and native_profile is None
     elif role == 'native':
@@ -418,7 +434,8 @@ def validate_measurement_receipt(value: Any, plan: dict[str, Any], role: str, *,
                               'shard_group', 'native_profile', 'phases', 'resources_before',
                               'resources_after', 'not_measured'}
             or value.get('schema') != MEASUREMENTS_SCHEMA
-            or any(value.get(key) != expected for key, expected in identity(plan).items())
+            or any(value.get(key) != expected
+                   for key, expected in identity(plan, attempt=expected_attempt).items())
             or value.get('role') != role or value.get('shard_group') != shard_group
             or value.get('native_profile') != native_profile
             or not context_valid
@@ -799,20 +816,62 @@ def runtime_identity(value: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def combine_native_profiles(artifact_root: Path, plan: dict[str, Any], profiles: list[str]) -> Path:
+
+
+def _latest_attempt_artifact(artifact_root: Path, role: str, run_id: str) -> Path | None:
+    prefix = f"fwrouter-v2-{role}-{run_id}-"
+    candidates = [
+        item for item in artifact_root.iterdir()
+        if item.is_dir() and item.name.startswith(prefix)
+    ]
+    if not candidates:
+        return None
+
+    def attempt(item: Path) -> int:
+        try:
+            return int(item.name[len(prefix):])
+        except ValueError:
+            return -1
+
+    return max(candidates, key=attempt)
+
+
+def combine_native_profiles(
+    artifact_root: Path,
+    plan: dict[str, Any],
+    profiles: list[str],
+    *,
+    allow_prior_attempt: bool = False,
+) -> Path:
     """Retain each complete, sealed profile tree under one strict native input root."""
     if not profiles or len(profiles) != len(set(profiles)) or any(p not in {"qcp", "xray"} for p in profiles):
         raise gate.GateError("native profile set is empty, duplicated, or unsupported")
-    prefix = f"fwrouter-v2-{{role}}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     root = Path(artifact_root) / "native"
     root.mkdir(mode=0o700)
     manifests = []
     for index, profile in enumerate(profiles):
-        source = Path(artifact_root) / prefix.format(role=f"native-{profile}")
-        verify_producer(source, "native", plan)
+        # Aggregate normalizes the selected producer directory to
+        # native-<profile> before this call. Contract fixtures and direct
+        # callers may still provide the original attempt-qualified directory,
+        # so resolve that form when the normalized path is absent.
+        source = Path(artifact_root) / f"native-{profile}"
+        if not source.is_dir():
+            source = _latest_attempt_artifact(artifact_root, f"native-{profile}",
+                                              os.environ["GITHUB_RUN_ID"])
+        if source is None:
+            raise gate.GateError(f"missing native producer artifact for {profile}")
+        verify_producer(source, "native", plan, allow_prior_attempt=allow_prior_attempt)
         if (source / 'measurements.json').is_file():
-            validate_measurement_receipt(load_measurement_receipt(source / 'measurements.json'),
-                                         plan, 'native', native_profile=profile)
+            validate_measurement_receipt(
+                load_measurement_receipt(source / 'measurements.json'),
+                plan,
+                'native',
+                native_profile=profile,
+                expected_attempt=(
+                    strict.read_json(source / 'producer.json').get('run_attempt')
+                    if allow_prior_attempt else None
+                ),
+            )
         runtime = strict.read_json(source / "runtime-inputs.json")
         strict.validate_runtime_inputs(runtime)
         manifests.append(runtime)
@@ -821,7 +880,7 @@ def combine_native_profiles(artifact_root: Path, plan: dict[str, Any], profiles:
         # Preserve the original path layout and every file covered by the
         # producer seal; flattening would invalidate the seal and lose closure.
         shutil.copytree(source, target, symlinks=False)
-        verify_producer(target, "native", plan)
+        verify_producer(target, "native", plan, allow_prior_attempt=allow_prior_attempt)
         if index == 0:
             shutil.copyfile(source / "runtime-inputs.json", root / "runtime-inputs.json",
                             follow_symlinks=False)
@@ -856,30 +915,33 @@ def aggregate(args):
         problems = validate_results(results, required)
         if problems:
             raise gate.GateError('; '.join(problems))
-        prefix = f"fwrouter-v2-{{role}}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+        run_id = os.environ['GITHUB_RUN_ID']
         selected_native_profiles = native_profiles(plan)
-        expected_dirs = {prefix.format(role=k) for k, needed in required.items()
-                         if needed and k not in {'unit', 'native'}}
+        artifact_roles = [
+            role for role, needed in required.items()
+            if needed and role not in {'unit', 'native'}
+        ]
         if required['unit']:
-            expected_dirs.update(prefix.format(role=f"unit-{group}") for group in gate.ROUTINE_SHARD_GROUPS)
+            artifact_roles.extend(f"unit-{group}" for group in gate.ROUTINE_SHARD_GROUPS)
         if required['native']:
-            expected_dirs.update(prefix.format(role=f"native-{profile}")
-                                 for profile in selected_native_profiles)
-        if {p.name for p in artifact_root.iterdir()} != expected_dirs:
-            raise gate.GateError('missing or unexpected producer artifact directories')
-        for role in ROLES:
-            if role in {'unit', 'native'}:
-                continue
-            source = artifact_root / prefix.format(role=role)
-            if source.exists():
-                source.rename(artifact_root / role)
+            artifact_roles.extend(f"native-{profile}" for profile in selected_native_profiles)
+        selected_sources = {}
+        for role in artifact_roles:
+            source = _latest_attempt_artifact(artifact_root, role, run_id)
+            if source is None:
+                raise gate.GateError(f"missing producer artifact for {role}")
+            selected_sources[role] = source
+        for role, source in selected_sources.items():
+            destination = artifact_root / role
+            if source != destination:
+                source.rename(destination)
         args.plan = artifact_root / 'plan' / Path(args.plan).name
         for role, needed in required.items():
             if role in {'unit', 'native'}:
                 continue
             if needed:
                 directory = Path(args.plan).parent if role == 'plan' else artifact_root / role
-                verify_producer(directory, role, plan)
+                verify_producer(directory, role, plan, allow_prior_attempt=True)
             elif (artifact_root / role).exists():
                 raise gate.GateError(f'unexpected artifact for unselected profile {role}')
         if required['unit']:
@@ -889,12 +951,13 @@ def aggregate(args):
             shard_root.mkdir(mode=0o700)
             shard_reports = {}
             for group in gate.ROUTINE_SHARD_GROUPS:
-                source = artifact_root / prefix.format(role=f'unit-{group}')
-                verify_producer(source, 'unit', plan)
+                source = artifact_root / f"unit-{group}"
+                verify_producer(source, 'unit', plan, allow_prior_attempt=True)
                 report = strict.read_json(source / 'shard.json')
                 routine_shards.verify_shard(
                     report, group, plan, routine_shards.expected_by_group(plan, gate.load_manifest())[group],
-                    run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+                    run_id=os.environ['GITHUB_RUN_ID'],
+                    attempt=str(report.get('run_attempt') or os.environ['GITHUB_RUN_ATTEMPT']))
                 shard_reports[group] = report
                 source.rename(shard_root / group)
             merged_unit = routine_shards.merge_reports(
@@ -903,7 +966,7 @@ def aggregate(args):
             gate.atomic_json(unit_root / 'fwrouter-affected-unit.json', merged_unit)
             seal(unit_root, 'unit', plan, 'success')
         if required['native']:
-            combine_native_profiles(artifact_root, plan, selected_native_profiles)
+            combine_native_profiles(artifact_root, plan, selected_native_profiles, allow_prior_attempt=True)
         import ci_inputs
         ci_inputs.verify(artifact_root / 'build', Path(args.plan))
         # Native evidence deliberately retains one runtime manifest per profile.

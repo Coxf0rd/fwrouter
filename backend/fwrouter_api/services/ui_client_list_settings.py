@@ -120,13 +120,88 @@ def _write_row(connection: sqlite3.Connection, row: dict[str, Any]) -> None:
     )
 
 
+def _is_traffic_pair(value: object) -> bool:
+    from fwrouter_api.services.ui_state_common import TRAFFIC_METRIC_KEYS
+
+    return (isinstance(value, list) and len(value) == 2
+            and all(isinstance(key, str) and key in TRAFFIC_METRIC_KEYS for key in value) and value[0] != value[1])
+
+
+def save_subject_traffic_pair(update: object) -> dict[str, Any]:
+    if not isinstance(update, dict) or set(update) != {"subject_id", "expected", "selected"}:
+        raise ClientListSettingsError("UI_TRAFFIC_PAIR_INVALID", 422)
+    subject_id = update["subject_id"]
+    if (not isinstance(subject_id, str) or not subject_id or subject_id.strip() != subject_id or not subject_id.isprintable()
+            or not _is_traffic_pair(update["expected"]) or not _is_traffic_pair(update["selected"])):
+        raise ClientListSettingsError("UI_TRAFFIC_PAIR_INVALID", 422)
+    return _run_write({}, traffic_pair=update)
+
+
+def save_visibility_update(field: str, update: object, custom_ids: set[str]) -> dict[str, Any]:
+    from fwrouter_api.services.ui_display_settings_common import _slugify_system_id
+    from fwrouter_api.services.ui_display_settings_store import _normalize_system_visibility
+
+    if field == "hidden_subject_ids":
+        identity, flag = "subject_id", "hidden"
+    elif field == "system_visibility":
+        identity, flag = "system_id", "visible"
+    else:
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    if not isinstance(update, dict) or set(update) != {identity, flag} or type(update[flag]) is not bool:
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    key = update[identity]
+    if not isinstance(key, str) or not key or key.strip() != key or not key.isprintable():
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    if field == "system_visibility" and (
+        _slugify_system_id(key) != key
+        or key not in _normalize_system_visibility({field: {key: update[flag]}}, custom_ids)
+    ):
+        raise ClientListSettingsError("UI_VISIBILITY_INVALID", 422)
+    return _run_write({}, visibility=update)
+
+
+def _apply_visibility_update(row: dict[str, Any], update: dict[str, Any]) -> None:
+    from fwrouter_api.services.ui_display_settings_common import UI_SYSTEM_VISIBILITY_DEFAULTS, _slugify_system_id
+
+    if "subject_id" in update:
+        subject_id = update["subject_id"]
+        hidden = row.get("hidden_subject_ids", [])
+        if not isinstance(hidden, list) or any(
+            item != subject_id and str(item).strip() == subject_id for item in hidden
+        ):
+            raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+        if (subject_id in hidden) != update["hidden"]:
+            row["hidden_subject_ids"] = (
+                [*hidden, subject_id] if update["hidden"] else [item for item in hidden if item != subject_id]
+            )
+        return
+
+    system_id = update["system_id"]
+    systems = row.get("system_visibility", {})
+    if not isinstance(systems, dict) or any(
+        key != system_id and _slugify_system_id(key) == system_id for key in systems
+    ):
+        raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+    current = systems.get(system_id, UI_SYSTEM_VISIBILITY_DEFAULTS.get(system_id, True))
+    if type(current) is not bool:
+        raise ClientListSettingsError("UI_VISIBILITY_CONFLICT", 409)
+    if current != update["visible"]:
+        row["system_visibility"] = {**systems, system_id: update["visible"]}
+
+
 def _commit_display_delta(
     connection: sqlite3.Connection,
     delta: dict[str, Any],
     *,
     protected_value: bool | None = None,
     expected_etag: str | None = None,
-) -> dict[str, Any]:
+    traffic_pair: dict[str, Any] | None = None,
+    visibility: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], set[str]]:
+    from fwrouter_api.services.external_connections_registry import (
+        _selection_cache_keys_for_visibility,
+    )
+
     raw = _read_raw(connection)
     current = _decode(raw)
     if protected_value is not None:
@@ -136,6 +211,24 @@ def _commit_display_delta(
             raise ClientListSettingsError("CLIENT_LIST_REVISION_STALE", 412)
     row = dict(current["row"])
     row.update(delta)
+    if traffic_pair is not None:
+        from fwrouter_api.services.ui_state_common import DEFAULT_TRAFFIC_PANEL_KEYS
+
+        subject_id = traffic_pair["subject_id"]
+        preferences = row.get("subject_traffic_preferences", {})
+        if not isinstance(preferences, dict) or any(
+            key != subject_id and key.strip() == subject_id for key in preferences
+        ):
+            raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+        previous = preferences.get(subject_id, DEFAULT_TRAFFIC_PANEL_KEYS)
+        if not _is_traffic_pair(previous):
+            raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+        if set(previous) != set(traffic_pair["selected"]):
+            if set(previous) != set(traffic_pair["expected"]):
+                raise ClientListSettingsError("UI_TRAFFIC_PAIR_CONFLICT", 409)
+            row["subject_traffic_preferences"] = {**preferences, subject_id: traffic_pair["selected"]}
+    if visibility is not None:
+        _apply_visibility_update(row, visibility)
     protected_changed = False
     if protected_value is not None:
         old_contract = _validated_contract(row.get(CONTRACT_KEY))
@@ -153,7 +246,11 @@ def _commit_display_delta(
     else:
         protected_changed = False
     changed = row != current["row"]
+    selection_cache_keys: set[str] = set()
     if changed:
+        selection_cache_keys = _selection_cache_keys_for_visibility(
+            connection, current["row"].get("system_visibility"), row.get("system_visibility"),
+        )
         _write_row(connection, row)
     raw_written = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {
@@ -161,7 +258,7 @@ def _commit_display_delta(
         "changed": changed,
         "protected_changed": protected_changed,
         "previous_value": current["show_inactive"],
-    }
+    }, selection_cache_keys
 
 
 def _require_grant() -> None:
@@ -215,7 +312,11 @@ def _record_client_list_denial(
 
 
 def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
-               expected_etag: str | None = None) -> dict[str, Any]:
+               expected_etag: str | None = None,
+               traffic_pair: dict[str, Any] | None = None,
+               visibility: dict[str, Any] | None = None) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import _clear_changed_selection_cache
+
     connection = connect()
     try:
         connection.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
@@ -227,8 +328,10 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         # row, so queued work cannot outlive request admission.
         if protected_value is not None:
             _require_grant()
-        result = _commit_display_delta(connection, delta, protected_value=protected_value,
-                                       expected_etag=expected_etag)
+        result, selection_cache_keys = _commit_display_delta(
+            connection, delta, protected_value=protected_value,
+            expected_etag=expected_etag, traffic_pair=traffic_pair, visibility=visibility,
+        )
         if result["protected_changed"]:
             from fwrouter_api.services.api_client_attribution import current_attribution_snapshot
             from fwrouter_api.services.events import write_audit_event
@@ -266,7 +369,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         raise
     except Exception as exc:
         connection.rollback()
-        if isinstance(exc, ClientListSettingsError):
+        if isinstance(exc, ClientListSettingsError) and traffic_pair is None and visibility is None:
             _record_client_list_denial(
                 exc.code,
                 conflict=exc.status_code in {409, 412, 428},
@@ -275,6 +378,7 @@ def _run_write(delta: dict[str, Any], *, protected_value: bool | None = None,
         raise
     finally:
         connection.close()
+    _clear_changed_selection_cache(selection_cache_keys)
     if result["changed"]:
         from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
         clear_live_probe_cache_matching(
@@ -313,6 +417,11 @@ def save_display_settings_delta(
 
 
 def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
+    from fwrouter_api.services.external_connections_registry import (
+        _clear_changed_selection_cache,
+        _selection_cache_keys_for_visibility,
+    )
+
     connection = connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -329,6 +438,9 @@ def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
             row["system_visibility"] = visibility
         else:
             row.pop("system_visibility", None)
+        selection_cache_keys = _selection_cache_keys_for_visibility(
+            connection, current["row"].get("system_visibility"), row.get("system_visibility"),
+        )
         _write_row(connection, row)
         connection.commit()
     except Exception:
@@ -336,6 +448,7 @@ def merge_external_visibility_delta(delta: dict[str, bool | None]) -> None:
         raise
     finally:
         connection.close()
+    _clear_changed_selection_cache(selection_cache_keys)
     from fwrouter_api.services.live_probe_cache import clear_live_probe_cache_matching
     clear_live_probe_cache_matching(
         lambda key: key == "ui_state.settings_workspace"

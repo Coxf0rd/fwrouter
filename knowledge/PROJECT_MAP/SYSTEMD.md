@@ -6,7 +6,8 @@
 
 - type: `oneshot`, `RemainAfterExit=yes`
 - ordering: `After/Wants=network-online.target docker.service`
-- start: preflight, `docker compose up -d mihomo`, wait for `127.0.0.1:5200`
+- start: preflight requires TUN (`FWROUTER_REQUIRE_TUN=1`), then `docker compose up -d mihomo`. The unit waits only for a TCP connection to `127.0.0.1:5200`.
+- backend-initiated Mihomo restart: `controller_ready` does not prove routing policy. After controller readiness, the backend restores selector state or verifies the requested generation.
 - stop: `docker compose stop mihomo`
 - risk: the unit itself does not restart automatically; container resilience comes from Docker `restart: unless-stopped`
 
@@ -14,20 +15,20 @@
 
 - type: `oneshot`, `RemainAfterExit=yes`
 - ordering: `After/Wants=network-online.target docker.service`
-- preflight: requires TUN via `FWROUTER_REQUIRE_TUN=1`; `docker network inspect "$FWROUTER_DOCKER_PROXY_NETWORK"`
-- start: preflight, `docker compose up -d fwrouter-xray`
+- start: `ExecStartPre` runs `docker network inspect "$FWROUTER_DOCKER_PROXY_NETWORK"`, then preflight requires TUN (`FWROUTER_REQUIRE_TUN=1`). The unit runs `docker compose up -d fwrouter-xray` without waiting for a port.
+- backend: `RealXrayAdapter.health` checks config and Compose status, not traffic. `restore_last_good_config` requires a copy held in that adapter instance's memory, writes it back and requests a reload.
 - risk: configured Docker network must exist before boot; default is `fwrouter_proxy`, legacy deployments can set `FWROUTER_DOCKER_PROXY_NETWORK=proxy_net`
 
 ### `fwrouter-api.service`
 
 - type: `simple`
 - ordering: `After/Wants=network-online.target`
-- preflight: `fwrouter-boot-preflight.sh` for core host readiness only; it does not require Docker, Mihomo, Xray, dnsmasq, or TUN unless a runtime unit sets `FWROUTER_REQUIRE_TUN=1`
-- start: backend `uvicorn fwrouter_api.main:app`
+- admission: `ExecCondition` runs `fwrouter_api_maintenance startup-check` and rejects startup early if admission is denied or the check fails.
+- preflight: `fwrouter_api_maintenance run-api` rechecks admission under a shared lease before passing its file descriptor to `fwrouter-boot-preflight.sh`. By default, Core preflight does not require Docker, Mihomo, Xray, dnsmasq or TUN.
+- start: a failed preflight prevents uvicorn from starting. On success, `run-api` preserves the lease descriptor across `exec` into `uvicorn fwrouter_api.main:app` for the API process lifetime.
 - restart: `on-failure`
 - runtime dir: `fwrouter-v2`
 - hardening: `NoNewPrivileges=yes`, `ProtectSystem=full`, `ProtectHome=yes`, `PrivateTmp=yes`
-- `UMask=0077` keeps SQLite state and newly generated private files inaccessible to unprivileged users.
 - `UMask=0077` keeps SQLite state and newly generated private files inaccessible to unprivileged users.
 - writable paths: `/var/lib/fwrouter-v2`, `/var/log/fwrouter`, `/run/fwrouter-v2`, `/etc/dnsmasq.d`, `/etc/iproute2/rt_tables.d`
 - capability set: `CAP_NET_ADMIN CAP_NET_RAW`; this preserves nftables, policy routing, conntrack, and network probes while dropping broad root capabilities such as `CAP_SYS_ADMIN` and `CAP_SYS_MODULE`

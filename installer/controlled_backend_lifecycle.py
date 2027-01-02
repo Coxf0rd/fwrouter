@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import re
+import shutil
+import sqlite3
 import fcntl
 import hashlib
 import http.client
@@ -114,6 +117,10 @@ def _sha256(data: bytes) -> str:
 
 
 def _excluded(path: PurePosixPath) -> bool:
+    # Split publication exchanges entire package directories. Ignoring a
+    # misplaced local adapter here would allow that exchange to discard it.
+    if ".private" in path.parts:
+        raise LifecycleError("private adapters must be stored outside the backend export")
     return any(
         part in {".env", ".venv", ".pytest_cache", "__pycache__", ".git"}
         or part.startswith(".env.")
@@ -179,6 +186,167 @@ def _backend_manifest(root: Path) -> list[dict[str, Any]]:
     if not entries:
         raise LifecycleError("backend manifest is empty")
     return entries
+
+
+# This code also runs in the pinned lifecycle capsule, without the installer
+# package. Keep the export rules local and never execute installed Python.
+COMPONENT_FILE = "fwrouter-components.json"
+ADAPTER_FILES = {"mihomo": "mihomo_http.py", "xray": "xray_real.py"}
+ADAPTER_DIR = Path("fwrouter_api/adapters")
+BINDING = ADAPTER_DIR / "managed_components.py"
+UNBOUND = b"_EXPECTED: dict[str, str] | None = None"
+
+
+def _component_record(runtimes: tuple[str, ...]) -> bytes:
+    if len(set(runtimes)) != len(runtimes) or set(runtimes) - ADAPTER_FILES.keys():
+        raise LifecycleError("invalid backend component selection")
+    return _canonical_json({"schema": 1, "runtimes": sorted(runtimes)}) + b"\n"
+
+
+def _installed_components(root: Path) -> tuple[str, ...] | None:
+    marker = root / COMPONENT_FILE
+    if root.is_symlink():
+        raise LifecycleError("unsafe backend root")
+    binding = root / BINDING
+    for parent in (root / "fwrouter_api", binding.parent):
+        if parent.is_symlink():
+            raise LifecycleError("unsafe backend adapter directory")
+    pinned = False
+    if binding.is_symlink():
+        raise LifecycleError("unsafe backend adapter binding")
+    if binding.is_file():
+        if binding.stat().st_size > 1024 * 1024:
+            raise LifecycleError("unexpected backend adapter binding size")
+        pinned = b"_EXPECTED: dict[str, str] | None = {" in binding.read_bytes()
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        if pinned:
+            raise LifecycleError("split backend is missing its component record")
+        return None
+    if not pinned:
+        raise LifecycleError("component record without a split adapter binding")
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 256
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise LifecycleError("unsafe backend component record")
+    record = marker.read_bytes()
+    for selected in ((), ("mihomo",), ("xray",), ("mihomo", "xray")):
+        if record == _component_record(selected):
+            for name, filename in ADAPTER_FILES.items():
+                path = root / ADAPTER_DIR / filename
+                if path.is_symlink() or path.exists() != (name in selected) or (
+                        name in selected and not path.is_file()):
+                    raise LifecycleError("backend adapter inventory differs from the component record")
+            return selected
+    raise LifecycleError("invalid backend component record")
+
+
+def _split_payload(root: Path, runtimes: tuple[str, ...]) -> dict[Path, bytes]:
+    """Project reviewed source into exactly the files attested on a split host."""
+    record = _component_record(runtimes)
+    files = {}
+    for entry in _backend_manifest(root):
+        path = Path(entry["path"])
+        if path == Path(COMPONENT_FILE):
+            raise LifecycleError("source tree already contains an installed selection")
+        if not (path in {Path("pyproject.toml"), Path("fwrouter_api_maintenance.py"),
+                         Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
+                         ADAPTER_DIR / "README.md"}
+                or (path.parts[0] == "fwrouter_api" and path.suffix == ".py")
+                or (path.parent in {ADAPTER_DIR / "metrics", ADAPTER_DIR / "dns_events"}
+                    and path.suffix == ".json")):
+            continue
+        data = (root / path).read_bytes()
+        if _sha256(data) != entry["sha256"]:
+            raise LifecycleError("backend source changed during projection")
+        files[path] = data
+    required = {Path("pyproject.toml"), Path("fwrouter_api_maintenance.py"),
+                Path("scripts/bootstrap-state.sh"), Path("fwrouter_api/db/schema.sql"),
+                Path("fwrouter_api/__init__.py"), BINDING, ADAPTER_DIR / "metrics/standard_http_v1.json",
+                *(ADAPTER_DIR / f for f in ADAPTER_FILES.values())}
+    if not required <= files.keys() or files[BINDING].count(UNBOUND) != 1:
+        raise LifecycleError("incomplete or incompatible split source")
+    pins = {filename: _sha256(files[ADAPTER_DIR / filename]) for filename in ADAPTER_FILES.values()}
+    files[BINDING] = files[BINDING].replace(
+        UNBOUND, b"_EXPECTED: dict[str, str] | None = " + json.dumps(pins, sort_keys=True).encode())
+    for name, filename in ADAPTER_FILES.items():
+        if name not in runtimes:
+            del files[ADAPTER_DIR / filename]
+    files[Path(COMPONENT_FILE)] = record
+    return files
+
+
+def _source_backend_manifest(root: Path, installed: Path) -> list[dict[str, Any]]:
+    selected = _installed_components(installed)
+    if (root / COMPONENT_FILE).exists():
+        # A reconstructed recovery source already contains exact installed bytes.
+        if selected is None or _installed_components(root) != selected:
+            raise LifecycleError("recovery source has a different adapter selection")
+        return _backend_manifest(root)
+    if selected is None:
+        return _backend_manifest(root)
+    return _layout_manifest(root, selected)
+
+
+def _layout_manifest(root: Path, selected: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    if selected is None:
+        return _backend_manifest(root)
+    return [{"path": path.as_posix(), "size": len(data), "sha256": _sha256(data)}
+            for path, data in sorted(_split_payload(root, selected).items(), key=lambda item: item[0].as_posix())]
+
+
+BACKEND_RELEASES = ".fwrouter-backend-releases"
+
+
+def _layout_archive(parent: Path, digest: str, *, create: bool = False) -> Path:
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Expected a complete backend SHA256")
+    directory = parent / BACKEND_RELEASES
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    release = directory / digest
+    for path in (directory, release):
+        if path == release and create and not path.exists() and not path.is_symlink():
+            break
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("Unsafe rollback directory")
+    return release
+
+
+def _layout_changes(before: list[dict], after: list[dict]) -> list[str]:
+    old = {row["path"]: row for row in before}
+    new = {row["path"]: row for row in after}
+    roots = {path.split("/", 1)[0] for path in old.keys() | new.keys() if old.get(path) != new.get(path)}
+    return sorted(roots, key=lambda name: (name == COMPONENT_FILE, name))
+
+
+def _layout_prefix(before: list[dict], installed: list[dict], selected: list[dict]) -> bool:
+    """Only accept a strict prefix of the ordered, atomic top-level replacements."""
+    def grouped(manifest):
+        groups = {}
+        for row in manifest:
+            groups.setdefault(row["path"].split("/", 1)[0], []).append(row)
+        return groups
+
+    state, desired, actual = map(grouped, (before, selected, installed))
+    for root in _layout_changes(before, selected)[:-1]:
+        if root in desired:
+            state[root] = desired[root]
+        else:
+            del state[root]
+        if state == actual:
+            return True
+    return False
+
+
+def _layout_for_digest(root: Path, digest: str) -> tuple[str, ...] | None:
+    """Resolve an accepted/transfer pin only against exact, reproducible exports."""
+    for selected in (None, (), ("xray",), ("mihomo",), ("mihomo", "xray")):
+        if _manifest_digest(_layout_manifest(root, selected)) == digest:
+            return selected
+    raise LifecycleError("trusted source export does not match expected new manifest")
 
 
 def _backend_paths(root: Path) -> set[str]:
@@ -412,6 +580,9 @@ def _read_checkpoint(path: Path) -> dict[str, Any]:
                 raise LifecycleError("rollout maintenance operation is invalid")
     if schema == SCHEMA:
         _validate_runtime_quiescence(value["runtime_quiescence"], value["operation_id"])
+    if (value.get("maintenance_operation") or {}).get("kind") == "database_switch" and (
+            schema != SCHEMA or value["status"] != "pending" or value["runtime_quiescence"] is not None):
+        raise LifecycleError("database switch requires an exclusive pending checkpoint")
     units = value["active_units"]
     pending = value["pending_units"]
     expected_units = {*RESTORE_ORDER, *TRANSIENT_JOBS, API_UNIT}
@@ -424,7 +595,267 @@ def _read_checkpoint(path: Path) -> dict[str, Any]:
     return value
 
 
+_DB_COMMANDS = ("freeze-db", "activate-db", "rollback-db", "release-db")
+
+
+def _switch_pin(value: object) -> bool:
+    return isinstance(value, str) and re_full_hex(value, 64)
+
+
+def _validate_switch(op: dict, operation_id: str) -> None:
+    if (set(op) != {"kind", "status", "backup", "candidate", "restore_from"}
+            or op["status"] != "pending" or op["kind"] != "database_switch"):
+        raise LifecycleError("invalid database switch marker")
+    backup = op["backup"]
+    if backup is not None:
+        if (not isinstance(backup, dict) or set(backup) != {"filename", "sha256", "original"}
+                or not _switch_pin(backup["sha256"]) or not _switch_pin(backup["original"])
+                or not isinstance(backup["filename"], str)
+                or not re.fullmatch(r"switch-" + uuid.UUID(operation_id).hex + r"-[0-9a-f]{32}\.bak",
+                                    backup["filename"])):
+            raise LifecycleError("invalid database switch backup")
+    if op["candidate"] is not None and (not backup or not _switch_pin(op["candidate"])):
+        raise LifecycleError("invalid prepared database pin")
+    if op["restore_from"] is not None and (
+            not op["candidate"] or not isinstance(op["restore_from"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", op["restore_from"])):
+        raise LifecycleError("invalid database return identity")
+
+
+def _database_hash(path: Path) -> str:
+    if any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+        raise LifecycleError("database still has sidecars")
+    return _sha256_file(path)
+
+
+def _inspect_switch_file(path: Path, *, historical: bool) -> None:
+    from fwrouter_api.db.schema_state import inspect_database_schema
+    from fwrouter_api.services.database_backup import _validate_database
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _validate_database(db)
+        db.row_factory = sqlite3.Row
+        if not inspect_database_schema(db, allow_legacy_schema27_profiles=historical)["ok"]:
+            raise LifecycleError("database switch schema mismatch")
+
+
+def _replace_database(active: Path, source: Path, current: str, expected: str,
+                      *, historical: bool, guard) -> None:
+    from fwrouter_api.services.database_backup import _check_directory_chain, _fsync_directory
+
+    _check_directory_chain(source.parent)
+    if (stat.S_IMODE(source.parent.stat().st_mode) != 0o700 or source.parent.stat().st_uid != os.geteuid()
+            or _database_hash(source) != expected):
+        raise LifecycleError("database input differs from its approval")
+    with tempfile.TemporaryDirectory(prefix=".switch-", dir=active.parent) as temp:
+        staged = Path(temp) / "fwrouter.db"
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src, \
+                staged.open("xb") as dest:
+            os.fchmod(dest.fileno(), 0o600)
+            shutil.copyfileobj(src, dest, length=1024 * 1024)
+            dest.flush()
+            os.fsync(dest.fileno())
+        if _database_hash(staged) != expected:
+            raise LifecycleError("staged database digest mismatch")
+        _inspect_switch_file(staged, historical=historical)
+        guard()
+        if (_database_hash(source) != expected or _database_hash(staged) != expected
+                or _database_hash(active) != current):
+            raise LifecycleError("database changed before publication")
+        os.replace(staged, active)
+        _fsync_directory(active.parent)
+    if _database_hash(active) != expected:
+        raise LifecycleError("database switch readback mismatch")
+
+
+def _switch_receipt(state_dir: Path, operation_id: str) -> Path:
+    return state_dir / ("database-" + uuid.UUID(operation_id).hex + ".json")
+
+
+def _database_switch(args, state_dir: Path, lifecycle_fd: int) -> dict:
+    # The source supplies the schema inspector. OLD need not implement it.
+    sys.path.insert(0, str(SOURCE_BACKEND))
+    try:
+        from fwrouter_api.services import maintenance_lifecycle_admission as admission
+        from fwrouter_api.services import database_backup as backups
+    finally:
+        sys.path.pop(0)
+    root = state_dir.parents[1]
+    active = root / "fwrouter.db"
+    marker = state_dir / "pending.json"
+    checkpoint = _read_checkpoint(marker)
+    # A crash can land after release but before the updater starts the overlay.
+    # Only the exact untouched OLD export can still reclaim this transaction.
+    if (args.command in ("rollback-db", "release-db") and checkpoint["status"] == "pending"
+            and args.expected_operation_id == checkpoint["operation_id"]
+            and checkpoint.get("maintenance_operation") is None and checkpoint["source_transitions"]):
+        receipt = _read_checkpoint(_switch_receipt(state_dir, checkpoint["operation_id"]))
+        previous = receipt.get("maintenance_operation")
+        transition = checkpoint["source_transitions"][-1]
+        if (not previous or previous["kind"] != "database_switch" or not previous["candidate"]
+                or receipt["operation_id"] != checkpoint["operation_id"]
+                or receipt["backend_manifest_sha256"] != args.expected_current_manifest_sha256
+                or transition["from_manifest_sha256"] != receipt["backend_manifest_sha256"]
+                or previous["backup"]["sha256"] != args.expected_backup_sha256
+                or receipt["active_units"] != checkpoint["active_units"]
+                or checkpoint["runtime_quiescence"] is not None or checkpoint["pending_units"]):
+            raise LifecycleError("database handoff no longer belongs to the original operation")
+        _verify_export(receipt["backend_manifest"])
+        _require_units_stopped()
+        if (_database_hash(active) != previous["candidate"]
+                or _database_hash(state_dir / previous["backup"]["filename"]) != args.expected_backup_sha256):
+            raise LifecycleError("database changed after handoff")
+        if args.command == "release-db":
+            if (args.expected_new_manifest_sha256 != checkpoint["backend_manifest_sha256"]
+                    or args.expected_database_sha256 != previous["candidate"]
+                    or (uuid.UUID(args.restore_operation_id).hex if args.restore_operation_id else None)
+                        != previous["restore_from"]):
+                raise LifecycleError("database release replay differs from the original handoff")
+            return {"status": "already_transferred", "operation_id": checkpoint["operation_id"],
+                    "backend_manifest_sha256": checkpoint["backend_manifest_sha256"]}
+        # Re-arm the barrier under the same operation before attempting recovery.
+        _atomic_write(marker, receipt)
+        checkpoint = receipt
+    if (checkpoint["schema"] != SCHEMA or checkpoint["backend_manifest_sha256"] != args.expected_current_manifest_sha256
+            or checkpoint.get("runtime_quiescence") is not None or checkpoint["pending_units"]):
+        raise LifecycleError("database switch requires the exact unencumbered backend")
+    _verify_export(checkpoint["backend_manifest"])
+    _require_maintenance_compatible_api_unit()
+    backups._check_directory_chain(root)
+    if root.stat().st_uid != os.geteuid() or stat.S_IMODE(root.stat().st_mode) != 0o700:
+        raise LifecycleError("database state directory is not private")
+    op = checkpoint.get("maintenance_operation")
+    if args.command == "freeze-db":
+        if checkpoint["status"] == "complete" and op is None:
+            _sha256_file(active)
+            if shutil.disk_usage(root).free < 3 * active.stat().st_size:
+                raise LifecycleError("insufficient space for database switch and recovery")
+            op = {"kind": "database_switch", "status": "pending", "backup": None,
+                  "candidate": None, "restore_from": None}
+        elif not op or op.get("kind") != "database_switch" or op.get("candidate"):
+            raise LifecycleError("cannot freeze another pending operation")
+        _stop(state_dir, maintenance_operation=op, installed_manifest=checkpoint["backend_manifest"])
+        checkpoint = _read_checkpoint(marker)
+    operation_id = checkpoint["operation_id"]
+    if (checkpoint["status"] != "pending" or not op or op.get("kind") != "database_switch"
+            or checkpoint["maintenance_operation"] != op
+            or (args.command != "freeze-db" and args.expected_operation_id != operation_id)):
+        raise LifecycleError("database switch operation changed")
+    op = checkpoint["maintenance_operation"]
+    admission._verify_lifecycle_lock_fd(lifecycle_fd, root)
+    lease = admission._open_lease(root, create=True)
+    try:
+        admission._verify_exclusive_lease_fd(lease, root)
+
+        def guard():
+            _require_units_stopped()
+            _verify_export(checkpoint["backend_manifest"])
+            if _read_checkpoint(marker) != checkpoint:
+                raise LifecycleError("database switch checkpoint changed")
+            admission._verify_lifecycle_lock_fd(lifecycle_fd, root)
+            admission._verify_exclusive_lease_fd(lease, root)
+            _require_units_stopped()
+
+        guard()
+        if op["backup"] is None:
+            if args.command != "freeze-db":
+                raise LifecycleError("resume the interrupted freeze before switching")
+            _sha256_file(active)
+            with closing(sqlite3.connect(active.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise LifecycleError("cannot checkpoint a busy database")
+                if db.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                    raise LifecycleError("cannot isolate the database from its WAL")
+            original = _database_hash(active)
+            pin = backups.create_sqlite_backup(active, state_dir,
+                prefix="switch-" + uuid.UUID(operation_id).hex + "-")
+            if _database_hash(active) != original:
+                raise LifecycleError("database changed while freezing")
+            guard()
+            op["backup"] = {"filename": Path(pin["backup_path"]).name,
+                            "sha256": pin["backup_sha256"], "original": original}
+            _atomic_write(marker, checkpoint)
+        backup = op["backup"]
+        prior = state_dir / backup["filename"]
+        if _database_hash(prior) != backup["sha256"]:
+            raise LifecycleError("database switch recovery copy changed")
+        current = _database_hash(active)
+        result = {"operation_id": operation_id, "backup": backup["filename"],
+                  "backup_sha256": backup["sha256"]}
+        if args.command == "freeze-db":
+            if current != backup["original"]:
+                raise LifecycleError("frozen database changed")
+            return {**result, "status": "frozen"}
+        if args.expected_backup_sha256 != backup["sha256"]:
+            raise LifecycleError("wrong database recovery pin")
+        if args.command == "rollback-db":
+            if current == op["candidate"]:
+                _replace_database(active, prior, current, backup["sha256"], historical=True, guard=guard)
+            elif current not in (backup["original"], backup["sha256"]):
+                raise LifecycleError("rollback refused because new writes need an independent backup")
+            guard()
+            if _database_hash(active) not in (backup["original"], backup["sha256"]):
+                raise LifecycleError("rollback readback mismatch")
+            _atomic_write(marker, {**checkpoint, "maintenance_operation": None})
+            return {**result, "status": "rolled_back"}
+        expected = args.expected_database_sha256
+        restore_id = uuid.UUID(args.restore_operation_id).hex if args.restore_operation_id else None
+        if op["candidate"] and (expected, restore_id) != (op["candidate"], op["restore_from"]):
+            raise LifecycleError("cannot change the selected candidate during recovery")
+        if restore_id:
+            receipt = _read_checkpoint(_switch_receipt(state_dir, restore_id))
+            previous = receipt["maintenance_operation"]
+            if (uuid.UUID(receipt["operation_id"]).hex != restore_id or not previous
+                    or previous["kind"] != "database_switch" or not previous["candidate"]
+                    or previous["backup"]["sha256"] != expected):
+                raise LifecycleError("database restore receipt mismatch")
+            source = state_dir / previous["backup"]["filename"]
+            target = receipt["backend_manifest"]
+        else:
+            source = Path(args.file_path) if args.file_path else None
+            target = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
+        if args.command == "activate-db":
+            if not op["candidate"]:
+                if current != backup["original"] or expected in (current, backup["sha256"]):
+                    raise LifecycleError("unexpected source or unchanged candidate")
+                backups._check_directory_chain(source.parent)
+                if (stat.S_IMODE(source.parent.stat().st_mode) != 0o700
+                        or source.parent.stat().st_uid != os.geteuid() or _database_hash(source) != expected):
+                    raise LifecycleError("prepared database digest mismatch")
+                _inspect_switch_file(source, historical=bool(restore_id))
+                guard()
+                op.update(candidate=expected, restore_from=restore_id)
+                _atomic_write(marker, checkpoint)
+            if current == backup["original"]:
+                _replace_database(active, source, current, expected, historical=bool(restore_id), guard=guard)
+            elif current != expected:
+                raise LifecycleError("database changed outside the switch")
+            return {**result, "status": "activated", "database_sha256": expected}
+        if (not op["candidate"] or current != expected
+                or args.expected_current_manifest_sha256 == args.expected_new_manifest_sha256
+                or _manifest_digest(target) != args.expected_new_manifest_sha256):
+            raise LifecycleError("database or destination backend differs from the intended handoff")
+        _inspect_switch_file(active, historical=bool(restore_id))
+        guard()
+        if _database_hash(active) != expected or _database_hash(prior) != backup["sha256"]:
+            raise LifecycleError("database changed before handoff")
+        # Save the original backend manifest and backup pin for a later reverse
+        # operation. Release the startup barrier only to the selected backend.
+        receipt_path = _switch_receipt(state_dir, operation_id)
+        if os.path.lexists(receipt_path) and _read_checkpoint(receipt_path) != checkpoint:
+            raise LifecycleError("database switch receipt conflicts with this operation")
+        _atomic_write(receipt_path, checkpoint)
+        return _transfer(args, state_dir, completed_switch=checkpoint, switch_target=target)
+    finally:
+        os.close(lease)
+
+
 def _validate_maintenance_operation(value: object, operation_id: str) -> None:
+    if isinstance(value, dict) and value.get("kind") == "database_switch":
+        _validate_switch(value, operation_id)
+        return
     if not isinstance(value, dict) or set(value) not in (
             {"kind", "status"}, {"kind", "status", "backup"}):
         raise LifecycleError("rollout maintenance operation is invalid")
@@ -1013,12 +1444,21 @@ def _require_units_stopped(checkpoint: dict[str, Any] | None = None) -> None:
             raise LifecycleError("Mihomo runtime release is incomplete")
 
 
-def _transfer(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
+def _transfer(args: argparse.Namespace, state_dir: Path, *, completed_switch=None,
+              switch_target=None) -> dict[str, Any]:
     checkpoint_path = state_dir / "pending.json"
     checkpoint = _read_checkpoint(checkpoint_path)
     if checkpoint["status"] != "pending":
         raise LifecycleError("only a pending rollout checkpoint can transfer source ownership")
-    if checkpoint.get("maintenance_operation") is not None:
+    if (completed_switch is None and checkpoint.get("source_transitions")
+            and _switch_receipt(state_dir, checkpoint["operation_id"]).exists()
+            and args.expected_new_manifest_sha256 != checkpoint["backend_manifest_sha256"]):
+        raise LifecycleError("database handoff is bound to the selected backend")
+    if completed_switch is not None:
+        if checkpoint != completed_switch or not switch_target:
+            raise LifecycleError("database switch checkpoint changed before transfer")
+        checkpoint["maintenance_operation"] = None
+    elif checkpoint.get("maintenance_operation") is not None:
         raise LifecycleError("source transfer is unavailable during database maintenance")
     try:
         expected_operation_id = str(uuid.UUID(args.expected_operation_id))
@@ -1033,7 +1473,11 @@ def _transfer(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
     if checkpoint["operation_id"] != expected_operation_id:
         raise LifecycleError("rollout operation id changed")
 
-    current_source = _backend_manifest(SOURCE_BACKEND)
+    current_source = switch_target or _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
+    if (switch_target is None and _manifest_digest(current_source) != expected_new_digest
+            and (SOURCE_BACKEND / BINDING).is_file() and not (SOURCE_BACKEND / COMPONENT_FILE).exists()):
+        selected = _layout_for_digest(SOURCE_BACKEND, expected_new_digest)
+        current_source = _layout_manifest(SOURCE_BACKEND, selected)
     current_source_digest = _manifest_digest(current_source)
     if current_source_digest != expected_new_digest:
         raise LifecycleError("trusted source export does not match expected new manifest")
@@ -1467,9 +1911,10 @@ def _stop(
     state_dir: Path,
     *,
     maintenance_operation: dict[str, Any] | None = None,
+    installed_manifest: list[dict] | None = None,
 ) -> dict[str, Any]:
     checkpoint_path = state_dir / "pending.json"
-    backend_manifest = _backend_manifest(SOURCE_BACKEND)
+    backend_manifest = installed_manifest or _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     _preflight_export(backend_manifest)
     checkpoint: dict[str, Any] | None = None
     if checkpoint_path.exists():
@@ -1521,7 +1966,7 @@ def _run_database_rebuild(
     """Run snapshot rebuild only while the lifecycle owner holds exclusive admission."""
     checkpoint_path = state_dir / "pending.json"
     maintenance_kind = "database_rebuild"
-    source_manifest = _backend_manifest(SOURCE_BACKEND)
+    source_manifest = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     # Rebuild requires the exact trusted source to already be installed; it is
     # not an installer/bootstrap shortcut and must not run against stale code.
     _verify_export(source_manifest)
@@ -1667,7 +2112,7 @@ def _resume(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
     if not _api_health():
         raise LifecycleError("API health gate failed; dependent units were not restored")
     expected = checkpoint["backend_manifest"]
-    current = _backend_manifest(SOURCE_BACKEND)
+    current = _source_backend_manifest(SOURCE_BACKEND, TARGET_BACKEND)
     if _manifest_digest(current) != checkpoint["backend_manifest_sha256"]:
         raise LifecycleError("source identity changed since rollout stop")
     _verify_export(expected)
@@ -1712,10 +2157,13 @@ def _resume(args: argparse.Namespace, state_dir: Path) -> dict[str, Any]:
 
 def run_command(argv: list[str] | None = None) -> dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("stop", "resume", "transfer", "rebuild-db",
+    parser.add_argument("command", choices=("stop", "resume", "transfer", "rebuild-db", *_DB_COMMANDS,
                                              "quiesce-mihomo", "release-mihomo", "normalize-legacy-timers"))
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     parser.add_argument("--expected-operation-id")
+    parser.add_argument("--expected-database-sha256")
+    parser.add_argument("--expected-backup-sha256")
+    parser.add_argument("--restore-operation-id")
     parser.add_argument("--expected-current-manifest-sha256")
     parser.add_argument("--expected-new-manifest-sha256")
     parser.add_argument("--file-path", help="snapshot path for the lifecycle-owned database rebuild")
@@ -1740,6 +2188,21 @@ def run_command(argv: list[str] | None = None) -> dict[str, Any]:
         raise LifecycleError("--restore-timers and --allow-timer-catchup are mutually exclusive")
     if args.jit_owner_quiescence and args.command != "release-mihomo":
         raise LifecycleError("--jit-owner-quiescence applies only to release-mihomo")
+    if args.command in _DB_COMMANDS:
+        freeze = args.command == "freeze-db"
+        select = args.command in ("activate-db", "release-db")
+        if (args.state_dir != DEFAULT_STATE_DIR or not _switch_pin(args.expected_current_manifest_sha256)
+                or (not freeze and (not args.expected_operation_id or not _switch_pin(args.expected_backup_sha256)))
+                or (freeze and (args.expected_operation_id or args.expected_backup_sha256))
+                or (select and not _switch_pin(args.expected_database_sha256))
+                or (not select and (args.expected_database_sha256 or args.restore_operation_id))
+                or (args.command == "activate-db" and bool(args.file_path) == bool(args.restore_operation_id))
+                or (args.file_path is not None and (args.command != "activate-db" or not Path(args.file_path).is_absolute()))
+                or (args.command == "release-db" and not _switch_pin(args.expected_new_manifest_sha256))
+                or (args.command != "release-db" and args.expected_new_manifest_sha256 is not None)):
+            raise LifecycleError("database switch requires exact operation, backend and file pins")
+    elif any((args.expected_database_sha256, args.expected_backup_sha256, args.restore_operation_id)):
+        raise LifecycleError("database pins are only valid for a database switch")
     if args.command == "transfer" and not all((args.expected_operation_id,
                                                 args.expected_current_manifest_sha256,
                                                 args.expected_new_manifest_sha256)):
@@ -1757,15 +2220,52 @@ def run_command(argv: list[str] | None = None) -> dict[str, Any]:
     if (args.command == "rebuild-db"
             and Path(os.path.abspath(args.state_dir)) != Path(os.path.abspath(DEFAULT_STATE_DIR))):
         raise LifecycleError("database rebuild lifecycle state directory is fixed")
-    if args.command != "rebuild-db" and args.file_path:
+    if args.command not in ("rebuild-db", "activate-db") and args.file_path:
         raise LifecycleError("--file-path applies only to rebuild-db")
-    if args.command not in {"transfer", "quiesce-mihomo", "release-mihomo"} and any((args.expected_operation_id,
+    if args.command not in {"transfer", "quiesce-mihomo", "release-mihomo", *_DB_COMMANDS} and any((args.expected_operation_id,
                                              args.expected_current_manifest_sha256,
                                              args.expected_new_manifest_sha256)):
         raise LifecycleError("expected source transition arguments apply only to transfer")
     if args.command == "normalize-legacy-timers" and args.state_dir != DEFAULT_STATE_DIR:
         raise LifecycleError("legacy timer normalization requires the canonical lifecycle state directory")
     state_dir = _validate_state_dir(args.state_dir)
+    if args.command in _DB_COMMANDS:
+        # Match the updater's lock order. Never stop an API using another state root.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import local_deploy
+        finally:
+            sys.path.pop(0)
+        paths = local_deploy.Paths()
+        try:
+            with local_deploy._configuration_component_lock(paths, command=True):
+                local_deploy._stable_service_state(paths, sys.modules[__name__])
+                lock_fd = _locked(state_dir)
+                try:
+                    if args.command == "freeze-db":
+                        identity = local_deploy._read_identity(paths)
+                        last = identity.get("last_verified_install") or {}
+                        if (last.get("acceptance", {}).get("status") != "VERIFIED"
+                                or last.get("native_proof", {}).get("status") != "PASS"
+                                or last.get("installed_content", {}).get("backend_sha256")
+                                    != args.expected_current_manifest_sha256
+                                or any(identity.get(key) is not None for key in
+                                       ("dev_admission", "stable_admission", "rollback_admission"))):
+                            raise LifecycleError("complete the current backend acceptance before database maintenance")
+                        # Do not stop DEV without an updater for the handoff. Keep interrupted freezes recoverable.
+                        if (last.get("mode") == "DEV"
+                                and _read_checkpoint(state_dir / "pending.json")["status"] == "complete"):
+                            try:
+                                local_deploy._database_switch_updater(paths, identity, SOURCE_BACKEND.parent)
+                            except local_deploy.DeploymentError as exc:
+                                raise LifecycleError(f"database switch updater unavailable: {exc}") from exc
+                    return _database_switch(args, state_dir, lock_fd)
+                finally:
+                    os.close(lock_fd)
+        except LifecycleError:
+            raise
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, ImportError) as exc:
+            raise LifecycleError("database switch failed; verify the checkpoint before retrying") from exc
     lock_fd = _locked(state_dir)
     try:
         if args.command == "normalize-legacy-timers":

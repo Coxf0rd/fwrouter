@@ -215,8 +215,31 @@ def connect() -> sqlite3.Connection:
         raise
 
 
+_READ_SNAPSHOT: ContextVar[sqlite3.Connection | None] = ContextVar("fwrouter_read_snapshot", default=None)
+
+
+@contextmanager
+def readonly_db_snapshot() -> Iterator[None]:
+    """Pin nested synchronous db_session reads to the same SQLite snapshot."""
+    with readonly_db_session_scope():
+        if _READ_SNAPSHOT.get() is not None:
+            yield
+            return
+        with db_session() as connection:
+            connection.execute("BEGIN")
+            token = _READ_SNAPSHOT.set(connection)
+            try:
+                yield
+            finally:
+                _READ_SNAPSHOT.reset(token)
+
+
 @contextmanager
 def db_session() -> Iterator[sqlite3.Connection]:
+    snapshot = _READ_SNAPSHOT.get()
+    if snapshot is not None:
+        yield snapshot
+        return
     connection = connect()
     try:
         yield connection
@@ -322,11 +345,18 @@ def _create_fresh_database(db_path: Path) -> dict[str, Any]:
             connection.execute("PRAGMA busy_timeout = 30000;")
             schema_sql = get_schema_path().read_text(encoding="utf-8")
             try:
-                connection.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
+                from fwrouter_api.adapters.managed_components import MIHOMO_AVAILABLE
+
+                connection.executescript("BEGIN IMMEDIATE;\n" + schema_sql)
+                if not MIHOMO_AVAILABLE:
+                    # Only this private, never-published candidate contains pure
+                    # schema defaults. Never clear intent in an existing database.
+                    connection.execute("DELETE FROM modules WHERE module_name = 'vpn'")
+                connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-            state = inspect_database_schema(connection, allow_legacy_schema27_profiles=False)
+            state = inspect_database_schema(connection)
             integrity = connection.execute("PRAGMA integrity_check").fetchone()
             foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
             if not state["ok"] or integrity is None or integrity[0] != "ok" or foreign_keys:

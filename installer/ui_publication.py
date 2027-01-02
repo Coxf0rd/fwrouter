@@ -71,6 +71,8 @@ def _walk_tree(root: Path, *, owner_uid: int, copy_to: Path | None = None,
         for name in names:
             if not relative.parts and root_entries is not None and name not in root_entries:
                 continue
+            if name == ".private":
+                raise PublicationError("Private files are not allowed in a published tree")
             entries_seen += 1
             if entries_seen > MAX_UI_ENTRIES:
                 raise PublicationError(f"UI source exceeds the {MAX_UI_ENTRIES}-entry limit")
@@ -275,7 +277,7 @@ def _managed_release(target: Path, releases: Path, owner_uid: int) -> Path | Non
 
 def _backend_compatibility(lifecycle, backend_source: Path, backend_installed: Path) -> str:
     try:
-        expected = lifecycle._manifest_digest(lifecycle._backend_manifest(backend_source))
+        expected = lifecycle._manifest_digest(lifecycle._source_backend_manifest(backend_source, backend_installed))
         installed = lifecycle._manifest_digest(lifecycle._backend_manifest(backend_installed))
     except Exception as exc:
         raise PublicationError(f"cannot verify installed backend compatibility: {exc}") from exc

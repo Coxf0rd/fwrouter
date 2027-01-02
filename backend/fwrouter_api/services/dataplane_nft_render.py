@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from ipaddress import ip_address
 from typing import Any, Callable
 
 from fwrouter_api.services.dataplane_global import build_nft_rule_sets, read_effective_rules_artifact
@@ -30,17 +29,24 @@ from fwrouter_api.services.dataplane_nft_sets import (
     _render_set,
     _resolve_lan_ingress_interfaces,
     _resolve_rules_effective_artifact,
-    _safe_set_suffix,
+    _traffic_counter_suffix,
+    scoped_addresses,
+    traffic_addresses,
 )
 from fwrouter_api.services.docker_policy import (
-    MAX_DOCKER_IPV4_SOURCE_ADDRESSES,
     docker_vpn_immunity_conflict,
 )
 from fwrouter_api.services.network_contract import (
     trusted_client_ipv4_nft_set,
     trusted_client_ipv6_nft_set,
 )
-from fwrouter_api.services.subject_taxonomy import subject_needs_transparent_policy
+from fwrouter_api.services.subject_taxonomy import EXTERNAL_INGRESS_SUBJECT_TYPES, subject_needs_transparent_policy
+
+
+class IngressPolicyConflictError(ValueError):
+    """IP-only rules and named counters require a unique owner."""
+
+    error_code = "INGRESS_POLICY_CONFLICT"
 
 
 class DockerPolicyConflictError(ValueError):
@@ -231,7 +237,7 @@ def render_owned_table_candidate(
         return ""
 
     def _scoped_matcher(
-        subject: dict[str, Any], *, include_inventory: bool = True,
+        subject: dict[str, Any],
     ) -> tuple[str | None, str | None, str | None]:
         scoped = subject.get("scoped_runtime")
         if not isinstance(scoped, dict):
@@ -247,24 +253,11 @@ def render_owned_table_candidate(
         if not expr or not val:
             return None, None, None
 
-        values = matcher.get("values") if include_inventory else None
-        if values is not None:
-            if (not isinstance(values, list) or not values
-                    or len(values) > MAX_DOCKER_IPV4_SOURCE_ADDRESSES
-                    or any(type(value) is not str for value in values)):
-                raise DockerPolicyConflictError("invalid scoped source matcher values")
+        if matcher.get("values") is not None:
             try:
-                parsed = {ip_address(value) for value in values}
-                primary = ip_address(val) if type(val) is str else None
+                normalized = scoped_addresses(matcher)
             except ValueError as exc:
                 raise DockerPolicyConflictError("invalid scoped source matcher values") from exc
-            expected_version = 4 if family == "ipv4" and expr == "ip saddr" else 6 if family == "ipv6" and expr == "ip6 saddr" else 0
-            if (not expected_version or primary is None or primary.version != expected_version
-                    or any(address.version != expected_version for address in parsed)
-                    or any(str(ip_address(value)) != value for value in values)
-                    or str(primary) != val or primary not in parsed):
-                raise DockerPolicyConflictError("inconsistent scoped source matcher values")
-            normalized = sorted(str(address) for address in parsed)
             val = normalized[0] if len(normalized) == 1 else "{ " + ", ".join(normalized) + " }"
 
         return str(expr), str(val), str(family or "")
@@ -283,40 +276,44 @@ def render_owned_table_candidate(
         if subject_needs_transparent_policy(str(subject.get("subject_type") or ""))
     ]
 
+    source_owners: dict[str, bool] = {}
+    counter_owners: dict[str, bool] = {}
     for subject in traffic_counter_subjects:
         sid = subject.get("subject_id")
-        slug = _safe_set_suffix(sid)
+        slug = _traffic_counter_suffix(sid)
+        external = subject.get("subject_type") in EXTERNAL_INGRESS_SUBJECT_TYPES
+        if slug in counter_owners and (external or counter_owners[slug]):
+            raise IngressPolicyConflictError("External client counter has multiple owners.")
+        counter_owners[slug] = external
         counter_declarations.append(f'    counter cnt_{slug}_direct_tx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_direct_rx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_vpn_tx {{ }}')
         counter_declarations.append(f'    counter cnt_{slug}_vpn_rx {{ }}')
 
-        # Keep the established single-primary-address traffic accounting
-        # projection; complete inventory is used for routing classification.
-        expr, val, _family = _scoped_matcher(subject, include_inventory=False)
-        if expr and val:
-            direct_counter_rules.append(f'        {expr} {val} counter name "cnt_{slug}_direct_tx"')
-            vpn_counter_rules.append(f'        {expr} {val} counter name "cnt_{slug}_vpn_tx"')
-            
-            rx_expr = None
-            if expr == "ip saddr":
-                rx_expr = "ip daddr"
-            elif expr == "ip6 saddr":
-                rx_expr = "ip6 daddr"
-            
-            if rx_expr:
-                direct_rx_counter_rules.append(f'        {rx_expr} {val} counter name "cnt_{slug}_direct_rx"')
-                vpn_rx_counter_rules.append(
-                    f'        meta mark {proxy_bypass_mark_hex} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
-                )
-                if transparent_tcp_rx_ports:
-                    vpn_rx_counter_rules.append(
-                        f'        meta mark != {proxy_bypass_mark_hex} meta l4proto tcp tcp sport {transparent_tcp_rx_ports} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
-                    )
-                if transparent_udp_rx_ports:
-                    vpn_rx_counter_rules.append(
-                        f'        meta mark != {proxy_bypass_mark_hex} meta l4proto udp udp sport {transparent_udp_rx_ports} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
-                    )
+        addresses = traffic_addresses(subject)
+        for address in addresses:
+            if address in source_owners and (external or source_owners[address]):
+                raise IngressPolicyConflictError("External client source address has multiple owners.")
+            source_owners[address] = external
+        if not addresses:
+            continue
+        protocol = "ip6" if ":" in addresses[0] else "ip"
+        expr, rx_expr = f"{protocol} saddr", f"{protocol} daddr"
+        val = addresses[0] if len(addresses) == 1 else "{ " + ", ".join(addresses) + " }"
+        direct_counter_rules.append(f'        {expr} {val} counter name "cnt_{slug}_direct_tx"')
+        vpn_counter_rules.append(f'        {expr} {val} counter name "cnt_{slug}_vpn_tx"')
+        direct_rx_counter_rules.append(f'        {rx_expr} {val} counter name "cnt_{slug}_direct_rx"')
+        vpn_rx_counter_rules.append(
+            f'        meta mark {proxy_bypass_mark_hex} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
+        )
+        if transparent_tcp_rx_ports:
+            vpn_rx_counter_rules.append(
+                f'        meta mark != {proxy_bypass_mark_hex} meta l4proto tcp tcp sport {transparent_tcp_rx_ports} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
+            )
+        if transparent_udp_rx_ports:
+            vpn_rx_counter_rules.append(
+                f'        meta mark != {proxy_bypass_mark_hex} meta l4proto udp udp sport {transparent_udp_rx_ports} {rx_expr} {val} counter name "cnt_{slug}_vpn_rx"'
+            )
 
     scoped_steering_rules: list[str] = []
     system_output_steering_rules: list[str] = []

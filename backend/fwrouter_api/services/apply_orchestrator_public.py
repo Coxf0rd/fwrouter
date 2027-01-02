@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
+from fwrouter_api.adapters.xray_common import xray_writer_guard
 from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_APPLY_MANUAL_RULES,
     INTENT_CLEAR_SUBJECT_USER_MODE,
@@ -13,7 +15,8 @@ from fwrouter_api.services.apply_orchestrator_constants import (
     JOB_TYPE_APPLY_MUTATION,
 )
 from fwrouter_api.services.apply_orchestrator_jobs import _lock_for_intent
-from fwrouter_api.services.jobs import JobLockConflictError
+from fwrouter_api.services.rules_state_files import ManualDraftConflict, _read_manual_pair
+from fwrouter_api.services.rules_state_store import get_rules_state
 from fwrouter_api.services.apply_orchestrator_drift import (
     _current_routing_drift as _current_routing_drift,
 )
@@ -81,7 +84,16 @@ def submit_apply_mutation(
     run_now: bool = True,
 ) -> dict[str, Any]:
     manager = _job_manager()
-    try:
+    manual = intent == INTENT_APPLY_MANUAL_RULES
+    with xray_writer_guard() if manual else nullcontext():
+        if manual:
+            current = _read_manual_pair(get_rules_state())
+            if "expected_draft_version" in payload and (
+                not current["draft_present"] or payload["expected_draft_version"] != current["draft_version"]
+            ):
+                raise ManualDraftConflict
+            # Legacy omission can still select a missing draft (the empty candidate).
+            payload = {"draft_version": current["draft_version"]}
         job = manager.create(
             JOB_TYPE_APPLY_MUTATION,
             lock_key=_lock_for_intent(intent),
@@ -91,8 +103,6 @@ def submit_apply_mutation(
                 "payload": payload,
             },
         )
-    except JobLockConflictError:
-        raise
 
     if run_now:
         job = manager.start_job_and_wait(job["job_id"]) or job
@@ -289,6 +299,8 @@ def apply_global_mode_immediately(
     expected_selection_revision: int | None = None,
     expected_core_revision: int | None = None,
     expected_core_snapshot: list[str] | tuple[str, ...] | None = None,
+    require_core_only_reapply: bool = False,
+    startup_routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply global mode synchronously for startup/bootstrap recovery.
 
@@ -297,10 +309,41 @@ def apply_global_mode_immediately(
     the SQLite jobs row remains queued and keeps the apply lock stale.
     """
 
+    startup_fence = {}
+    if startup_routing is not None:
+        import sqlite3
+        from fwrouter_api.db.connection import db_session
+        from fwrouter_api.services.apply_orchestrator_state import startup_routing_digest
+        from fwrouter_api.services.core_intent import read_core_intent_revision
+        from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+        try:
+            with db_session() as connection:
+                connection.execute("BEGIN")
+                if expected_core_revision is None:
+                    expected_core_revision = read_core_intent_revision(connection)
+                if expected_selection_revision is None:
+                    expected_selection_revision = read_selection_revision(connection)
+                if expected_core_snapshot is None:
+                    module = connection.execute(
+                        "SELECT desired_state, lifecycle_mode, apply_state FROM modules WHERE module_name='core'",
+                    ).fetchone()
+                    if module is None:
+                        raise ValueError("Core owner unavailable")
+                    expected_core_snapshot = list(module)
+        except (ValueError, sqlite3.Error):
+            return _build_failure_result(
+                intent=INTENT_SET_GLOBAL_MODE, job_id="", requested_by=requested_by, stage="fence",
+                code="CORE_INTENT_STALE", message="Startup could not establish the persisted routing owner.",
+            )
+        startup_fence["startup_routing_digest"] = startup_routing_digest(startup_routing)
+
     return run_apply_mutation(
         intent=INTENT_SET_GLOBAL_MODE,
         payload={
             "mode": mode,
+            **startup_fence,
+            **({"require_core_only_reapply": True} if require_core_only_reapply else {}),
             "expected_selection_revision": expected_selection_revision,
             "expected_core_revision": expected_core_revision,
             "expected_core_snapshot": list(expected_core_snapshot) if expected_core_snapshot is not None else None,

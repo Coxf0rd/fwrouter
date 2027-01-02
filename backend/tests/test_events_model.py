@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import json
+import sqlite3
+
 import pytest
 from pydantic import ValidationError
 
+from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.event_contract import EVENT_SCHEMA_VERSION, isolated_event_context
+from fwrouter_api.services.event_history import upgrade_event_history
 from fwrouter_api.services.events import (
     AuditEvent,
     DiagnosticEvent,
     OperationalEvent,
     _diagnostic_from_technical,
-    adapt_legacy_event,
+    get_event_by_id,
+    list_recent_events,
     log_event,
     summarize_events,
 )
@@ -82,22 +89,6 @@ def test_legacy_log_event_adapter_keeps_old_call_shape() -> None:
 
 
 @pytest.mark.parametrize("schema_version, expected_compat", [(1, True), (2, False)])
-def test_operational_equal_code_compatibility_is_schema_gated(
-    schema_version: int, expected_compat: bool
-) -> None:
-    event = adapt_legacy_event({
-        "event_id": f"same-code-v{schema_version}", "event_type": "custom_notice",
-        "level": "info", "message": "Notice",
-        "details": {
-            "event_code": "custom_notice", "schema_version": schema_version,
-            "event_category": "operational",
-        },
-    })
-    assert isinstance(event, OperationalEvent)
-    assert (event.details.get("event_code_compatibility") == "legacy_event_type") is expected_compat
-
-
-@pytest.mark.parametrize("schema_version, expected_compat", [(1, True), (2, False)])
 def test_technical_equal_code_compatibility_is_schema_gated(
     schema_version: int, expected_compat: bool
 ) -> None:
@@ -110,37 +101,59 @@ def test_technical_equal_code_compatibility_is_schema_gated(
     assert (event.details.get("event_code_compatibility") == "legacy_event_type") is expected_compat
 
 
-def test_adapt_legacy_event_maps_mutation_to_audit() -> None:
-    event = adapt_legacy_event(
-        {
-            "event_id": "event-1",
-            "created_at": "2026-09-04T00:00:00+00:00",
-            "level": "info",
-            "event_type": "mutation_set_global_mode_success",
-            "subject_id": None,
-            "message": "Mode changed.",
-            "details": {"requested_by": "user:admin", "request_id": "req-1"},
-        }
-    )
+def test_sqlite_history_upgrades_once_and_reads_by_stored_identity() -> None:
+    from fwrouter_api.services.maintenance import _cleanup_expired_operational_logs
 
-    assert isinstance(event, AuditEvent)
-    assert event.actor == "user:admin"
-    assert event.request_id == "req-1"
+    with db_session() as connection:
+        connection.executemany(
+            """INSERT INTO operational_logs(event_id, event_type, message, details_json, created_at)
+               VALUES (?, ?, 'fixture', ?, '2020-01-01 00:00:00')""",
+            [
+                ("audit-1", "mutation_set_global_mode_success",
+                 json.dumps({"requested_by": "user:admin", "request_id": "req-1", "previous_value": False})),
+                (None, "runtime_failed", "{}"), (None, "runtime_failed", "{}"),
+                ("probe-1", "probe_result", None),
+                ("unknown-1", "historical_notice", "{}"),
+                ("bad", "mutation_failed", "{broken"),
+                ("duplicate", "runtime_failed", '{"x":1,"x":2}'),
+                ("invalid-code", "runtime_failed", '{"event_code":42}'),
+                ("future", "runtime_failed", '{"schema_version":99}'),
+            ],
+        )
+    assert upgrade_event_history() == {"updated": 5, "unconverted": 4}
+    with isolated_event_context(request_id="reader-only"):
+        recent = list_recent_events()
+    audit, = recent["audit"]
+    assert audit["actor"] == "user:admin" and audit["request_id"] == "req-1"
+    assert audit["previous_value"] is False
+    assert audit["event_id"] == "audit-1" and audit["schema_version"] == EVENT_SCHEMA_VERSION
+    assert recent["diagnostic"][0]["event_id"] == "probe-1"
+    ids = {e["event_id"] for e in recent["operational"] if e["event_code"] == "runtime_failed"}
+    assert len(ids) == 2 and all(ids)
+    assert all(e["request_id"] is None for e in recent["operational"])
+    assert upgrade_event_history() == {"updated": 0, "unconverted": 0}
+    assert {get_event_by_id(key)["details"]["event_id"] for key in ids} == ids
+    with db_session() as connection:
+        assert connection.execute("SELECT details_json FROM operational_logs WHERE event_id='bad'").fetchone()[0] == "{broken"
+        report = _cleanup_expired_operational_logs(connection, cutoff="2025-01-01 00:00:00", dry_run=True)
+        assert {r["event_id"] for r in report["candidates"]} == ids | {"probe-1"}
 
 
-def test_legacy_event_without_id_gets_deterministic_read_id() -> None:
-    legacy = {
-        "created_at": "2026-09-04 00:00:00",
-        "level": "warning",
-        "event_type": "runtime_failed",
-        "subject_id": None,
-        "message": "Runtime failed.",
-        "details": {"error_code": "RUNTIME_FAILED"},
-    }
-    first = adapt_legacy_event(legacy)
-    second = adapt_legacy_event(legacy)
-    assert first.event_id == second.event_id
-    assert first.event_id.startswith("legacy:")
+def test_event_history_rolls_back_rows_and_marker_on_failure(monkeypatch) -> None:
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO operational_logs(event_id,event_type,message) VALUES (?, 'apply_failed','error')",
+            [(None,), (None,)],
+        )
+    with monkeypatch.context() as patch:
+        patch.setattr("fwrouter_api.services.event_history.uuid4", lambda: "collision")
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            upgrade_event_history()
+    with db_session() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM operational_logs WHERE event_id IS NULL AND details_json IS NULL"
+        ).fetchone()[0] == 2
+    assert upgrade_event_history()["updated"] == 2
 
 
 def test_summarize_events_returns_latest_operational_markers() -> None:
@@ -154,6 +167,7 @@ def test_summarize_events_returns_latest_operational_markers() -> None:
                     "source": "api",
                     "request_id": None,
                     "action": "config_change",
+                    "event_code": "config_change",
                     "entity_type": "module",
                     "entity_id": "vpn",
                     "result": "success",
@@ -166,6 +180,7 @@ def test_summarize_events_returns_latest_operational_markers() -> None:
                     "timestamp": "2026-09-04T00:00:03+00:00",
                     "severity": "error",
                     "event_type": "runtime_failed",
+                    "event_code": "runtime_failed",
                     "entity_type": "vpn",
                     "entity_id": "vpn",
                     "reconcile_state": None,
@@ -177,6 +192,7 @@ def test_summarize_events_returns_latest_operational_markers() -> None:
                     "timestamp": "2026-09-04T00:00:02+00:00",
                     "severity": "warning",
                     "event_type": "reconcile_drift",
+                    "event_code": "reconcile_drift",
                     "entity_type": "routing",
                     "entity_id": "global",
                     "reconcile_state": "drift",

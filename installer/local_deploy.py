@@ -100,17 +100,37 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     status = str(value.get("status", "INCOMPLETE"))
     mode = str(value.get("mode", "UNKNOWN")).upper()
     lines = [f"FWRouter Deployment — {mode}"] if heading else []
+    outcome = value.get("result", value.get("status"))
+    if not verbose and mode in {"DEV", "STABLE"} and outcome in {"FAILED", "INCOMPLETE"}:
+        checks = (*value.get("stages", {}).items(), *value.get("health", {}).items())
+        issue = next((name for state in ("FAIL", "INCOMPLETE") for name, row in checks if row["status"] == state), None)
+        if issue in {"API", "UI", "Xray", "Mihomo", "DNS", "Gateway", "Runtime"}:
+            action = "check the service readiness reported below"
+        elif issue in {"Rollback database", "DEV rollback database"}:
+            action = "compare the backup identity with the return target"
+        elif issue == "CI":
+            action = "compare the Release Acceptance evidence with the selected SHA"
+        elif issue in {"Source", "Preflight", "Install", "Storage", "Database", "Backup", "Lifecycle", "Timers",
+                       "Acceptance", "Identity", "Updater", "Native proof", "Runtime images", "Health",
+                       "Recovery", "Stable recovery", "Stable rollback"}:
+            action = "review this check in the report below"
+        else:
+            action = None
+        lines.append(f"First reported issue: {issue}. Next: {action}." if action else
+                     "Next: review the result and diagnostics in this report.")
     for name, row in value.get("stages", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     for name, row in value.get("health", {}).items():
         lines.append(f"[{row['status']}] {name:<12} {row['detail']}")
     lines.append(f"Result: {value.get('result', status)}")
+    identity_unverified = value.get("stages", {}).get("Identity", {}).get("status") != "PASS"
     if value.get("installed_version"):
         last = (value.get("deployment_identity") or {}).get("last_verified_install") or {}
         installed = last.get("base_git_sha") or last.get("base_sha") or last.get("git_sha") or value["installed_version"]
         suffix = " + local changes" if last.get("dirty") is True else ""
         installed_mode = last.get("mode")
-        label = f"Installed {installed_mode}" if installed_mode in {"STABLE", "DEV"} else "Installed version"
+        prefix = "Last recorded" if identity_unverified else "Installed"
+        label = f"{prefix} {installed_mode}" if installed_mode in {"STABLE", "DEV"} else f"{prefix} version"
         lines.append(f"{label}: {installed[:12]}{suffix}")
     if value.get("previous_version"):
         previous = value.get("previous_base_git_sha") or value["previous_version"]
@@ -128,19 +148,40 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
         lines.append(f"Deployment backup: {backup['status']}{detail}")
     storage = value.get("storage")
     if isinstance(storage, dict):
-        stable = storage.get("stable_current") or "UNKNOWN"
+        identity = value.get("deployment_identity") or {}
+        stable = storage.get("stable_current", (identity.get("stable_current") or {}).get("source_sha")) or "UNKNOWN"
         rollback = storage.get("stable_rollback")
         if "stable_rollback" not in storage:
-            rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
-        label = "Active Stable" if stable == value.get("installed_version") else "Last accepted Stable"
+            if identity:
+                rollback = (_rollback_target(identity) or {}).get("source_sha")
+            else:
+                rollback = stable if storage.get("dev_current") and stable != "UNKNOWN" else storage.get("stable_previous")
+        accepted = stable == value.get("installed_version") and _installed_stable_accepted(identity)
+        active = not identity_unverified and accepted
+        label = "Active Stable" if active else "Last accepted Stable"
+        if (identity.get("stable_current") or {}).get("native_acceptance") == "NOT_VERIFIED":
+            label = "Historical Stable (acceptance not verified)"
         lines.append(f"{label}: {stable[:12] if stable != 'UNKNOWN' else stable}")
-        dev_current = storage.get("dev_current")
+        installed_stable = (identity.get("last_verified_install") or {}).get("mode") == "STABLE"
+        if "acceptance" in value and installed_stable:
+            if accepted and value["acceptance"]["status"] == "NOT_VERIFIED":
+                lines.append("Recorded Stable acceptance: VERIFIED")
+                lines.append("Current attempt acceptance: NOT_VERIFIED")
+            else:
+                label = "Recorded" if identity_unverified else "Installed"
+                lines.append(f"{label} Stable acceptance: {value['acceptance']['status']}")
+        dev_current = storage.get("dev_current", identity.get("dev_current"))
+        label = ("Retained DEV" if dev_current and installed_stable else
+                 "Recorded DEV snapshot" if identity_unverified else "Active DEV")
         if isinstance(dev_current, dict):
             dev_sha = dev_current.get("base_git_sha") or dev_current.get("base_sha") or dev_current.get("git_sha") or "UNKNOWN"
             dev_current = dev_sha[:12] + (" (dirty)" if dev_current.get("dirty") else "")
-        lines.append(f"Active DEV: {dev_current[:24] if dev_current else 'None'}")
+        lines.append(f"{label}: {dev_current[:24] if dev_current else 'None'}")
         lines.append(f"Stable rollback: {rollback[:12] if rollback else 'Unavailable'}")
-        lines.append(f"Managed storage: {storage.get('managed_bytes', 0)} bytes. "
+        managed = "NOT_VERIFIED"
+        if "managed_bytes" in storage and storage.get("managed_bytes_status") != "NOT_VERIFIED":
+            managed = f"{storage['managed_bytes']} bytes"
+        lines.append(f"Managed storage: {managed}. "
                      f"Reclaimed: {storage.get('cleanup_reclaimed_bytes', 0)} bytes")
         if storage.get("dev_snapshot_bytes"):
             lines.append(f"DEV snapshot: {storage['dev_snapshot_bytes']} bytes")
@@ -170,6 +211,10 @@ def _emit_result(value: dict, *, as_json: bool, verbose: bool = False, heading: 
     _emit_progress("\n".join(lines))
 
 
+BACKEND_LAYOUTS = {"bundled": None, "core": (), "mihomo": ("mihomo",),
+                   "xray": ("xray",), "both": ("mihomo", "xray")}
+
+
 @dataclass(frozen=True)
 class Paths:
     """Host paths; target_root is injectable only by this module's test driver."""
@@ -186,6 +231,8 @@ class Paths:
     stable_source: StableSource | None = None
     development_source: dict | None = None
     retire_paths: list[dict] | None = None
+    backend_layout: str | None = None
+    layout_from: str | None = None
 
     def target(self, relative: str) -> Path:
         return self.target_root / relative
@@ -444,6 +491,8 @@ def _write_config(path: Path, source: Path, commit: str, owner_uid: int) -> None
 
 def _source_modules(source: Path, paths: Paths, *, engine_source: Path | None = None
                    ) -> tuple[object, object, object]:
+    if paths.target("opt/fwrouter-api/fwrouter-components.json").exists() and not (source / "installer/split_install.py").is_file():
+        raise DeploymentIncomplete("Selected installer does not support split backends.")
     engine = engine_source or source
     installer = engine / "installer"
     lifecycle = _load_module(installer / "controlled_backend_lifecycle.py", "fwrouter_local_deploy_lifecycle")
@@ -1077,7 +1126,10 @@ def _read_identity(paths: Paths) -> dict:
                 and isinstance(history.get("acceptance"), dict)
                 and history["acceptance"].get("status") == "NOT_VERIFIED"
                 and isinstance(history.get("recorded_at"), str)))
-        return (valid_history and item.get("mode") == "DEV" and item.get("provenance") == "local_development_worktree"
+        layout_valid = (("backend_layout" not in item and "layout_from" not in item)
+                        or (isinstance(item.get("backend_layout"), str) and item["backend_layout"] in BACKEND_LAYOUTS
+                            and valid_digest(item.get("layout_from"))))
+        return (valid_history and layout_valid and item.get("mode") == "DEV" and item.get("provenance") == "local_development_worktree"
                 and item.get("qualification_status") == "NOT_VERIFIED"
                 and _hex(item.get("git_sha"), 40) and _hex(item.get("base_git_sha"), 40)
                 and isinstance(item.get("dirty"), bool) and valid_digest(item.get("content_sha256"))
@@ -1338,8 +1390,85 @@ def _write_identity(paths: Paths, value: dict) -> None:
                 pass
 
 
+def _selected_backend_manifest(source: Path, paths: Paths, lifecycle) -> list[dict]:
+    installed = paths.target("opt/fwrouter-api")
+    if paths.backend_layout is not None:
+        if (not callable(getattr(lifecycle, "_layout_manifest", None))
+                or not (source / "installer/split_install.py").is_file()):
+            raise DeploymentIncomplete("Selected source or pinned lifecycle cannot migrate components.")
+        return lifecycle._layout_manifest(source / "backend", BACKEND_LAYOUTS[paths.backend_layout])
+    project = getattr(lifecycle, "_source_backend_manifest", None)
+    if project is None:
+        if (installed / "fwrouter-components.json").exists():
+            raise DeploymentIncomplete("Pinned lifecycle owner cannot verify split backend exports.")
+        return lifecycle._backend_manifest(source / "backend")
+    return project(source / "backend", installed)
+
+
+def _interrupted_layout(paths: Paths, lifecycle, installed: list[dict], selected: list[dict],
+                        checkpoint: dict) -> bool:
+    verify = getattr(lifecycle, "_layout_prefix", None)
+    transitions = checkpoint.get("source_transitions") or []
+    operation = _read_identity(paths).get("operation") or {}
+    digest = lifecycle._manifest_digest(selected)
+    if (not callable(verify) or not transitions or checkpoint.get("status") != "pending"
+            or operation.get("status") not in {"PENDING", "FAILED"}
+            or operation.get("lifecycle_operation_id") != checkpoint["operation_id"]
+            or transitions[-1]["operation_id"] != checkpoint["operation_id"]
+            or transitions[-1]["from_manifest_sha256"] != paths.layout_from
+            or transitions[-1]["to_manifest_sha256"] != digest
+            or checkpoint["backend_manifest_sha256"] != digest):
+        return False
+    archive = lifecycle._layout_archive(paths.target("opt"), paths.layout_from)
+    original = lifecycle._backend_manifest(archive)
+    return lifecycle._manifest_digest(original) == paths.layout_from and verify(original, installed, selected)
+
+
+def _rollback_layout(paths: Paths, source: Path, lifecycle, previous: str, target: str) -> Paths:
+    """Resolve the accepted layout even between the package and marker exchanges."""
+    if not callable(getattr(lifecycle, "_layout_for_digest", None)):
+        return paths
+    try:
+        if lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle)) == target:
+            return paths
+    except lifecycle.LifecycleError:
+        # Never infer a selection from a broken inventory. Only a pinned
+        # transfer plus the exact retained prefix permits that state.
+        desired = lifecycle._layout_for_digest(source / "backend", target)
+        selected = lifecycle._layout_manifest(source / "backend", desired)
+        state = paths.state_dir / "pending.json"
+        if not state.exists() or not _interrupted_layout(
+                replace(paths, layout_from=previous), lifecycle,
+                lifecycle._backend_manifest(paths.target("opt/fwrouter-api")),
+                selected, lifecycle._read_checkpoint(state)):
+            raise
+    else:
+        desired = lifecycle._layout_for_digest(source / "backend", target)
+    name = next(key for key, value in BACKEND_LAYOUTS.items() if value == desired)
+    return replace(paths, backend_layout=name, layout_from=previous)
+
+
+def _check_layout_pin(paths: Paths, source: Path, lifecycle) -> bool:
+    """Return true only for a verified partial publication of this operation."""
+    installed = paths.target("opt/fwrouter-api")
+    selected = _selected_backend_manifest(source, paths, lifecycle)
+    actual = lifecycle._backend_manifest(installed)
+    current = lifecycle._manifest_digest(actual)
+    if current != paths.layout_from:
+        if actual == selected and _read_identity(paths).get("dev_admission"):
+            return False
+        state = paths.state_dir / "pending.json"
+        if state.exists() and _interrupted_layout(paths, lifecycle, actual, selected,
+                                                 lifecycle._read_checkpoint(state)):
+            return True
+        raise DeploymentIncomplete("Installed backend changed since layout selection.")
+    if lifecycle._installed_components(installed) == BACKEND_LAYOUTS[paths.backend_layout]:
+        raise DeploymentIncomplete("Requested layout is already installed. Use a normal code update.")
+    return False
+
+
 def _source_content_identity(source: Path, lifecycle, ui, paths: Paths) -> dict:
-    backend = lifecycle._manifest_digest(lifecycle._backend_manifest(source / "backend"))
+    backend = lifecycle._manifest_digest(_selected_backend_manifest(source, paths, lifecycle))
     ui_digest, _ = getattr(ui, "_source_tree", ui._walk_tree)(source / "ui", owner_uid=paths.owner_uid, require_index=True)
     host = {source_rel: _digest(source / source_rel) for source_rel, _, _ in HOST_ROWS}
     return {"backend_sha256": backend, "ui_sha256": ui_digest, "host_pair_sha256": host}
@@ -1550,22 +1679,55 @@ def _record_operation(paths: Paths, lock_module, source: Path, commit: str, life
             lock_module.release(lock_fd)
 
 
+def _installed_runtimes(paths: Paths) -> tuple[str, ...]:
+    """The standalone updater reads data only, before loading a qualified lifecycle."""
+    marker = "opt/fwrouter-api/fwrouter-components.json"
+    try:
+        paths.target(marker).lstat()
+    except FileNotFoundError:
+        return ("mihomo", "xray")
+    data = _read_installed_runtime_config(paths, marker, limit=256)
+    for selected in ((), ("xray",), ("mihomo",), ("mihomo", "xray")):
+        if data != json.dumps({"runtimes": selected, "schema": 1}, separators=(",", ":")).encode() + b"\n":
+            continue
+        for name, file in (("xray", "xray_real.py"), ("mihomo", "mihomo_http.py")):
+            path = paths.target("opt/fwrouter-api/fwrouter_api/adapters") / file
+            if path.is_symlink() or path.exists() != (name in selected) or (name in selected and not path.is_file()):
+                raise DeploymentError("Installed runtime inventory changed.")
+        return selected
+    raise DeploymentError("Invalid installed runtime selection.")
+
+
+def _image_runtimes(paths: Paths) -> tuple[str, ...]:
+    # During preflight the destination may differ from the installed selection.
+    # The final native proof always re-reads the actual installed record.
+    if paths.backend_layout:
+        layout = BACKEND_LAYOUTS[paths.backend_layout]
+        return ("mihomo", "xray") if layout is None else layout
+    return _installed_runtimes(paths)
+
+
 def _observed_runtime_image_ids(paths: Paths) -> dict:
+    return _observed_runtime_images(paths)[0]
+
+
+def _observed_runtime_images(paths: Paths) -> tuple[dict, dict]:
+    observed = {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
+    refs = {}
     if paths.test_driver or not Path("/usr/bin/docker").is_file():
-        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
-    observed = {}
-    for component in ("xray", "mihomo"):
+        return observed, refs
+    for component in _image_runtimes(paths):
         try:
             result = _run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                           "inspect", "--format", "{{.State.Running}} {{.Image}}", f"fwrouter-{component}"],
-                          timeout=10, host_environment=True)
+                           "inspect", "--format", "{{.State.Running}} {{.Image}} {{.Config.Image}}",
+                           f"fwrouter-{component}"], timeout=10, host_environment=True)
             fields = result.stdout.strip().split()
-            value = fields[1] if result.returncode == 0 and len(fields) == 2 and fields[0] == "true" else ""
+            if (result.returncode == 0 and len(fields) == 3 and fields[0] == "true"
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", fields[1])):
+                observed[component], refs[component] = fields[1:]
         except (DeploymentError, UnicodeError):
-            value = ""
-        observed[component] = (value if value.startswith("sha256:") and len(value) == 71
-                               and all(ch in "0123456789abcdef" for ch in value[7:]) else "UNKNOWN")
-    return observed
+            continue
+    return observed, refs
 
 
 def _assert_requested_source(paths: Paths, source: Path, commit: str) -> None:
@@ -1623,12 +1785,13 @@ def _known_installed_backend(paths: Paths, digest: str) -> bool:
 
 def _installed_source_reconstruction_required(paths: Paths) -> bool:
     last = _read_identity(paths).get("last_verified_install") or {}
-    return paths.development_source is not None or last.get("mode") == "DEV"
+    return (paths.development_source is not None or last.get("mode") == "DEV"
+            or paths.target("opt/fwrouter-api/fwrouter-components.json").exists())
 
 
 def _prepare_backend_retirements(paths: Paths, source: Path, lifecycle) -> list[dict]:
     """Pin source-owned backend removals before stopping lifecycle units."""
-    selected = lifecycle._backend_manifest(source / "backend")
+    selected = _selected_backend_manifest(source, paths, lifecycle)
     selected_paths = {entry["path"] for entry in selected}
     installed = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
     installed_digest = lifecycle._manifest_digest(installed)
@@ -1669,7 +1832,7 @@ def _backend_retirement_plan(installed: list[dict], selected_paths: set[str]) ->
 def _checked_backend_retirements(paths: Paths, source: Path, lifecycle,
                                  retirement: list[dict]) -> list[tuple[Path, dict]]:
     """Check all remaining files before unlinking even the first one."""
-    selected = {entry["path"] for entry in lifecycle._backend_manifest(source / "backend")}
+    selected = {entry["path"] for entry in _selected_backend_manifest(source, paths, lifecycle)}
     plan = {item["path"]: item for item in retirement}
     if len(plan) != len(retirement) or selected.intersection(plan):
         raise DeploymentError("backend retirement contains duplicate or selected paths")
@@ -1849,12 +2012,12 @@ def _remember_development_admission(paths: Paths, source: dict, previous: dict,
         _write_identity(paths, record)
 
 
-def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate: Path,
-                                        policy: dict, *, runtime_checks: bool = True) -> None:
-    """Admit only replacement of the exact installed DEV generation whose proof is missing."""
+def _verify_installed_dev_generation(paths: Paths, identity: dict, candidate: Path, policy: dict,
+                                     *, accepted: bool, runtime_checks: bool = True):
+    """Check the stored generation, its selected export and the independent Stable fallback."""
     operation = identity.get("operation") or {}
     last = identity.get("last_verified_install") or {}
-    admission = identity.get("dev_admission")
+    admission = identity.get("dev_current" if accepted else "dev_admission")
     requested = operation.get("requested_source") or {}
     if (not isinstance(admission, dict) or operation.get("status") != "VERIFIED_CONTENT"
             or operation.get("lifecycle_status") != "complete"
@@ -1862,18 +2025,14 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
             or requested.get("mode") != "DEV"
             or last.get("mode") != "DEV" or last.get("git_sha") != admission.get("git_sha")
             or requested.get("git_sha") != admission.get("git_sha")
-            or last.get("acceptance", {}).get("status") != "NOT_VERIFIED"
-            or operation.get("acceptance", {}).get("status") != "NOT_VERIFIED"
-            or last.get("native_proof", {}).get("status") != "NOT_VERIFIED"
-            or operation.get("native_proof", {}).get("status") != "NOT_VERIFIED"
             or not isinstance(last.get("installed_content"), dict)
             or last.get("source_content") != last.get("installed_content")
             or identity.get("stable_admission") or identity.get("rollback_admission")):
-        raise DeploymentIncomplete("Only a content-verified DEV generation with incomplete native acceptance can be superseded.")
+        raise DeploymentIncomplete("A complete, content-verified DEV generation is required.")
     source_fields = ("path", "git_sha", "base_git_sha", "dirty", "content_sha256", "snapshot_sha256",
                      "snapshot_path", "file_count")
     if any(requested.get(key) != admission.get(key) or last.get(key) != admission.get(key)
-           for key in source_fields):
+           for key in (*source_fields, "backend_layout", "layout_from")):
         raise DeploymentIncomplete("The admitted, recorded and installed DEV source identities do not agree.")
     components = identity.get("components") or {}
     expected_components = {"backend": last["installed_content"]["backend_sha256"],
@@ -1885,7 +2044,7 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
            or components[name].get("operation_id") != last.get("operation_id")
            or components[name].get("installed_sha256") != digest
            for name, digest in expected_components.items()):
-        raise DeploymentIncomplete("Installed component pins do not match the incomplete DEV generation identity.")
+        raise DeploymentIncomplete("Installed component pins do not match the recorded DEV generation identity.")
     stable = identity.get("stable_current")
     if (not isinstance(stable, dict) or not _valid_qualification(stable.get("qualification"))
             or stable.get("qualification", {}).get("source_sha") != stable.get("source_sha")
@@ -1913,15 +2072,43 @@ def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate:
             raise DeploymentError("The admitted DEV snapshot Git identity changed.")
         old_lifecycle, _old_lock, old_ui = _source_modules(old_source, paths)
         if _installed_content_identity(old_source, paths, old_lifecycle, old_ui) != last["installed_content"]:
-            raise DeploymentIncomplete("Installed content no longer matches the incomplete DEV generation identity.")
+            raise DeploymentIncomplete("Installed content no longer matches the recorded DEV generation identity.")
         checkpoint_path = paths.state_dir / "pending.json"
         checkpoint = old_lifecycle._read_checkpoint(checkpoint_path) if checkpoint_path.exists() else {"status": "complete"}
         if checkpoint.get("status") != "complete":
             raise DeploymentIncomplete("The lifecycle checkpoint is not complete; resume it before superseding DEV.")
+        if accepted:
+            if (not last.get("lifecycle_operation_id")
+                    or checkpoint.get("operation_id") != last["lifecycle_operation_id"]
+                    or checkpoint.get("backend_manifest_sha256") != last["installed_content"]["backend_sha256"]
+                    or checkpoint.get("pending_units") != []
+                    or checkpoint.get("maintenance_operation") is not None
+                    or checkpoint.get("runtime_quiescence") is not None
+                    or _source_content_identity(old_source, old_lifecycle, old_ui, paths) != last["installed_content"]):
+                raise DeploymentIncomplete("The accepted DEV checkpoint or snapshot no longer matches the installation.")
+            report = {"stages": {}}
+            _report_lifecycle(report, paths, old_lifecycle)
+            if any(report["stages"].get(name, {}).get("status") != "PASS" for name in ("Lifecycle", "Timers")):
+                raise DeploymentIncomplete("The accepted DEV lifecycle or timers are not ready.")
         if runtime_checks:
             health = _read_health(paths, old_lifecycle, policy)
             if not health or any(row.get("status") != "PASS" for row in health.values()):
-                raise DeploymentIncomplete("Current DEV component health must pass before replacing its incomplete generation.")
+                raise DeploymentIncomplete("Current DEV component health must pass before replacing its recorded generation.")
+    return lifecycle
+
+
+def _verify_incomplete_dev_supersession(paths: Paths, identity: dict, candidate: Path,
+                                        policy: dict, *, runtime_checks: bool = True) -> None:
+    """Admit only replacement of the exact installed DEV generation whose proof is missing."""
+    operation = identity.get("operation") or {}
+    last = identity.get("last_verified_install") or {}
+    if (last.get("acceptance", {}).get("status") != "NOT_VERIFIED"
+            or operation.get("acceptance", {}).get("status") != "NOT_VERIFIED"
+            or last.get("native_proof", {}).get("status") != "NOT_VERIFIED"
+            or operation.get("native_proof", {}).get("status") != "NOT_VERIFIED"):
+        raise DeploymentIncomplete("Only a content-verified DEV generation with incomplete native acceptance can be superseded.")
+    lifecycle = _verify_installed_dev_generation(paths, identity, candidate, policy, accepted=False,
+                                                runtime_checks=runtime_checks)
     if runtime_checks:
         _strict_database_preflight(paths, lifecycle, candidate)
         images, _detail, _policy = _runtime_image_evidence(paths, policy)
@@ -1990,9 +2177,16 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         result["previous_version"] = last.get("git_sha")
         progress("Acknowledged: DEV will replace the active Stable runtime; the qualified Stable rollback pin is retained")
 
+    recovery_source = (pending_dev or {}).get("requested_source") or admission or {}
+    if recovery_source.get("backend_layout"):
+        if paths.backend_layout and (paths.backend_layout != recovery_source["backend_layout"]
+                                     or paths.layout_from != recovery_source["layout_from"]):
+            raise DeploymentIncomplete("Resume the admitted backend selection and manifest.")
+        paths = replace(paths, backend_layout=recovery_source["backend_layout"],
+                        layout_from=recovery_source["layout_from"])
     policy = _require_acceptance_policy(paths)
     _stage(result, "Runtime images", "SKIP" if paths.test_driver else "PASS",
-           "disposable target" if paths.test_driver else "running image identities match local configuration")
+           "disposable target" if paths.test_driver else "managed image checks match installed components")
     superseding = False
     if pending_dev is not None:
         metadata = dict(pending_dev["requested_source"])
@@ -2036,6 +2230,15 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
 
     with _materialize_development_snapshot(paths, metadata) as (source, commit, scratch):
         retire_paths = metadata.pop("retire_paths", None)
+        if "backend_layout" in metadata:
+            if paths.backend_layout and (paths.backend_layout != metadata["backend_layout"]
+                                         or paths.layout_from != metadata["layout_from"]):
+                raise DeploymentIncomplete("Resume the admitted backend selection and manifest.")
+            paths = replace(paths, backend_layout=metadata["backend_layout"], layout_from=metadata["layout_from"])
+        elif paths.backend_layout:
+            if pending_dev or admission:
+                raise DeploymentIncomplete("An existing DEV admission cannot change backend layout.")
+            metadata.update(backend_layout=paths.backend_layout, layout_from=paths.layout_from)
         dev_source = {**metadata, "git_sha": commit, "mode": "DEV",
                       "qualification_status": "NOT_VERIFIED"}
         if not paths.test_driver and replacing_stable and current_mode == "UNKNOWN" and not identity.get("stable_current"):
@@ -2059,6 +2262,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         lifecycle, lock_module, ui = (_source_modules(source, selected) if engine_source == source
                                       else _source_modules(source, selected, engine_source=engine_source))
         _require_development_lifecycle_contract(engine_source, lifecycle)
+        partial_layout = selected.backend_layout and _check_layout_pin(selected, source, lifecycle)
         result["source_commit"] = metadata["base_git_sha"]
         result["source"] = {key: metadata[key] for key in
                              ("path", "base_git_sha", "dirty", "content_sha256", "file_count")}
@@ -2082,9 +2286,10 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         if deploying:
             progress("Checking DEV preflight and lifecycle recovery")
             _storage_preflight(selected, source, changed, result)
-            _strict_database_preflight(paths, lifecycle, source)
+            _strict_database_preflight(selected, lifecycle, source)
             if "Backend" in changed:
                 _verify_dependency_compatibility(paths, source)
+                _verify_layout_ownership(selected, source, lifecycle)
             if not paths.test_driver:
                 checkpoint_path = paths.state_dir / "pending.json"
                 checkpoint = lifecycle._read_checkpoint(checkpoint_path) if checkpoint_path.exists() else {}
@@ -2096,7 +2301,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
             if "Backend" in changed:
                 installed_digest = lifecycle._manifest_digest(
                     lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
-                if not _known_installed_backend(paths, installed_digest):
+                if not partial_layout and not _known_installed_backend(paths, installed_digest):
                     with _managed_staging_workspace(paths) as recovery_scratch:
                         _materialize_recoverable_old_source(paths, engine_source, lifecycle,
                                                             recovery_scratch / "old-source")
@@ -2199,7 +2404,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
                 result.setdefault("storage", {})["cleanup_reclaimed_bytes"] = (
                     result["storage"].get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"])
                 result["storage"].setdefault("cleanup_failures", []).extend(cleanup["failures"])
-        _refresh_storage_summary(paths, result, lifecycle=lifecycle)
+        _refresh_storage_summary(paths, result, lifecycle=lifecycle, policy=policy)
 
 
 def _development_deploy(paths: Paths, result: dict, *, source_path: Path,
@@ -2713,6 +2918,8 @@ DEV_SOURCE_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _deployable_source_path(name: bytes) -> bool:
+    if b".private" in name.split(b"/"):
+        return False
     return (name.startswith(DEV_SOURCE_PREFIXES)
             or name == b"dev-ui/index.html" or name.startswith(b"dev-ui/static/"))
 
@@ -2891,7 +3098,7 @@ def _materialize_development_snapshot(paths: Paths, metadata: dict):
                     count += 1
                     parts = PurePosixPath(member.name).parts
                     if (count > MAX_TREE_ENTRIES * 4 or not parts
-                            or any(part in {"", ".", "..", ".git"} for part in parts)
+                            or any(part in {"", ".", "..", ".git", ".private"} for part in parts)
                             or parts[0] not in {"backend", "ui", "host", "installer", "dev-ui"}
                             or (parts[0] == "dev-ui" and not (
                                 member.name in {"dev-ui", "dev-ui/static"}
@@ -3032,17 +3239,22 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
         f"{args.artifact_digest}:{args.expected_installed_module_sha256}:{wrapper_digest}:{candidate_module_digest}"))
     identity_before = _read_identity(paths)
     prior_operation = identity_before.get("operation") if identity_before.get("status") != "UNKNOWN" else None
-    pending_resume = _matches_self_upgrade_transition(
-        prior_operation, status="PENDING", operation_id=operation_id, source_sha=sha,
-        run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-        artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-        candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-    pending_resume = pending_resume and prior_operation.get("source_path") == source_location
+    def matches_transition(operation, status):
+        return (_matches_self_upgrade_transition(
+            operation, status=status, operation_id=operation_id, source_sha=sha,
+            run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
+            artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
+            candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
+            and operation.get("source_path") == source_location)
+
+    pending_resume = matches_transition(prior_operation, "PENDING")
     if prior_operation and prior_operation.get("status") in {"PENDING", "FAILED"} and not pending_resume:
         raise DeploymentError("another unfinished deployment operation prevents updater self-upgrade")
     if prior_operation and prior_operation.get("kind") == "self_upgrade" and prior_operation.get("status") == "COMPLETE":
         if (prior_operation.get("operation_id") == operation_id
                 and current_module_digest == candidate_module_digest):
+            if not matches_transition(prior_operation, "COMPLETE"):
+                raise DeploymentError("completed updater transition differs from its pinned source or evidence")
             return {"status": "UPDATER_ALREADY_INSTALLED", "operation_id": operation_id,
                     "source_sha": sha, "module_sha256": candidate_module_digest,
                     "native_proof": "NOT_VERIFIED", "acceptance": "NOT_VERIFIED"}
@@ -3082,6 +3294,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             _verify_main_bundle(source, Path(scratch), artifact, qualification)
     lock = _load_module(source / "installer/component_install_lock.py", "fwrouter_updater_component_lock")
     lock_fd = None
+    owns_transition = False
     try:
         lock_fd, _ = lock.acquire(paths.target("opt"), maintenance_mode="shared")
         _assert_requested_source(paths, source, commit)
@@ -3111,32 +3324,17 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             lifecycle = _load_module(source / "installer/controlled_backend_lifecycle.py",
                                      "fwrouter_updater_lifecycle")
             current = lifecycle._read_checkpoint(checkpoint)
-            identity = _read_identity(paths)
-            active_transition = identity.get("operation") if identity.get("status") != "UNKNOWN" else None
-            same_transition = _matches_self_upgrade_transition(
-                active_transition, status="PENDING", operation_id=operation_id, source_sha=sha,
-                run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-                artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-                candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-            same_transition = same_transition and active_transition.get("source_path") == source_location
             if current.get("status") == "pending":
                 raise DeploymentError("pending lifecycle operation prevents updater self-upgrade")
-        else:
-            identity = _read_identity(paths)
-            active_transition = identity.get("operation") if identity.get("status") != "UNKNOWN" else None
-            same_transition = _matches_self_upgrade_transition(
-                active_transition, status="PENDING", operation_id=operation_id, source_sha=sha,
-                run_id=args.run_id, run_attempt=args.run_attempt, artifact_id=args.artifact_id,
-                artifact_digest=args.artifact_digest, old_digest=args.expected_installed_module_sha256,
-                candidate_digest=candidate_module_digest, wrapper_digest=wrapper_digest)
-            same_transition = same_transition and active_transition.get("source_path") == source_location
-        if active_transition and active_transition.get("status") in {"PENDING", "FAILED"} and not same_transition:
-            raise DeploymentError("another unfinished deployment operation prevents updater self-upgrade")
+        # An offline resume relies on the saved qualification. Never recreate it
+        # after a concurrent completion, replacement or removal of that record.
+        if _read_identity(paths) != identity_before:
+            raise DeploymentError("deployment identity changed during updater qualification")
         current_module_digest = _digest(module_path)
         if current_module_digest not in {args.expected_installed_module_sha256, candidate_module_digest}:
             raise DeploymentError("installed updater changed before atomic publication")
         record = _identity_record_base(paths)
-        if not same_transition:
+        if not pending_resume:
             record["operation"] = {"kind": "self_upgrade", "status": "PENDING",
                 "operation_id": operation_id, "source_sha": sha, "source_path": source_location,
                 "source_mode": "UNKNOWN", "provenance": "verified_actual_main_ci",
@@ -3147,6 +3345,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
                 "wrapper_sha256": wrapper_digest, "verifier_sources": verifier_files,
                 "acceptance": {"status": "NOT_VERIFIED", "scope": "updater_self_upgrade_only"}}
             _write_identity(paths, record)
+        owns_transition = True
         if current_module_digest == args.expected_installed_module_sha256:
             _atomic_replace_module(module_path, source_module, paths.owner_uid)
         final_info = module_path.lstat()
@@ -3171,7 +3370,7 @@ def _self_upgrade(paths: Paths, source: Path, commit: str, args: argparse.Namesp
             "wrapper_sha256": wrapper_digest}
         _write_identity(paths, record)
     except Exception:
-        if lock_fd is not None:
+        if lock_fd is not None and owns_transition:
             try:
                 current = _read_identity(paths)
                 transition = current.get("operation") if current.get("status") != "UNKNOWN" else None
@@ -3272,6 +3471,26 @@ def _read_dev_updater(paths: Paths, *, require_current_main: bool = True) -> dic
     return identity
 
 
+def _database_switch_updater(paths: Paths, identity: dict, source: Path) -> str:
+    """Identify a verified updater able to finish this DEV database handoff."""
+    def source_digest(relative: str) -> str:
+        return hashlib.sha256(_read_stable_source_file(source / relative, paths.owner_uid)).hexdigest()
+
+    expected = source_digest("installer/local_deploy.py")
+    if expected != _digest(Path(__file__)):
+        raise DeploymentIncomplete("Inspect the database switch with the updater from the selected source.")
+    if _verified_main_updater(paths, identity) == expected:
+        return "MAIN"
+    directory = paths.state_dir / DEV_UPDATER_DIRECTORY
+    if not os.path.lexists(directory):
+        raise DeploymentIncomplete("No retained DEV updater is available for this database switch.")
+    local = _read_dev_updater(paths)
+    if (local["module_sha256"] != expected or local.get("backup_owner_sha256")
+            != source_digest("backend/fwrouter_api/services/database_backup.py")):
+        raise DeploymentIncomplete("The DEV updater or backup owner differs from the database switch source.")
+    return "DEV"
+
+
 def _retained_backup_owner(paths: Paths) -> Path | None:
     directory = paths.state_dir / DEV_UPDATER_DIRECTORY
     if Path(__file__).resolve() == directory / "local_deploy.py":
@@ -3313,14 +3532,38 @@ def _verify_pending_dev_updater_replacement(paths: Paths, source: Path, commit: 
         raise DeploymentIncomplete("Installed content no longer matches the pre-publication Stable baseline.")
 
 
-def _verify_incomplete_dev_updater_replacement(paths: Paths, source: Path, commit: str,
-                                                identity: dict, previous: dict) -> None:
-    admission = identity.get("dev_admission") or {}
-    for ancestor in (previous["source_sha"], admission["base_git_sha"]):
+def _verify_dev_updater_lineage(source: Path, commit: str, previous: dict, generation: dict) -> None:
+    for ancestor in (previous["source_sha"], generation["base_git_sha"]):
         if _run(["/usr/bin/git", "-C", str(source), "merge-base", "--is-ancestor", ancestor, commit],
                 timeout=30).returncode:
             raise DeploymentIncomplete("The replacement DEV updater must descend from the retained engine and admitted source.")
-    _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
+
+
+def _verify_accepted_dev_updater_replacement(paths: Paths, source: Path, commit: str,
+                                             identity: dict, previous: dict) -> None:
+    """Rebind only the local installer. No application or recovery pin changes here."""
+    operation = identity.get("operation") or {}
+    last = identity.get("last_verified_install") or {}
+    current = identity.get("dev_current")
+    proof = last.get("native_proof") or {}
+    refs = proof.get("evidence_refs")
+    if (not isinstance(current, dict) or identity.get("dev_admission") is not None
+            or identity.get("dev_retired") is not None
+            or last.get("acceptance", {}).get("status") != "VERIFIED"
+            or last.get("acceptance") != operation.get("acceptance")
+            or proof != operation.get("native_proof") or proof.get("status") != "PASS"
+            or proof.get("scope") != "ui" or not isinstance(refs, list)
+            or len(refs) != 1 or not _hex(refs[0], 64)
+            or not last.get("operation_id") or last["operation_id"] != operation.get("operation_id")
+            or last.get("lifecycle_operation_id") != operation.get("lifecycle_operation_id")
+            or last.get("source_content") != operation.get("source_content")):
+        raise DeploymentIncomplete("Only an accepted, idle DEV installation can replace its local updater.")
+    _verify_dev_updater_lineage(source, commit, previous, current)
+    policy = _require_acceptance_policy(paths)
+    lifecycle = _verify_installed_dev_generation(paths, identity, source, policy, accepted=True)
+    fresh = _native_acceptance(paths, lifecycle, last["installed_content"]["backend_sha256"], policy)
+    if fresh.get("status") != "PASS" or fresh.get("scope") != "ui" or not _hex(fresh.get("proof_sha256"), 64):
+        raise DeploymentIncomplete("Current DEV native acceptance must pass before replacing its local updater.")
 
 
 def _verify_idle_stable_for_dev_updater_replacement(paths: Paths, source: Path, identity: dict,
@@ -3432,7 +3675,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
     compile(backup_payload, backup_relative, "exec")
     with _configuration_component_lock(paths, command=True):
         initial_identity = _read_identity(paths)
-        if initial_identity.get("dev_retired") is not None:
+        if (initial_identity.get("dev_retired") is not None
+                and not (initial_identity.get("dev_admission") is None
+                         and (initial_identity.get("last_verified_install") or {}).get("mode") == "DEV")):
             cleanup_result: dict = {}
             _cleanup_development_snapshots(paths, cleanup_result)
             if cleanup_result.get("storage", {}).get("cleanup_failures"):
@@ -3445,7 +3690,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
             and operation.get("status") == "VERIFIED_CONTENT"
             and operation.get("lifecycle_status") == "complete"
             and operation.get("acceptance", {}).get("status") == "NOT_VERIFIED")
-        if ((last.get("mode") == "DEV" and not pending_dev_supersession) or any(
+        accepted_dev = (last.get("mode") == "DEV" and identity.get("dev_admission") is None
+                        and last.get("acceptance", {}).get("status") == "VERIFIED")
+        if ((last.get("mode") == "DEV" and not (pending_dev_supersession or accepted_dev)) or any(
                 identity.get(k) for k in ("stable_admission", "rollback_admission"))
                 or operation.get("status") in {"PENDING", "FAILED"}):
             raise DeploymentIncomplete("Complete the existing application deployment or recovery before installing a DEV updater.")
@@ -3460,15 +3707,20 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
             and not any(identity.get(key) is not None for key in (
                 "dev_current", "dev_retired", "dev_baseline_backup",
                 "stable_admission", "rollback_admission")))
-        previous = (_read_dev_updater(paths, require_current_main=not can_retire_local_binding)
+        previous = (_read_dev_updater(paths, require_current_main=not (can_retire_local_binding or accepted_dev))
                     if os.path.lexists(directory) else None)
         if previous == receipt:
             return {**receipt, "path": str(directory / "local_deploy.py"), "result": "NOOP"}
-        if identity.get("dev_admission"):
+        if accepted_dev:
+            if previous is None:
+                raise DeploymentIncomplete("The installed DEV generation has no retained local updater to replace.")
+            _verify_accepted_dev_updater_replacement(paths, source, commit, identity, previous)
+        elif identity.get("dev_admission"):
             if previous is None:
                 raise DeploymentIncomplete("The admitted DEV operation has no retained updater to replace.")
             if pending_dev_supersession:
-                _verify_incomplete_dev_updater_replacement(paths, source, commit, identity, previous)
+                _verify_dev_updater_lineage(source, commit, previous, identity["dev_admission"])
+                _verify_incomplete_dev_supersession(paths, identity, source, _read_acceptance_policy(paths))
             elif (last.get("mode") == "STABLE"
                     and operation.get("kind") != "self_upgrade"):
                 _verify_prepublication_stable_dev_updater_replacement(
@@ -3480,6 +3732,9 @@ def _install_dev_updater(paths: Paths, source: Path) -> dict:
         with _configuration_component_lock(paths):
             if _read_identity(paths) != identity:
                 raise DeploymentIncomplete("Deployment identity changed during local updater readiness checks.")
+            if accepted_dev and (_verified_main_updater(paths, identity) != main_digest
+                                 or _read_dev_updater(paths, require_current_main=False) != previous):
+                raise DeploymentIncomplete("Updater identity changed during DEV readiness checks.")
             _check_trusted_tree(paths.state_dir, paths.owner_uid)
             staging = Path(tempfile.mkdtemp(prefix=".dev-updater-", dir=paths.state_dir))
             exchanged = False
@@ -3572,6 +3827,8 @@ def _normalize_legacy_ui(target: Path, owner_uid: int) -> None:
     def walk(directory_fd: int) -> None:
         nonlocal count
         for name in sorted(os.listdir(directory_fd)):
+            if name == ".private":
+                raise DeploymentError("Private files cannot be made web-readable")
             count += 1
             if count > MAX_TREE_ENTRIES:
                 raise DeploymentError("legacy UI directory exceeds the bounded entry limit")
@@ -3669,6 +3926,12 @@ def _run_installer(source: Path, paths: Paths, components: list[str], *, host_pl
         argv.extend(("--target", str(paths.target_root)))
     if host_plan is not None:
         argv.extend(("--host-plan", str(host_plan)))
+    if "backend" in components and paths.backend_layout:
+        layout = BACKEND_LAYOUTS[paths.backend_layout]
+        argv.extend(("--expected-backend", paths.layout_from))
+        argv.append("--bundled-backend" if layout is None else "--split-backend")
+        for runtime in layout or ():
+            argv.extend(("--with-runtime", runtime))
     if inherited:
         maintenance_mode = "exclusive" if "backend" in components or host_plan else "shared"
         argv.extend(("--_component-lock-fd", str(INSTALLER_LOCK_FD),
@@ -3719,7 +3982,7 @@ def _xray_unit_active() -> bool:
 
 
 def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool, bool]:
-    source_manifest = lifecycle._backend_manifest(source / "backend")
+    source_manifest = _selected_backend_manifest(source, paths, lifecycle)
     backend_same = False
     try:
         installed_manifest = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
@@ -3750,10 +4013,13 @@ def _facts(source: Path, paths: Paths, lifecycle, ui) -> tuple[bool, bool, bool,
     else:
         try:
             healthy = bool(lifecycle._api_health())
-            healthy = healthy and lifecycle._is_active(lifecycle.GATEWAY_UNIT)
-            healthy = healthy and lifecycle._gateway_listener_ready()
-            healthy = healthy and lifecycle._is_active(lifecycle.MIHOMO_UNIT)
-            healthy = healthy and _xray_unit_active()
+            selection = getattr(lifecycle, "_installed_components", lambda _: None)(paths.target("opt/fwrouter-api"))
+            if selection is None or "xray" in selection:
+                healthy = healthy and lifecycle._is_active(lifecycle.GATEWAY_UNIT)
+                healthy = healthy and lifecycle._gateway_listener_ready()
+                healthy = healthy and _xray_unit_active()
+            if selection is None or "mihomo" in selection:
+                healthy = healthy and lifecycle._is_active(lifecycle.MIHOMO_UNIT)
         except Exception:
             healthy = False
     return backend_same, ui_same, host_same, healthy
@@ -3779,7 +4045,7 @@ def check(paths: Paths, source: Path, commit: str, *, engine_source: Path | None
                 and backend_same and ui_same and host_same):
             return "FINALIZE_PENDING_IDENTITY"
         if checkpoint["status"] == "pending":
-            manifest = lifecycle._backend_manifest(source / "backend")
+            manifest = _selected_backend_manifest(source, paths, lifecycle)
             if checkpoint.get("maintenance_operation") is not None or checkpoint.get("runtime_quiescence") is not None:
                 raise DeploymentError("pending lifecycle checkpoint uses an unsupported maintenance operation")
             selected_digest = lifecycle._manifest_digest(manifest)
@@ -3804,7 +4070,7 @@ def check(paths: Paths, source: Path, commit: str, *, engine_source: Path | None
 def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool = False,
           owner_driver: Callable[[object, str, Path, bool, Path, list[str]], subprocess.CompletedProcess] | None = None,
           system_driver: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
-          engine_source: Path | None = None) -> dict:
+          engine_source: Path | None = None, checked_recovery: tuple[dict, tuple[int, ...]] | None = None) -> dict:
     _assert_requested_source(paths, source, commit)
     initial_identity = _read_identity(paths)
     initial_operation = initial_identity.get("operation") if initial_identity.get("status") != "UNKNOWN" else None
@@ -3815,7 +4081,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                                   else _source_modules(source, paths, engine_source=engine_source))
     owner_source = engine_source or source
     state_file = paths.state_dir / "pending.json"
-    selected_manifest = lifecycle._backend_manifest(source / "backend")
+    selected_manifest = _selected_backend_manifest(source, paths, lifecycle)
     selected_digest = lifecycle._manifest_digest(selected_manifest)
     installed_manifest = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
     installed_digest = lifecycle._manifest_digest(installed_manifest)
@@ -4119,6 +4385,11 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
         if json.dumps(checkpoint_under_lock, sort_keys=True, separators=(",", ":")) != checkpoint_bytes_before_lock:
             raise DeploymentError("lifecycle checkpoint changed before publication")
         installed_under_lock = lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
+        if (paths.backend_layout and installed_under_lock != selected_manifest
+                and lifecycle._manifest_digest(installed_under_lock) != paths.layout_from
+                and not _interrupted_layout(paths, lifecycle, installed_under_lock, selected_manifest,
+                                            checkpoint_under_lock)):
+            raise DeploymentError("Backend layout source changed before publication")
         if installed_under_lock != installed_before_lock:
             raise DeploymentError("installed backend changed before publication")
         stopped_units = (*lifecycle.RESTORE_ORDER, *lifecycle.PERSISTENT_TIMERS,
@@ -4127,6 +4398,14 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                          else not any(lifecycle._is_active(unit) for unit in stopped_units))
         if not units_stopped:
             raise DeploymentError("lifecycle-owned units must remain stopped before source publication")
+        if installed_under_lock != selected_manifest and paths.backend_layout:
+            _verify_layout_ownership(paths, source, lifecycle)
+        if checked_recovery is not None and installed_under_lock != selected_manifest:
+            # An interrupted copy can already contain some new bytes. The owner's
+            # transfer, not that partial tree, identifies the backend being replaced.
+            transitions = checkpoint_under_lock.get("source_transitions") or []
+            previous = transitions[-1]["from_manifest_sha256"] if transitions else installed_digest
+            _require_unchanged_recovery(paths, previous, checked_recovery)
         _record_operation(paths, lock_module, source, commit, lifecycle, ui, operation_id,
                           checkpoint_under_lock["status"], "PENDING", lock_held=True)
         if not resume_only:
@@ -4149,7 +4428,7 @@ def apply(paths: Paths, source: Path, commit: str, *, allow_timer_catchup: bool 
                 except (OSError, RuntimeError, ValueError):
                     changed_components.append("ui")
             if changed_components:
-                if "backend" in changed_components and paths.retire_paths:
+                if "backend" in changed_components and paths.retire_paths and not paths.backend_layout:
                     _retire_installed_backend_files(paths, source, lifecycle, paths.retire_paths)
                 _run_installer(source, paths, changed_components, inherited=True)
         completed_stage = "component_publication"
@@ -4264,9 +4543,14 @@ def _stable_service_state(paths: Paths, lifecycle) -> None:
 
 
 DEPLOYMENT_LEGACY_SCHEMA27 = "legacy_migrated_schema27_manual_ping_additive"
+DEPLOYMENT_LEGACY_SCHEMA27_PROFILES = (
+    "legacy_migrated_schema27_from_7",
+    "legacy_migrated_schema27_from_10_or_11",
+    DEPLOYMENT_LEGACY_SCHEMA27,
+)
 
 _READ_INSTALLED_SCHEMA27 = """
-import json, sqlite3, sys
+import inspect, json, sqlite3, sys
 from pathlib import Path
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.cli import _validate_database_path
@@ -4279,7 +4563,9 @@ with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5) as db:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
-    schema = inspect_database_schema(db, allow_legacy_schema27_profiles=True)
+    kwargs = ({"allow_legacy_schema27_profiles": True}
+              if "allow_legacy_schema27_profiles" in inspect.signature(inspect_database_schema).parameters else {})
+    schema = inspect_database_schema(db, **kwargs)
     if (not schema["ok"] or str(schema["actual_schema_version"]) != "27"
             or schema.get("compatibility_profile") != sys.argv[2]
             or [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]
@@ -4287,6 +4573,61 @@ with sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=5) as db:
         raise SystemExit(1)
 print(json.dumps({"ok": True, "compatibility_profile": sys.argv[2]}))
 """
+
+
+def _verified_database_return(paths: Paths, lifecycle, source: Path) -> bool:
+    """A DEV return may use historical inspection only for its exact restored database."""
+    if (paths.development_source is None
+            or paths.state_dir != paths.target("var/lib/fwrouter-v2/state/controlled-rollout")):
+        return False
+    marker = paths.state_dir / "pending.json"
+    if not marker.exists():
+        return False
+    checkpoint = lifecycle._read_checkpoint(marker)
+    if (checkpoint["status"] != "pending" or checkpoint.get("maintenance_operation") is not None
+            or checkpoint.get("runtime_quiescence") is not None or not checkpoint.get("source_transitions")):
+        return False
+    operation = uuid.UUID(checkpoint["operation_id"]).hex
+    if not (paths.state_dir / f"database-{operation}.json").exists():
+        return False
+
+    def receipt(key):
+        if not _hex(key, 32):
+            raise DeploymentError("invalid database switch receipt id")
+        data = _read_stable_source_file(paths.state_dir / f"database-{key}.json", paths.owner_uid,
+                                        limit=2 * 1024 * 1024)
+        record = json.loads(data)
+        if not isinstance(record, dict):
+            raise DeploymentError("invalid database switch receipt")
+        op = record.get("maintenance_operation")
+        if (record.get("operation_id") != str(uuid.UUID(key)) or record.get("status") != "pending"
+                or not isinstance(op, dict) or op.get("kind") != "database_switch"
+                or op.get("status") != "pending" or not _hex(op.get("candidate"), 64)):
+            raise DeploymentError("invalid database switch receipt")
+        pin = op.get("backup")
+        if (not isinstance(pin, dict) or not _hex(pin.get("sha256"), 64)
+                or not isinstance(pin.get("filename"), str)
+                or not re.fullmatch("switch-" + key + r"-[0-9a-f]{32}\.bak", pin["filename"])):
+            raise DeploymentError("invalid database switch recovery pin")
+        backup = paths.state_dir / pin["filename"]
+        if _backup_file_digest(backup, _protected_backup_file(paths, backup)) != pin["sha256"]:
+            raise DeploymentError("database switch recovery copy changed")
+        return record, op
+
+    reverse, op = receipt(operation)
+    if op.get("restore_from") is None:
+        return False
+    old, prior = receipt(op["restore_from"])
+    database = paths.target("var/lib/fwrouter-v2/fwrouter.db")
+    transition = checkpoint["source_transitions"][-1]
+    if (reverse["backend_manifest_sha256"] != transition["from_manifest_sha256"]
+            or old["backend_manifest"] != checkpoint["backend_manifest"]
+            or old["backend_manifest"] != _selected_backend_manifest(source, paths, lifecycle)
+            or prior["backup"]["sha256"] != op["candidate"]
+            or _backup_file_digest(database, _protected_backup_file(paths, database)) != op["candidate"]):
+        raise DeploymentError("database return source or restored state mismatch")
+    lifecycle._require_units_stopped()
+    return True
 
 
 def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_rollback: bool = False) -> str:
@@ -4305,27 +4646,32 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
     base = [python, "-I", "-B"]
     installed = [*base, "-m", "fwrouter_api.cli"]
     candidate = [*base, "-c", source_cli, str(source / "backend"), database]
-    legacy = False
+    legacy_profile = None
     for label, entry in (("installed", installed), ("selected", candidate)):
         result = _run([*entry, *canonical], timeout=120, host_environment=True)
         payload = _json_object(result.stdout)
-        if not result.returncode and payload == expected and not legacy:
+        if not result.returncode and payload == expected and legacy_profile is None:
             continue
-        if label == "installed" and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}:
-            # D1 has the exact profile inspector but predates the explicit
-            # compatibility command. Keep this independent installed-side test.
-            readback = _run([*base, "-c", _READ_INSTALLED_SCHEMA27, database, DEPLOYMENT_LEGACY_SCHEMA27],
-                            timeout=120, host_environment=True)
-            legacy = not readback.returncode and _json_object(readback.stdout) == {
-                "ok": True, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27}
-            if legacy:
+        if (label == "installed"
+                and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}
+                and (legacy_rollback or _verified_database_return(paths, lifecycle, source))):
+            # Keep an independent read-only installed-side check for supported
+            # historical schema-27 DDL, including rollback from old backend code.
+            for profile in DEPLOYMENT_LEGACY_SCHEMA27_PROFILES:
+                readback = _run([*base, "-c", _READ_INSTALLED_SCHEMA27, database, profile],
+                                timeout=120, host_environment=True)
+                if not readback.returncode and _json_object(readback.stdout) == {
+                        "ok": True, "compatibility_profile": profile}:
+                    legacy_profile = profile
+                    break
+            if legacy_profile is not None:
                 continue
-        if label == "selected" and legacy:
+        if label == "selected" and legacy_profile is not None:
             compatibility = _run([*entry, "database", "preflight", "--expected-schema", "27",
-                                  "--compatibility-profile", DEPLOYMENT_LEGACY_SCHEMA27],
+                                  "--compatibility-profile", legacy_profile],
                                  timeout=120, host_environment=True)
             if not compatibility.returncode and _json_object(compatibility.stdout) == {
-                    **expected, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27,
+                    **expected, "compatibility_profile": legacy_profile,
                     "integrity": "ok", "foreign_key_violations": 0}:
                 continue
             # A pinned historical rollback can predate the CLI subcommand.
@@ -4334,16 +4680,42 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
                 historical_reader = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                                      + _READ_INSTALLED_SCHEMA27)
                 historical = _run([*base, "-c", historical_reader, str(source / "backend"),
-                                   database, DEPLOYMENT_LEGACY_SCHEMA27], timeout=120, host_environment=True)
+                                   database, legacy_profile], timeout=120, host_environment=True)
                 if not historical.returncode and _json_object(historical.stdout) == {
-                        "ok": True, "compatibility_profile": DEPLOYMENT_LEGACY_SCHEMA27}:
+                        "ok": True, "compatibility_profile": legacy_profile}:
                     continue
         reason = payload.get("error_code")
         if (not isinstance(reason, str) or not reason.startswith("DATABASE_")
                 or len(reason) > 100 or not reason.replace("_", "").isalnum()):
             reason = "DATABASE_SCHEMA_PREFLIGHT_UNVERIFIED"
         raise DeploymentError(f"Database preflight ({label}) {reason}. The schema or compatibility profile could not be verified.")
-    return DEPLOYMENT_LEGACY_SCHEMA27 if legacy else "canonical"
+    return legacy_profile or "canonical"
+
+
+def _verify_layout_ownership(paths: Paths, source: Path, lifecycle) -> None:
+    """Check durable demand before stopping units, then again under the exclusive lease."""
+    if paths.test_driver or not paths.backend_layout:
+        return
+    selected = BACKEND_LAYOUTS[paths.backend_layout]
+    if selected is None or len(selected) == 2:
+        return
+    # Use the same read-only projection owner as postflight. No routing changes,
+    # automatic module removal or disposal of unfinished recovery is permitted.
+    script = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "from fwrouter_api.db.connection import get_db_path; "
+        "from fwrouter_api.services import native_proof as p; "
+        "sys.exit(1) if get_db_path() != Path(sys.argv[2]) else None; "
+        "check=p._with_readonly_projection_sessions(p._check_component_ownership); "
+        "db=p._db_snapshot(get_db_path()); "
+        "sys.exit(1 if db['active_jobs'] or p._checkpoint_snapshot().get('present') is not False "
+        "or check(db,tuple(sys.argv[3:])) is not None else 0)"
+    )
+    result = _run([str(lifecycle._verified_backend_interpreter()), "-I", "-B", "-c", script,
+                   str(source / "backend"), str(paths.target("var/lib/fwrouter-v2/fwrouter.db")), *selected],
+                  timeout=90, host_environment=True)
+    if result.returncode:
+        raise DeploymentIncomplete("Backend layout conflicts with configured modules, routing or pending recovery.")
 
 
 def _verify_dependency_compatibility(paths: Paths, source: Path) -> None:
@@ -4357,7 +4729,10 @@ def _verify_dependency_compatibility(paths: Paths, source: Path) -> None:
     except (OSError, KeyError, ValueError) as exc:
         raise DeploymentIncomplete("The installed and selected backend dependency contracts could not be compared.") from exc
     old, new = dependency_contract
-    for key in ("requires-python", "dependencies"):
+    keys = ["requires-python", "dependencies"]
+    if paths.target("opt/fwrouter-api/fwrouter-components.json").exists():
+        keys.append("scripts")
+    for key in keys:
         if old.get(key) != new.get(key):
             raise DeploymentIncomplete("The backend dependency contract changed. Qualify the prepared runtime before deploying.")
 
@@ -4402,11 +4777,17 @@ def _strict_policy_json(payload: bytes) -> dict:
 def _validate_acceptance_policy(data: dict) -> dict:
     if not data:
         raise DeploymentError("deployment acceptance policy is empty or malformed JSON")
-    if data.get("schema") != "fwrouter-deploy-acceptance/v1" or set(data) - {"recovery"} != {
-            "schema", "xray_image", "mihomo_image", "ui_port", "ui_path"}:
+    image_fields = {"xray_image", "mihomo_image"}
+    if data.get("schema") == "fwrouter-deploy-acceptance/v2":
+        # Optional independent pins do not select runtime ownership. Even
+        # without policy pins, each installed runtime must match local Compose.
+        image_fields = image_fields.intersection(data)
+    elif data.get("schema") != "fwrouter-deploy-acceptance/v1":
+        raise DeploymentError("deployment acceptance policy is malformed")
+    if set(data) - {"recovery"} != {"schema", "ui_port", "ui_path", *image_fields}:
         raise DeploymentError("deployment acceptance policy is malformed")
     if any(not isinstance(data[key], str) or not data[key].startswith("sha256:")
-           or not _hex(data[key][7:], 64) for key in ("xray_image", "mihomo_image")):
+           or not _hex(data[key][7:], 64) for key in image_fields):
         raise DeploymentError("deployment acceptance policy requires independently approved runtime image IDs")
     if (not _positive_id(data["ui_port"]) or data["ui_port"] > 65535
             or not isinstance(data["ui_path"], str) or not data["ui_path"].startswith("/")
@@ -4514,21 +4895,34 @@ def _initialize_acceptance_policy(paths: Paths, source: Path) -> str:
 def _runtime_image_evidence(paths: Paths, policy: dict) -> tuple[str, str, dict]:
     if paths.test_driver:
         return "SKIP", "disposable target has no native runtime", policy
-    images = _observed_runtime_image_ids(paths)
-    configured = _configured_runtime_image_ids(paths)
-    mismatch = [name for name in ("xray", "mihomo")
+    selected = _image_runtimes(paths)
+    if not selected:
+        return "PASS", "Core-only export has no managed container images.", policy
+    images, running_refs = _observed_runtime_images(paths)
+    configured, compose_refs = _configured_runtime_images(paths)
+    mismatch = [name for name in selected
                 if images.get(name) not in (None, "UNKNOWN")
                 and any(expected not in (None, "UNKNOWN") and images[name] != expected
                         for expected in (configured.get(name), policy.get(f"{name}_image")))]
     if mismatch:
         return "FAIL", "Running runtime images differ from their configured identities: " + ", ".join(mismatch), policy
-    unavailable = [name for name in ("xray", "mihomo")
-                   if images.get(name) in (None, "UNKNOWN") or configured.get(name) in (None, "UNKNOWN")]
+    # Restarting an existing container preserves Config.Image, even when the
+    # old tag currently resolves to the same image ID as the pinned release.
+    drift = [name for name in selected if running_refs.get(name) and compose_refs.get(name)
+             and running_refs[name] != compose_refs[name]]
+    if drift:
+        return ("FAIL", "Running image reference differs from installed Compose for " + ", ".join(drift)
+                + ". Verify the image and recreate the affected container before retrying.", policy)
+    unavailable = [name for name in selected
+                   if images.get(name) in (None, "UNKNOWN") or configured.get(name) in (None, "UNKNOWN")
+                   or not running_refs.get(name) or not compose_refs.get(name)]
     if unavailable:
         return "INCOMPLETE", ("Cannot establish configured and running image identity for "
                               + ", ".join(unavailable) + ". Verify the installed Compose image and container."), policy
-    return ("PASS", "Running Xray and Mihomo match their installed Compose references.",
-            {**policy, "xray_image": configured["xray"], "mihomo_image": configured["mihomo"]})
+    if _image_runtimes(paths) != selected:
+        return "FAIL", "Runtime selection changed during image verification.", policy
+    return ("PASS", "Verified installed Compose images for " + ", ".join(selected),
+            {**policy, **{name + "_image": configured[name] for name in selected}})
 
 
 def _native_policy_evidence(paths: Paths, policy: dict) -> tuple[str, str]:
@@ -4579,12 +4973,12 @@ def _read_installed_runtime_config(paths: Paths, relative: str, *, limit: int,
     return payload
 
 
-def _configured_runtime_image_ids(paths: Paths) -> dict:
+def _configured_runtime_images(paths: Paths) -> tuple[dict, dict]:
     """Resolve configured image references only from installed Compose and local Docker metadata."""
     if paths.test_driver or not Path("/usr/bin/docker").is_file():
-        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
-    result = {}
-    for component in ("xray", "mihomo"):
+        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}, {}
+    result, references = {}, {}
+    for component in _image_runtimes(paths):
         try:
             payload = _read_installed_runtime_config(
                 paths, f"opt/fwrouter-{component}/docker-compose.yml", limit=256 * 1024,
@@ -4594,9 +4988,10 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
                 result[component] = "UNKNOWN"
                 continue
             ref = refs[0]
-            if not ref or ref in {"latest", ""} or any(ch.isspace() for ch in ref):
+            if ref == "latest" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]*", ref):
                 result[component] = "UNKNOWN"
                 continue
+            references[component] = ref
             inspected = _run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "image", "inspect",
                               "--format", "{{.Id}}", ref], timeout=10, host_environment=True)
             image_id = inspected.stdout.strip()
@@ -4604,12 +4999,13 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
                                  and _hex(image_id[7:], 64) else "UNKNOWN")
         except (DeploymentError, OSError, UnicodeError):
             result[component] = "UNKNOWN"
-    return result
+    return result, references
 
 
-def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest: str) -> dict:
-    if paths.test_driver:
-        return {"status": "SKIP", "detail": "disposable installer target"}
+_RECOVERY_FILE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def _recovery_backup_stamp(paths: Paths, policy: dict, old_manifest: str) -> tuple[int, ...]:
     recovery = policy.get("recovery")
     if (not isinstance(recovery, dict)
             or set(recovery) != {"backup_path", "backup_sha256", "installed_backend_sha256"}
@@ -4625,20 +5021,32 @@ def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest
                 or stat.S_IMODE(info.st_mode) != 0o600):
             raise DeploymentError("recovery backup is not an owner-only standalone database")
         for suffix in ("-wal", "-shm", "-journal"):
-            if path.with_name(path.name + suffix).exists():
+            if os.path.lexists(path.with_name(path.name + suffix)):
                 raise DeploymentError("recovery backup has a SQLite sidecar")
+        return tuple(getattr(info, key) for key in _RECOVERY_FILE_FIELDS)
+    except OSError as exc:
+        raise DeploymentError("recovery backup could not be read safely") from exc
+
+
+def _require_unchanged_recovery(paths: Paths, backend: str, checked: tuple[dict, tuple[int, ...]]) -> None:
+    policy, stamp = checked
+    if _read_acceptance_policy(paths) != policy or _recovery_backup_stamp(paths, policy, backend) != stamp:
+        raise DeploymentIncomplete("The approved recovery evidence changed before backend publication.")
+
+
+def _verify_backend_recovery(paths: Paths, lifecycle, policy: dict, old_manifest: str) -> dict:
+    if paths.test_driver:
+        return {"status": "SKIP", "detail": "disposable installer target"}
+    before = _recovery_backup_stamp(paths, policy, old_manifest)
+    recovery = policy["recovery"]
+    path = Path(recovery["backup_path"])
+    try:
         python = lifecycle._verified_backend_interpreter()
-        script = (
-            "import sys; from pathlib import Path; "
-            "from fwrouter_api.services.database_admin import _validate_database_file, _hash_regular_file; "
-            "p = Path(sys.argv[1]); schema = _validate_database_file(p, allow_legacy_schema27_profiles=True); "
-            "raise SystemExit(0 if schema.get('compatibility_profile') in (None, sys.argv[3]) and _hash_regular_file(p) == sys.argv[2] else 1)"
-        )
-        verified = _run([str(python), "-I", "-B", "-c", script, str(path), recovery["backup_sha256"], DEPLOYMENT_LEGACY_SCHEMA27],
+        verified = _run([str(python), "-I", "-B", "-c", _READ_BACKUP_SNAPSHOT, str(path),
+                         DEPLOYMENT_LEGACY_SCHEMA27, recovery["backup_sha256"]],
                         timeout=180, host_environment=True)
-        after = path.lstat()
-        fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
-        if verified.returncode or any(getattr(after, key) != getattr(info, key) for key in fields):
+        after = _recovery_backup_stamp(paths, policy, old_manifest)
+        if verified.returncode or after != before:
             raise DeploymentError("recovery backup failed structural or pinned content verification")
     except OSError as exc:
         raise DeploymentError("recovery backup could not be read safely") from exc
@@ -4701,10 +5109,9 @@ def _sqlite_backup_command(lifecycle, script: str, *args: str) -> dict:
 
 
 _READ_BACKUP_SNAPSHOT = """
-import json, sqlite3, sys
+import inspect, json, sqlite3, sys
 from pathlib import Path
 from fwrouter_api.db.schema_state import inspect_database_schema
-from fwrouter_api.services.database_backup import _logical_digest
 path = Path(sys.argv[1])
 with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connection:
     connection.execute("PRAGMA query_only=ON")
@@ -4713,11 +5120,19 @@ with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connec
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise SystemExit("DATABASE_BACKUP_FOREIGN_KEY_CHECK_FAILED")
     connection.row_factory = sqlite3.Row
-    schema = inspect_database_schema(connection, allow_legacy_schema27_profiles=True)
+    kwargs = ({"allow_legacy_schema27_profiles": True}
+              if "allow_legacy_schema27_profiles" in inspect.signature(inspect_database_schema).parameters else {})
+    schema = inspect_database_schema(connection, **kwargs)
     if (not schema.get("ok") or int(schema.get("actual_schema_version", -1)) != 27
             or schema.get("compatibility_profile") not in (None, sys.argv[2])):
         raise SystemExit("DATABASE_BACKUP_SCHEMA_INCOMPATIBLE")
-    print(json.dumps({"schema": int(schema["actual_schema_version"]), "snapshot_sha256": _logical_digest(connection)}))
+    if len(sys.argv) == 4:
+        from fwrouter_api.services.database_admin import _hash_regular_file
+        if _hash_regular_file(path) != sys.argv[3]:
+            raise SystemExit("DATABASE_BACKUP_CONTENT_MISMATCH")
+    else:
+        from fwrouter_api.services.database_backup import _logical_digest
+        print(json.dumps({"schema": 27, "snapshot_sha256": _logical_digest(connection)}))
 """
 
 
@@ -4778,8 +5193,9 @@ def _recover_backup_reservation(paths: Paths, directory: Path) -> list[Path]:
     return published
 
 
-def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *, backup_owner: Path | None = None) -> dict:
-    """Use the SQLite backup owner inside a durably reserved private directory."""
+def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *,
+                            backup_owner: Path | None = None) -> tuple[dict, str]:
+    """Return the verified pin and whether this attempt created or reused its publication."""
     if not _valid_managed_backup(reservation, complete=False):
         raise DeploymentError("managed rollback backup reservation is malformed")
     directory = _backup_directory(paths, reservation)
@@ -4802,7 +5218,7 @@ def _prepare_managed_backup(paths: Paths, lifecycle, reservation: dict, *, backu
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
                 or result.get("schema") != 27 or not _valid_managed_backup(pin, complete=True)):
             raise DeploymentError("interrupted SQLite backup failed strict verification")
-        return pin
+        return pin, "REUSED"
 
     create_script = """
 import importlib.util, json, sys
@@ -4832,7 +5248,7 @@ print(json.dumps(create_sqlite_backup(Path(sys.argv[1]), Path(sys.argv[2]), pref
     pin = {**reservation, "filename": path.name, "sha256": result.get("backup_sha256"),
            "snapshot_sha256": result.get("snapshot_sha256")}
     _validate_managed_backup(paths, lifecycle, pin)
-    return pin
+    return pin, "CREATED"
 
 
 def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
@@ -4876,6 +5292,8 @@ def _is_known_wal_sidecar_reservation(paths: Paths, reservation: dict) -> bool:
                 == (backup_info.st_dev, backup_info.st_ino, backup_info.st_size, backup_info.st_mtime_ns))
     except (OSError, DeploymentError):
         return False
+
+
 
 
 def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: dict, *,
@@ -4942,13 +5360,13 @@ def _ensure_dev_baseline_backup(paths: Paths, lifecycle, policy: dict, result: d
         else:
             raise DeploymentIncomplete("The accepted Stable baseline has no verified SQLite recovery backup. Supply an approved backup for that baseline before changing the backend.")
         backup_owner = _retained_backup_owner(paths) if not paths.test_driver else None
-        prepared = (_prepare_managed_backup(paths, lifecycle, reservation, backup_owner=backup_owner)
-                    if backup_owner is not None
-                    else _prepare_managed_backup(paths, lifecycle, reservation))
+        prepared, status = (_prepare_managed_backup(paths, lifecycle, reservation, backup_owner=backup_owner)
+                            if backup_owner is not None
+                            else _prepare_managed_backup(paths, lifecycle, reservation))
         _validate_managed_backup(paths, lifecycle, prepared)
         record["dev_baseline_backup"] = prepared
         _write_identity(paths, record)
-        result["backup"] = {"status": "CREATED", "detail": "verified SQLite backup for the accepted Stable baseline"}
+        result["backup"] = {"status": status, "detail": "verified SQLite backup for the accepted Stable baseline"}
 
 
 def _cleanup_dev_baseline_backup(paths: Paths, lifecycle, result: dict) -> None:
@@ -5193,19 +5611,45 @@ NATIVE_CHECKS = (
 )
 
 
+def _component_checks(runtimes: tuple[str, ...]) -> list[str]:
+    if len(runtimes) == 2:
+        return list(NATIVE_CHECKS)
+    checks = ["backend_manifest_sha256", "installed_component_ownership", "sqlite_schema_integrity_foreign_keys"]
+    if "xray" in runtimes:
+        checks.append("generation_owner_state")
+    checks.append("checkpoint_state")
+    if "xray" in runtimes:
+        checks.append("xray_identity_bindings_config_runtime")
+    if "mihomo" in runtimes:
+        checks.append("mihomo_config_rules_selectors_runtime")
+    checks.extend(("core_manifest_nft_ip_routing_runtime", "final_native_runtime_fence_recheck"))
+    checks.append("generation_native_receipt_exact_match" if "xray" in runtimes
+                  else "component_owner_receipts_verified")
+    return checks
+
+
 def _native_acceptance(paths: Paths, lifecycle, manifest: str, policy: dict) -> dict:
     if paths.test_driver:
         return {"status": "NOT_VERIFIED", "reason": "native proof is unavailable for a disposable target"}
     try:
+        selected = _installed_runtimes(paths)
+        if selected != _image_runtimes(paths):
+            return {"status": "NOT_VERIFIED", "reason": "installed backend layout differs from selection"}
         image_status, image_detail, policy = _runtime_image_evidence(paths, policy)
         if image_status != "PASS":
             return {"status": "FAIL" if image_status == "FAIL" else "NOT_VERIFIED", "reason": image_detail}
         _stable_service_state(paths, lifecycle)
         python = lifecycle._verified_backend_interpreter()
-        result = _run([str(python), "-I", "-B", "-m", "fwrouter_api.cli", "native-proof", "--scope", "ui",
-                       "--expected-backend-manifest-sha256", manifest,
-                       "--expected-xray-image-digest", policy["xray_image"],
-                       "--expected-mihomo-image-digest", policy["mihomo_image"]], timeout=180, host_environment=True)
+        command = [str(python), "-I", "-B", "-m", "fwrouter_api.cli", "native-proof", "--scope", "ui",
+                   "--expected-backend-manifest-sha256", manifest]
+        for name in ("xray", "mihomo"):
+            if name in selected:
+                if not policy.get(name + "_image"):
+                    return {"status": "NOT_VERIFIED", "reason": "missing runtime image pin"}
+                command.extend((f"--expected-{name}-image-digest", policy[name + "_image"]))
+        result = _run(command, timeout=180, host_environment=True)
+        if _installed_runtimes(paths) != selected:
+            return {"status": "NOT_VERIFIED", "reason": "runtime selection changed"}
     except DeploymentError as exc:
         return {"status": "NOT_VERIFIED", "reason": str(exc)}
     except (OSError, RuntimeError) as exc:
@@ -5213,12 +5657,13 @@ def _native_acceptance(paths: Paths, lifecycle, manifest: str, policy: dict) -> 
     proof = _json_object(result.stdout)
     source = {"kind": "backend_manifest_sha256", "sha256": manifest, "commit_sha": None}
     if (result.returncode == 0 and proof.get("status") == "PASS" and proof.get("scope") == "ui"
-            and type(proof.get("proof_schema_version")) is int and proof["proof_schema_version"] == 1
-            and proof.get("source_identity") == source and proof.get("checks_executed") == list(NATIVE_CHECKS)
+            and type(proof.get("proof_schema_version")) is int and proof["proof_schema_version"] == (1 if len(selected) == 2 else 2)
+            and (len(selected) == 2 or proof.get("runtimes") == list(selected))
+            and proof.get("source_identity") == source and proof.get("checks_executed") == _component_checks(selected)
             and _hex(proof.get("native_proof_sha256"), 64)
             and all(isinstance(proof.get(name), dict)
                     and proof[name].get("runtime_image_digest") == policy[f"{name}_image"]
-                    for name in ("xray", "mihomo"))):
+                    for name in selected)):
         return {"status": "PASS", "reason": None, "proof_sha256": proof["native_proof_sha256"], "scope": "ui"}
     reason = proof.get("reason")
     if not isinstance(reason, str) or len(reason) > 100 or not reason.replace("_", "").isalnum():
@@ -5284,13 +5729,16 @@ def _read_health(paths: Paths, lifecycle, policy: dict) -> dict:
     ui = (probe(lambda: _http_ui(paths, policy), "loopback HTTP matches installed index.html")
           if isinstance(policy, dict) and _positive_id(policy.get("ui_port")) and isinstance(policy.get("ui_path"), str)
           else {"status": "INCOMPLETE", "detail": "loopback UI availability probe is not configured"})
-    return {"API": probe(lifecycle._api_health, "local API and database readiness"),
-            "UI": ui,
-            "Xray": probe(_xray_unit_active, "systemd unit state"),
-            "Mihomo": probe(lambda: lifecycle._is_active(lifecycle.MIHOMO_UNIT), "systemd unit state"),
-            "DNS": probe(_dns_service_ready, "local DNS localhost A response"),
-            "Gateway": probe(lambda: lifecycle._is_active(lifecycle.GATEWAY_UNIT)
-                             and lifecycle._gateway_listener_ready(), "systemd unit and local listener")}
+    selected = _installed_runtimes(paths)
+    health = {"API": probe(lifecycle._api_health, "local API and database readiness"),
+              "UI": ui, "DNS": probe(_dns_service_ready, "local DNS localhost A response")}
+    if "xray" in selected:
+        health["Xray"] = probe(_xray_unit_active, "systemd unit state")
+        health["Gateway"] = probe(lambda: lifecycle._is_active(lifecycle.GATEWAY_UNIT)
+                                  and lifecycle._gateway_listener_ready(), "systemd unit and local listener")
+    if "mihomo" in selected:
+        health["Mihomo"] = probe(lambda: lifecycle._is_active(lifecycle.MIHOMO_UNIT), "systemd unit state")
+    return health
 
 
 def _report_lifecycle(result: dict, paths: Paths, lifecycle) -> None:
@@ -5336,6 +5784,13 @@ def _accepted_stable_pin(last: object) -> dict | None:
     return {"source_sha": last["git_sha"], "qualification": last["qualification"],
             "installed_content": last["installed_content"],
             "accepted_at": last["acceptance"]["verified_at"], "proof_sha256": proof[0]}
+
+
+def _installed_stable_accepted(identity: dict) -> bool:
+    """Only the recorded application pin can attest acceptance, not today's health or updater."""
+    accepted = _accepted_stable_pin(identity.get("last_verified_install"))
+    current = identity.get("stable_current") or {}
+    return accepted is not None and all(current.get(key) == value for key, value in accepted.items())
 
 
 def _rollback_target(identity: dict) -> dict | None:
@@ -5407,8 +5862,12 @@ def _stable_rollback_retirements(paths: Paths, lifecycle, ui, identity: dict, ta
     # Both SHAs were fetched from the fixed origin. Do not infer the original
     # deletion plan from a partially retired installation or another local ref.
     origin = _materialize_old_source(source.root, last["git_sha"], source.root.parent / "rollback-origin")
-    original = lifecycle._backend_manifest(origin / "backend")
-    selected = lifecycle._backend_manifest(source.root / "backend")
+    if paths.backend_layout:
+        original_layout = lifecycle._layout_for_digest(origin / "backend", content["backend_sha256"])
+        original = lifecycle._layout_manifest(origin / "backend", original_layout)
+    else:
+        original = _selected_backend_manifest(origin, paths, lifecycle)
+    selected = _selected_backend_manifest(source.root, paths, lifecycle)
     plan = _backend_retirement_plan(original, {item["path"] for item in selected})
     if (lifecycle._manifest_digest(original) != content["backend_sha256"]
             or lifecycle._manifest_digest(selected) != target["installed_content"]["backend_sha256"]
@@ -5520,12 +5979,25 @@ def _adopt_legacy_dev_baseline(paths: Paths, source: Path, identity: dict, resul
     _stage(result, "Stable recovery", "PASS", "historical source and D2 lifecycle verified; historical acceptance NOT_VERIFIED")
 
 
+def _unaccepted_stable_backend(identity: dict) -> str | None:
+    """Return the installed digest only when the accepted backup owner covers a different backend."""
+    last = identity.get("last_verified_install") or {}
+    current = identity.get("stable_current")
+    if (current and last.get("mode") == "STABLE"
+            and last.get("acceptance", {}).get("status") == "NOT_VERIFIED"
+            and last["installed_content"]["backend_sha256"] != current["installed_content"]["backend_sha256"]):
+        return last["installed_content"]["backend_sha256"]
+    return None
+
+
 def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rollback: bool = False,
-                               baseline: dict | None = None, ui=None, rollback_identity: dict | None = None) -> None:
+                               baseline: dict | None = None, ui=None, expected_identity: dict | None = None,
+                               forward_digest: str | None = None,
+                               checked_recovery: tuple[dict, tuple[int, ...]] | None = None) -> None:
     selection = paths.stable_source
     with _configuration_component_lock(paths):
         record = _identity_record_base(paths)
-        if rollback and record != rollback_identity:
+        if rollback and record != expected_identity:
             raise DeploymentIncomplete("Rollback identity changed before admission.")
         dev_admission = record.get("dev_admission")
         operation = record.get("operation") or {}
@@ -5568,6 +6040,13 @@ def _remember_stable_admission(paths: Paths, lifecycle, *, recovering: bool, rol
             lifecycle._validate_state_dir(paths.state_dir)
         else:
             paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if forward_digest is not None and (checked_recovery is not None or _unaccepted_stable_backend(record)):
+            if checked_recovery is None or record != expected_identity:
+                raise DeploymentIncomplete("The unaccepted Stable identity changed before admission.")
+            actual = lifecycle._manifest_digest(lifecycle._backend_manifest(paths.target("opt/fwrouter-api")))
+            if actual != forward_digest:
+                raise DeploymentIncomplete("The installed backend changed before admission.")
+            _require_unchanged_recovery(paths, forward_digest, checked_recovery)
         record["stable_admission"] = selection.qualification
         if accepted is not None and not record.get("stable_current"):
             record["stable_current"] = accepted
@@ -5655,13 +6134,60 @@ def _cleanup_retired_ui(paths: Paths, ui, result: dict) -> None:
         {"digest": key, "reason": reason} for key, reason in outcome["failed"].items())
 
 
-def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None:
-    identity = _read_identity(paths)
+def _rollback_backup_status(paths: Paths, lifecycle, identity: dict, target: dict | None,
+                            policy: dict, result: dict) -> str:
+    """Report protection for the selected return only, without reserving or adopting anything."""
+    if target is None:
+        if (identity.get("stable_admission") and not identity.get("rollback_admission")
+                and _unaccepted_stable_backend(identity) is not None):
+            return "NOT_VERIFIED"
+        return "NOT_VERIFIED" if identity.get("rollback_admission") else "NOT_REQUIRED"
+    backend = target["installed_content"]["backend_sha256"]
+    # Follow the recovery owner's order. A failed check must not fall through to another copy.
+    for key in ("database_rollback", "dev_baseline_backup", "database_rollback_candidate"):
+        pin = identity.get(key)
+        if not _stable_rollback_replacement_matches(target, pin):
+            continue
+        if pin == identity.get("dev_baseline_backup"):
+            return result["dev_baseline_database_backup"]
+        if lifecycle is None:
+            return "NOT_VERIFIED"
+        try:
+            _validate_managed_backup(paths, lifecycle, pin)
+        except (RuntimeError, OSError):
+            result.setdefault("warnings", []).append("Selected rollback database backup failed verification.")
+            return "INCOMPLETE"
+        return "VERIFIED"
+    external = policy.get("recovery")
+    if isinstance(external, dict) and external.get("installed_backend_sha256") == backend:
+        if lifecycle is None or paths.test_driver:
+            return "NOT_VERIFIED"
+        try:
+            check = _verify_backend_recovery(paths, lifecycle, policy, backend)
+        except (RuntimeError, OSError):
+            result.setdefault("warnings", []).append("External rollback backup could not be verified.")
+            return "NOT_VERIFIED"
+        return "VERIFIED" if check.get("status") == "REUSED" else "NOT_VERIFIED"
+    last = identity.get("last_verified_install") or {}
+    installed = (last.get("installed_content") or {}).get("backend_sha256")
+    if last.get("mode") not in {"STABLE", "DEV"} or not _hex(installed, 64):
+        return "NOT_VERIFIED"
+    if (installed != backend or identity.get("rollback_admission")
+            or any(_valid_managed_backup(pin, complete=False) and _stable_identity_matches_backup(target, pin)
+                   for pin in (identity.get("database_rollback_candidate"), identity.get("dev_baseline_backup")))):
+        return "INCOMPLETE"
+    return "NOT_REQUIRED"
+
+
+def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None, *, identity=None, policy=None) -> None:
+    if identity is None:
+        identity = _read_identity(paths)
+    target = _rollback_target(identity)
     storage = result.setdefault("storage", {})
     storage["stable_current"] = (identity.get("stable_current") or {}).get("source_sha")
     storage["stable_previous"] = (identity.get("stable_previous") or {}).get("source_sha")
     storage["dev_current"] = identity.get("dev_current")
-    storage["stable_rollback"] = (_rollback_target(identity) or {}).get("source_sha")
+    storage["stable_rollback"] = (target or {}).get("source_sha")
     storage.setdefault("cleanup_reclaimed_bytes", 0)
     storage.setdefault("retained", [])
     try:
@@ -5686,12 +6212,14 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
         try:
             managed += (_backup_directory(paths, backup) / backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Pinned rollback backup size could not be measured safely.")
     retired_backup = identity.get("database_rollback_retired")
     if retired_backup and _valid_managed_backup(retired_backup, complete=True):
         try:
             managed += (_backup_directory(paths, retired_backup) / retired_backup["filename"]).stat().st_blocks * 512
         except OSError:
+            storage["managed_bytes_status"] = "NOT_VERIFIED"
             result.setdefault("warnings", []).append("Retained rollback backup size could not be measured safely.")
     baseline_backup = identity.get("dev_baseline_backup")
     if baseline_backup is not None:
@@ -5702,7 +6230,7 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
             try:
                 _validate_managed_backup(paths, lifecycle, baseline_backup)
                 result["dev_baseline_database_backup"] = "VERIFIED"
-            except (OSError, DeploymentError):
+            except (OSError, RuntimeError):
                 result["dev_baseline_database_backup"] = "INCOMPLETE"
                 result.setdefault("warnings", []).append("Pinned DEV baseline database backup failed verification.")
         try:
@@ -5729,18 +6257,8 @@ def _refresh_storage_summary(paths: Paths, result: dict, lifecycle=None) -> None
             result.setdefault("warnings", []).append("Pinned DEV snapshot size could not be measured safely.")
     storage["dev_snapshot_bytes"] = capsule_bytes
     storage["managed_bytes"] = managed + capsule_bytes
-    if backup:
-        if lifecycle is None:
-            result["rollback_database_backup"] = "NOT_VERIFIED"
-        else:
-            try:
-                _validate_managed_backup(paths, lifecycle, backup)
-                result["rollback_database_backup"] = "VERIFIED"
-            except (DeploymentError, OSError):
-                result["rollback_database_backup"] = "INCOMPLETE"
-                result.setdefault("warnings", []).append("Pinned rollback database backup failed verification.")
-    else:
-        result["rollback_database_backup"] = "NOT_REQUIRED"
+    result["rollback_database_backup"] = _rollback_backup_status(
+        paths, lifecycle, identity, target, policy or {}, result)
 
 
 def _cleanup_retired_backup(paths: Paths, lifecycle, result: dict) -> None:
@@ -5839,13 +6357,16 @@ def _managed_rollback_backup(paths: Paths, lifecycle, old_digest: str,
             reservation = {"id": uuid.uuid4().hex, **expected}
             identity["database_rollback_candidate"] = reservation
             _write_identity(paths, identity)
-        prepared = (_prepare_managed_backup(paths, lifecycle, reservation)
-                    if not _valid_managed_backup(candidate, complete=True) else candidate)
+        if _valid_managed_backup(candidate, complete=True):
+            prepared, status = candidate, "REUSED"
+        else:
+            prepared, status = _prepare_managed_backup(paths, lifecycle, reservation)
         _validate_managed_backup(paths, lifecycle, prepared)
         if candidate != prepared:
             identity["database_rollback_candidate"] = prepared
             _write_identity(paths, identity)
-        result["backup"] = {"status": "CREATED", "detail": "verified schema-27 SQLite rollback snapshot for the accepted Stable generation"}
+        result["backup"] = {"status": status,
+                            "detail": "verified schema-27 SQLite rollback snapshot for the accepted Stable generation"}
         return prepared
 
 
@@ -6030,6 +6551,11 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         if rollback:
             if rollback_pin["qualification"] != source.qualification:
                 raise DeploymentIncomplete("Stable rollback source no longer matches the accepted pin.")
+            target_sha = rollback_pin["installed_content"]["backend_sha256"]
+            selected = _rollback_layout(selected, source.root, lifecycle,
+                                        last["installed_content"]["backend_sha256"], target_sha)
+            if selected.backend_layout:
+                paths = selected
             reconstructed = _source_content_identity(source.root, lifecycle, ui, selected)
             if reconstructed != rollback_pin["installed_content"]:
                 raise DeploymentIncomplete("The accepted rollback SHA no longer reconstructs the installed component content.")
@@ -6068,6 +6594,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         else:
             _stage(result, "Storage", "SKIP", "no publication is required")
         old_digest = None
+        checked_recovery = None
         if status not in {"NOOP", "UNHEALTHY_CURRENT_SOURCE"} or updater is not None:
             progress("Checking preflight and lifecycle recovery")
             schema_profile = _strict_database_preflight(selected, lifecycle, source.root, legacy_rollback=rollback)
@@ -6075,13 +6602,15 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                    "disposable target" if paths.test_driver else f"schema 27 verified ({schema_profile})")
             if not facts[0]:
                 _verify_dependency_compatibility(paths, source.root)
+                _verify_layout_ownership(selected, source.root, lifecycle)
                 if rollback:
                     installed_paths = {
                         item["path"] for item in lifecycle._backend_manifest(paths.target("opt/fwrouter-api"))
                     }
-                    rollback_paths = {item["path"] for item in lifecycle._backend_manifest(source.root / "backend")}
+                    rollback_paths = {item["path"] for item in _selected_backend_manifest(source.root, paths, lifecycle)}
                     obsolete = {
-                        line for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
+                        line.partition(" ")[0]
+                        for line in (source.root / "installer/obsolete-backend-paths.txt").read_text().splitlines()
                         if line and not line.startswith("#")
                     }
                     if last.get("mode") != "DEV" and installed_paths - rollback_paths - obsolete - proven_retirements:
@@ -6108,17 +6637,29 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
                 active = (checkpoint["active_units"] if checkpoint.get("status") == "pending" else
                           {unit: lifecycle._is_active(unit) for unit in lifecycle.PERSISTENT_TIMERS})
                 lifecycle._preflight_timer_restore(engine_source, active)
-            policy = _require_acceptance_policy(paths, policy)
+            raw_policy = policy
+            policy = _require_acceptance_policy(paths, raw_policy)
             _stage(result, "Runtime images", "SKIP" if paths.test_driver else "PASS",
-                   "disposable target" if paths.test_driver else "running image identities match local configuration")
+                   "disposable target" if paths.test_driver else "managed image checks match installed components")
             baseline = None
             if (not paths.test_driver and not recovery and not rollback and not identity.get("stable_current")
                     and not _accepted_stable_pin(last) and not all(facts[:3])):
                 progress("Checking the installed Stable recovery baseline")
                 baseline = _discover_stable_baseline(selected, source, identity, lifecycle, ui)
+            forward_digest = None if paths.test_driver or rollback else old_digest
+            if forward_digest is not None and (installed := _unaccepted_stable_backend(identity)) is not None:
+                if installed != forward_digest:
+                    raise DeploymentIncomplete("The backend differs from the unaccepted Stable installation.")
+                # New admissions require full verification before the durable pin.
+                # Both new and resumed operations verify the copy again below.
+                stamp = _recovery_backup_stamp(paths, raw_policy, installed)
+                if not recovery:
+                    _verify_backend_recovery(paths, lifecycle, raw_policy, installed)
+                checked_recovery = (raw_policy, stamp)
             _stage(result, "Preflight", "PASS", "schema admission and recoverable lifecycle source")
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback, baseline=baseline, ui=ui, rollback_identity=identity)
+                                       rollback=rollback, baseline=baseline, ui=ui, expected_identity=identity,
+                                       forward_digest=forward_digest, checked_recovery=checked_recovery)
             if old_digest is not None:
                 external_recovery = policy.get("recovery")
                 if last.get("mode") == "DEV":
@@ -6143,10 +6684,13 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         deploying = status not in {"NOOP", "UNHEALTHY_CURRENT_SOURCE"}
         publication_error = None
         if deploying:
+            if checked_recovery is not None:
+                # A module transition can intervene between verification and lifecycle stop.
+                _require_unchanged_recovery(paths, old_digest, checked_recovery)
             progress(f"Applying {commit[:12]} through the deployment lifecycle")
             try:
                 outcome = apply(selected, source.root, commit, owner_driver=owner_driver,
-                                system_driver=system_driver,
+                                system_driver=system_driver, checked_recovery=checked_recovery,
                                 **({} if engine_source == source.root else {"engine_source": engine_source}))
                 result["install_status"] = outcome["status"]
             except (DeploymentError, RuntimeError, OSError, ValueError) as exc:
@@ -6156,7 +6700,7 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         elif status == "NOOP" and (last.get("mode") == "DEV"
                                   or (rollback and (not rollback_recovery or last.get("git_sha") != commit))):
             _remember_stable_admission(selected, lifecycle, recovering=bool(identity.get("stable_admission")),
-                                       rollback=rollback, rollback_identity=identity)
+                                       rollback=rollback, expected_identity=identity)
             operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fwrouter-stable:{commit}"))
             _record_operation(selected, lock_module, source.root, commit, lifecycle, ui, operation_id,
                               "complete", "VERIFIED_CONTENT", [], details={"kind": "stable_deploy"})
@@ -6180,13 +6724,19 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
         else:
             _stage(result, "Install", "PASS" if deploying or updater is not None else "SKIP",
                    ", ".join(changed) + " updated" if changed else "component files already match")
-        _stage(result, "Identity", "PASS" if matches else "FAIL", "installed content comparison against qualified source")
         result["installed_content"] = "VERIFIED" if matches else "FAILED"
         result.setdefault("backup", {"status": "NOT_CREATED", "detail": "no backend content change"})
         _installed_version(result, _read_identity(paths))
+        selected_content = _source_content_identity(source.root, lifecycle, ui, selected)
+        manifest = selected_content["backend_sha256"]
+        recorded = result["deployment_identity"].get("last_verified_install") or {}
+        if matches and recorded.get("mode") == "STABLE" and recorded["installed_content"] != selected_content:
+            # A same-SHA NOOP must not attach fresh proof to a different recorded manifest.
+            _stage(result, "Identity", "INCOMPLETE", "qualified files differ from the recorded Stable installation")
+        else:
+            _stage(result, "Identity", "PASS" if matches else "FAIL", "installed content comparison against qualified source")
         _report_lifecycle(result, paths, lifecycle)
         result["health"] = _read_health(paths, lifecycle, policy)
-        manifest = _source_content_identity(source.root, lifecycle, ui, selected)["backend_sha256"]
         progress("Verifying Stable health and native acceptance")
         proof = (_native_acceptance(paths, lifecycle, manifest, policy) if matches and not publication_error
                  else {"status": "NOT_VERIFIED", "reason": "component publication or lifecycle is incomplete"})
@@ -6212,34 +6762,52 @@ def _stable_deploy(paths: Paths, result: dict, *, owner_driver, system_driver, p
             if deploying or rollback or needs_promotion:
                 _record_stable_acceptance(paths, result, commit, proof, lifecycle=lifecycle,
                                           owner_source=source.root)
-            if result["result"] in {"SUCCESS", "NOOP"}:
+            # A docs-only or updater-only match is not acceptance of the application.
+            if _installed_stable_accepted(result["deployment_identity"]):
                 _cleanup_retired_ui(paths, ui, result)
                 if not paths.test_driver:
                     _cleanup_retired_backup(paths, lifecycle, result)
                     _cleanup_dev_baseline_backup(paths, lifecycle, result)
                 if identity.get("dev_current") is not None:
                     _cleanup_development_snapshots(paths, result)
-        result["status"] = result["result"]
+                if not paths.test_driver:
+                    cleanup = _cleanup_expired_staging(paths)
+                    storage = result.setdefault("storage", {})
+                    storage["cleanup_reclaimed_bytes"] = storage.get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"]
+                    storage.setdefault("cleanup_failures", []).extend(cleanup["failures"])
         result["content_noop"] = not deploying
-        result["acceptance"] = {"status": "VERIFIED" if result["result"] in {"SUCCESS", "NOOP"} else "NOT_VERIFIED"}
-        if not paths.test_driver and result["result"] in {"SUCCESS", "NOOP"}:
-            cleanup = _cleanup_expired_staging(paths)
-            storage = result.setdefault("storage", {})
-            storage["cleanup_reclaimed_bytes"] = storage.get("cleanup_reclaimed_bytes", 0) + cleanup["reclaimed_bytes"]
-            storage.setdefault("cleanup_failures", []).extend(cleanup["failures"])
         try:
             result.setdefault("storage", {})["temporary_staging_bytes"] = _staging_space_bytes(source.root.parent)
         except (OSError, DeploymentError) as exc:
             result.setdefault("storage", {})["temporary_staging_status"] = "INCOMPLETE"
             result.setdefault("warnings", []).append(f"Temporary staging usage could not be measured: {type(exc).__name__}.")
-        _refresh_storage_summary(paths, result, lifecycle=lifecycle)
+        # A docs-only or updater-only source can match the application without owning it.
+        final = _read_identity(paths)
+        _installed_version(result, final)
+        _refresh_storage_summary(paths, result, lifecycle=lifecycle, identity=final, policy=policy)
+        if result["result"] in {"SUCCESS", "NOOP"} and (
+                not _installed_stable_accepted(final)
+                or final["stable_current"]["installed_content"] != selected_content):
+            result["result"] = "INCOMPLETE"
+            _stage(result, "Acceptance", "INCOMPLETE", "installed application lacks a matching accepted Stable pin")
+        elif result["result"] in {"SUCCESS", "NOOP"} and result["installed_version"] != commit:
+            _stage(result, "Acceptance", "PASS",
+                   f"retained installed Stable {result['installed_version'][:12]}; selected source not promoted")
+        result["status"] = result["result"]
+        result["acceptance"] = {"status": "VERIFIED" if result["result"] in {"SUCCESS", "NOOP"} else "NOT_VERIFIED"}
 
 
 def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]:
     _installed_version(result, identity)
     last = identity.get("last_verified_install") or {}
+    if last.get("mode") == "STABLE":
+        result["acceptance"] = {"status": "VERIFIED" if _installed_stable_accepted(identity) else "NOT_VERIFIED"}
     operation = identity.get("operation") or {}
-    if operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
+    recovery = identity.get("stable_admission")
+    if operation.get("kind") == "self_upgrade" and operation.get("status") == "PENDING":
+        _stage(result, "Updater", "INCOMPLETE", "updater transition pending" if recovery else
+               "rerun --self-upgrade with the original pins and the same configured source")
+    elif operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE":
         try:
             verified = all(hashlib.sha256(_read_stable_source_file(paths.target(path), paths.owner_uid))
                            .hexdigest() == operation[key] for path, key in (
@@ -6251,15 +6819,14 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
             _stage(result, "Updater", "PASS" if verified else "FAIL",
                    "installed updater and wrapper match the completed transition" if verified
                    else "installed updater or wrapper differs from the completed transition")
-    recovery = identity.get("stable_admission")
     dev_recovery = identity.get("dev_admission")
     configured = None
     lifecycle = None
     if paths.config.exists():
         configured, _ = _read_config(paths.config, paths.owner_uid)
         lifecycle, _lock, ui = _source_modules(configured, paths)
-    _refresh_storage_summary(paths, result, lifecycle=lifecycle)
     policy = _read_acceptance_policy(paths)
+    _refresh_storage_summary(paths, result, lifecycle=lifecycle, identity=identity, policy=policy)
     policy_status, policy_detail, policy = _runtime_image_evidence(paths, policy)
     _stage(result, "Runtime images", policy_status, policy_detail)
     if result.get("mode") == "DEV" and not paths.test_driver and last.get("mode") != "DEV":
@@ -6278,9 +6845,10 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
         backup_status = result["rollback_database_backup"]
         _stage(result, "Rollback database", "PASS" if backup_status == "VERIFIED" else
                "INCOMPLETE" if backup_status in {"INCOMPLETE", "NOT_VERIFIED"} else "SKIP",
-               "verified pinned schema-27 backup" if backup_status == "VERIFIED" else
-               "pinned backup verification failed" if backup_status == "INCOMPLETE" else
-               "no database migration or compatibility change requires a backup")
+               "verified schema-27 backup for the selected return target" if backup_status == "VERIFIED" else
+               "required return backup is missing or invalid" if backup_status == "INCOMPLETE" else
+               "return backup verification is unavailable" if backup_status == "NOT_VERIFIED" else
+               "no return target or no backend change")
         if last:
             installed = _installed_content_identity(configured, paths, lifecycle, ui)
             matches = installed == last.get("installed_content")
@@ -6300,10 +6868,25 @@ def _stable_check(paths: Paths, result: dict, identity: dict) -> tuple[str, int]
                "installed version is UNKNOWN" if not last else "last verified install recorded, current content unverified")
     if recovery:
         command = "--rollback" if identity.get("rollback_admission") else "--stable"
-        _stage(result, "Recovery", "INCOMPLETE", f"rerun {command} to resume {recovery['source_sha'][:12]}")
+        detail = f"rerun {command} to resume {recovery['source_sha'][:12]}"
+        if not identity.get("rollback_admission") and _unaccepted_stable_backend(identity) is not None:
+            detail = "No rollback target is currently selected; return protection is not verified; " + detail
+        _stage(result, "Recovery", "INCOMPLETE", detail)
     elif dev_recovery:
         _stage(result, "Recovery", "INCOMPLETE",
                f"rerun --dev to finish the captured snapshot from {dev_recovery['base_git_sha'][:12]}")
+    elif (identity.get("stable_previous") and (current := identity.get("stable_current"))
+          and (accepted := _accepted_stable_pin(last)) and current["source_sha"] == accepted["source_sha"]
+          and "proof_sha256" in current and current["proof_sha256"] != accepted["proof_sha256"]):
+        _stage(result, "Stable rollback", "INCOMPLETE",
+               "rollback blocked: installed Stable acceptance proof differs from its current pin")
+    elif (not identity.get("rollback_admission") and last.get("mode") == "STABLE"
+          and last["acceptance"]["status"] == "NOT_VERIFIED"
+          and identity.get("stable_current") and _rollback_target(identity) == identity["stable_current"]
+          and operation.get("kind") == "self_upgrade" and operation.get("status") == "COMPLETE"):
+        # A selected target and its backup cannot replace the install record required by rollback.
+        _stage(result, "Stable rollback", "INCOMPLETE",
+               "rollback blocked: no VERIFIED_CONTENT record for the current installation after updater transition")
     if result.get("dev_baseline_database_backup") == "INCOMPLETE":
         _stage(result, "DEV rollback database", "INCOMPLETE", "accepted Stable database protection needs verification")
     states = {row["status"] for row in (*result["stages"].values(), *result.get("health", {}).values())}
@@ -6335,6 +6918,8 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
     parser.add_argument("--json", action="store_true", help="emit structured JSON output")
     parser.add_argument("--verbose", action="store_true", help="include detailed diagnostics")
     parser.add_argument("--check", action="store_true", help="inspect source and current state without mutation")
+    parser.add_argument("--backend-layout", choices=sorted(BACKEND_LAYOUTS), help="explicit DEV backend migration")
+    parser.add_argument("--expected-backend", help="installed backend SHA256 before migration")
     parser.add_argument("--configure-source", metavar="PATH", help="select a root-controlled clean local Git checkout")
     parser.add_argument("--initialize-acceptance-policy", metavar="PATH",
                         help="install an independently approved owner-only acceptance policy")
@@ -6384,6 +6969,10 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
                                                    args.expected_installed_module_sha256, args.confirm_main_sha)):
         parser.error("--initialize-acceptance-policy is a standalone operation")
     paths = paths_override or Paths(config=CONFIG_PATH, owner_uid=0)
+    if args.backend_layout is not None or args.expected_backend is not None:
+        if not args.dev or args.check or not args.backend_layout or not _hex(args.expected_backend, 64):
+            parser.error("layout migration requires --dev --backend-layout and --expected-backend SHA256")
+        paths = replace(paths, backend_layout=args.backend_layout, layout_from=args.expected_backend)
     started = time.monotonic()
     mode = ("ACCEPTANCE POLICY" if args.initialize_acceptance_policy is not None else
             "DEV" if args.dev else "STABLE" if args.stable or args.rollback else "LOCAL")
@@ -6486,6 +7075,16 @@ def main(argv: list[str] | None = None, *, paths_override: Paths | None = None,
                     summary["source"] = candidate
                     summary["source_commit"] = candidate["git_sha"]
                     _stage(summary, "Source", "PASS", f"local DEV @ {candidate['git_sha'][:12]}; working contents read")
+                    if last.get("mode") == "DEV" and args.source:
+                        # Optional capability, independent of ordinary deployment acceptance.
+                        try:
+                            owner = _database_switch_updater(paths, identity, dev_path)
+                        except (DeploymentError, OSError) as exc:
+                            detail = str(exc) if isinstance(exc, DeploymentError) else "Cannot read updater files."
+                            summary["database_switch_updater"] = {"status": "INCOMPLETE", "detail": detail}
+                            summary["warnings"].append(f"DEV database switch unavailable. {detail}")
+                        else:
+                            summary["database_switch_updater"] = {"status": "PASS", "owner": owner}
                 status, code = _stable_check(paths, summary, identity)
                 if not (args.dev or args.stable or args.rollback):
                     summary["mode"] = ("DEV" if identity.get("dev_admission") else

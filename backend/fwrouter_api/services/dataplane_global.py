@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import ipaddress
 import sqlite3
 import subprocess
@@ -10,7 +11,7 @@ import httpx
 
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
 from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import db_session
+from fwrouter_api.db.connection import db_session, readonly_db_session_scope
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
 from fwrouter_api.services.modules import get_module_state
 from fwrouter_api.services.network_contract import (
@@ -19,7 +20,12 @@ from fwrouter_api.services.network_contract import (
     protected_ipv4_networks,
     protected_ipv6_networks,
 )
-from fwrouter_api.services.runtime_adapters import active_vpn_dataplane_adapter
+from fwrouter_api.services.runtime_adapters import (
+    RUNTIME_ROLE_VPN_DATAPLANE,
+    active_runtime_adapter_selection,
+    is_external_vpn_registration,
+    is_managed_mihomo_health_registration,
+)
 
 
 DATAPLANE_PROFILE_NAME = "global_v1"
@@ -33,7 +39,6 @@ ENFORCEMENT_LEVEL_GLOBAL_VPN_FAIL_CLOSED = "global_vpn_fail_closed"
 
 PROTECTED_IPV4_NETWORKS = DEFAULT_PROTECTED_IPV4_NETWORKS
 PROTECTED_IPV6_NETWORKS = DEFAULT_PROTECTED_IPV6_NETWORKS
-PROTECTED_SERVICE_DOMAINS = tuple(get_settings().protected_service_domains)
 ANDROID_CONNECTIVITY_DIRECT_DOMAINS = (
     "connectivitycheck.gstatic.com",
     "connectivitycheck.android.com",
@@ -50,7 +55,7 @@ def _is_protected_service_domain(value: str) -> bool:
         return False
     return any(
         normalized == protected or normalized.endswith(f".{protected}")
-        for protected in PROTECTED_SERVICE_DOMAINS
+        for protected in get_settings().protected_service_domains
     )
 
 
@@ -209,6 +214,13 @@ def build_dataplane_profile(
     }
 
 
+def _read_policy_artifact(path: Path) -> dict[str, Any] | None:
+    from fwrouter_api.services.artifacts import MAX_CORE_MANIFEST_BYTES, decode_artifact_json, read_regular_artifact
+
+    loaded = decode_artifact_json(read_regular_artifact(path, maximum_bytes=MAX_CORE_MANIFEST_BYTES))
+    return loaded if isinstance(loaded, dict) else None
+
+
 def _read_effective_rules_artifact_uncached() -> dict[str, Any] | None:
     paths = get_settings().paths
     candidates = (
@@ -216,14 +228,13 @@ def _read_effective_rules_artifact_uncached() -> dict[str, Any] | None:
         paths.state_dir / "last-good" / "rules" / "effective-rules.json",
     )
     for path in candidates:
-        if not path.exists():
-            continue
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            return _read_policy_artifact(path)
+        except FileNotFoundError:
             continue
-        if isinstance(loaded, dict):
-            return loaded
+        except (OSError, ValueError):
+            # A present but invalid current policy cannot authorize a rollback.
+            return None
     return None
 
 
@@ -240,13 +251,10 @@ def read_effective_rules_artifact(*, fresh: bool = False) -> dict[str, Any] | No
 
 def _read_applied_manifest_uncached() -> dict[str, Any] | None:
     path = get_settings().paths.generated_dir / "dataplane" / "applied-manifest.json"
-    if not path.exists():
-        return None
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        return _read_policy_artifact(path)
+    except (OSError, ValueError):
         return None
-    return loaded if isinstance(loaded, dict) else None
 
 
 def read_applied_manifest() -> dict[str, Any] | None:
@@ -258,8 +266,9 @@ def read_applied_manifest() -> dict[str, Any] | None:
 
 
 def _bool_chain_map(required_chains: dict[str, Any] | None) -> dict[str, bool]:
-    chain_map = required_chains or {}
-    return {str(key): bool(value) for key, value in chain_map.items()}
+    if not isinstance(required_chains, dict):
+        return {}
+    return {str(key): value is True for key, value in required_chains.items()}
 
 
 def _mihomo_health() -> MihomoHealth:
@@ -272,15 +281,11 @@ def _mihomo_health() -> MihomoHealth:
 def _mihomo_health_uncached() -> MihomoHealth:
     try:
         return DEFAULT_MIHOMO_ADAPTER.health()
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError):
         return MihomoHealth(
-            runtime_state=MihomoRuntimeState.FAILED,
+            runtime_state=MihomoRuntimeState.UNKNOWN,
             message="Mihomo health probe failed.",
-            details={
-                "adapter": "http",
-                "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
-                "error_message": str(exc),
-            },
+            details={"adapter": "http", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
         )
 
 
@@ -327,7 +332,8 @@ def _collapse_network_values(values: list[str], *, version: int) -> list[str]:
 
 def _load_custom_proxy_protected_networks() -> tuple[list[str], list[str]]:
     try:
-        with db_session() as connection:
+        # A render on a prepared database must not switch its journal to WAL.
+        with readonly_db_session_scope(), db_session() as connection:
             rows = connection.execute(
                 """
                 SELECT host
@@ -423,7 +429,18 @@ def build_global_preflight(
     normalized_routing = routing or {}
     mode = _routing_mode_from_manifest(normalized_routing)
     rules_artifact = effective_rules_artifact if effective_rules_artifact is not None else read_effective_rules_artifact()
-    resolved_mihomo_health = mihomo_health or _mihomo_health()
+    vpn_module = _module_state("vpn")
+    vpn_runtime_adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
+    managed = is_managed_mihomo_health_registration(registration)
+    if not managed or (vpn_module and vpn_module.get("lifecycle_mode") in {"none", "external"}):
+        # A previous managed controller may still be reachable after handoff.
+        # Only the selected external contour can establish readiness now.
+        resolved_mihomo_health = MihomoHealth(
+            runtime_state=MihomoRuntimeState.NOT_CONFIGURED,
+            message="Managed Mihomo does not own this VPN lifecycle.",
+        )
+    else:
+        resolved_mihomo_health = mihomo_health or _mihomo_health()
     required_chains = _bool_chain_map((check_details or {}).get("required_chains"))
     mihomo_details = _details_dict(resolved_mihomo_health.details)
     vpn_udp_policy = _details_dict(mihomo_details.get("vpn_udp_policy"))
@@ -480,10 +497,9 @@ def build_global_preflight(
         and domain_selective.get("explicit_proxy_preserved", True)
         and transparent_vpn.get("isolated_from_explicit_proxy", True)
     )
-    vpn_runtime_adapter = active_vpn_dataplane_adapter()
     external_vpn_contour = (
         _details_dict(vpn_runtime_adapter.get("contour"))
-        if vpn_runtime_adapter.get("adapter_id") == "external_vpn_module"
+        if is_external_vpn_registration(registration)
         and bool(vpn_runtime_adapter.get("ready"))
         else None
     )
@@ -500,7 +516,11 @@ def build_global_preflight(
         explicit_proxy_preserved = True
     transparent_contour_invalid = transparent_contour_required and not transparent_contour_complete
     vpn_adapter_name = str(vpn_runtime_adapter.get("adapter_id") or "mihomo")
-    vpn_adapter_source = external_vpn_contour or _details_dict(vpn_runtime_adapter.get("source")) or {"kind": "managed", "module": "mihomo"}
+    # A custom descriptor can contain private endpoints. Do not copy its
+    # raw source into preflight, the generated manifest, or diagnostics.
+    vpn_adapter_source = external_vpn_contour or (
+        {"kind": "managed", "module": "mihomo"} if managed else {"kind": "runtime_adapter"}
+    )
     profile = build_dataplane_profile(
         redir_port=redir_port,
         tproxy_port=tproxy_port,
@@ -526,11 +546,12 @@ def build_global_preflight(
     vpn_contract = _details_dict(profile.get("vpn_routing_contract"))
 
     direct_missing: list[str] = []
-    if required_chains and not all(required_chains.values()):
+    if check_details is not None and "required_chains" in check_details and (
+        not required_chains or not all(required_chains.values())
+    ):
         direct_missing.append(MISSING_OWNED_TABLE)
 
     vpn_missing: list[str] = []
-    vpn_module = _module_state("vpn")
     if vpn_module and str(vpn_module.get("desired_state") or "") != "enabled":
         vpn_missing.append(MISSING_VPN_MODULE_ENABLED)
 
@@ -833,23 +854,17 @@ def build_applied_runtime_enforcement(
         "selective": bool(resolved_preflight["can_enforce_global_selective"]),
         "vpn": bool(resolved_preflight["can_enforce_global_vpn"]),
     }
-    active_mode_matches_intent = True
+    from fwrouter_api.services.dataplane_live import live_mode_matches_intent
+
+    active_mode_matches_intent = live_mode_matches_intent(
+        expected_mode=mode, expected_selective_default=selective_default, probe=live_mode_probe,
+    )
     live_mode = None
     live_selective_default = None
-
     if isinstance(live_mode_probe, dict):
         live_mode = str(live_mode_probe.get("mode") or "unknown").lower()
-        live_selective_default = str(
-            live_mode_probe.get("selective_default") or "direct"
-        ).lower()
-        active_mode_matches_intent = (
-            bool(live_mode_probe.get("ok"))
-            and live_mode == mode
-            and (
-                mode != "selective"
-                or live_selective_default == selective_default
-            )
-        )
+        if live_mode_probe.get("selective_default") in ("direct", "vpn"):
+            live_selective_default = live_mode_probe["selective_default"]
 
     if not active_mode_matches_intent:
         return {
@@ -976,13 +991,19 @@ def validate_global_mode_request(
     if normalized_mode == "selective":
         if resolved_preflight["can_enforce_global_selective"]:
             return {"ok": True, "mode": normalized_mode, "preflight": resolved_preflight}
+        missing = resolved_preflight["missing_by_mode"]["selective"]
         return {
             "ok": False,
             "mode": normalized_mode,
             "stage": "preflight",
             "code": "SELECTIVE_ENFORCEMENT_NOT_READY",
-            "message": "Selective enforcement is not ready because the effective rules artifact or owned-table foundation is missing.",
-            "missing": resolved_preflight["missing_by_mode"]["selective"],
+            "message": (
+                "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+                if missing == [MISSING_DNSMASQ_DOMAIN_SELECTIVE]
+                else "Selective enforcement is not ready because the effective rules artifact "
+                "or owned-table foundation is missing."
+            ),
+            "missing": missing,
             "preflight": resolved_preflight,
         }
 

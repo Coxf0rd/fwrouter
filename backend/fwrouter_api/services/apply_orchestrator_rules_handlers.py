@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from fwrouter_api.adapters.xray_common import xray_writer_guard
 from fwrouter_api.services.apply_orchestrator_constants import (
     INTENT_APPLY_MANUAL_RULES as INTENT_APPLY_MANUAL_RULES,
 )
@@ -27,6 +28,7 @@ from fwrouter_api.services.rules import (
     prepare_manual_rules_candidate as prepare_manual_rules_candidate,
     validate_manual_rules as validate_manual_rules,
 )
+from fwrouter_api.services.rules_state_files import ManualDraftConflict
 from fwrouter_api.services.subject_policy import (
     get_routing_snapshot as get_routing_snapshot,
 )
@@ -34,12 +36,20 @@ from fwrouter_api.services.subject_policy import (
 
 
 
-
+@xray_writer_guard()
 def _execute_apply_manual_rules(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     job_id = str(job["job_id"])
+    texts = get_manual_rules_texts()
+    if payload.get("draft_version") != texts["draft_version"]:
+        # Do not mark the rules owner running/failed over a more recent Save.
+        return _build_failure_result(
+            intent=INTENT_APPLY_MANUAL_RULES, job_id=job_id,
+            requested_by=str(job.get("requested_by") or "api"), stage="validate",
+            code=ManualDraftConflict.code, message=ManualDraftConflict.message,
+        )
     mark_rules_job_running(job_id=job_id, update_type="manual_apply")
     try:
-        return _execute_apply_manual_rules_running(job, payload)
+        return _execute_apply_manual_rules_running(job, texts)
     except Exception as exc:
         # The job manager owns the terminal job failure. Persist its matching
         # rules-domain failure here, before allowing that original exception
@@ -56,12 +66,11 @@ def _execute_apply_manual_rules(job: dict[str, Any], payload: dict[str, Any]) ->
         raise
 
 
-def _execute_apply_manual_rules_running(job: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    del payload
+def _execute_apply_manual_rules_running(job: dict[str, Any], texts: dict[str, Any]) -> dict[str, Any]:
     requested_by = str(job.get("requested_by") or "api")
     job_id = str(job["job_id"])
-    previous_active_text = str(get_manual_rules_texts().get("active_text") or "")
-    candidate = prepare_manual_rules_candidate(job_id=job_id)
+    previous_active_text = texts["active_text"]
+    candidate = prepare_manual_rules_candidate(job_id=job_id, texts=texts)
     validation = candidate["manual_validation"]
 
     if not validation["valid"]:

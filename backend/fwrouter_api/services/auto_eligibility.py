@@ -19,11 +19,11 @@ def is_auto_eligible(
     vpn_auto_priority: Any,
     inventory_state: Any = "active",
     manually_deleted_at: Any = "",
-    provider_managed_legacy: Any = False,
+    provider_managed: Any = False,
     provider_internal_member: Any = False,
 ) -> bool:
     return (
-        not provider_managed_legacy
+        not provider_managed
         and not provider_internal_member
         and bool(vpn_auto)
         and auto_priority(vpn_auto_priority) >= 0
@@ -39,7 +39,7 @@ def auto_eligible_sql(
     respect_exclusive: bool = True,
 ) -> str:
     base = (
-        f"NOT ({provider_managed_legacy_sql(server_alias)} OR {provider_internal_member_sql(server_alias)}) "
+        f"NOT ({provider_managed_sql(server_alias)} OR {provider_internal_member_sql(server_alias)}) "
         f"AND {server_alias}.inventory_state = 'active' "
         f"AND COALESCE({preferences_alias}.vpn_auto, 0) = 1 "
         f"AND COALESCE({preferences_alias}.vpn_auto_priority, 0) >= 0 "
@@ -133,7 +133,7 @@ def source_refs_sql(server_alias: str = "s") -> str:
         FROM ({source_memberships_sql(server_alias)}) membership"""
 
 
-def provider_managed_legacy_sql(server_alias: str = "s") -> str:
+def provider_managed_sql(server_alias: str = "s") -> str:
     """Source intent masks retained entries, without disabling active shared owners."""
     return f"""EXISTS (
         SELECT 1 FROM ({source_memberships_sql(server_alias)}) pm

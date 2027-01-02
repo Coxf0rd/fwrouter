@@ -504,14 +504,17 @@ def test_exact_event_lookup_reads_sqlite_event_outside_recent_window() -> None:
             """INSERT INTO operational_logs (event_id, level, event_type, message, details_json, created_at)
                VALUES (NULL, 'warning', 'legacy_runtime_failed', 'Old legacy failure', '{}', '2019-01-01 00:00:00')"""
         )
-    legacy = next(
+    from fwrouter_api.services.event_history import upgrade_event_history
+
+    assert upgrade_event_history()["updated"] == 1
+    migrated = next(
         item for item in list_recent_events(event_category="operational")["operational"]
         if item["event_type"] == "legacy_runtime_failed"
     )
-    recovered_legacy = client.get(f"/api/v2/events/{legacy['event_id']}").json()
-    assert recovered_legacy["found"] is True
-    assert recovered_legacy["event"]["event_id"] == legacy["event_id"]
-    assert recovered_legacy["event"]["details"]["record_source"] == "operational_sqlite"
+    recovered = client.get(f"/api/v2/events/{migrated['event_id']}").json()
+    assert recovered["found"] is True
+    assert recovered["event"]["event_id"] == migrated["event_id"]
+    assert recovered["event"]["details"]["record_source"] == "operational_sqlite"
 
 
 def test_exact_event_lookup_reads_technical_jsonl_and_legacy_deterministic_id() -> None:

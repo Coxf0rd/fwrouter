@@ -47,14 +47,25 @@ def prime_runtime_read_models_async(*, include_global_profiles: bool = True) -> 
     with _PREWARM_LOCK:
         if _PREWARM_RUNNING or _PREWARM_STOP.is_set():
             return False
-        _PREWARM_RUNNING = True
-        _PREWARM_THREAD = Thread(
+        worker = Thread(
             target=_prewarm_worker,
             kwargs={"include_global_profiles": include_global_profiles},
             name="fwrouter-runtime-prewarm",
             daemon=True,
         )
-        _PREWARM_THREAD.start()
+        _PREWARM_RUNNING = True
+        _PREWARM_THREAD = worker
+        try:
+            worker.start()
+        except Exception:
+            if worker.is_alive():
+                # Keep the started owner available for cooperative shutdown.
+                _PREWARM_STOP.set()
+            else:
+                # An unstarted handle cannot be joined by lifespan cleanup.
+                _PREWARM_THREAD = None
+                _PREWARM_RUNNING = False
+            raise
     return True
 
 

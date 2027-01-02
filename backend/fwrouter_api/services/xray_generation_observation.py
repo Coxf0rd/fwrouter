@@ -16,6 +16,7 @@ from typing import Any
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services import xray_generation_fingerprint as _xray_generation_fingerprint
+from fwrouter_api.services.core_native_proof import collect_core_native_proof
 from fwrouter_api.services.xray_common import _xray_adapter
 
 FIXED_ROUTING_FIELDS = (
@@ -33,12 +34,12 @@ __all__ = [
     "fixed_routing_projection",
     "fixed_routing_snapshot_matches",
     "generation_source_fingerprint",
-    "legacy_admission_source_fingerprint",
-    "legacy_core_runtime_fingerprint",
-    "legacy_core_runtime_snapshot",
-    "legacy_core_unavailable_reason",
-    "legacy_runtime_fence_facts",
-    "legacy_runtime_fences_match",
+    "generation_admission_source_fingerprint",
+    "generation_core_runtime_fingerprint",
+    "generation_core_runtime_snapshot",
+    "generation_core_unavailable_reason",
+    "generation_runtime_fence_facts",
+    "generation_runtime_fences_match",
     "ordinary_fixed_checkpoint_context_matches",
     "ordinary_fixed_context_matches",
     "verify_generation_selection",
@@ -51,34 +52,34 @@ def generation_source_fingerprint(connection: sqlite3.Connection | None = None) 
         return _xray_generation_fingerprint.source_projection_sha256(sources)
     return _xray_generation_fingerprint.generation_source_fingerprint(connection)
 
-def legacy_admission_source_fingerprint(connection: sqlite3.Connection | None = None) -> str:
+def generation_admission_source_fingerprint(connection: sqlite3.Connection | None = None) -> str:
     """Proof-only extension of the historical generation source fence."""
     if connection is None:
         with db_session() as active:
-            values = _xray_generation_fingerprint.legacy_admission_source_projection(
+            values = _xray_generation_fingerprint.generation_admission_source_projection(
                 active, generation_fingerprint=_generation_source_fingerprint,
             )
         return _xray_generation_fingerprint.source_projection_sha256(values)
-    return _xray_generation_fingerprint.legacy_admission_source_fingerprint(
+    return _xray_generation_fingerprint.generation_admission_source_fingerprint(
         connection, generation_fingerprint=_generation_source_fingerprint,
     )
 
-def legacy_core_runtime_snapshot(connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+def generation_core_runtime_snapshot(connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     """Capture Core/module apply observations for one fresh proof attempt only."""
     if connection is None:
         with db_session() as active:
-            return _xray_generation_fingerprint.legacy_admission_core_runtime_snapshot(active)
-    return _xray_generation_fingerprint.legacy_admission_core_runtime_snapshot(connection)
+            return _xray_generation_fingerprint.generation_admission_core_runtime_snapshot(active)
+    return _xray_generation_fingerprint.generation_admission_core_runtime_snapshot(connection)
 
-def legacy_core_runtime_fingerprint(connection: sqlite3.Connection | None = None) -> str:
-    snapshot = _legacy_admission_core_runtime_snapshot(connection)
-    return _xray_generation_fingerprint.legacy_admission_core_runtime_fingerprint(snapshot)
+def generation_core_runtime_fingerprint(connection: sqlite3.Connection | None = None) -> str:
+    snapshot = _generation_admission_core_runtime_snapshot(connection)
+    return _xray_generation_fingerprint.generation_admission_core_runtime_fingerprint(snapshot)
 
-def legacy_core_unavailable_reason(connection: sqlite3.Connection | None = None) -> str | None:
+def generation_core_unavailable_reason(connection: sqlite3.Connection | None = None) -> str | None:
     """Reject bypass, incomplete Core apply state, or an active apply owner."""
     if connection is None:
         with db_session() as active:
-            return _legacy_admission_core_unavailable_reason(active)
+            return _generation_admission_core_unavailable_reason(active)
     bypass_row = connection.execute(
         "SELECT value_json FROM settings WHERE key='core.bypass'",
     ).fetchone()
@@ -131,121 +132,7 @@ def legacy_core_unavailable_reason(connection: sqlite3.Connection | None = None)
             return "core_apply_inflight"
     return None
 
-def collect_core_native_proof() -> dict[str, Any]:
-    """Prove the currently-owned Core apply and its live enforcement mode.
-
-    This is a read-only proof collector. It refreshes only existing short-lived
-    readback cache keys and never invokes the Core apply owner.
-    """
-    from fwrouter_api.services import dataplane_global, dataplane_live, dataplane_status
-    from fwrouter_api.services.live_probe_cache import get_live_probe_cache
-    from fwrouter_api.services.core_intent import read_core_runtime_context
-
-    try:
-        runtime_context_before = read_core_runtime_context()
-        if runtime_context_before is None:
-            return {"ok": False, "reason": "core_runtime_context_unavailable"}
-        manifest = get_live_probe_cache(
-            "dataplane_global.applied_manifest", ttl_seconds=5.0,
-            loader=dataplane_global._read_applied_manifest_uncached, force_refresh=True,
-        )
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("plan_id"), str):
-            return {"ok": False, "reason": "core_applied_manifest_unavailable"}
-        manifest_apply_id = manifest["plan_id"]
-        if not manifest_apply_id or (
-            "apply_id" in manifest and manifest.get("apply_id") != manifest_apply_id
-        ):
-            return {"ok": False, "reason": "core_applied_manifest_unavailable"}
-        with db_session() as connection:
-            routing_row = connection.execute(
-                "SELECT desired_mode, applied_mode, selective_default, server_mode, "
-                "desired_fixed_server_id, applied_fixed_server_id, fixed_server_until, "
-                "active_auto_server_id, apply_state FROM routing_global_state WHERE id=1",
-            ).fetchone()
-            owned_apply = connection.execute(
-                "SELECT status, core_intent_revision FROM apply_versions WHERE apply_id=?", (manifest_apply_id,),
-            ).fetchone()
-            latest_apply = connection.execute(
-                "SELECT apply_id, status, core_intent_revision FROM apply_versions ORDER BY created_at DESC, apply_id DESC LIMIT 1",
-            ).fetchone()
-            from fwrouter_api.services.core_intent import read_core_intent_revision
-            try:
-                core_revision = read_core_intent_revision(connection)
-            except ValueError:
-                return {"ok": False, "reason": "core_intent_revision_unverifiable"}
-            routing = dict(routing_row) if routing_row is not None else None
-        if routing is None or routing["apply_state"] != "clean":
-            return {"ok": False, "reason": "core_routing_state_unverified"}
-        if (
-            owned_apply is None or owned_apply["status"] != "applied"
-            or latest_apply is None or latest_apply["status"] != "applied"
-            or str(latest_apply["apply_id"]) != manifest_apply_id
-            or latest_apply["core_intent_revision"] != core_revision
-            or owned_apply["core_intent_revision"] != core_revision
-        ):
-            return {"ok": False, "reason": "core_applied_generation_unowned"}
-        manifest_routing = manifest.get("routing_global_state")
-        if not isinstance(manifest_routing, dict):
-            return {"ok": False, "reason": "core_applied_routing_unavailable"}
-        routing_keys = (
-            "desired_mode", "applied_mode", "selective_default", "server_mode",
-            "desired_fixed_server_id", "applied_fixed_server_id", "fixed_server_until",
-            "active_auto_server_id",
-        )
-        if any(
-            str(manifest_routing.get(key) or "") != str(routing.get(key) or "")
-            for key in routing_keys
-        ):
-            return {"ok": False, "reason": "core_applied_routing_mismatch"}
-        mode = str(routing.get("desired_mode") or "").strip().lower()
-        if mode not in {"direct", "selective", "vpn"} or routing.get("applied_mode") != mode:
-            return {"ok": False, "reason": "core_routing_mode_unverified"}
-
-        payload = dataplane_status._read_live_dataplane_payload()
-        if not dataplane_status._live_owned_table_ready(payload):
-            return {"ok": False, "reason": "core_live_dataplane_unready"}
-        # Refresh the existing active-mode probe explicitly; runtime enforcement
-        # consumes this freshly populated cache entry along with the payload.
-        get_live_probe_cache(
-            "dataplane_live.global_mode", ttl_seconds=2.0,
-            loader=dataplane_live._probe_live_global_mode_uncached, force_refresh=True,
-        )
-        enforcement = dataplane_status.build_runtime_enforcement_state(live_payload=payload)
-        expected_levels = {
-            "direct": "global_direct_enforced",
-            "selective": "global_selective_enforced",
-            "vpn": "global_vpn_enforced",
-        }
-        if (
-            not isinstance(enforcement, dict)
-            or enforcement.get("enforcement_level") != expected_levels[mode]
-            or enforcement.get("traffic_enforcement_guaranteed") is not True
-            or enforcement.get("active_mode_matches_intent") is not True
-            or str(enforcement.get("live_global_mode") or "").strip().lower() != mode
-            or enforcement.get("bypass_active") is True
-        ):
-            return {"ok": False, "reason": "core_native_enforcement_unproven"}
-        manifest_hash = hashlib.sha256(
-            json.dumps(manifest, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
-        ).hexdigest()
-        runtime_context_after = read_core_runtime_context()
-        if runtime_context_after is None or runtime_context_after != runtime_context_before:
-            return {"ok": False, "reason": "core_runtime_context_changed"}
-        return {
-            "ok": True,
-            "apply_id": manifest_apply_id,
-            "manifest_hash": manifest_hash,
-            "enforcement_level": enforcement["enforcement_level"],
-            "traffic_enforcement_guaranteed": True,
-            "active_mode_matches_intent": True,
-            "live_global_mode": mode,
-            "live_selective_default": enforcement.get("live_selective_default"),
-            "runtime_context": runtime_context_after,
-        }
-    except Exception:
-        return {"ok": False, "reason": "core_native_readback_unavailable"}
-
-def legacy_runtime_fence_facts(admission: Any) -> dict[str, bool]:
+def generation_runtime_fence_facts(admission: Any) -> dict[str, bool]:
     """Return closed-vocabulary runtime fence facts from one fresh readback pass."""
     facts = {
         "xray_incarnation_match": False,
@@ -270,8 +157,8 @@ def legacy_runtime_fence_facts(admission: Any) -> dict[str, bool]:
         from fwrouter_api.services.mihomo_reconcile_fingerprint import current_mihomo_input_fingerprint
         from fwrouter_api.services.mihomo_runtime import get_mihomo_runtime_incarnation
         with db_session() as connection:
-            core_fingerprint = _legacy_admission_core_runtime_fingerprint(connection)
-            core_unavailable = _legacy_admission_core_unavailable_reason(connection)
+            core_fingerprint = _generation_admission_core_runtime_fingerprint(connection)
+            core_unavailable = _generation_admission_core_unavailable_reason(connection)
         xray_sha = hashlib.sha256(Path(adapter.config_path).read_bytes()).hexdigest()
         mihomo_path = Path(mihomo_config._resolved_base_config_path())
         mihomo_sha = hash_mihomo_yaml_file(mihomo_path)
@@ -281,7 +168,7 @@ def legacy_runtime_fence_facts(admission: Any) -> dict[str, bool]:
         # Keep the historical no-argument path for ordinary callers/adapters;
         # only an explicitly captured fixed projection is passed positionally.
         fingerprint = current_mihomo_input_fingerprint(routing_snapshot) if isinstance(routing_snapshot, dict) else current_mihomo_input_fingerprint()
-        core_native = _collect_legacy_admission_core_native_proof()
+        core_native = _collect_generation_admission_core_native_proof()
         xray_incarnation_reader = getattr(adapter, "get_runtime_incarnation", None)
         xray_config_reader = getattr(adapter, "get_runtime_config_sha256", None)
         facts.update({
@@ -333,7 +220,7 @@ def legacy_runtime_fence_facts(admission: Any) -> dict[str, bool]:
         return facts
     return facts
 
-def legacy_runtime_fences_match(admission: Any) -> bool:
+def generation_runtime_fences_match(admission: Any) -> bool:
     """Check live native incarnation/config fences immediately before promotion."""
     required = {
         "xray_incarnation_match", "xray_runtime_config_match", "xray_active_config_match",
@@ -342,7 +229,7 @@ def legacy_runtime_fences_match(admission: Any) -> bool:
         "core_runtime_fingerprint_match", "core_state_available", "core_native_proof_ok",
         "core_manifest_match", "core_apply_id_match", "core_enforcement_match", "core_live_mode_match",
     }
-    facts = _legacy_admission_runtime_fence_facts(admission)
+    facts = _generation_admission_runtime_fence_facts(admission)
     return set(facts) == required and all(facts.get(key) is True for key in required)
 
 def fixed_routing_projection(routing: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -400,7 +287,7 @@ def fixed_routing_snapshot_matches(
                     != tuple(workflow.get("core_snapshot") or ())
                 or core_revision != workflow.get("core_revision")):
             return False
-        core_proof = _collect_legacy_admission_core_native_proof()
+        core_proof = _collect_generation_admission_core_native_proof()
         return bool(
             isinstance(pending, dict) and pending.get("pending") is True
             and pending.get("revision") == workflow_revision
@@ -439,13 +326,13 @@ def capture_ordinary_fixed_context() -> tuple[dict[str, Any] | None, str | None]
                 "SELECT fixed_server_until IS NOT NULL AND datetime(fixed_server_until) > CURRENT_TIMESTAMP "
                 "FROM routing_global_state WHERE id=1",
             ).fetchone()
-            core_unavailable = _legacy_admission_core_unavailable_reason(connection)
+            core_unavailable = _generation_admission_core_unavailable_reason(connection)
         if ttl_valid is None or not bool(ttl_valid[0]):
             return None, "fixed_server_ttl_unverified"
         if core_unavailable is not None:
             return None, core_unavailable
-        core_runtime_fingerprint = _legacy_admission_core_runtime_fingerprint()
-        core_proof = _collect_legacy_admission_core_native_proof()
+        core_runtime_fingerprint = _generation_admission_core_runtime_fingerprint()
+        core_proof = _collect_generation_admission_core_native_proof()
         if core_proof.get("ok") is not True:
             return None, str(core_proof.get("reason") or "core_native_enforcement_unproven")
         selection_after_proof = _capture_generation_auto_selection()
@@ -454,8 +341,8 @@ def capture_ordinary_fixed_context() -> tuple[dict[str, Any] | None, str | None]
                 "SELECT fixed_server_until IS NOT NULL AND datetime(fixed_server_until) > CURRENT_TIMESTAMP "
                 "FROM routing_global_state WHERE id=1",
             ).fetchone()
-            core_after_proof = _legacy_admission_core_unavailable_reason(connection)
-            core_runtime_after_proof = _legacy_admission_core_runtime_fingerprint(connection)
+            core_after_proof = _generation_admission_core_unavailable_reason(connection)
+            core_runtime_after_proof = _generation_admission_core_runtime_fingerprint(connection)
         if (
             selection_after_proof != selection
             or ttl_after_proof is None or not bool(ttl_after_proof[0])
@@ -505,8 +392,8 @@ def ordinary_fixed_context_matches(
             return False
         with db_session() as connection:
             if (
-                _legacy_admission_core_unavailable_reason(connection) is not None
-                or _legacy_admission_core_runtime_fingerprint(connection)
+                _generation_admission_core_unavailable_reason(connection) is not None
+                or _generation_admission_core_runtime_fingerprint(connection)
                 != context.get("core_runtime_fingerprint")
             ):
                 return False
@@ -516,7 +403,7 @@ def ordinary_fixed_context_matches(
             ).fetchone()
             if ttl_valid is None or not bool(ttl_valid[0]):
                 return False
-        proof = _collect_legacy_admission_core_native_proof()
+        proof = _collect_generation_admission_core_native_proof()
         if proof.get("ok") is not True or not all(
             proof.get(key) == core_expected.get(key)
             for key in ("manifest_hash", "apply_id", "enforcement_level", "live_global_mode")
@@ -528,8 +415,8 @@ def ordinary_fixed_context_matches(
                 "SELECT fixed_server_until IS NOT NULL AND datetime(fixed_server_until) > CURRENT_TIMESTAMP "
                 "FROM routing_global_state WHERE id=1",
             ).fetchone()
-            core_after_proof = _legacy_admission_core_unavailable_reason(connection)
-            core_runtime_after_proof = _legacy_admission_core_runtime_fingerprint(connection)
+            core_after_proof = _generation_admission_core_unavailable_reason(connection)
+            core_runtime_after_proof = _generation_admission_core_runtime_fingerprint(connection)
         return bool(
             selection_after_proof.get("selection_revision") == revision
             and selection_after_proof.get("selection_decision_id") == selection_before.get("selection_decision_id")
@@ -610,7 +497,18 @@ def verify_generation_selection(selection: dict[str, Any] | None) -> dict[str, A
         if mode == "fixed"
         else str(state.get("active_auto_server_id") or "").strip()
     )
-    ok = bool(expected and observed and current_logical == logical_id and observed == expected)
+    # A previous Auto target may still be selected in the inactive group.
+    # Its readback cannot confirm a generation after vpn-global changed owners.
+    ok = bool(
+        mode in {"auto", "fixed"}
+        and str(current_routing.get("server_mode") or "auto").lower() == mode
+        and str(state.get("server_mode") or mode).lower() == mode
+        and (mode != "auto" or (
+            current_routing.get("active_auto_server_id") == logical_id
+            and selectors.get("vpn_global_now") == "vpn-auto"
+        ))
+        and expected and observed and current_logical == logical_id and observed == expected
+    )
     return {
         "ok": ok,
         "mode": mode,
@@ -665,11 +563,11 @@ def ordinary_fixed_checkpoint_context_matches(
     )
 
 _generation_source_fingerprint = generation_source_fingerprint
-_legacy_admission_core_runtime_snapshot = legacy_core_runtime_snapshot
-_legacy_admission_core_unavailable_reason = legacy_core_unavailable_reason
-_legacy_admission_core_runtime_fingerprint = legacy_core_runtime_fingerprint
-_collect_legacy_admission_core_native_proof = collect_core_native_proof
-_legacy_admission_runtime_fence_facts = legacy_runtime_fence_facts
+_generation_admission_core_runtime_snapshot = generation_core_runtime_snapshot
+_generation_admission_core_unavailable_reason = generation_core_unavailable_reason
+_generation_admission_core_runtime_fingerprint = generation_core_runtime_fingerprint
+_collect_generation_admission_core_native_proof = collect_core_native_proof
+_generation_admission_runtime_fence_facts = generation_runtime_fence_facts
 _fixed_xray_routing_projection = fixed_routing_projection
 _fixed_xray_routing_snapshot_matches = fixed_routing_snapshot_matches
 _ordinary_fixed_xray_context_matches = ordinary_fixed_context_matches

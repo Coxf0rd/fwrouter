@@ -49,13 +49,6 @@ def _admit(request: Request) -> SecureEventIdentity:
     if len(origins) > 1:
         raise SecureEventAdmissionError("EVENTS_ORIGIN_INVALID", 403)
     try:
-        mode, policy = registry.selector_mode()
-    except registry.RegistryError as exc:
-        raise SecureEventAdmissionError("EVENTS_AUTH_CONFIG_UNAVAILABLE", 503) from exc
-    if mode != "registry":
-        # This endpoint never accepts the legacy presentation verifier.
-        raise SecureEventAdmissionError("EVENTS_AUTH_CONFIG_UNAVAILABLE", 503)
-    try:
         identity = registry.authenticate(match.group(1))
     except registry.RegistryError as exc:
         if exc.code == "API_CLIENT_CREDENTIAL_INVALID":
@@ -72,7 +65,7 @@ def _admit(request: Request) -> SecureEventIdentity:
     if origins:
         try:
             origin = origins[0].decode("ascii")
-            expected_origin = policy["canonical_origin"]
+            expected_origin = identity["canonical_origin"]
             expected_host = urlsplit(expected_origin).netloc.encode("ascii")
         except (UnicodeDecodeError, UnicodeEncodeError, KeyError, ValueError) as exc:
             raise SecureEventAdmissionError("EVENTS_ORIGIN_INVALID", 403) from exc
@@ -85,6 +78,12 @@ def _admit(request: Request) -> SecureEventIdentity:
         if (len(hosts) != 1 or hosts[0] != LOCAL_AUTHORITY.encode("ascii")
                 or not isinstance(peer, (tuple, list)) or not peer or peer[0] != "127.0.0.1"):
             raise SecureEventAdmissionError("EVENTS_ORIGIN_REQUIRED", 403)
+    try:
+        registry.admit_client_request(identity["client_id"])
+    except registry.RegistryError as exc:
+        status = 429 if exc.code == "API_CLIENT_RATE_LIMITED" else 503
+        code = exc.code if status == 429 else "EVENTS_AUTH_CONFIG_UNAVAILABLE"
+        raise SecureEventAdmissionError(code, status) from exc
     return SecureEventIdentity(
         client_id=identity["client_id"], credential_id=identity["credential_id"],
         kind=kind, display_tag=identity["display_tag"], policy_revision=identity["policy_revision"],
@@ -94,12 +93,11 @@ def _admit(request: Request) -> SecureEventIdentity:
 @contextmanager
 def secure_event_read_admission(request: Request) -> Iterator[SecureEventIdentity]:
     """Hold the same registry policy lease through read and response construction."""
-    with registry.trusted_uid_context(registry._trusted_uid()):
-        try:
-            lease_fd = registry._lock(False)
-        except (OSError, registry.RegistryError) as exc:
-            raise SecureEventAdmissionError("EVENTS_AUTH_CONFIG_UNAVAILABLE", 503) from exc
-        try:
-            yield _admit(request)
-        finally:
-            registry._unlock(lease_fd)
+    try:
+        lease_fd = registry._lock(False)
+    except (OSError, registry.RegistryError) as exc:
+        raise SecureEventAdmissionError("EVENTS_AUTH_CONFIG_UNAVAILABLE", 503) from exc
+    try:
+        yield _admit(request)
+    finally:
+        registry._unlock(lease_fd)

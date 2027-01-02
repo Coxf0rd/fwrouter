@@ -22,7 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = REPO_ROOT / "knowledge/audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.json"
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 # An authority edit requires an explicit test/reference review, not just regenerating JSON.
-REVIEWED_AUTHORITY_SHA256 = "29f03630c2fd8992f01b452481980139640a670f6d612f062f0dfae15d611254"
+# Both period handlers are management-only reads. The UI projection accepts
+# opaque client IDs, and neither handler admits cross-site browser requests.
+REVIEWED_AUTHORITY_SHA256 = "0644651bc806e1a6f34ae94fbed7d1c4e7fced4992e0762f7ae0c2f70d794a14"
 AUTHORITY_PROJECTION_FIELDS = (
     "order", "path", "methods", "handler", "handler_source_sha256", "include_in_schema",
     "route_kind", "authority_class", "admission_contract", "application_dependencies", "dependencies",
@@ -257,13 +259,33 @@ def _validate_inventory_document(document: dict[str, Any]) -> None:
             "framework_documentation", "trusted_host_uncredentialed",
             "scoped_client_capability", "field_scoped_client_capability",
             "maintenance_import_capability", "public_subscription_capability",
-            "legacy_subscription_compatibility",
         }:
             raise InventoryError(f"route has unknown authority classification: {row['path']}")
         if not isinstance(row["admission_contract"], str) or not row["admission_contract"]:
             raise InventoryError(f"route lacks explicit admission contract: {row['path']}")
         if row["admission_contract"] not in contracts:
             raise InventoryError(f"route references unknown admission contract: {row['path']}")
+    if contracts != {row["admission_contract"] for row in routes}:
+        raise InventoryError("admission contracts must be referenced by an active route")
+    required_files = {
+        "api_client_registry_scoped": {
+            "backend/fwrouter_api/services/api_client_registry.py",
+            "backend/fwrouter_api/services/api_client_registry_admin.py",
+            "backend/fwrouter_api/services/presentation_client_list_admission.py",
+            "backend/fwrouter_api/services/secure_event_read_admission.py",
+        },
+        "public_subscription_token": {
+            "backend/fwrouter_api/routes/xray.py",
+            "backend/fwrouter_api/services/xray_subscription_service.py",
+            "backend/fwrouter_api/services/subscription_profiles.py",
+            "host/libexec/fwrouter/fwrouter-xray-sub-gateway.py",
+            "host/systemd/fwrouter-xray-sub-gateway.service",
+        },
+    }
+    files = {c["id"]: {entry["path"] for entry in c["files"]} for c in document["admission_contracts"]}
+    for contract, required in required_files.items():
+        if not required <= files.get(contract, set()):
+            raise InventoryError(f"missing reviewed admission source for {contract}")
     expected_source_files = {"backend/fwrouter_api/main.py"} | {
         member.relative_to(REPO_ROOT).as_posix()
         for member in (REPO_ROOT / "backend/fwrouter_api/routes").glob("*.py")
@@ -317,9 +339,6 @@ def _assert_protected_authority_bindings(routes: list[dict[str, Any]]) -> None:
             ("maintenance_import_capability", "maintenance_import_capability"),
         ("/s/{token}", "fwrouter_api.routes.xray:export_public_subscription_endpoint"):
             ("public_subscription_capability", "public_subscription_token"),
-        ("/api/v2/xray/clients/{client_id}/subscription.txt",
-         "fwrouter_api.routes.xray:export_xray_subscription_text_endpoint"):
-            ("legacy_subscription_compatibility", "legacy_subscription_route_no_http_auth"),
     }
     found: set[tuple[str, str]] = set()
     for row in routes:
@@ -684,7 +703,9 @@ def test_client_list_conditional_request_and_responses(schema):
     assert shape["required"] == ["show_inactive"]
     assert shape["properties"]["show_inactive"]["type"] == "boolean"
     assert shape["additionalProperties"] is False
-    assert {"400", "401", "403", "412", "413", "415", "422", "428"} <= patch["responses"].keys()
+    display = operation(schema, "/api/v2/ui/settings/display", "put")
+    assert {"429", "503"} <= display["responses"].keys()
+    assert {"400", "401", "403", "412", "413", "415", "422", "428", "429"} <= patch["responses"].keys()
 
 
 @pytest.mark.parametrize("method", ["get", "post"])
@@ -695,7 +716,7 @@ def test_secure_event_parameters_and_errors(schema, method):
         "limit", "category", "event_code", "since", "cursor",
     }
     assert ("header", "origin") in parameters(spec)
-    for status in ("400", "401", "403"):
+    for status in ("400", "401", "403", "429"):
         assert "application/json" in spec["responses"][status]["content"]
 
 
@@ -721,7 +742,7 @@ def test_transfer_and_refresh_contracts(schema):
     assert conflict["error"]["code"] == "SUBSCRIPTION_OPERATION_IN_PROGRESS"
 
 
-@pytest.mark.parametrize("path", ["/s/{token}", "/api/v2/xray/clients/{client_id}/subscription.txt"])
+@pytest.mark.parametrize("path", ["/s/{token}"])
 def test_subscription_content_is_text_or_yaml(schema, path):
     spec = operation(schema, path, "get")
     assert set(spec["responses"]["200"]["content"]) == {"text/plain", "application/yaml"}
@@ -809,7 +830,7 @@ def test_swagger_examples_match_existing_request_and_response_shapes(schema):
         response = ApiResponse.model_validate(_documented_example(media), strict=True)
         assert response.ok and required <= response.data.keys(), path
 
-    for path in ("/s/{token}", "/api/v2/xray/clients/{client_id}/subscription.txt"):
+    for path in ("/s/{token}",):
         media = operation(schema, path, "get")["responses"]["200"]["content"]
         for media_type, shape in media.items():
             value = TypeAdapter(str).validate_python(_documented_example(shape), strict=True)

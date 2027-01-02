@@ -43,7 +43,7 @@ def test_mihomo_compat_exports_and_patch_views_preserve_identity(monkeypatch) ->
         DEFAULT_TRANSPARENT_UDP_TPROXY_PORT EXPLICIT_MIXED_LISTENER_BIND
         EXPLICIT_MIXED_LISTENER_NAME EXPLICIT_MIXED_LISTENER_PORT
         FULL_VPN_REDIR_LISTENER_NAME FULL_VPN_RULE_NAME FULL_VPN_TPROXY_LISTENER_NAME
-        LEGACY_INBOUND_KEYS MIHOMO_CANDIDATE_CONFIG_PATH MIHOMO_CONTROLLER_ADDRESS
+        UNSUPPORTED_INBOUND_KEYS MIHOMO_CANDIDATE_CONFIG_PATH MIHOMO_CONTROLLER_ADDRESS
         Path SUBJECT_SELECTOR_PREFIX TRANSPARENT_BIND_ADDRESS TRANSPARENT_REDIR_LISTENER_NAME
         TRANSPARENT_TPROXY_LISTENER_NAME TRANSPARENT_TPROXY_PROXY_NAME
         TRANSPARENT_TPROXY_RULE_NAME XRAY_MIHOMO_LISTENER_PREFIX atomic_write_text
@@ -202,7 +202,7 @@ def test_candidate_validator_reads_explicit_candidate_path(monkeypatch, tmp_path
         "allow_lan_enabled": True,
         "routing_mark_value": 512,
         "expected_routing_mark_value": 512,
-        "legacy_inbound_keys_present": [],
+        "unsupported_inbound_keys_present": [],
         "mixed_listener_count": 1,
         "mixed_listener_bind": "127.0.0.1",
         "mixed_listener_port": 5201,

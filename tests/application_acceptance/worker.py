@@ -23,7 +23,7 @@ def _clean_environment() -> None:
     keep = {
         "PATH", "LANG", "LC_ALL", "TZ", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE",
         "FWROUTER_STATE_DIR", "FWROUTER_ENVIRONMENT", "FWROUTER_STARTUP_TASKS_ENABLED",
-        "FWROUTER_STARTUP_RECOVERY_ENABLED",
+        "FWROUTER_STARTUP_RECOVERY_ENABLED", "FWROUTER_ACCEPTANCE_RESCUE_INDEX",
         "FWROUTER_ACCEPTANCE_RPC_SOCKET", "FWROUTER_ACCEPTANCE_PROFILE",
         "FWROUTER_ACCEPTANCE_PROVIDER_BASE_URL",
         "FWROUTER_ACCEPTANCE_MIHOMO_PROBE_URL", "FWROUTER_ACCEPTANCE_MIHOMO_PROBE_PORT",
@@ -43,7 +43,7 @@ def _clean_environment() -> None:
 
 _PACKET_DNSMASQ_LOCK = threading.RLock()
 _PACKET_DNSMASQ_STATE: dict[str, Any] = {}
-_LEGACY_ADMISSION_MUTATION_LOCK = threading.RLock()
+_GENERATION_ADMISSION_MUTATION_LOCK = threading.RLock()
 
 
 def _packet_dns_effective_artifact_observation() -> dict[str, Any]:
@@ -187,8 +187,7 @@ def _dnsmasq_diagnostic_tail(runtime: Any) -> str | None:
     return text.encode("utf-8", "replace")[-512:].decode("utf-8", "replace")
 
 
-def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool = False) -> dict[str, Any]:
-    """Use production DNS generation with owned paths and the pinned real daemon."""
+def _require_packet_router(profile: dict[str, Any]) -> None:
     if (os.environ.get("FWROUTER_ENVIRONMENT") != "test"
             or os.environ.get("FWROUTER_APPLICATION_ACCEPTANCE_ROOT") != "/tmp/fwrouter-application-acceptance"
             or profile.get("profile") != "hosted-kernel-packet" or os.geteuid() != 0):
@@ -201,6 +200,67 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
             or hashlib.sha256(str(os.stat("/proc/self/ns/net").st_ino).encode("ascii")).hexdigest() == host_hash):
         raise RuntimeError("packet DNS fixture refused outside the owned network namespace")
 
+def _rescue_ip(*args: str) -> bytes:
+    import subprocess
+
+    result = subprocess.run(
+        ["/usr/sbin/ip", *args], check=False, capture_output=True, timeout=3,
+        stdin=subprocess.DEVNULL, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+    )
+    if result.returncode or len(result.stdout) > 8192 or len(result.stderr) > 1024:
+        raise RuntimeError("packet rescue0 operation failed or exceeded its bounds")
+    return result.stdout
+
+
+def _rescue_index() -> int | None:
+    links = json.loads(_rescue_ip("-j", "link", "show"))
+    if not isinstance(links, list) or not all(isinstance(row, dict) for row in links):
+        raise RuntimeError("invalid packet link readback")
+    indexes = [row.get("ifindex") for row in links if row.get("ifname") == "rescue0"]
+    if not indexes:
+        return None
+    if len(indexes) != 1 or type(indexes[0]) is not int or indexes[0] <= 0:
+        raise RuntimeError("invalid packet rescue0 identity")
+    return indexes[0]
+
+
+def _verify_rescue_interface(index: int) -> None:
+    rows = json.loads(_rescue_ip("-j", "-4", "address", "show", "dev", "rescue0"))
+    if (len(rows) != 1 or rows[0].get("ifname") != "rescue0" or rows[0].get("ifindex") != index
+            or [(item.get("local"), item.get("prefixlen")) for item in rows[0]["addr_info"]]
+            != [("10.254.254.1", 32)]):
+        raise RuntimeError("packet rescue0 address or owner changed")
+
+
+def _release_packet_rescue(profile: dict[str, Any], index: int) -> None:
+    _require_packet_router(profile)
+    if _rescue_index() != index:
+        raise RuntimeError("refusing to delete a replaced packet rescue0")
+    _rescue_ip("link", "del", "dev", "rescue0")
+    if _rescue_index() is not None:
+        raise RuntimeError("owned rescue0 remained after teardown")
+
+
+def _create_packet_rescue(profile: dict[str, Any]) -> int:
+    _require_packet_router(profile)
+    if _rescue_index() is not None:
+        raise RuntimeError("refusing to adopt an existing packet rescue0")
+    _rescue_ip("link", "add", "rescue0", "type", "dummy")
+    index = _rescue_index()
+    if index is None:
+        raise RuntimeError("missing packet rescue0 after creation")
+    try:
+        _rescue_ip("address", "add", "10.254.254.1/32", "dev", "rescue0")
+        _verify_rescue_interface(index)
+    except BaseException:
+        _release_packet_rescue(profile, index)
+        raise
+    return index
+
+
+def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool = False) -> dict[str, Any]:
+    """Use production DNS generation with owned paths and the pinned real daemon."""
+    _require_packet_router(profile)
     with _PACKET_DNSMASQ_LOCK:
         current = _PACKET_DNSMASQ_STATE
         if stop:
@@ -228,37 +288,8 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
             if settings is not None:
                 settings.lan_interface_allowlist = current.get("lan_allowlist", [])
             rescue_interface_cleaned = False
-            if current.get("rescue0_owned") is True:
-                import subprocess
-
-                env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
-
-                def read_links() -> list[dict[str, Any]]:
-                    inspected = subprocess.run(
-                        ["/usr/sbin/ip", "-j", "link", "show"], check=False,
-                        capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=env,
-                    )
-                    if (inspected.returncode != 0 or len(inspected.stdout) > 8192
-                            or len(inspected.stderr) > 1024):
-                        raise RuntimeError("bounded rescue0 teardown inspection failed")
-                    try:
-                        value = json.loads(inspected.stdout)
-                    except (UnicodeError, json.JSONDecodeError) as exc:
-                        raise RuntimeError("rescue0 teardown inspection was not valid JSON") from exc
-                    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-                        raise RuntimeError("rescue0 teardown inspection returned an invalid link list")
-                    return value
-
-                if any(item.get("ifname") == "rescue0" for item in read_links()):
-                    deleted = subprocess.run(
-                        ["/usr/sbin/ip", "link", "del", "dev", "rescue0"], check=False,
-                        capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=env,
-                    )
-                    if (deleted.returncode != 0 or len(deleted.stdout) > 1024
-                            or len(deleted.stderr) > 1024):
-                        raise RuntimeError("bounded owned rescue0 teardown failed")
-                if any(item.get("ifname") == "rescue0" for item in read_links()):
-                    raise RuntimeError("owned rescue0 remained after teardown")
+            if "rescue0_owned_index" in current:
+                _release_packet_rescue(profile, current["rescue0_owned_index"])
                 rescue_interface_cleaned = True
             root = current.get("root")
             cleaned = False
@@ -336,65 +367,11 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
         config_dir = root / "dnsmasq.d"
         config_dir.mkdir(mode=0o700)
 
-        fixed_ip_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
-
-        def inspect_links() -> list[dict[str, Any]]:
-            inspected = subprocess.run(
-                ["/usr/sbin/ip", "-j", "link", "show"], check=False,
-                capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-            )
-            if (inspected.returncode != 0 or len(inspected.stdout) > 8192
-                    or len(inspected.stderr) > 1024):
-                raise RuntimeError("bounded packet rescue0 link inspection failed")
-            try:
-                value = json.loads(inspected.stdout)
-            except (UnicodeError, json.JSONDecodeError) as exc:
-                raise RuntimeError("packet rescue0 link inspection was not valid JSON") from exc
-            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-                raise RuntimeError("packet rescue0 link inspection returned an invalid link list")
-            return value
-
-        if any(item.get("ifname") == "rescue0" for item in inspect_links()):
-            raise RuntimeError("packet rescue0 already exists; refusing to adopt an unowned interface")
-        # The qualified packet namespace is exclusively owned by this fixture.
-        # Register teardown ownership before either bounded create command can fail.
-        current["rescue0_owned"] = True
-        rescue_link = subprocess.run(
-            ["/usr/sbin/ip", "link", "add", "rescue0", "type", "dummy"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_link.returncode != 0 or len(rescue_link.stdout) > 1024
-                or len(rescue_link.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 dummy creation failed")
-        rescue_address = subprocess.run(
-            ["/usr/sbin/ip", "address", "add", "10.254.254.1/32", "dev", "rescue0"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_address.returncode != 0 or len(rescue_address.stdout) > 1024
-                or len(rescue_address.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 address creation failed")
-        rescue_readback = subprocess.run(
-            ["/usr/sbin/ip", "-j", "-4", "address", "show", "dev", "rescue0"],
-            check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL, env=fixed_ip_env,
-        )
-        if (rescue_readback.returncode != 0 or len(rescue_readback.stdout) > 4096
-                or len(rescue_readback.stderr) > 1024):
-            raise RuntimeError("bounded packet rescue0 address readback failed")
-        try:
-            rescue_rows = json.loads(rescue_readback.stdout)
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("packet rescue0 address readback was not valid JSON") from exc
-        rescue_bindings = []
-        for interface in rescue_rows if isinstance(rescue_rows, list) else []:
-            if not isinstance(interface, dict):
-                continue
-            for item in interface.get("addr_info") or []:
-                if isinstance(item, dict):
-                    rescue_bindings.append(
-                        (interface.get("ifname"), item.get("local"), item.get("prefixlen"))
-                    )
-        if rescue_bindings != [("rescue0", "10.254.254.1", 32)]:
-            raise RuntimeError("packet rescue0 address readback did not match its owned /32")
+        parent_index = os.environ.get("FWROUTER_ACCEPTANCE_RESCUE_INDEX")
+        if parent_index is None:
+            current["rescue0_owned_index"] = _create_packet_rescue(profile)
+        else:
+            _verify_rescue_interface(int(parent_index))
 
         ip_result = subprocess.run(["/usr/sbin/ip", "-j", "-4", "address", "show"],
                                    check=False, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,
@@ -522,7 +499,7 @@ def _packet_dnsmasq_fixture(state: Path, profile: dict[str, Any], *, stop: bool 
                                         timeout=5, stdin=subprocess.DEVNULL,
                                         env={"PATH": "/usr/sbin:/usr/bin:/bin", "LANG": "C", "TZ": "UTC"})
         version_text = version_result.stdout.decode("ascii", "strict") if len(version_result.stdout) <= 4096 else ""
-        if version_result.returncode != 0 or not version_text.startswith("Dnsmasq version 2.90"):
+        if version_result.returncode != 0 or not version_text.startswith("Dnsmasq version 2.93-fwrouter1 "):
             raise RuntimeError("packet DNS daemon version differs from its pinned package")
         version_lines = version_text.splitlines()
         if len(version_lines) < 2 or "nftset" not in version_lines[1].split():
@@ -1139,7 +1116,7 @@ def _safe_mihomo_candidate_diff_summary(
     acceptance_root = Path(raw_acceptance_root)
     if (os.environ.get("FWROUTER_ENVIRONMENT") != "test"
             or not acceptance_root.is_absolute()
-            or not Path(candidate_path).parent.name.startswith("fwrouter-legacy-admission-")):
+            or not Path(candidate_path).parent.name.startswith("fwrouter-generation-admission-")):
         return None
 
     import yaml
@@ -3295,8 +3272,11 @@ def _install_acceptance_xray_generation_rollback_observer() -> None:
 
     def observed_publish(*, expected_mihomo_runtime: str, expected_mihomo_sha: str,
                          reconcile_reason: str, operation_id: str, owner_matches: Any,
-                         routing_snapshot: dict[str, Any] | None = None) -> bool:
+                         routing_snapshot: dict[str, Any] | None = None,
+                         read_staged_profile: Any = None) -> bool:
         routing_arguments = {"routing_snapshot": routing_snapshot} if routing_snapshot is not None else {}
+        if read_staged_profile is not None:
+            routing_arguments["read_staged_profile"] = read_staged_profile
         if not getattr(local, "rollback", False) or reconcile_reason != "xray_generation_rollback":
             return original_publish(
                 expected_mihomo_runtime=expected_mihomo_runtime,
@@ -4182,12 +4162,10 @@ def build_app(socket_path: Path):
     from fwrouter_api.services import maintenance_lifecycle_admission
     maintenance_lifecycle_admission.DEFAULT_STATE_ROOT = maintenance_root
     maintenance_lifecycle_admission._trusted_uid = os.getuid
-    # Presentation authorization remains a real verifier/file operation. Only
-    # its fixed host location and owner are retargeted in this already-qualified
-    # disposable worker, never via a production environment setting.
-    from fwrouter_api.services import presentation_client_list_admission
-    presentation_client_list_admission.VERIFIER_PATH = state / "presentation-verifier.json"
-    presentation_client_list_admission._trusted_uid = os.getuid
+    from fwrouter_api.services import api_client_registry
+    from tests.application_acceptance.http_support import registry_bindings
+    for name, binding in registry_bindings(state).items():
+        setattr(api_client_registry, name, binding)
     # If a facade was imported by an earlier qualified helper, its entrypoint
     # constant is already bound; retarget only those loaded modules.
     for module_name in ("fwrouter_api.main", "fwrouter_api.cli", "fwrouter_api_maintenance"):
@@ -4506,7 +4484,14 @@ def build_app(socket_path: Path):
         summary = {key: value[key] for key in (
             "ok", "restored", "changed", "skipped", "recovered", "recovery_required", "recovery_skipped",
             "mode_matches", "reapply_required", "reapplied", "runtime_state_repaired", "classify_probe_ok",
+            "classify_probe_skipped",
         ) if type(value.get(key)) is bool}
+        if "mode_matches" in value:
+            probe = value.get("live_probe")
+            summary["global_chain_read"] = (
+                isinstance(probe, dict) and probe.get("ok") is True
+                and isinstance(probe.get("raw_chain"), str) and bool(probe["raw_chain"].strip())
+            )
         for key in ("persisted_scoped_subjects_count", "missing_scoped_subjects_count"):
             if type(value.get(key)) is int and value[key] >= 0:
                 summary[key] = value[key]
@@ -4518,13 +4503,20 @@ def build_app(socket_path: Path):
         error_code = value.get("error_code")
         if isinstance(error_code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", error_code):
             summary["error_code"] = error_code
-        for key in ("recovery", "apply_result"):
+        for key in ("recovery", "apply_result", "vpn_global_restore", "vpn_auto_restore"):
             nested = value.get(key)
             if isinstance(nested, dict):
                 summary[key] = {field: nested[field] for field in ("ok", "error_code")
                                 if type(nested.get(field)) is bool or (
                                     field == "error_code" and isinstance(nested.get(field), str)
                                     and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", nested[field]))}
+        if value.get("reason") in (
+            "fixed_owner_pending", "fixed_routing_state_unverified", "fixed_server_ttl_unverified",
+            "fixed_generation_context_changed_during_proof", "core_apply_state_unverified",
+            "core_applied_generation_unowned", "core_native_readback_unavailable",
+            "core_native_enforcement_unproven", "core_applied_routing_mismatch", "core_live_dataplane_unready",
+        ):
+            summary["reason"] = value["reason"]
         receipt = value.get("staged_publication_receipt")
         if (isinstance(receipt, dict) and type(receipt.get("schema")) is int
                 and receipt.get("schema") == 1
@@ -4626,8 +4618,7 @@ def build_app(socket_path: Path):
         from fwrouter_api.services.watchdog_auto_flow import _capture_controller_selection_fence
 
         deps = _watchdog_flow_deps()
-        vpn_adapter = deps.active_watchdog_vpn_adapter()
-        controller = deps.get_vpn_runtime_controller(vpn_adapter, routing=deps.load_routing_state())
+        controller = deps.get_vpn_runtime_controller(routing=deps.load_routing_state())
         _capture_controller_selection_fence(controller)
         if not callable(getattr(controller, "get_state", None)):
             raise RuntimeError("acceptance recovery requires the production Core runtime controller")
@@ -4806,7 +4797,7 @@ def build_app(socket_path: Path):
         methods=["GET"],
     )
 
-    def legacy_inventory_digest_for_acceptance() -> dict[str, Any]:
+    def generation_inventory_digest_for_acceptance() -> dict[str, Any]:
         """Expose the real owner digest to this isolated test worker only."""
         from fwrouter_api.db.connection import db_session
         from fwrouter_api.services.subscription import _subscription_inventory_digest
@@ -4816,12 +4807,12 @@ def build_app(socket_path: Path):
         return {"ok": True, "digest": digest, "inventory_count": inventory_count}
 
     app.add_api_route(
-        "/api/v2/__acceptance/subscription/legacy-inventory-digest",
-        legacy_inventory_digest_for_acceptance,
+        "/api/v2/__acceptance/subscription/generation-inventory-digest",
+        generation_inventory_digest_for_acceptance,
         methods=["GET"],
     )
 
-    def _run_legacy_admission_mutation_tripwires(
+    def _run_generation_admission_mutation_tripwires(
         operation: Any, receipt_observation: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, int], bool]:
         """Run an operation while making native apply/reload attempts fail closed."""
@@ -4829,7 +4820,7 @@ def build_app(socket_path: Path):
         from fwrouter_api.services import mihomo_config
         from fwrouter_api.services import apply as core_apply
         from fwrouter_api.services import mihomo_reconcile, mihomo_reconcile_fingerprint
-        from fwrouter_api.services import xray_subscription_service
+        from fwrouter_api.services import xray_inventory_admission, xray_subscription_service
         import httpx
 
         attempts = {
@@ -4845,11 +4836,11 @@ def build_app(socket_path: Path):
         original_compose_command = mihomo_runtime._run_compose_command
         original_http_request = httpx.Client.request
         original_writer_guard_held = xray_subscription_service.xray_writer_guard_is_held
-        original_legacy_publish = xray_subscription_service._publish_legacy_admission_mihomo_receipt
+        original_generation_publish = xray_inventory_admission._publish_generation_admission_mihomo_receipt
         original_shared_publish = xray_subscription_service._publish_mihomo_udp_receipt_with_owner
-        original_runtime_facts = xray_subscription_service._legacy_admission_runtime_fence_facts
+        original_runtime_facts = xray_subscription_service._generation_admission_runtime_fence_facts
         original_bindings_parity = xray_subscription_service._current_bindings_artifact_parity
-        original_source_fingerprint = xray_subscription_service._legacy_admission_source_fingerprint
+        original_source_fingerprint = xray_subscription_service._generation_admission_source_fingerprint
         original_native_udp_proof = mihomo_reconcile._native_udp_policy_proof
         original_write_receipt = mihomo_reconcile_fingerprint.write_mihomo_reconcile_fingerprint_state
         original_active_config_hash = mihomo_reconcile_fingerprint.active_config_hash
@@ -4884,7 +4875,7 @@ def build_app(socket_path: Path):
             try:
                 candidate_file = Path(candidate_path) if candidate_path is not None else None
                 if (candidate_file is not None
-                        and candidate_file.parent.name.startswith("fwrouter-legacy-admission-")
+                        and candidate_file.parent.name.startswith("fwrouter-generation-admission-")
                         and config_path is not None):
                     summary = _safe_xray_candidate_diff_summary(Path(config_path), candidate_file)
                     if summary is not None and summary.get("equal_bytes") is False:
@@ -4907,7 +4898,7 @@ def build_app(socket_path: Path):
             try:
                 candidate_file = Path(candidate_path) if candidate_path is not None else None
                 if (candidate_file is not None
-                        and candidate_file.parent.name.startswith("fwrouter-legacy-admission-")):
+                        and candidate_file.parent.name.startswith("fwrouter-generation-admission-")):
                     active_file = mihomo_config._resolved_base_config_path()
                     summary = _safe_mihomo_candidate_diff_summary(
                         Path(active_file), candidate_file, candidate_config,
@@ -4965,9 +4956,9 @@ def build_app(socket_path: Path):
                 receipt_context.source_fingerprint_match = value == expected
             return value
 
-        def observed_legacy_publish(proof: dict[str, Any], operation_id: str) -> bool:
+        def observed_generation_publish(proof: dict[str, Any], operation_id: str) -> bool:
             if not receipt_observation_active():
-                return bool(original_legacy_publish(proof, operation_id))
+                return bool(original_generation_publish(proof, operation_id))
             if receipt_observation_active():
                 receipt_observation["publisher_invoked"] = True
                 receipt_observation["expected_fingerprint_valid"] = (
@@ -4981,9 +4972,9 @@ def build_app(socket_path: Path):
                 receipt_context.expected_runtime_incarnation = proof.get("mihomo_runtime_incarnation")
                 receipt_context.owner_checks = receipt_observation.setdefault("owner_checks", [])
             try:
-                result = bool(original_legacy_publish(proof, operation_id))
+                result = bool(original_generation_publish(proof, operation_id))
                 if receipt_observation is not None:
-                    receipt_observation["legacy_publisher_result"] = result
+                    receipt_observation["generation_publisher_result"] = result
                 return result
             finally:
                 for name in (
@@ -5143,10 +5134,10 @@ def build_app(socket_path: Path):
         mihomo_runtime._run_compose_command = guarded_compose_command
         httpx.Client.request = guarded_http_request
         if receipt_observation is not None:
-            xray_subscription_service._publish_legacy_admission_mihomo_receipt = observed_legacy_publish
+            xray_inventory_admission._publish_generation_admission_mihomo_receipt = observed_generation_publish
             xray_subscription_service._publish_mihomo_udp_receipt_with_owner = observed_shared_publish
-            xray_subscription_service._legacy_admission_runtime_fence_facts = observed_runtime_facts
-            xray_subscription_service._legacy_admission_source_fingerprint = observed_source_fingerprint
+            xray_subscription_service._generation_admission_runtime_fence_facts = observed_runtime_facts
+            xray_subscription_service._generation_admission_source_fingerprint = observed_source_fingerprint
             xray_subscription_service.xray_writer_guard_is_held = observed_writer_guard_held
         raised = False
         if receipt_observation is not None:
@@ -5171,10 +5162,10 @@ def build_app(socket_path: Path):
             core_apply._apply_global_mode_hot_swap = original_global_hot_swap
             mihomo_runtime._run_compose_command = original_compose_command
             httpx.Client.request = original_http_request
-            xray_subscription_service._publish_legacy_admission_mihomo_receipt = original_legacy_publish
+            xray_inventory_admission._publish_generation_admission_mihomo_receipt = original_generation_publish
             xray_subscription_service._publish_mihomo_udp_receipt_with_owner = original_shared_publish
-            xray_subscription_service._legacy_admission_runtime_fence_facts = original_runtime_facts
-            xray_subscription_service._legacy_admission_source_fingerprint = original_source_fingerprint
+            xray_subscription_service._generation_admission_runtime_fence_facts = original_runtime_facts
+            xray_subscription_service._generation_admission_source_fingerprint = original_source_fingerprint
             xray_subscription_service.xray_writer_guard_is_held = original_writer_guard_held
             mihomo_reconcile._native_udp_policy_proof = original_native_udp_proof
             mihomo_reconcile_fingerprint.write_mihomo_reconcile_fingerprint_state = original_write_receipt
@@ -5182,14 +5173,14 @@ def build_app(socket_path: Path):
             mihomo_reconcile_fingerprint._current_runtime_incarnation = original_current_runtime_incarnation
         return result, attempts, raised
 
-    def with_legacy_admission_mutation_tripwires(
+    def with_generation_admission_mutation_tripwires(
         operation: Any, receipt_observation: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, int], bool]:
         """Serialize process-global mutation tripwires for synchronous requests."""
-        with _LEGACY_ADMISSION_MUTATION_LOCK:
-            return _run_legacy_admission_mutation_tripwires(operation, receipt_observation)
+        with _GENERATION_ADMISSION_MUTATION_LOCK:
+            return _run_generation_admission_mutation_tripwires(operation, receipt_observation)
 
-    def admit_legacy_inventory_for_acceptance(payload: dict[str, Any]) -> dict[str, Any]:
+    def admit_generation_inventory_for_acceptance(payload: dict[str, Any]) -> dict[str, Any]:
         """Invoke the real proof-only owner behind test-scoped mutation tripwires."""
         if (os.environ.get("FWROUTER_ENVIRONMENT") != "test"
                 or os.environ.get("FWROUTER_APPLICATION_ACCEPTANCE_ROOT")
@@ -5198,31 +5189,31 @@ def build_app(socket_path: Path):
         if (set(payload) != {"expected_digest"}
                 or not isinstance(payload.get("expected_digest"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", payload["expected_digest"])):
-            return {"ok": False, "error_code": "ACCEPTANCE_LEGACY_ADMISSION_REQUEST_INVALID"}
+            return {"ok": False, "error_code": "ACCEPTANCE_GENERATION_ADMISSION_REQUEST_INVALID"}
 
-        from fwrouter_api.services import xray_subscription_service
+        from fwrouter_api.services import xray_inventory_admission
         try:
             receipt_diagnostic: dict[str, Any] = {
-                "schema": "fwrouter-acceptance-legacy-receipt-diagnostic/v1",
+                "schema": "fwrouter-acceptance-generation-receipt-diagnostic/v1",
                 "publisher_invoked": False,
                 "shared_publisher_invoked": False,
             }
-            result, attempts, raised = with_legacy_admission_mutation_tripwires(
-                lambda: xray_subscription_service.admit_legacy_subscription_inventory(
+            result, attempts, raised = with_generation_admission_mutation_tripwires(
+                lambda: xray_inventory_admission.admit_subscription_inventory(
                     expected_digest=payload["expected_digest"],
-                    operator_confirmation="PROOF_ONLY_LEGACY_ADMISSION",
+                    operator_confirmation="PROOF_ONLY_GENERATION_ADMISSION",
                 ),
                 receipt_observation=receipt_diagnostic,
             )
             if raised or not isinstance(result, dict):
-                return {"ok": False, "error_code": "ACCEPTANCE_LEGACY_ADMISSION_EXCEPTION",
+                return {"ok": False, "error_code": "ACCEPTANCE_GENERATION_ADMISSION_EXCEPTION",
                         "mutation_attempts": dict(attempts)}
             allowed = {"ok", "status", "reason", "digest", "revision", "operation_id",
                        "already_admitted", "proof_receipt_written"}
             response = {key: result[key] for key in allowed if key in result}
             if result.get("reason") == "native_receipt_unverified":
                 response["receipt_diagnostic"] = receipt_diagnostic
-                print("FWROUTER_ACCEPTANCE_LEGACY_RECEIPT_DIAGNOSTIC " + json.dumps(
+                print("FWROUTER_ACCEPTANCE_GENERATION_RECEIPT_DIAGNOSTIC " + json.dumps(
                     receipt_diagnostic, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                 ), flush=True)
             if result.get("ok") is not True:
@@ -5244,9 +5235,9 @@ def build_app(socket_path: Path):
                     "mihomo_candidate_differs_from_active", "mihomo_native_policy_unproven",
                     "native_proof_fence_changed", "native_proof_incomplete", "checkpoint_directory_untrusted",
                     "checkpoint_unverifiable", "checkpoint_inventory_mismatch",
-                    "legacy_admission_fence_changed", "inventory_generation_stale",
+                    "generation_admission_fence_changed", "inventory_generation_stale",
                     "inventory_generation_unexpected", "generation_marker_already_present",
-                    "legacy_inventory_not_admissible", "native_receipt_unverified",
+                    "inventory_not_admissible", "native_receipt_unverified",
                     "pending_generation_publish_failed", "inventory_generation_admission_missing",
                     "inventory_promotion_failed", "inventory_digest_mismatch", "inventory_digest_invalid",
                     "operator_confirmation_required", "XrayAdapterError", "RuntimeError", "ValueError",
@@ -5256,8 +5247,8 @@ def build_app(socket_path: Path):
                 safe_reason = raw_reason if isinstance(raw_reason, str) and raw_reason in safe_reasons else "unknown"
                 raw_status = result.get("status")
                 safe_status = raw_status if isinstance(raw_status, str) and raw_status in {"blocked", "verified"} else "unknown"
-                print("FWROUTER_ACCEPTANCE_LEGACY_ADMISSION " + json.dumps({
-                    "schema": "fwrouter-acceptance-legacy-admission/v1",
+                print("FWROUTER_ACCEPTANCE_GENERATION_ADMISSION " + json.dumps({
+                    "schema": "fwrouter-acceptance-generation-admission/v1",
                     "ok": False,
                     "status": safe_status,
                     "reason": safe_reason,
@@ -5266,7 +5257,7 @@ def build_app(socket_path: Path):
                 # or native configuration. The owner inspector is read-only and
                 # reports only eligibility and bounded state labels.
                 try:
-                    plan = xray_subscription_service.inspect_legacy_subscription_inventory_admission()
+                    plan = xray_inventory_admission.inspect_subscription_inventory_admission()
                     response["entry_facts"] = {
                         key: plan[key] for key in (
                             "eligible", "action", "reason", "generation_status",
@@ -5280,15 +5271,15 @@ def build_app(socket_path: Path):
         except Exception:
             # Keep diagnostics closed-schema: a backend exception may include
             # fixture data and must never be copied into hosted artifacts.
-            return {"ok": False, "error_code": "ACCEPTANCE_LEGACY_ADMISSION_EXCEPTION",
+            return {"ok": False, "error_code": "ACCEPTANCE_GENERATION_ADMISSION_EXCEPTION",
                     "mutation_attempts": {"xray_apply_or_reload": -1,
                                            "mihomo_apply_or_reload": -1,
                                            "core_dataplane_apply_or_rollback": -1,
                                            "unexpected_http_request": -1}}
 
     app.add_api_route(
-        "/api/v2/__acceptance/subscription/admit-legacy-inventory",
-        admit_legacy_inventory_for_acceptance,
+        "/api/v2/__acceptance/subscription/admit-generation-inventory",
+        admit_generation_inventory_for_acceptance,
         methods=["POST"],
     )
 
@@ -5317,7 +5308,7 @@ def build_app(socket_path: Path):
             ("core_routing_hot_swap", lambda: core_apply._apply_global_mode_hot_swap()),
             ("unexpected_http", unexpected_http_attempt),
         ):
-            _result, attempts, raised = with_legacy_admission_mutation_tripwires(operation)
+            _result, attempts, raised = with_generation_admission_mutation_tripwires(operation)
             checks[name] = raised
             attempts_by_operation[name] = attempts
         return {"ok": all(checks.values()), "intercepts": checks,
@@ -5344,7 +5335,7 @@ def build_app(socket_path: Path):
                 checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
                 tripwire_armed = (
                     isinstance(checkpoint, dict)
-                    and checkpoint.get("operation_mode") == "proof_only_legacy_admission"
+                    and checkpoint.get("operation_mode") == "proof_only_generation_admission"
                 )
         except FileNotFoundError:
             pass
@@ -5355,7 +5346,7 @@ def build_app(socket_path: Path):
             pass
         try:
             if tripwire_armed:
-                result, mutation_attempts, raised = with_legacy_admission_mutation_tripwires(
+                result, mutation_attempts, raised = with_generation_admission_mutation_tripwires(
                     recover_startup_xray_subscription_profiles,
                 )
             else:
@@ -6510,7 +6501,7 @@ def _bind_acceptance_mihomo(socket_path: Path, state: Path):
 
 
 def _bind_acceptance_provider() -> None:
-    """Point the genuine provider client at the owned loopback HTTP source."""
+    """Register the example provider only inside the qualified worker."""
     endpoint = os.environ.get("FWROUTER_ACCEPTANCE_PROVIDER_BASE_URL", "").strip()
     if not endpoint:
         return
@@ -6526,17 +6517,14 @@ def _bind_acceptance_provider() -> None:
             or parsed.username or parsed.password or parsed.path not in {"", "/"}
             or parsed.query or parsed.fragment):
         raise RuntimeError("acceptance provider endpoint must be plain HTTP on loopback without a path")
-    from fwrouter_api.adapters import stealthsurf
+    from functools import partial
+    from pytest import MonkeyPatch
+    from backend.tests._example_provider import install_catalog
+    from .joined_support import ExampleHttpProvider
 
-    base_client = stealthsurf.StealthSurfClient
-
-    class LoopbackAcceptanceStealthSurfClient(base_client):
-        def __init__(self, api_key: str, **kwargs: Any) -> None:
-            kwargs["base_url"] = endpoint
-            super().__init__(api_key, **kwargs)
-
-    stealthsurf.StealthSurfClient = LoopbackAcceptanceStealthSurfClient
-
+    # This process owns a single app and its registry for the worker lifetime.
+    install_catalog(MonkeyPatch(), partial(ExampleHttpProvider, endpoint=endpoint),
+                    protocols=ExampleHttpProvider.supported_protocols)
 
 
 def main() -> None:

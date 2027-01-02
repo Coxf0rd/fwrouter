@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
@@ -70,13 +70,21 @@ class CreateJobRequest(BaseModel):
     "/jobs",
     response_model=ApiResponse,
     summary="List recent background jobs",
-    description="Read recent job records, optionally filtered by job type or status.",
+    description=(
+        "Read recent job records, optionally filtered by job type or status. "
+        "view=summary reads persisted IDs, operation names, statuses and creation times "
+        "without expiring stale jobs or returning job inputs, outputs or attribution."
+    ),
 )
 def list_recent_jobs(
     limit: int = Query(default=50, ge=1, le=200),
     job_type: str | None = None,
     status: str | None = None,
+    view: Literal["full", "summary"] = "full",
 ) -> ApiResponse:
+    if view == "summary":
+        jobs = list_jobs(limit=limit, job_type=job_type, status=status, summary=True)
+        return _safe_response(ok=True, data={"view": "summary", "jobs": jobs})
     jobs = list_jobs(limit=limit, job_type=job_type, status=status)
     return _safe_response(ok=True, data={"jobs": jobs})
 

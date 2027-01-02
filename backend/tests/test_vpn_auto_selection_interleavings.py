@@ -524,7 +524,7 @@ def test_provider_fallback_rejects_selection_revision_changed_during_candidate_p
     before = _revision()
     from fwrouter_api.db.provider_managed import save_binding
     with db_session() as connection:
-        save_binding(connection, "provider-source", "stealthsurf", 1234, "srv-2", "hysteria2", True)
+        save_binding(connection, "provider-source", "example", 1234, "srv-2", "hysteria2", True)
         connection.execute("UPDATE provider_bindings SET allow_automatic_member_switch=1 WHERE source_ref='provider-source'")
     monkeypatch.setattr(selector, "_load_selector_candidates", lambda: [])
     monkeypatch.setattr(selector, "_load_runtime_target_inventory", lambda: [])
@@ -552,3 +552,21 @@ def test_provider_fallback_rejects_selection_revision_changed_during_candidate_p
     assert state["apply_calls"] == []
     assert _active_id() is None
     assert _revision() == before + 1
+
+
+def test_apply_cannot_persist_readback_from_replaced_operations(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+
+    def replace_operations(target, state):
+        _runtime(monkeypatch, active=target)
+
+    state = _runtime(monkeypatch, apply_override=replace_operations)
+    before = _revision()
+    result = selector.select_vpn_auto_server(
+        apply=True, candidate_server_id="srv-2", exclude_active=True, post_check=False,
+    )
+    assert state["apply_calls"] == ["srv-2"]
+    assert result["selection_outcome"] == "unconfirmed"
+    assert result["error_code"] == "VPN_RUNTIME_SELECTION_CHANGED"
+    assert _active_id() is None
+    assert _revision() == before

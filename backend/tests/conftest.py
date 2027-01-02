@@ -43,6 +43,18 @@ from fwrouter_api.services.live_probe_cache import clear_live_probe_cache
 
 
 @pytest.fixture(autouse=True)
+def _isolate_dns_fragments(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never use installed DNS fragments as test inputs or destinations."""
+    from fwrouter_api.services import dnsmasq
+
+    for name in (
+        "DNSMASQ_RULES_CONF_PATH", "DNSMASQ_DHCP_DNS_CONF_PATH", "DNSMASQ_IPV6_LAN_CONF_PATH",
+        "DNSMASQ_LOCAL_HOSTS_CONF_PATH", "DNSMASQ_EXTERNAL_DNS_CONF_PATH",
+    ):
+        monkeypatch.setattr(dnsmasq, name, tmp_path / "dnsmasq.d" / getattr(dnsmasq, name).name)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_fixed_maintenance_host_lease(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Retarget host admission before any TestClient/CLI starts.
 
@@ -388,3 +400,78 @@ def unavailable_live_mode_observation(monkeypatch: pytest.MonkeyPatch) -> None:
             "raw_chain": "",
         },
     )
+
+
+@pytest.fixture
+def mesh_ingress(monkeypatch: pytest.MonkeyPatch):
+    """One synthetic ingress, isolated from the machine's private catalog."""
+    from fwrouter_api.adapters.external_services import catalog, providers
+    from fwrouter_api.services import (
+        adapter_catalog, external_provider_registry, modules, subject_inventory,
+        subject_taxonomy, ui_state_common,
+    )
+
+    contract = {
+        "provider": "mesh",
+        "module_concept": "mesh",
+        "implementation_kind": "mesh",
+        "display_label": "Mesh",
+        "identity_kind": "provider_ip",
+        "subject_type": "external_network_client",
+        "ingress_interface": "mesh0",
+        "ingress_interface_prefix": "mesh",
+        "payload_source_cidr": "100.64.0.0/10",
+        "router_dns": True,
+        "service_traffic_policy": "direct_immune",
+        "location": "host",
+        "integration_mode": "command_probe",
+        "refresh_mode": "interval",
+        "named_counter_prefixes": {"mesh_node_": "mesh-node:", "mesh_": "mesh-node:"},
+        "collector_config": {
+            "script_id": "mesh_status", "interval_seconds": 3600,
+            "timeout_seconds": 20, "apply_traffic": False,
+        },
+        "runtime_probe": {
+            "script_id": "mesh_status", "cache_key": "external_ingress.runtime.mesh",
+            "ttl_seconds": 5.0,
+        },
+        "status_mapping": {
+            "self_field": "Self",
+            "self_hostname_fields": ("HostName", "DNSName", "Name"),
+            "self_address_fields": ("Addresses",),
+            "self_identity_fields": ("ID", "NodeID"),
+            "self_online_field": "Online",
+            "self_state_field": "BackendState",
+            "running_state": "Running",
+            "peer_collection_fields": ("Peer", "Peers"),
+            "peer_identity_fields": ("ID", "NodeID"),
+            "peer_name_fields": ("HostName", "DNSName", "Name"),
+            "peer_address_fields": ("Addresses",),
+            "peer_user_fields": ("User", "UserName"),
+            "peer_online_field": "Online",
+            "peer_routing_hint_fields": ("through_fwrouter", "fwrouter_routed", "routed_via_server",
+                                         "UsesExitNode", "ExitNode", "UsesThisServerAsExit"),
+        },
+    }
+    monkeypatch.setattr(catalog, "EXTERNAL_INGRESS_ADAPTERS", (contract,))
+    catalog._validate_catalog()
+    registry = catalog.AdapterRegistry((
+        *(item for item in catalog.EXTERNAL_REGISTRY.discover() if item.family != "external.ingress"),
+        *catalog._provider_manifests("external.ingress", (contract,), "observe"),
+    ))
+    for target in (catalog, adapter_catalog):
+        monkeypatch.setattr(target, "EXTERNAL_REGISTRY", registry)
+    for target in (providers, external_provider_registry):
+        monkeypatch.setattr(target, "EXTERNAL_INGRESS_PROVIDERS", {"mesh": contract})
+
+    # These materialized views are normally populated once during import.
+    for target in (subject_taxonomy, subject_inventory):
+        monkeypatch.setattr(target, "EXTERNAL_INGRESS_SUBJECT_TYPES", frozenset({contract["subject_type"]}))
+    monkeypatch.setitem(ui_state_common.IMPLEMENTATION_LABELS, "mesh", contract["display_label"])
+    monkeypatch.setitem(modules.MODULE_LIFECYCLE_ALLOWED, "mesh", {"none", "external"})
+    monkeypatch.setitem(modules.OPTIONAL_MODULE_DEFAULTS, "mesh", {
+        "desired_state": "disabled", "lifecycle_mode": "external",
+        "runtime_state": "not_configured", "apply_state": "clean",
+        "status_text": "External ingress module registered by explicit operation.",
+    })
+    return contract

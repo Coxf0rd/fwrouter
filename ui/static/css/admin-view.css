@@ -1000,7 +1000,7 @@ html[data-view="admin"] #admin-top .server-matrix__name .admin-server-label {
   max-width: 100%;
 }
 
-html[data-view="admin"] #admin-top .server-matrix__row.is-provider-managed-legacy {
+html[data-view="admin"] #admin-top .server-matrix__row.is-provider-managed {
   color: var(--text-muted);
   opacity: 0.62;
   cursor: default;

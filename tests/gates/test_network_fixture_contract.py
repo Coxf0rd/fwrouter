@@ -119,7 +119,9 @@ class NetworkFixtureContractTests(unittest.TestCase):
         self.assertIn('receipt_path.open("rb")', source)
         self.assertIn('handle.read(262145)', source)
         self.assertIn("len(receipt_bytes) > 262144", source)
-        self.assertIn('"version_matches": (version_shape and fingerprint_version == 2', source)
+        self.assertIn("expected_fingerprint_version, expected_udp_policy_version = _mihomo_receipt_versions()", source)
+        self.assertIn('"version_matches": (version_shape and fingerprint_version == expected_fingerprint_version', source)
+        self.assertIn("and udp_policy_version == expected_udp_policy_version)", source)
         self.assertIn('"reconcile_state_receipt": reconcile_state', source)
         for raw_field in ('"active_config_hash":', '"runtime_incarnation":', '"fingerprint_hash":',
                           '"candidate_config_hash":'):
@@ -190,6 +192,28 @@ class NetworkFixtureContractTests(unittest.TestCase):
                     "http://fixed-role.invalid/probe/dns53", method="POST",
                     failure_record_property=lambda *_args: self.fail("non-dict error must not be projected"))
         self.assertEqual(str(malformed_error.exception), "{'status': 502, 'shape': 'list'}")
+
+    def test_negative_dns_control_failure_keeps_only_fixed_error_categories(self):
+        tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
+        role = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_role_json")
+        namespace = {"Any": object, "json": json, "urllib": urllib}
+        exec(compile(ast.Module(body=[role], type_ignores=[]), str(PACKET_TEST), "exec"), namespace)
+        url = "http://fixed-role.invalid/probe/dns-negative"
+        for error, expected in (
+            ("TimeoutError", "timeout"), ("FixtureError", "invalid_nxdomain"),
+            ("ConnectionRefusedError", "refused"), ("OSError", "socket_error"),
+            ("private detail", "unknown"), (["private detail"], "unknown"),
+        ):
+            with self.subTest(error=error):
+                raw = json.dumps({"ok": False, "error": error, "details": "private detail"}).encode()
+                failure = urllib.error.HTTPError(url, 502, "bounded", {}, io.BytesIO(raw))
+                with mock.patch.object(urllib.request, "urlopen", side_effect=failure) as opened:
+                    with self.assertRaises(AssertionError) as caught:
+                        namespace["_role_json"](url, method="POST")
+                opened.assert_called_once()
+                self.assertEqual(caught.exception.args, (
+                    {"status": 502, "probe": "dns-negative", "reason": expected},
+                ))
 
     def test_packet_capture_summary_is_compact_and_retains_all_required_packet_evidence(self):
         tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
@@ -1009,8 +1033,13 @@ class NetworkFixtureContractTests(unittest.TestCase):
         schema = json.loads((ROOT / "tests/acceptance/kernel_packet_profile_schema.json").read_text())
         self.assertEqual(schema["properties"]["packet_capture"]["required"],
                          ["libpcap_package_version", "libpcap_api_version_prefix", "capture_worker_sha256"])
+        capture = schema["properties"]["packet_capture"]["properties"]
+        self.assertEqual(capture["libpcap_package_version"]["const"], "1.10.3-1")
+        lock = json.loads((ROOT / "tests/acceptance/dependency-image.lock.json").read_text())
+        self.assertIn("libpcap0.8=1.10.3-1", lock["apt_packages"])
         dockerfile = (ROOT / "tests/acceptance/Dockerfile").read_text()
-        self.assertIn("libpcap0.8=1.10.3-1", dockerfile)
+        self.assertIn('test "$FWROUTER_KERNEL_PREFLIGHT" = 0 && test "$FWROUTER_KERNEL_PACKET" = 0',
+                      dockerfile)
         self.assertIn('receipt["packet_capture_runtime"] = capture_result',
                       LAUNCHER.read_text(encoding="utf-8"))
 
@@ -2130,7 +2159,7 @@ class NetworkFixtureContractTests(unittest.TestCase):
         tree = _tree()
         config_node = next(node for node in tree.body
                            if isinstance(node, ast.FunctionDef) and node.name == "_expected_xray_config")
-        namespace = {"Any": object, "ENDPOINT_WAN_IP": "198.18.240.2",
+        namespace = {"Any": object, "_ECH_KEYS": "", "ENDPOINT_WAN_IP": "198.18.240.2",
                      "ENDPOINT_XRAY_PORT": 5301, "ENDPOINT_XRAY_SELECTOR_PORT": 5302, "ENDPOINT_XRAY_REALITY_PORT": 5303,
                      "XRAY_ID": "88c7ce2a-465e-4e72-9c56-2a9e2fc84a51",
                      "XRAY_SELECTOR_ID": "e27bc911-23fb-4d12-8d51-bb1b9cb2cd08",
@@ -2144,6 +2173,14 @@ class NetworkFixtureContractTests(unittest.TestCase):
                          ["fixture-vless-a", "fixture-vless-b", "fixture-vless-reality"])
         self.assertEqual([row["settings"]["clients"][0]["id"] for row in observed["inbounds"]],
                          [namespace["XRAY_ID"], namespace["XRAY_SELECTOR_ID"], namespace["XRAY_REALITY_ID"]])
+        namespace.update(_ECH_KEYS="fixture-only", OWNED_ROOT=fixture.OWNED_ROOT, HTTP_PORT=fixture.HTTP_PORT)
+        secure = namespace["_expected_xray_config"]()
+        tls = secure["inbounds"].pop()
+        self.assertEqual(secure, observed)
+        self.assertEqual((tls["listen"], tls["port"], tls["protocol"]),
+                         (fixture.SERVICE_VIP, 443, "dokodemo-door"))
+        self.assertEqual(tls["settings"], {"address": fixture.SERVICE_VIP, "port": fixture.HTTP_PORT, "network": "tcp"})
+        self.assertEqual(tls["streamSettings"]["tlsSettings"]["echServerKeys"], "fixture-only")
         self.assertEqual([row["tag"] for row in observed["outbounds"]],
                          ["fixture-egress-a", "fixture-egress-b"])
         self.assertEqual([row["sendThrough"] for row in observed["outbounds"]],
@@ -2588,6 +2625,41 @@ class NetworkFixtureContractTests(unittest.TestCase):
 
         self.assertIn('self.path == "/generate_204"', _method_source("_EndpointHandler", "do_GET"))
         self.assertIn('self.path == "/generate_204"', _method_source("_EndpointHandler", "do_HEAD"))
+
+    def test_negative_dns_counts_only_fixed_queries_and_completed_writes(self):
+        fixture = _fixture_module()
+        sock = mock.Mock()
+        sock.sendto.side_effect = lambda data, peer: len(data)
+        peer = ("127.0.0.1", 12345)
+        for name in (fixture.DNS_NAME, "other.test", fixture.DNS_NEGATIVE_NAME):
+            fixture._DNSHandler((fixture._dns_query(name), sock), peer, None)
+        self.assertEqual(fixture._OBS.negative_snapshot(), {"received": 1, "sent": 1})
+        sock.sendto.side_effect = OSError()
+        with self.assertRaises(OSError):
+            fixture._DNSHandler((fixture._dns_query(fixture.DNS_NEGATIVE_NAME), sock), peer, None)
+        self.assertEqual(fixture._OBS.negative_snapshot(), {"received": 2, "sent": 1})
+        self.assertEqual(fixture._OBS.snapshot()["counts"]["dns"], 1)
+
+    def test_negative_dns_failure_preserves_cause_without_retry_or_raw_counters(self):
+        tree = ast.parse(PACKET_TEST.read_text(encoding="utf-8"))
+        helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ("_negative_dns_counts", "_probe_negative_dns")]
+        role = mock.Mock()
+        namespace = {"Any": object, "_role_json": role, "CLIENT_CONTROL": "client", "ENDPOINT_CONTROL": "server"}
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(PACKET_TEST), "exec"), namespace)
+        cause = {"status": 502, "probe": "dns-negative", "reason": "timeout"}
+        for after, expected in (
+            ({"received": 6, "sent": 4, "extra": "private"}, {"received": 1, "sent": 0}),
+            ({"received": True, "sent": 5}, None), (AssertionError("unavailable"), None),
+        ):
+            role.reset_mock()
+            role.side_effect = [{"received": 5, "sent": 4}, AssertionError(cause), after]
+            with self.assertRaises(AssertionError) as caught:
+                namespace["_probe_negative_dns"]("docker-vpn-repeat-apply")
+            self.assertEqual(caught.exception.args[0], {
+                "phase": "docker-vpn-repeat-apply", "negative_dns_delta": expected, "failure": cause,
+            })
+            self.assertEqual(role.call_args_list.count(mock.call("client/probe/dns-negative", method="POST")), 1)
 
     def test_negative_dns_and_leak_probe_do_not_enter_positive_service_observations(self):
         fixture = _fixture_module()

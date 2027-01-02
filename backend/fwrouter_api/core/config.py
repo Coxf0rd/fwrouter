@@ -1,6 +1,6 @@
 from __future__ import annotations
 from functools import lru_cache
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from fwrouter_api.core.network_defaults import (
     DEFAULT_LAN_INTERFACE_DENY_PREFIXES,
@@ -12,8 +12,17 @@ from fwrouter_api.core.network_defaults import (
     DEFAULT_TRUSTED_CLIENT_IPV6_NETWORKS,
 )
 from fwrouter_api.core.paths import DEFAULT_PATHS, FWRouterPaths
+from fwrouter_api.core.private import setting as private_setting
 import os
 from pathlib import Path
+
+
+
+def _private_string_list(name: str, fallback: tuple[str, ...] | list[str]) -> list[str]:
+    value = private_setting(name, None)
+    if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
+        return list(value)
+    return list(fallback)
 
 class Settings(BaseSettings):
     """Runtime settings for the FWRouter v2 backend."""
@@ -23,20 +32,6 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
-
-    stealthsurf_api_key: SecretStr = Field(
-        default=SecretStr(""), exclude=True, repr=False
-    )
-    stealthsurf_config_id: int | None = Field(
-        default=None, gt=0, exclude=True, repr=False
-    )
-
-    @field_validator("stealthsurf_config_id", mode="before")
-    @classmethod
-    def empty_stealthsurf_config_id_is_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
 
     app_name: str = "FWRouter v2 API"
     app_version: str = "0.1.0"
@@ -116,7 +111,7 @@ class Settings(BaseSettings):
     )
     lan_interface_allowlist: list[str] = Field(default_factory=list)
     lan_interface_deny_prefixes: list[str] = Field(
-        default_factory=lambda: list(DEFAULT_LAN_INTERFACE_DENY_PREFIXES)
+        default_factory=lambda: _private_string_list("network.lan_interface_deny_prefixes", DEFAULT_LAN_INTERFACE_DENY_PREFIXES)
     )
     local_lan_hosts: dict[str, str] = Field(
         default_factory=lambda: dict(DEFAULT_LOCAL_LAN_HOSTS)
@@ -125,12 +120,9 @@ class Settings(BaseSettings):
     xray_public_port: int = Field(default=443, ge=1, le=65535)
     xray_public_path: str = "/vless"
     protected_service_domains: list[str] = Field(
-        default_factory=lambda: [
-            "localhost",
-            "tailscale.com",
-            "dl.tailscale.com",
-            "pkgs.tailscale.com",
-        ]
+        default_factory=lambda: _private_string_list(
+            "network.protected_service_domains", ("localhost",)
+        )
     )
 
     @property

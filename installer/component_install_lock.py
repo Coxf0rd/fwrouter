@@ -327,6 +327,12 @@ def _run(parent: Path, command: list[str]) -> int:
         mode = _maintenance_mode(command)
         maintenance_fd = _acquire_maintenance_lease(parent, mode)
         if maintenance_fd is not None:
+            # FD 8 can already hold the component mutex. Preserve it before
+            # mapping the maintenance lease, even when that lease occupies 9.
+            if fd == MAINTENANCE_LEASE_FD:
+                moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, LOCK_FD + 1)
+                os.close(fd)
+                fd = moved
             if maintenance_fd != MAINTENANCE_LEASE_FD:
                 os.dup2(maintenance_fd, MAINTENANCE_LEASE_FD, inheritable=True)
                 os.close(maintenance_fd)
@@ -357,7 +363,7 @@ def _run(parent: Path, command: list[str]) -> int:
 
 
 def _maintenance_mode(command: list[str]) -> str:
-    """Backend and selective host publication are exclusive; UI is shared."""
+    """Backend and host publication require exclusive maintenance access."""
     if not any(Path(value).name == "install.sh" for value in command):
         raise ComponentInstallLockError("host maintenance lease supports only install.sh")
     components = {
@@ -369,7 +375,7 @@ def _maintenance_mode(command: list[str]) -> str:
         if "--all" in command or components != {"host"}:
             raise ComponentInstallLockError("selective host publication requires host-only install")
         return "exclusive"
-    return "exclusive" if "--all" in command or {"all", "backend"} & components else "shared"
+    return "exclusive" if "--all" in command or {"all", "backend", "host"} & components else "shared"
 
 
 def _verify_maintenance_lock_owner(fd: int, mode: str) -> None:

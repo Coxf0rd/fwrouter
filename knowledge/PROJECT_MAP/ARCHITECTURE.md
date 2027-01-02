@@ -1,5 +1,54 @@
 # FWRouter Architecture
 
+## Runtime contract v1 and acceptance boundaries
+
+The following contracts apply to the trusted in-process integrations. Core owns routing
+policy, persistence, transaction admission and proof. This interface grants no right to
+load third-party code, read SQLite directly or expose a new listener.
+
+| Boundary | Owner and compatibility rule | Rejection or recovery |
+| --- | --- | --- |
+| Registration | `services/runtime_adapters.py` keys registrations by role and adapter ID. The default for existing constructors is integer version 1. Selection publishes the registered version and capabilities. | Unsupported versions, including booleans, raise `ValueError` before replacement. A descriptor with conflicting version or capabilities yields no operations. A legacy role/ID lookup is internal only. |
+| Selection and isolation | The registry chooses one registration for a role. A bound operation retains that exact object. External instances use `connection_id`, even when display IDs coincide. The external registry serializes ownership of a replacement target. | Absent owners yield `none`. Disabled external entries cannot reserve a target. A second enabled owner fails with `EXTERNAL_VPN_MODULE_TARGET_CONFLICT`. Discard a delayed observation after registration, selection or operation identity changes. |
+| Configuration and lifecycle | Module settings select managed, external or absent lifecycle. The adapter owns its format and validation. Keep unsupported fields visible as errors during conversion. Only a managed owner can control its service. | An optional capability can be absent. Consumers must check the capability and method before dispatch. No implicit switch to a different implementation on failure. |
+| Health and projections | `health_contract.py` defines user states. Keep freshness, readiness and source identity with observations. UI inventory reuses the subject taxonomy. Display aliases do not become stored types. | Unknown or unavailable observations cannot assert success. UI-next egress labels describe policy. Recorded application, pending state and measured traffic are separate. |
+| Apply and recovery | Apply plans and manifests use `SERVER_LAYOUT_CONTRACT_VERSION`. Core owns CHECK, APPLY, native readback and rollback. Fixed recovery retains the generation, pending owner, revision and checkpoint. | Reject stale evidence. A job result or a healthy process cannot replace native proof. Preserve recovery records on an ambiguous transition. |
+| API and events | The [authority matrix](../audits/stage6_1_package_g_2026-11-03/ENDPOINT_AUTHORITY_MATRIX.md) covers the local API including hidden routes. Jobs expose terminal status and `JOB_CONFLICT` separately. Event schema 2 retains historical read adapters. | [Client scopes](../../docs/API_CLIENT_REGISTRY.md) authorize only their named operations. Attribution and UI visibility grant no authority. Do not retry a mutation blindly after a conflict or lost response. |
+
+The supported client boundary is local. Registered reads and writes share the
+default [per-client quota](../../docs/API_CLIENT_REGISTRY.md#request-limits).
+Job locks separately protect conflicting writes. External exposure requires
+transport, rate policy and credential review before activation. Preserve the existing
+route-specific admissions and the independent offline maintenance lease.
+
+### Executable contract checks
+
+Run from `backend/` in isolated Development with the sibling source directories
+available read-only. The first group covers taxonomy, migration and recovery.
+The second exercises connection, lifecycle and read-model isolation. The remaining
+groups cover proof, jobs, events, client authority and UI compatibility.
+
+```sh
+python -m pytest -q \
+  tests/test_runtime_adapters.py tests/test_subject_taxonomy.py \
+  tests/test_subject_inventory.py tests/test_bootstrap.py \
+  tests/test_control_plane_transfer.py tests/test_external_provider_registry.py \
+  tests/test_external_source_observations.py tests/test_modules_lifecycle.py \
+  tests/test_state_projection_module_runtime.py tests/test_state_projection_xray_runtime_binding.py \
+  tests/test_state_projection_subjects.py tests/test_health_contract.py \
+  tests/test_apply_pipeline.py tests/test_apply_orchestrator.py \
+  tests/test_native_proof.py tests/test_fixed_mode_recovery.py \
+  tests/test_network_contract.py tests/test_job_manager.py \
+  tests/test_event_contract.py tests/test_endpoint_authority_inventory.py \
+  tests/test_api_client_registry.py tests/test_api_client_attribution.py \
+  tests/test_secure_events_api.py tests/test_presentation_client_list_admission.py \
+  tests/test_ui_next_readonly.py
+```
+
+All selected cases must pass. Report skips separately. Branch qualification,
+Main release evidence and live packet verification remain separate gates.
+The independent adapter and SDK belong to Stage 8A.
+
 ## Actual backend source boundary — 2026-11-03
 
 This section describes the current source on `stage6/backend-completion`; it
@@ -47,10 +96,10 @@ Mihomo generation snapshot. The fingerprint, CAS/native fences and rejection
 of legitimate concurrent status/intent changes remain intact. See the Package G
 report for controlled reproduction and source-versus-qualified acceptance.
 
-Stage 6A is now **Unified CI & Test Architecture (PLANNED)**. Its canonical
-[design](/решения/roadmap/fwrouter/designs/STAGE6A_UNIFIED_CI_TEST_ARCHITECTURE.md)
-requires a reviewed audit before execution-contract work; no CI restructuring,
-component extraction or Docker migration is implemented by Stage 6.1 closure.
+The original [CI design](/решения/roadmap/fwrouter/designs/STAGE6A_UNIFIED_CI_TEST_ARCHITECTURE.md)
+uses the historical 6A label. The [roadmap](../ROADMAP.md) assigns CI and test
+architecture to Stage 6.2. Stage 6A covers measured performance and the
+server-wide Compose and service ownership audit.
 
 ## Historical approved target architecture — 2026-10-20 (planned, not extraction acceptance)
 
@@ -79,10 +128,8 @@ provider APIs, runtime configuration and lifecycle stay separate specialized
 adapters. No mandatory global canonical subscription/config model or universal
 parser is approved; unsupported fields cannot be silently discarded.
 
-The following historical Stage6A wording is preserved as its 2026-10-20 target
-snapshot. The 2026-11-03 canonical Unified CI & Test Architecture decision above
-supersedes its assignment of Compose design to the main Stage6A scope; the
-companion service-ownership audit remains backlog and migration stays deferred.
+The 2026-10-20 design below guides the Stage 6A ownership audit.
+Migration requires separate approval and recovery qualification.
 
 > Stage6A designs independent Compose projects by functional group, rather than
 > one server-wide stack or necessarily one project per container. Core and
@@ -160,10 +207,14 @@ operation follows automatically.
 - Runtime integrations are tracked in `modules.lifecycle_mode`: `managed` means FWRouter owns the lifecycle and may write runtime configs or restart units/containers, `external` means FWRouter may probe/use an already existing service but must not manage its lifecycle, and `none` means the integration is absent. Mihomo/Xray are the bundled managed runtime paths; external ingress providers remain external-only with no FWRouter-managed `start/stop/restart`. The UI is an install component, not a runtime module.
 - The built-in `subscription` and `selector` desired-state switches govern automation, not manual operations or service installation. A disabled, missing or unmanaged subscription module skips a new periodic refresh before download; manual refresh and explicit VPN-enable workflows remain available, and an already admitted refresh may finish. A disabled or missing selector defers watchdog/subscription-initiated global VPN selection before probing and is rechecked under the existing writer guard before a selection mutation, including provider fallback admission. Manual selection, recovery and independently controlled provider-member repair retain their existing permissions. These switches do not stop timers or containers; `apply_state=clean` records the effective automation flag, not native runtime acceptance.
 - Runtime adapter selection is role-based: `runtime_adapters.py` maps roles such as `vpn_dataplane` and `explicit_client_runtime` to registered adapter implementations and capabilities. Logical health, ping, effective-member observation, and selector checks use the active `vpn_dataplane` operations from this registry. An adapter with native logical-group state plus a refresh operation owns health probing for its paths; otherwise the existing local delay probe is the only probe backend.
+- Selector, logical topology and provider runtime identity reads acquire a descriptor and operations together through `active_runtime_with_operations()`. A missing selection yields no operations. The registry checks the selected registration by object identity before and after invoking its factory. Replacing it under the same ID invalidates that lookup. Callers still need their own revision and runtime identity checks before publishing asynchronous results.
+- Watchdog keeps the selected VPN registration on its controller, outside the adapter data returned by the API. Member reselection and group health refresh use that registration. If it is replaced, Watchdog rejects the stale result and stops the remaining refresh calls. External selector reads, failover requests and confirmation reads also check registration identity. Losing the registration invalidates the response and stops further requests. A POST already sent may have taken effect even if its result cannot be confirmed. Legacy descriptor-only controllers retain their existing lookup behavior.
+- Runtime capability declarations belong to `services/runtime_adapters.py`. Registration accepts lists, tuples, sets and frozen sets of nonblank strings, normalizes names once and rejects invalid replacements before publishing them. Selector, startup selector recovery, health snapshots and logical probes require exact capability names in the resolved descriptor. Mappings, bare strings and mixed collections grant no capabilities. The compatibility path for a missing declaration in legacy external VPN recovery does not apply to a malformed declaration or to managed/Mihomo recovery.
 - Clean database bootstrap creates only core module rows. Optional provider/runtime rows such as `xray` and `tailscale` are created on explicit user/API action or preserved during migration when they carry real user state.
 - Backend startup through `bootstrap_backend()` prepares the backend foundation and can restore `dnsmasq`, selector state and the live dataplane. `FWROUTER_STARTUP_RECOVERY_ENABLED` gates the recovery/apply phase, including DNS reconcile and its possible configuration, capture-rule and service changes; disabling it leaves foundation/database admission intact. Global preflight separately reports capabilities across routing modes and supplies LAN-interface inputs to nftables rendering, including when the current global mode is direct.
 - The current native API composition is process-owned: `create_app()` creates a FastAPI surface but not separate settings, JobManager, cache, scheduler, or runtime-state owners. The supported service model is one API process over one configured state-root lifetime. `Settings.paths` still derives from the existing environment dynamically; switching that environment while active work is in progress is not a supported isolation or reconfiguration operation. The fixed host maintenance lease remains rooted independently of those selected paths. `main.py` holds that lease around `ApplicationLifecycle` through the established shared 14-second cooperative shutdown budget. Core intent remains in SQLite; live-probe and read-model caches remain volatile observations invalidated by their current mutation owners.
 - Automatic startup selector recovery checks the registered VPN adapter and its declared selector capabilities under the existing shared writer guard. Bundled Mihomo recovery requires a present `enabled`/`managed` VPN module; absent, disabled or unmanaged bundled runtime is skipped before controller calls. Other registered ready selector-capable adapters retain their managed/external contract. Explicit manual selector recovery remains separate.
+- `subject_policy.py` validates both user and admin mode changes before staging. Only LAN and managed external ingress clients in global mode accept user overrides. Rejected requests fail the job while preserving the previous subject state and any pending recovery.
 - Clearing a subject server override uses the existing effective-mode predicate shared with assignment: DIRECT/disabled routes clear durable metadata without issuing a Mihomo selector mutation; VPN/selective routes retain selector application and failure handling. Existing response diagnostics and read-only capability observations are unchanged. This is a bounded boundary correction, not qualification of every Core-only host scenario.
 - Xray read-model health is not applicable only for an unconfigured integration: no module row, non-deleted Xray clients, binding/handoff resources, active or unverified generation-owner record, config artifact or generation checkpoint. This case retains the Xray entity with `not_configured`/`not_applicable` evidence rather than reporting a failed or verified healthy runtime. Any registered module (including disabled/external), client, residual artifact or ambiguous resource state retains existing runtime checks. A valid completed generation marker without a workflow is historical evidence, not an active runtime dependency.
 - Generic `auto`/`fixed` server-mode changes skip managed Mihomo pre-reconcile only for a clean desired/applied DIRECT baseline without a VPN module, effective client dependency or retained runtime/recovery resource. Client modes use the existing policy resolver over durable unbounded subject rows and active user overrides; unused server inventory or an override on a DIRECT path alone does not require VPN. Any configured VPN module preserves reconciliation, including manual proxy-listener use not represented by client inventory. The existing Core Apply pipeline, shared writer guard, commit and read-only capability observations are unchanged.
@@ -222,11 +273,12 @@ operation follows automatically.
 
 ## Rules and Routing Administration Events (2026-09-27)
 
-- Persistent manual-rule draft changes, successful changed manual active-set applies, and changed global routing settings use the existing typed audit writer. Audit values contain rule hashes/counts or safe routing scalars; they never contain full rule text, source URLs, or runtime payloads. Identical draft saves and no-op active-set applies do not emit audit events.
+- Persistent manual-rule draft changes, successful changed manual active-set applies, and changed global routing settings use the existing typed audit writer. Audit values contain rule hashes/counts or safe routing scalars; they never contain full rule text, source URLs, or runtime payloads. Identical draft saves emit no new draft audit. An unchanged active set emits no new activation audit, but its apply job still reports completion or failure separately.
+- External Connections registry mutations audit changes by a hashed connection ID, independently of sibling connections with the same system ID. Display visibility and preview are not registry changes. Request IDs correlate audit entries with requests; they do not verify actor identity.
 - Global mode, global server mode, selective default, and fixed global server selection are audited at the SQLite intent mutation transaction. Fixed server references are hashed. Runtime apply outcome remains a separate operational event; automatic full-update/scheduler refresh is not an administrative audit action.
 - Manual-apply operational journal entries use a safe allowlist while the existing job/API result remains compatible. Raw rule text is not written to the operational journal.
 - The rules UI distinguishes active last-good metadata from the latest draft/apply attempt. It labels rules applied only when the existing typed `/state/rules` projection confirms `in_sync`; a later failed/pending attempt does not erase a confirmed last-good set, while drift or absent typed confirmation remains unconfirmed.
-- Draft file replacement and SQLite state/audit writes are not one atomic transaction. Existing dnsmasq reconcile warning/rollback semantics are unchanged and remain a separate reliability risk.
+- Draft save stages SQLite state and audit before replacing the draft file. A SQL refusal leaves the draft unpublished; a file error before replacement rolls back the SQL changes. Replacement still precedes SQLite commit, so this is not crash or commit-failure atomicity across the file and database. Existing dnsmasq reconcile warning/rollback semantics are unchanged.
 
 ## Health / Journal contract clarification — 2026-09-29
 

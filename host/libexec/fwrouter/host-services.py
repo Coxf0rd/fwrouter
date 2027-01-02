@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 import subprocess
 from typing import Any
 
@@ -11,7 +12,7 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
 def _parse_ss() -> list[dict[str, Any]]:
     result = _run(['ss', '-H', '-ltnup'])
     if result.returncode != 0:
-        return []
+        raise ValueError("Host inventory read failed")
     listeners = []
     for line in result.stdout.splitlines():
         parts = line.split()
@@ -52,43 +53,43 @@ def _unit_for_pid(pid: int) -> str | None:
     return None
 
 def get_services():
-    try:
-        result = _run(
-            ['systemctl', 'list-units', '--type=service', '--state=running', '--no-legend', '--no-pager'],
-        )
-        if result.returncode != 0:
-            return []
-        listeners_by_unit: dict[str, list[dict[str, Any]]] = {}
-        for listener in _parse_ss():
-            unit = _unit_for_pid(int(listener.get("pid") or 0))
-            if not unit:
-                continue
-            listeners_by_unit.setdefault(unit, []).append(listener)
+    result = _run(
+        ['systemctl', 'list-units', '--type=service', '--state=running', '--no-legend', '--no-pager'],
+    )
+    if result.returncode != 0:
+        raise ValueError("Host inventory read failed")
+    listeners_by_unit: dict[str, list[dict[str, Any]]] = {}
+    for listener in _parse_ss():
+        unit = _unit_for_pid(int(listener.get("pid") or 0))
+        if not unit:
+            continue
+        listeners_by_unit.setdefault(unit, []).append(listener)
 
-        services = []
-        for line in result.stdout.splitlines():
-            parts = line.split(None, 4)
-            if len(parts) >= 5:
-                unit = parts[0]
-                description = parts[4]
-                listeners = listeners_by_unit.get(unit, [])
-                primary_listener = listeners[0] if listeners else {}
-                services.append({
-                    "systemd_unit": unit,
-                    "process_name": unit.replace('.service', ''),
-                    "display_name": description,
-                    "runtime_state": "running",
-                    "is_active": True,
-                    "listen_proto": primary_listener.get("proto"),
-                    "listen_port": primary_listener.get("port"),
-                    "listeners": listeners,
-                })
-        return services
-    except Exception:
-        return []
+    services = []
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5 or not parts[0].endswith(".service"):
+            raise ValueError("Incomplete host service inventory")
+        unit = parts[0]
+        description = parts[4]
+        listeners = listeners_by_unit.get(unit, [])
+        primary_listener = listeners[0] if listeners else {}
+        services.append({
+            "systemd_unit": unit,
+            "process_name": unit.replace('.service', ''),
+            "display_name": description,
+            "runtime_state": "running",
+            "is_active": True,
+            "listen_proto": primary_listener.get("proto"),
+            "listen_port": primary_listener.get("port"),
+            "listeners": listeners,
+        })
+    return services
+
 
 if __name__ == "__main__":
     try:
         print(json.dumps(get_services()))
-    except Exception:
-        print("[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("Host service inventory unavailable.", file=sys.stderr)
+        raise SystemExit(1)

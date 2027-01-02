@@ -320,12 +320,6 @@ def _seed_scale_subscription_profiles(state: Path) -> dict[str, Any]:
         }
 
     with db_session() as connection:
-        connection.execute(
-            """UPDATE modules SET desired_state='enabled', lifecycle_mode='managed',
-                   runtime_state='running', apply_state='clean',
-                   status_text='Owned native Mihomo acceptance child'
-               WHERE module_name='vpn'"""
-        )
         for server in servers:
             server_id = server["server_id"]
             connection.execute(
@@ -360,11 +354,14 @@ def _seed_scale_subscription_profiles(state: Path) -> dict[str, Any]:
                    id, url, status, last_refresh_at, last_success_at,
                    server_inventory_updated_at, metadata_json, updated_at
                ) VALUES (1, 'https://acceptance.invalid/runtime-scale', 'success', CURRENT_TIMESTAMP,
-                         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{}', CURRENT_TIMESTAMP)
+                         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
                ON CONFLICT(id) DO UPDATE SET url=excluded.url, status='success',
                    last_refresh_at=CURRENT_TIMESTAMP, last_success_at=CURRENT_TIMESTAMP,
                    server_inventory_updated_at=CURRENT_TIMESTAMP, error_code=NULL,
-                   error_message=NULL, metadata_json='{}', updated_at=CURRENT_TIMESTAMP"""
+                   error_message=NULL, metadata_json=excluded.metadata_json, updated_at=CURRENT_TIMESTAMP""",
+            (json.dumps({"subscriptions": {"items": [{
+                "url": "https://acceptance.invalid/runtime-scale", "name": "Acceptance scale", "enabled": True,
+            }]}}),),
         )
 
     profile_tokens: list[str] = []
@@ -1124,7 +1121,9 @@ def test_large_mihomo_health_readback_stays_bounded_under_concurrent_api_load(ac
         assert intended_routing.get("mode_matches") is True, intended_routing
         assert intended_routing.get("reapply_required") is False, intended_routing
         scoped_routing = apply_reconcile["scoped_subject_routing"]
-        assert scoped_routing.get("classify_probe_ok") is True, scoped_routing
+        assert intended_routing.get("global_chain_read") is True, intended_routing
+        assert scoped_routing.get("classify_probe_skipped") is True, scoped_routing
+        assert scoped_routing.get("classify_probe_ok") is False, scoped_routing
         assert scoped_routing.get("persisted_scoped_subjects_count") == 0, scoped_routing
         assert scoped_routing.get("missing_scoped_subjects_count") == 0, scoped_routing
         assert scoped_routing.get("reapply_required") is False, scoped_routing

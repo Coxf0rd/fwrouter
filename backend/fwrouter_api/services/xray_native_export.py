@@ -90,7 +90,7 @@ def _read_runtime() -> dict[str, Any]:
             email = str(client.get("email") or "")
             client_id = str(client.get("id") or "")
             if not email or not client_id:
-                continue
+                return _failure(enabled=True)
             binding = client.get("fwrouterBinding")
             subject_id = str(binding.get("subject_id") or "") if isinstance(binding, dict) else ""
             level = levels.get(str(client.get("level", 0))) if isinstance(levels, dict) else None
@@ -99,7 +99,7 @@ def _read_runtime() -> dict[str, Any]:
             users.append((email, subject_id or f"xray:{client_id}", paired))
     if not users:
         return {**_failure(enabled=True), "complete": True, "traffic_samples": []}
-    if len({email for email, _, _ in users}) != len(users):
+    if len({email for email, _, _ in users}) != len(users) or len({sid for _, sid, _ in users}) != len(users):
         return _failure(enabled=True)
 
     try:
@@ -114,6 +114,9 @@ def _read_runtime() -> dict[str, Any]:
         )
         if _command_output(inspect, timeout=3).decode("utf-8").strip() != epoch:
             return _failure(enabled=True)
+        with CONFIG_PATH.open("rb") as stream:
+            if stream.read(MAX_OUTPUT_BYTES + 1) != config_raw:
+                return _failure(enabled=True)
         stats_payload = json.loads(query)
         # Xray 26.2.6 serializes a successful empty QueryStatsResponse as {}.
         if not isinstance(stats_payload, dict) or set(stats_payload) not in (set(), {"stat"}, {"stats"}):
@@ -150,10 +153,13 @@ def _read_runtime() -> dict[str, Any]:
             "counter_key": f"xray:subject:{subject_id}",
             "subject_id": subject_id,
             "path": "vpn",
-            "rx_bytes": values.get(down, 0),
-            "tx_bytes": values.get(up, 0),
+            "rx_bytes": values.pop(down, 0),
+            "tx_bytes": values.pop(up, 0),
             "counter_epoch": epoch,
         })
+    if values:
+        # The running user inventory differs from the configuration we bound.
+        return _failure(enabled=True)
     return {
         "schema_version": 1,
         "collected_at": datetime.now(timezone.utc).isoformat(),

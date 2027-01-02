@@ -16,6 +16,7 @@ from fwrouter_api.services.dataplane_status import (
 from fwrouter_api.services.external_connections_registry import list_external_connections
 from fwrouter_api.services.external_source_observations import (
     external_source_observation_cache_key,
+    observation_ttl,
     read_external_source_observations,
 )
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
@@ -24,6 +25,7 @@ from fwrouter_api.services.runtime_adapters import (
     RUNTIME_CAPABILITY_HEALTH,
     RUNTIME_ROLE_VPN_DATAPLANE,
     active_runtime_adapter_selection,
+    runtime_capabilities,
     is_managed_mihomo_health_registration,
     runtime_adapter_operations,
     runtime_adapter_selection_is_current,
@@ -32,7 +34,7 @@ from fwrouter_api.services.runtime_adapters import (
 )
 from fwrouter_api.services.rules_state_metadata import list_rules_metadata
 from fwrouter_api.services.rules_state_store import get_rules_state
-from fwrouter_api.services.subjects import get_subject, list_subjects
+from fwrouter_api.services.subjects import SUBJECT_PAGE_LIMIT, get_subject, list_subjects_page
 from fwrouter_api.services.watchdog_status import load_watchdog_module
 from fwrouter_api.services.xray_runtime_state import _load_xray_bindings_state
 from fwrouter_api.services.subject_server_override_codec import project_row
@@ -84,15 +86,11 @@ def mihomo_health_model_snapshot(*, force_refresh: bool = False) -> Any:
         if force_refresh:
             return mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER.health()
         return get_readonly_mihomo_health(mihomo_adapter_module.DEFAULT_MIHOMO_ADAPTER)
-    except Exception as exc:
+    except Exception:
         return mihomo_adapter_module.MihomoHealth(
-            runtime_state=mihomo_adapter_module.MihomoRuntimeState.FAILED,
-            message=str(exc),
-            details={
-                "adapter": "http",
-                "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
-                "error_message": str(exc),
-            },
+            runtime_state=mihomo_adapter_module.MihomoRuntimeState.UNKNOWN,
+            message="Mihomo health is unavailable.",
+            details={"adapter": "mihomo", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
         )
 
 
@@ -373,16 +371,22 @@ class StateSnapshot:
         wanted = str(name)
         return next((item for item in self.modules() if item.get("module_name") == wanted), {})
 
-    def subjects(self, *, include_deleted: bool = False, limit: int = 500) -> list[dict[str, Any]]:
-        key = f"subjects:{include_deleted}:{limit}"
-        return self._get(key, lambda: list_subjects(include_deleted=include_deleted, limit=limit))
+    def subject_page(
+        self, *, include_deleted: bool = False, limit: int = SUBJECT_PAGE_LIMIT,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        limit = max(1, min(limit, SUBJECT_PAGE_LIMIT))
+        key = f"subject_page:{include_deleted}:{limit}"
+        return self._get(key, lambda: list_subjects_page(include_deleted=include_deleted, limit=limit))
+
+    def subjects(self, *, include_deleted: bool = False, limit: int = SUBJECT_PAGE_LIMIT) -> list[dict[str, Any]]:
+        return self.subject_page(include_deleted=include_deleted, limit=limit)[0]
 
     def subject(self, subject_id: str, *, include_deleted: bool = False) -> dict[str, Any] | None:
         cache_key = f"subject:{include_deleted}:{subject_id}"
         return self._get(cache_key, lambda: get_subject(subject_id))
 
     def active_subjects(self) -> list[dict[str, Any]]:
-        return [item for item in self.subjects(include_deleted=False, limit=1000) if not bool(item.get("is_deleted"))]
+        return [item for item in self.subjects() if not bool(item.get("is_deleted"))]
 
     def routing_global_state(self) -> dict[str, Any] | None:
         return self._get("routing_global_state", _read_routing_global_state_snapshot)
@@ -423,7 +427,7 @@ class StateSnapshot:
             model = mihomo_adapter_module.MihomoHealth(
                 runtime_state=mihomo_adapter_module.MihomoRuntimeState.NOT_CONFIGURED,
                 message="VPN runtime is not configured.",
-                details={},
+                details={"adapter": "none"},
             )
             return model, {
                 "runtime_state": "not_configured",
@@ -442,8 +446,8 @@ class StateSnapshot:
             }
 
         adapter, registration = active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)
-        operations = runtime_adapter_operations(adapter, registration=registration)
-        capabilities = set(adapter.get("capabilities") or ())
+        operations = runtime_adapter_operations(adapter, registration=registration, requires=(RUNTIME_CAPABILITY_HEALTH,))
+        capabilities = runtime_capabilities(adapter)
         health_method = getattr(operations, "health", None) if operations is not None else None
         health_capable = RUNTIME_CAPABILITY_HEALTH in capabilities and callable(health_method)
         adapter_id = str(adapter.get("adapter_id") or "none")
@@ -581,34 +585,16 @@ class StateSnapshot:
     def external_connections(self) -> list[dict[str, Any]]:
         return self._get("external_connections", lambda: list_external_connections(enabled_only=False))
 
-    def external_source_observations(self, provider: str, *, connection_id: str | None = None) -> dict[str, Any]:
-        normalized_provider = str(provider or "").strip().lower()
-        normalized_connection_id = str(connection_id or "").strip() or None
-        key = f"external_source_observations:{normalized_provider}:{normalized_connection_id or 'default'}"
-        return self._get(
-            key,
-            lambda: get_live_probe_cache(
-                external_source_observation_cache_key(normalized_provider, normalized_connection_id),
-                ttl_seconds=5.0,
-                loader=lambda: self._counted_external_source_observations(
-                    key,
-                    normalized_provider,
-                    normalized_connection_id,
-                ),
-                force_refresh=self.force_refresh,
-            ),
-        )
-
-    def _counted_external_source_observations(
-        self,
-        key: str,
-        provider: str,
-        connection_id: str | None,
+    def external_source_observations(
+        self, provider: str, *, connection_id: str | None = None, collector_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self.probe_counts[key] = self.probe_counts.get(key, 0) + 1
-        return read_external_source_observations(
-            provider,
-            connection_id=connection_id,
+        key = external_source_observation_cache_key(provider, connection_id, collector_config)
+
+        return self._probe(
+            key, cache_key=key, ttl_seconds=observation_ttl(provider),
+            loader=lambda: read_external_source_observations(
+                provider, connection_id=connection_id, collector_config=collector_config,
+            ),
         )
 
     def external_source_observations_by_subject(

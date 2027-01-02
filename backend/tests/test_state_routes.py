@@ -201,7 +201,7 @@ def test_routing_global_get_does_not_expire_fixed_server_ttl(
     assert _table_rows("routing_global_state") == before
 
 
-def test_state_subject_endpoint_preserves_legacy_fields(monkeypatch) -> None:
+def test_state_subject_endpoint_returns_canonical_fields(monkeypatch) -> None:
     with db_session() as connection:
         connection.execute(
             """
@@ -234,7 +234,8 @@ def test_state_subject_endpoint_preserves_legacy_fields(monkeypatch) -> None:
 
     assert response.status_code == 200
     subject = response.json()["data"]["subject"]
-    assert subject["legacy"]["raw"]["desired_mode"] == "global"
-    assert subject["legacy"]["raw"]["apply_state"] == "clean"
+    assert subject["intent"]["mode"] == "global"
+    assert subject["execution"]["apply_state"] == "clean"
     assert "intent" in subject
+    assert "legacy" not in subject
     assert "projection" in subject

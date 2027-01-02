@@ -181,7 +181,11 @@ def write_operational_log(
     if causation_id:
         context["causation_id"] = str(causation_id)
     safe_component = str(component or (details or {}).get("component") or "fwrouter-api")
-    category = str(event_category or (details or {}).get("event_category") or classify_event(event_type, details=details))
+    code = str(event_code or (details or {}).get("event_code") or event_type)
+    category = classify_event(
+        event_type, event_code=code,
+        details={**(details or {}), "event_category": event_category} if event_category else details,
+    )
     canonical = apply_attribution(details or {})
     if not str(event_code or canonical.get("event_code") or "").strip():
         canonical["event_code_compatibility"] = "legacy_event_type"
@@ -197,7 +201,7 @@ def write_operational_log(
         severity=level,
         component=safe_component,
         event_category=category,
-        event_code=str(event_code or (details or {}).get("event_code") or event_type),
+        event_code=code,
         event_type=event_type,
         api_identity_snapshot=canonical.get("api_identity") if isinstance(canonical.get("api_identity"), dict) else None,
         server_api_request_id=canonical.get("api_request_id") if isinstance(canonical.get("api_request_id"), str) else None,
@@ -259,14 +263,31 @@ def write_operational_log(
         "created_at": stored_timestamp,
     }
     event = _row_to_event(row)
+    _publish_operational_event(event, canonical, timestamp, safe_component, category)
+    return event
+
+
+def publish_committed_operational_event(
+    event: dict[str, Any],
+) -> None:
+    """Mirror an event from write_operational_log_in_connection after commit."""
+    canonical = event["details"]
+    row = {**event, "created_at": database_timestamp(event["created_at"]), "details": sanitize_value(canonical)}
+    _publish_operational_event(row, canonical, event["created_at"], canonical["component"], canonical["event_category"])
+
+
+def _publish_operational_event(
+    event: dict[str, Any], canonical: dict[str, Any], timestamp: str, component: str, category: str,
+) -> None:
+    """Mirror an already committed operational row to JSONL."""
     _append_jsonl(
         get_settings().paths.operational_events_path,
         {
             "event_id": event["event_id"],
             "timestamp": timestamp,
-            "severity": level,
+            "severity": event["level"],
             "level": event["level"],
-            "component": safe_component,
+            "component": component,
             "event_category": category,
             "event_code": canonical["event_code"],
             "schema_version": canonical["schema_version"],
@@ -278,7 +299,6 @@ def write_operational_log(
             "created_at": event["created_at"],
         },
     )
-    return event
 
 
 def write_operational_log_in_connection(
@@ -290,6 +310,7 @@ def write_operational_log_in_connection(
     details: dict[str, Any],
     component: str,
     event_category: str = "diagnostic",
+    subject_id: str | None = None,
 ) -> dict[str, Any]:
     """Insert a canonical event in a caller-owned transaction without nesting DB sessions."""
     event_id = str(uuid4())
@@ -297,6 +318,10 @@ def write_operational_log_in_connection(
     details = apply_attribution(details or {})
     if not str(details.get("event_code") or "").strip():
         details["event_code_compatibility"] = "legacy_event_type"
+    code = str(details.get("event_code") or event_type)
+    event_category = classify_event(
+        event_type, event_code=code, details={**details, "event_category": event_category},
+    )
     canonical = normalize_event_details(
         details,
         event_id=event_id,
@@ -304,7 +329,7 @@ def write_operational_log_in_connection(
         severity=level,
         component=component,
         event_category=event_category,
-        event_code=str(details.get("event_code") or event_type),
+        event_code=code,
         event_type=event_type,
         api_identity_snapshot=details.get("api_identity") if isinstance(details.get("api_identity"), dict) else None,
         server_api_request_id=details.get("api_request_id") if isinstance(details.get("api_request_id"), str) else None,
@@ -314,13 +339,13 @@ def write_operational_log_in_connection(
         """INSERT INTO operational_logs
         (event_id, level, event_type, subject_id, message, details_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (event_id, level, event_type, None, safe_message, _json_dumps(canonical), database_timestamp(timestamp)),
+        (event_id, level, event_type, subject_id, safe_message, _json_dumps(canonical), database_timestamp(timestamp)),
     )
     return {
         "event_id": event_id,
         "level": level,
         "event_type": event_type,
-        "subject_id": None,
+        "subject_id": subject_id,
         "message": safe_message,
         "details": canonical,
         "created_at": timestamp,

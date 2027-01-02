@@ -1,0 +1,30 @@
+services:
+  fw-metrics:
+    build:
+      context: ../..
+      dockerfile: integrations/fw-metrics/Dockerfile
+    image: fw-metrics:dev
+    restart: unless-stopped
+    # Observe the host's network namespace. The HTTP listener is loopback-only.
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    environment:
+      FW_METRICS_REQUIRE_IMPORT: "${FW_METRICS_REQUIRE_IMPORT:-}"
+      METRICS_TZ: "${METRICS_TZ:-UTC}"
+      WAN_IFACES: "${WAN_IFACES:-}"
+      DNS_EVENTS_FILE: /inputs/dns-events.jsonl
+      DNS_EVENTS_FORMAT: "${DNS_EVENTS_FORMAT:-jsonl}"
+      DNS_EVENTS_EPOCH: "${DNS_EVENTS_EPOCH:-v1}"
+      DNS_BINDINGS_FILE: /inputs/bindings.jsonl
+      CLIENT_TRAFFIC_FILE: /inputs/traffic.json
+      RUNTIME_COUNTERS_FILE: /inputs/counters.json
+      RUNTIME_MAX_AGE_SECONDS: "${RUNTIME_MAX_AGE_SECONDS:-120}"
+    volumes:
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+      - ${FW_METRICS_DATA:-metrics-data}:/data
+      - ${FW_METRICS_INPUTS:-metrics-inputs}:/inputs:ro
+volumes:
+  metrics-data:
+  metrics-inputs:

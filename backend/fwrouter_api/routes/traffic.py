@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from fwrouter_api.jobs.manager import get_default_job_manager
@@ -13,6 +13,8 @@ from fwrouter_api.services.traffic import (
     ExternalTrafficOwnerConflict,
     get_external_traffic_accounting_owner,
     get_external_traffic_monthly,
+    get_external_traffic_period,
+    period_bounds,
     get_traffic_accounting_state,
     list_monthly_traffic,
     monthly_rows_from_snapshot,
@@ -55,12 +57,12 @@ def list_monthly_traffic_endpoint(
     subject_id: str | None = None,
     period_month: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
-    source: str = Query(default="selected", pattern="^(selected|external|legacy)$"),
+    source: str = Query(default="selected", pattern="^(selected|external)$"),
 ) -> ApiResponse:
     try:
-        owner = get_external_traffic_accounting_owner() if source != "legacy" else None
+        owner = get_external_traffic_accounting_owner()
         owner_identity = _traffic_owner_identity(owner)
-        if owner and source != "legacy":
+        if owner:
             monthly = get_external_traffic_monthly()
             rows = monthly_rows_from_snapshot(monthly, subject_id=subject_id, period_month=period_month, limit=limit)
             source_meta = {key: monthly.get(key) for key in (
@@ -69,7 +71,7 @@ def list_monthly_traffic_endpoint(
         else:
             rows = list_monthly_traffic(subject_id=subject_id, period_month=period_month, limit=limit, source=source)
             source_meta = {"source": "fwrouter", "source_state": "available"}
-        if source != "legacy" and _traffic_owner_identity(get_external_traffic_accounting_owner()) != owner_identity:
+        if _traffic_owner_identity(get_external_traffic_accounting_owner()) != owner_identity:
             raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
     except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable):
         return ApiResponse(ok=False, data={"traffic_monthly": [], "source_state": "unavailable"},
@@ -77,9 +79,34 @@ def list_monthly_traffic_endpoint(
     return ApiResponse(ok=True, data={"traffic_monthly": rows, **source_meta})
 
 
+@router.get("/traffic/period", response_model=ApiResponse, summary="Measured WAN or client traffic")
+def traffic_period_endpoint(
+    request: Request, response: Response, weeks: int | None = None, start: int | None = None,
+    end: int | None = None, subject_id: str | None = Query(None, min_length=1, max_length=256),
+) -> ApiResponse:
+    response.headers["Cache-Control"] = "no-store"
+    sites = request.headers.getlist("sec-fetch-site")
+    if sites and sites not in (["same-origin"], ["none"]):
+        raise HTTPException(status_code=403, detail="Traffic observations are private",
+                            headers={"Cache-Control": "no-store"})
+    try:
+        params = request.query_params
+        if (set(params) - {"weeks", "start", "end", "subject_id"}
+                or any(len(params.getlist(k)) != 1 for k in params)):
+            raise ValueError
+        start, end = period_bounds(weeks, start, end)
+        data = get_external_traffic_period(start=start, end=end, subject_id=subject_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid traffic period parameters") from exc
+    except (ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable) as exc:
+        raise HTTPException(status_code=503, detail="Traffic period is unavailable",
+                            headers={"Cache-Control": "no-store"}) from exc
+    return ApiResponse(ok=True, data=data)
+
+
 @router.get("/traffic/native-bindings", response_model=ApiResponse, summary="Export native traffic counter bindings")
 def native_traffic_bindings_endpoint() -> ApiResponse:
-    return ApiResponse(ok=True, data=native_traffic_bindings())
+    return ApiResponse(ok=True, data=native_traffic_bindings(include_clients=True))
 
 
 @router.get("/traffic/native-xray", response_model=ApiResponse, summary="Export read-only Xray traffic counters")

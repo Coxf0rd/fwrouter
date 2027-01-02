@@ -23,7 +23,10 @@
   let settingsInventoryItems = [];
   let settingsHiddenSubjectIds = new Set();
   let settingsTrafficPreferences = {};
+  const trafficDrafts = new Map();
+  let trafficWrite = Promise.resolve();
   let settingsSystemVisibility = {};
+  let settingsWorkspaceRevision = 0;
   let settingsInventoryRequestSeq = 0;
   let settingsInventoryHydrationSeq = 0;
   const settingsInventoryHydrations = new Map();
@@ -112,6 +115,10 @@
   const {
     settingsModeLabel: modeLabel,
     subjectDomainCategory,
+    settingsModeOptions,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
+    subjectModeRejected,
   } = window.FwrouterLabels;
 
   const VALIDATION_RESULT_FLASH_MS = 4500;
@@ -641,6 +648,8 @@
   function renderSettingsConnections() {
     const wrap = el("settingsClientsWrap");
     if (!wrap) return;
+    const meta = el("settingsClientsMeta");
+    if (meta) meta.textContent = t("settings.connections.meta");
     const systems = Array.isArray(settingsWorkspace?.display_systems)
       ? settingsWorkspace.display_systems.filter((system) => system?.show_in_connections !== false)
       : [];
@@ -675,8 +684,8 @@
       const missingFields = readiness && Array.isArray(readiness.missing_fields) ? readiness.missing_fields : [];
       const infoItems = [
         system.connection_id ? ["connection_id", system.connection_id] : null,
-        system.integration_mode ? [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)] : null,
-        system.refresh_mode ? [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)] : null,
+        system.connection_type !== "display_only" && system.integration_mode ? [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)] : null,
+        connectionType !== "display_only" && system.refresh_mode ? [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)] : null,
         system.replacement_target ? [t("settings.connections.info.replaces"), replacementTargetLabel(system.replacement_target)] : null,
         system.runtime_type ? [t("settings.connections.info.runtime"), system.runtime_type] : null,
         system.location ? [t("settings.connections.info.location"), connectionLocationLabel(system.location)] : null,
@@ -684,8 +693,8 @@
         readiness?.state ? [t("settings.connections.info.readiness"), readinessLabel(readiness.state)] : null,
         readinessDetails.active_as_runtime_adapter ? [t("settings.connections.info.runtime_adapter"), t("runtime.active")] : null,
         readinessDetails.runtime_adapter_role ? [t("settings.connections.info.role"), readinessDetails.runtime_adapter_role] : null,
-        readinessDetails.tcp_redir_port_present === false ? ["TCP redir", t("settings.connections.not_set")] : null,
-        readinessDetails.udp_tproxy_port_present === false ? ["UDP TProxy", t("settings.connections.not_set")] : null,
+        readinessDetails.role === "vpn_dataplane" && readinessDetails.tcp_redir_port_present === false ? ["TCP redir", t("settings.connections.not_set")] : null,
+        readinessDetails.role === "vpn_dataplane" && readinessDetails.udp_tproxy_port_present === false ? ["UDP TProxy", t("settings.connections.not_set")] : null,
         missingFields.length ? [t("settings.connections.info.missing"), missingFields.join(", ")] : null,
         system.last_seen_at ? [t("settings.connections.info.last_seen"), formatTs(system.last_seen_at)] : null,
         system.last_action ? [t("settings.connections.info.action"), system.last_action] : null,
@@ -716,7 +725,7 @@
           </div>
           <div class="settings-system-row__badges">
             <span class="pill settings-system-row__kind">${escapeHtml(kindLabel[kind] || kind)}</span>
-            ${connectionType ? `<span class="pill settings-system-row__kind">${escapeHtml(connectionTypeLabel(connectionType))}</span>` : ""}
+            ${connectionType ? `<span class="pill settings-system-row__kind">${escapeHtml(connectionRoleLabel(system))}</span>` : ""}
             ${count ? `<span class="pill mono">${escapeHtml(String(count))}</span>` : ""}
             <button
               class="pill settings-system-row__toggle${visible ? " is-shown" : " is-hidden"}"
@@ -756,8 +765,7 @@
 
   function settingsSystemI18nKey(system, field) {
     const systemId = String(system?.system_id || "").trim();
-    const builtinIds = new Set(["lan", "external_network_source", "vless_client", "vpn_runtime", "mihomo", "tailscale", "docker", "host"]);
-    if (!builtinIds.has(systemId)) return "";
+    if (!systemId || system?.custom) return "";
     return `display.system.${field}.${systemId}`;
   }
 
@@ -777,6 +785,15 @@
       if (description !== key) return description;
     }
     return String(system?.description || system?.status_text || "").trim();
+  }
+
+  function connectionRoleLabel(system) {
+    const role = system.api_guide?.role || system.readiness?.details?.role;
+    if (role === "traffic_accounting") return t("settings.connections.role.traffic_accounting");
+    if (role === "explicit_client_runtime") return t("settings.connections.replacement_external_client");
+    if (role === "vpn_dataplane") return t("settings.connections.replacement_vpn_dataplane");
+    if (role === "unsupported") return t("settings.connections.target_unavailable");
+    return connectionTypeLabel(system.connection_type);
   }
 
   function connectionTypeLabel(value) {
@@ -814,19 +831,33 @@
     return raw || "—";
   }
 
+  function runtimeReplacementTargets() {
+    const targets = settingsWorkspace?.runtime_replacement_targets;
+    return Array.isArray(targets) ? targets : [];
+  }
+
   function replacementTargetLabel(value) {
     const raw = String(value || "").toLowerCase();
-    if (raw === "mihomo") return t("settings.connections.replacement_vpn_dataplane");
-    if (raw === "xray") return t("settings.connections.replacement_external_client");
-    return raw || "—";
+    const targets = runtimeReplacementTargets();
+    const target = targets.find((item) => item.target === raw);
+    if (!target) return raw || "—";
+    const label = target.role === "vpn_dataplane"
+      ? t("settings.connections.replacement_vpn_dataplane")
+      : t("settings.connections.replacement_external_client");
+    return targets.some((item) => item.role === target.role && item.target !== raw)
+      ? `${label} (${raw})` : label;
   }
 
   function connectionLocationLabel(value) {
-    const raw = String(value || "").toLowerCase();
-    if (raw === "docker") return t("settings.connections.location.docker");
-    if (raw === "host") return t("settings.connections.location.host");
-    if (raw === "ip") return t("settings.connections.location.ip");
-    return t("settings.connections.location.manual");
+    const raw = String(value || "").trim().toLowerCase();
+    const key = raw === "docker"
+      ? "settings.connections.location.docker"
+      : raw === "host"
+        ? "settings.connections.location.host"
+        : raw === "ip"
+          ? "settings.connections.location.ip"
+          : "settings.connections.location.manual";
+    return t(key);
   }
 
   function renderExternalConnectionGuide(system) {
@@ -896,9 +927,9 @@
       [t("settings.connections.info.connection_id"), system.connection_id || ""],
       [t("settings.connections.info.requested_by"), system.requested_by || ""],
       [t("settings.connections.info.collector"), system.collector || ""],
-      [t("settings.connections.info.role"), connectionTypeLabel(system.connection_type)],
-      [t("settings.connections.info.integration"), integrationModeLabel(system.integration_mode)],
-      [t("settings.connections.info.refresh"), refreshModeLabel(system.refresh_mode)],
+      [t("settings.connections.info.role"), connectionRoleLabel(system)],
+      [t("settings.connections.info.integration"), system.connection_type === "display_only" ? "" : integrationModeLabel(system.integration_mode)],
+      [t("settings.connections.info.refresh"), system.connection_type === "display_only" ? "" : refreshModeLabel(system.refresh_mode)],
       [t("settings.connections.info.replaces"), replacementTargetLabel(system.replacement_target)],
       [t("settings.connections.info.runtime"), system.runtime_type || ""],
       [t("settings.connections.info.location"), connectionLocationLabel(system.location)],
@@ -934,7 +965,7 @@
         <div class="settings-connection-dialog__head">
           <div>
             <h3>${escapeHtml(title)}</h3>
-            <div class="settings-connection-detail__subtitle">${escapeHtml(connectionTypeLabel(system.connection_type))}</div>
+            <div class="settings-connection-detail__subtitle">${escapeHtml(connectionRoleLabel(system))}</div>
           </div>
           <button class="settings-connection-dialog__close" type="button" data-settings-connection-detail-close aria-label="${escapeHtml(t("settings.connections.close"))}">×</button>
         </div>
@@ -1002,7 +1033,8 @@
     const refreshMode = normalizeRefreshMode(system.refresh_mode, integrationMode);
     const endpoints = keyValueLine(system.endpoints || {});
     const collectorConfig = JSON.stringify(system.collector_config || JSON.parse(externalCollectorPlaceholder(integrationMode, refreshMode)), null, 2);
-    const showRuntime = connectionType !== "external_management";
+    const displayOnly = connectionType === "display_only";
+    const showRuntime = !displayOnly && connectionType !== "external_management";
     return `
       <form
         class="settings-connection-detail__edit"
@@ -1017,11 +1049,18 @@
           </label>
           <label class="field">
             <span>${escapeHtml(t("html.settings.type"))}</span>
-            <input class="input" value="${escapeHtml(connectionTypeLabel(connectionType))}" disabled />
+            <input class="input" value="${escapeHtml(connectionRoleLabel(system))}" disabled />
           </label>
           <label class="field">
             <span>${escapeHtml(t("settings.connections.info.replaces"))}</span>
-            <input class="input" value="${escapeHtml(replacementTargetLabel(system.replacement_target))}" disabled />
+            ${connectionType === "external_vpn_module" && !system.replacement_target
+              ? `<select class="input" name="replacement_target" required>
+                  <option value="">—</option>
+                  ${runtimeReplacementTargets().map(({ target }) =>
+                    `<option value="${escapeHtml(target)}">${escapeHtml(replacementTargetLabel(target))}</option>`
+                  ).join("")}
+                </select>`
+              : `<input class="input" value="${escapeHtml(replacementTargetLabel(system.replacement_target))}" disabled />`}
           </label>
           <label class="field">
             <span>${escapeHtml(t("settings.connections.location"))}</span>
@@ -1041,6 +1080,7 @@
               <input class="input" name="runtime_type" autocomplete="off" value="${escapeHtml(system.runtime_type || "")}" />
             </label>
           ` : ""}
+          ${displayOnly ? "" : `
           <label class="field">
             <span>${escapeHtml(t("settings.connections.integration_mode"))}</span>
             <select class="input" name="integration_mode" data-settings-connection-edit-integration>
@@ -1067,6 +1107,7 @@
             <span>${escapeHtml(t("settings.connections.collector_config"))}</span>
             <textarea class="input" name="collector_config" rows="6" spellcheck="false">${escapeHtml(collectorConfig)}</textarea>
           </label>
+          `}
         </div>
         <div class="settings-connection-detail__edit-actions">
           <button class="btn btn--primary" type="submit">${escapeHtml(t("inventory.save"))}</button>
@@ -1075,28 +1116,46 @@
     `;
   }
 
-  function getSettingsDisplayPayload() {
-    const current = (settingsWorkspace && settingsWorkspace.display_settings) || {};
-    const systemVisibility = {
-      ...systemVisibilityFromSettings(current),
-      ...settingsSystemVisibility,
-    };
-    document.querySelectorAll("[data-settings-system-toggle]").forEach((node) => {
-      const displayKey = slugifySystemId(node.dataset.settingsSystemToggle);
-      if (displayKey) systemVisibility[displayKey] = node.getAttribute("aria-pressed") !== "false";
-    });
+  function queueDisplayWrite(save) {
+    const update = trafficWrite.then(save);
+    trafficWrite = update.catch(() => {});
+    return update;
+  }
 
-    return window.FwrouterClientListSetting?.legacyDisplayPayload({
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    }) || {
-      system_visibility: systemVisibility,
-      show_internal_vless: Boolean(current.show_internal_vless),
-      hidden_subject_ids: Array.from(settingsHiddenSubjectIds),
-      subject_traffic_preferences: settingsTrafficPreferences,
-    };
+  function saveTrafficPreference(subjectId, draft) {
+    return queueDisplayWrite(async () => {
+      const current = await fetchApiV2("/ui/settings/display", { cache: "no-store" });
+      const preferences = current?.display_settings?.subject_traffic_preferences;
+      if (!preferences || typeof preferences !== "object" || Array.isArray(preferences)) {
+        throw new Error(t("settings.unsaved"));
+      }
+      const { base, selected } = draft;
+      const samePair = (pair, other) => Array.isArray(pair) && pair.length === 2 && other.every(key => pair.includes(key));
+      const changed = !samePair(base, selected);
+      const latest = Object.hasOwn(preferences, subjectId) ? preferences[subjectId] : ["vpn_rx_bytes", "vpn_tx_bytes"];
+      let display = current.display_settings;
+      if (changed && !samePair(latest, selected)) {
+        if (current.supports_traffic_pair_update !== true) throw new Error(t("settings.unsaved"));
+        if (!samePair(latest, base)) throw new Error(t("settings.client_list.conflict"));
+        const result = await fetchApiV2("/ui/settings/display", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject_traffic_preferences: [{ subject_id: subjectId, expected: base, selected }] }),
+        }).catch((error) => {
+          if (error.status === 409) throw new Error(t("settings.client_list.conflict"));
+          throw error;
+        });
+        display = result?.display_settings;
+        const saved = display?.subject_traffic_preferences;
+        if (!saved || Array.isArray(saved) || !Object.hasOwn(saved, subjectId) || !samePair(saved[subjectId], selected)) {
+          throw new Error(t("settings.unsaved"));
+        }
+      }
+      const pending = trafficDrafts.get(subjectId);
+      if (pending === draft) trafficDrafts.delete(subjectId);
+      else if (pending && changed) pending.base = selected;
+      return display;
+    });
   }
 
   function renderSubscriptionMeta() {
@@ -1187,7 +1246,9 @@
         setText("vpnAutoExclusiveState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("vpnAutoExclusiveState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1196,6 +1257,10 @@
     const root = el("providerManagedControls");
     const body = el("providerManagedBody");
     if (!root || !body) return;
+    if (body._providerEvidenceTimer !== undefined) {
+      window.clearTimeout(body._providerEvidenceTimer);
+      delete body._providerEvidenceTimer;
+    }
     const provider = settingsWorkspace?.subscription?.provider_managed || {};
     const bindings = Array.isArray(provider.bindings) ? provider.bindings : [];
     const selectedRef = String(el("vpnSubscriptionDeleteSource")?.value || vpnSubscriptionSources[0]?.source_ref || "");
@@ -1222,7 +1287,14 @@
    if (!intentEnabled) return;
     const automaticSwitchAllowed = binding?.allow_automatic_member_switch === true;
     body.innerHTML += `<label class="settings-provider-intent" title="${escapeHtml(t("settings.provider.allow_automatic_member_switch_hint"))}"><input type="checkbox" data-provider-auto-switch${automaticSwitchAllowed ? " checked" : ""}/> ${escapeHtml(t("settings.provider.allow_automatic_member_switch"))}</label>`;
-    const providerId = String(binding?.provider_id || "stealthsurf");
+    const providers = Array.isArray(provider.providers) ? provider.providers.filter((item) => item?.id) : [];
+    const providerId = String(binding?.provider_id || provider.default_provider_id || "");
+    if (providerId && !providers.some((item) => item.id === providerId)) {
+      providers.unshift({ id: providerId, label: providerId });
+    }
+    const providerOptions = providers.map((item) =>
+      `<option value="${escapeHtml(String(item.id))}"${item.id === providerId ? " selected" : ""}>${escapeHtml(String(item.label || item.id))}</option>`
+    ).join("");
     const configured = binding?.configured === true;
     const resourceId = typeof binding?.resource_id === "number" ? binding.resource_id : NaN;
     const hasResource = Number.isInteger(resourceId) && resourceId > 0;
@@ -1231,13 +1303,12 @@
     const currentProtocol = String(binding?.protocol || "");
     const protocolOptions = protocolList.includes(currentProtocol) ? protocolList : [currentProtocol, ...protocolList].filter(Boolean);
     const evidence = binding?.provider_evidence || {};
-    const providerStatus = ["up", "down", "unavailable"].includes(String(evidence.status || "")) ? String(evidence.status) : "unknown";
     const configRows = Array.isArray(binding?.available_configs)
       ? binding.available_configs.filter((item) => Number.isInteger(item?.resource_id) && item.resource_id > 0) : [];
     const configOptions = configRows.map((item) => `<option value="${escapeHtml(String(item.resource_id))}"${String(item.resource_id) === String(binding?.resource_id ?? "") ? " selected" : ""}>${escapeHtml(String(item.label || item.resource_id))}</option>`).join("");
     const selectedConfig = hasResource ? resourceId : "";
     const details = `<div class="settings-provider-config">
-        <label>${escapeHtml(t("settings.provider.provider"))}<select class="input" data-provider-id><option value="stealthsurf"${providerId === "stealthsurf" ? " selected" : ""}>StealthSurf</option></select></label>
+        <label>${escapeHtml(t("settings.provider.provider"))}<select class="input" data-provider-id>${providerOptions}</select></label>
         <div class="settings-provider-key-row"><label>${escapeHtml(t("settings.provider.api_key"))}<input class="input" type="password" autocomplete="new-password" value="" data-provider-key placeholder="${escapeHtml(configured ? t("settings.provider.key_saved") : "")}"${configured ? " disabled" : ""} /></label>
         <label class="settings-provider-preference"><input type="checkbox" data-provider-replace-key/> ${escapeHtml(t("settings.provider.replace_key"))}</label></div>
         <label>${escapeHtml(t("settings.provider.resource_id"))}<input class="input" type="number" min="1" step="1" value="${escapeHtml(String(selectedConfig))}" data-provider-resource-id /></label>
@@ -1246,7 +1317,23 @@
       </div>`;
     const protocol = configured ? `<div class="settings-provider-protocol"><label>${escapeHtml(t("settings.provider.protocol"))}<select class="input" data-provider-protocol>${protocolOptions.map((value) => `<option value="${escapeHtml(value)}"${value === currentProtocol ? " selected" : ""}>${escapeHtml(t(`settings.provider.protocol_name.${value}`))}</option>`).join("")}</select></label><button class="btn" type="button" data-provider-action="protocol"${protocolOptions.length < 2 ? " disabled" : ""}>${escapeHtml(t("settings.provider.apply_protocol"))}</button></div>` : "";
     const apply = configured ? `<button class="btn" type="button" data-provider-action="enable"${hasResource ? "" : " disabled"}>${escapeHtml(t("settings.provider.apply"))}</button><button class="btn" type="button" data-provider-action="refresh"${hasResource ? "" : " disabled"}>${escapeHtml(t("settings.provider.refresh"))}</button>` : `<div class="muted">${escapeHtml(t("settings.provider.configure_first"))}</div>`;
-    body.innerHTML += `<div class="settings-provider-toolbar"><span>${escapeHtml(t("settings.provider.configured"))}: ${escapeHtml(t(configured ? "settings.provider.configured_yes" : "settings.provider.configured_no"))}</span><span>${escapeHtml(t("settings.provider.status"))}: ${escapeHtml(t(`settings.provider.evidence.${providerStatus}`))}</span></div>${details}${protocol}<div class="settings-provider-toolbar">${apply}</div>`;
+    const unknownLabel = t("settings.provider.evidence.unknown");
+    body.innerHTML += `<div class="settings-provider-toolbar"><span>${escapeHtml(t("settings.provider.configured"))}: ${escapeHtml(t(configured ? "settings.provider.configured_yes" : "settings.provider.configured_no"))}</span><span>${escapeHtml(t("settings.provider.status"))}: <span data-provider-evidence-status>${escapeHtml(unknownLabel)}</span></span></div>${details}${protocol}<div class="settings-provider-toolbar">${apply}</div>`;
+    if (evidence.fresh !== true || !["up", "down", "unavailable"].includes(evidence.status)) return;
+    const budget = evidence.valid_for_ms;
+    if (!Number.isSafeInteger(budget) || budget <= 0 || budget > 0x7fffffff) return;
+    // The local budget starts before the server assembled the response, so latency can only shorten it.
+    const started = window.FwrouterUI?.settingsProviderEvidenceStart?.(evidence);
+    const remaining = started + budget - window.performance?.now?.();
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    const statusNode = body.querySelector("[data-provider-evidence-status]");
+    if (!statusNode) return;
+    statusNode.textContent = t(`settings.provider.evidence.${evidence.status}`);
+    body._providerEvidenceTimer = window.setTimeout(() => {
+      if (body.querySelector("[data-provider-evidence-status]") !== statusNode) return;
+      delete body._providerEvidenceTimer;
+      statusNode.textContent = unknownLabel;
+    }, Math.ceil(remaining));
   }
 
   async function runProviderManagedAction(button) {
@@ -1301,9 +1388,11 @@
     if (action === "discover" && !binding?.configured) return;
     const payload = {};
     if (action === "save_config") {
-      payload.provider_id = String(root.querySelector("[data-provider-id]")?.value || "stealthsurf");
+      payload.provider_id = String(root.querySelector("[data-provider-id]")?.value || binding?.provider_id || "");
+      if (!payload.provider_id) return;
       const key = String(root.querySelector("[data-provider-key]")?.value || "");
-      const replaceKey = Boolean(root.querySelector("[data-provider-replace-key]")?.checked);
+      const replaceKey = Boolean(root.querySelector("[data-provider-replace-key]")?.checked)
+        || Boolean(binding?.provider_id && binding.provider_id !== payload.provider_id);
       if ((!binding?.configured || replaceKey) && !key) { setText("providerManagedState", t("settings.provider.key_required")); return; }
       if (!binding?.configured || replaceKey) payload.api_key = key;
       const chosen = root.querySelector("[data-provider-config-choice]")?.value;
@@ -1353,7 +1442,9 @@
         setText("providerManagedState", t(enabled ? "settings.provider.intent_enabled_pending" : "settings.provider.intent_disabled"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (error?.settingsWorkspaceSuperseded !== true) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
@@ -1364,6 +1455,7 @@
     if (!sourceRef) return;
     const enabled = Boolean(toggle?.checked);
     const status = el("providerManagedState");
+    let saved = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.provider.auto_switch",
       button: toggle,
@@ -1380,19 +1472,34 @@
         body: JSON.stringify({ allow_automatic_member_switch: enabled }),
       }),
       refresh: async () => {
-        invalidateSettingsCaches(["workspace"]);
+        saved = true;
+        settingsWorkspaceRevision += 1;
         await reloadSubscriptionProjection();
         setText("providerManagedState", t("status.ok"));
       },
     }).catch(async (error) => {
-      try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      if (!saved) {
+        try { await reloadSubscriptionProjection(); } catch (_) { /* Keep the action error visible. */ }
+      }
       setText("providerManagedState", t("status.error_prefix", { message: actionMessage(error) }));
     });
   }
 
   async function reloadSubscriptionProjection() {
     invalidateSettingsCaches(["workspace"]);
-    const response = await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const readWorkspace = () => window.FwrouterUI?.fetchSettingsWorkspace?.()
+      ?? fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    let revision = settingsWorkspaceRevision;
+    let response = await readWorkspace();
+    if (revision !== settingsWorkspaceRevision) {
+      revision = settingsWorkspaceRevision;
+      response = await readWorkspace();
+      if (revision !== settingsWorkspaceRevision) {
+        const error = new Error(t("settings.subscription.outcome.unconfirmed"));
+        error.settingsWorkspaceSuperseded = true;
+        throw error;
+      }
+    }
     settingsWorkspace = response.workspace || {};
     const subscription = settingsWorkspace.subscription || {};
     vpnSubscriptionSavedOnServer = Boolean(subscription.url_saved || normalizeSubscriptionPayload(subscription));
@@ -1562,7 +1669,6 @@
     syncSettingsExternalClientCreate();
 
     if (settingsClientsTab === "connections") {
-      if (meta) meta.textContent = t("settings.connections.meta");
       renderSettingsConnections();
       return;
     }
@@ -1583,7 +1689,9 @@
     wrap.innerHTML = renderSettingsClientsHtml(items, {
       hiddenSubjectIds: settingsHiddenSubjectIds,
       trafficPreferences: settingsTrafficPreferences,
+      trafficDrafts,
     });
+    trafficDrafts.forEach((_, id) => markSettingsRowDirty(id));
 
     syncSettingsClientTabs();
   }
@@ -1612,10 +1720,11 @@
     const label = document.querySelector(`[data-settings-mode-label="${CSS.escape(normalized)}"]`);
     if (select) {
       select.value = nextMode;
-      select.dataset.settingsModeDirty = "1";
+      if (nextMode === select.dataset.settingsModeOriginal) delete select.dataset.settingsModeDirty;
+      else select.dataset.settingsModeDirty = "1";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (label) label.textContent = modeLabel(nextMode);
+    if (label) label.textContent = select?.selectedOptions?.[0]?.textContent || modeLabel(nextMode);
     root?.querySelectorAll("[data-settings-mode-value]").forEach((option) => {
       const active = String(option.dataset.mode || "").toLowerCase() === nextMode;
       option.classList.toggle("is-active", active);
@@ -1692,7 +1801,8 @@
   function chooseSettingsMode(option) {
     const subjectId = String(option?.dataset.settingsModeValue || "").trim();
     const mode = String(option?.dataset.mode || "").trim().toLowerCase();
-    if (!subjectId || !mode) return;
+    const client = settingsInventoryItems.find(item => item.subject_id === subjectId);
+    if (!client || !settingsModeOptions(client).includes(mode)) return;
     setSettingsModeValue(subjectId, mode);
     closeSettingsModeDropdowns();
     markSettingsClientsDirty();
@@ -1709,11 +1819,81 @@
     }[tab] || ["all"]);
   }
 
+  // Keep only unsent edits across this repaint. Never rebase an edit onto a
+  // different LAN identity or a newer server value for that field.
+  function settingsLanDrafts(nextItems) {
+    const drafts = [];
+    const wrap = el("settingsClientsWrap");
+    if (!wrap || !settingsInventoryItems.length) return drafts;
+
+    function uniqueClients(items) {
+      const byId = new Map();
+      for (const item of items) {
+        const id = item.subject_id;
+        byId.set(id, byId.has(id) ? null : item);
+      }
+      return byId;
+    }
+
+    const previous = uniqueClients(settingsInventoryItems);
+    const incoming = uniqueClients(nextItems);
+    for (const row of wrap.querySelectorAll("[data-settings-client-row]")) {
+      const id = row.dataset.settingsClientRow;
+      const old = previous.get(id);
+      const next = incoming.get(id);
+      if (!id || row.hidden
+          || old?.supports_expected_alias !== true || next?.supports_expected_alias !== true
+          || !subjectAliasPayload("", old) || !subjectAliasPayload("", next)
+          || old.mac_address !== next.mac_address) continue;
+      if (row.getAttribute("aria-busy") === "true") {
+        // Visibility marks the whole row busy but submits none of its draft fields.
+        const visibility = row.querySelector("button[data-settings-admin-visibility]");
+        const save = row.querySelector("button[data-settings-save-item]");
+        if (visibility?.dataset.settingsAdminVisibility !== id || visibility.disabled !== true
+            || visibility.getAttribute("aria-busy") !== "true" || save?.dataset.settingsSaveItem !== id
+            || save.disabled !== false || save.getAttribute("aria-busy") === "true") continue;
+      }
+
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const draft = { id };
+      if (input && !input.disabled && old.alias === next.alias
+          && input.value.trim() !== (old.alias ?? "").trim()) {
+        draft.alias = input.value;
+      }
+      const committed = old.committed_desired_mode;
+      if (select && !select.disabled && select.dataset.settingsModeDirty === "1"
+          && typeof committed === "string" && committed && committed === next.committed_desired_mode
+          && select.dataset.settingsModeOriginal === committed.toLowerCase()
+          && select.value !== select.dataset.settingsModeOriginal
+          && settingsModeOptions(old).includes(select.value) && settingsModeOptions(next).includes(select.value)
+          && select.selectedOptions[0]?.disabled === false) {
+        draft.mode = select.value;
+      }
+      if (draft.alias !== undefined || draft.mode) drafts.push(draft);
+    }
+    return drafts;
+  }
+
   function renderSettingsInventoryPayload(payload) {
     const items = Array.isArray(payload?.items) ? payload.items : [];
-    settingsInventoryItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const nextItems = items.filter((item) => settingsClientsTab === "all" || subjectDomainCategory(item) === settingsClientsTab);
+    const drafts = settingsLanDrafts(nextItems);
+    settingsInventoryItems = nextItems;
     renderSettingsClients();
     clearSettingsClientsDirty();
+    for (const { id, alias, mode } of drafts) {
+      const row = getSettingsClientRow(id);
+      if (!row || row.hidden) continue;
+      const input = row.querySelector("[data-settings-alias-for]");
+      const select = row.querySelector("[data-settings-mode-for]");
+      const restoreAlias = alias !== undefined && input && !input.disabled;
+      const restoreMode = mode && select && !select.disabled
+        && Array.from(select.options).some(option => option.value === mode && !option.disabled);
+      if (restoreAlias) input.value = alias;
+      if (restoreMode) setSettingsModeValue(id, mode);
+      if (restoreAlias || restoreMode) markSettingsRowDirty(id);
+    }
   }
 
   function mergeSettingsInventoryHealth(targetItems, sourceItems) {
@@ -1878,6 +2058,7 @@
         toggleSettingsExternalClientCreate(false);
         settingsClientsTab = "external_client";
         invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
+        invalidateSettingsCaches(["workspace", "inventory", "rules", "health"]);
         await loadSettingsWorkspace();
         await loadSettingsInventory({ force: true, live_observations: true });
       },
@@ -1886,35 +2067,38 @@
 
   async function loadSettingsInventory(options) {
     const opts = options || {};
-    const cacheEntry = getInventoryCacheEntry(settingsClientsTab);
+    syncSettingsClientTabs();
+    const tab = settingsClientsTab;
+    const cacheEntry = getInventoryCacheEntry(tab);
+    // An aborted tab can still own an unsettled promise in both caches.
+    const superseded = cacheEntry.promise && cacheEntry.sequence !== settingsInventoryRequestSeq;
     if (!opts.force && cacheEntry.payload) {
-      syncSettingsClientTabs();
       renderSettingsInventoryPayload(cacheEntry.payload);
       if (cacheEntry.payload.items?.some((item) => item?.health?.reason === "HEALTH_EVIDENCE_NOT_LOADED")) {
-        void hydrateSettingsInventoryHealth(settingsClientsTab, inventoryRolesForDomainTab(settingsClientsTab), settingsInventoryRequestSeq, cacheEntry, cacheEntry.payload);
+        void hydrateSettingsInventoryHealth(tab, inventoryRolesForDomainTab(tab), settingsInventoryRequestSeq, cacheEntry, cacheEntry.payload);
       }
       clearDynamicStatus("settingsClientsState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.inventory)) return cacheEntry.payload;
-      if (cacheEntry.promise) return cacheEntry.promise;
+      if (cacheEntry.promise && !superseded) return cacheEntry.promise;
       setText("settingsClientsState", t("status.refreshing"));
     }
-    if (settingsClientsTab === "connections") {
+    if (tab === "connections") {
       settingsInventoryItems = [];
       renderSettingsConnections();
       clearDynamicStatus("settingsClientsState");
       return;
     }
-    if (!opts.force && cacheEntry.promise) return cacheEntry.promise;
+    if (!opts.force && cacheEntry.promise && !superseded) return cacheEntry.promise;
     const seq = ++settingsInventoryRequestSeq;
+    cacheEntry.sequence = seq;
     if (settingsInventoryAbortController) {
       settingsInventoryAbortController.abort();
     }
     settingsInventoryAbortController = new AbortController();
-    syncSettingsClientTabs();
     if (!cacheEntry.payload) setDynamicStatus("settingsClientsState", "status.loading");
 
     const request = (async () => {
-      const roles = inventoryRolesForDomainTab(settingsClientsTab);
+      const roles = inventoryRolesForDomainTab(tab);
       const includeLiveObservations = opts.live_observations !== undefined
         ? Boolean(opts.live_observations)
         : Boolean(opts.force);
@@ -1925,7 +2109,7 @@
             limit: 200,
             include_inactive: true,
             live_observations: includeLiveObservations,
-            force: Boolean(opts.force),
+            force: Boolean(opts.force || superseded),
             signal: settingsInventoryAbortController.signal,
           })
           : fetchApiV2(
@@ -1934,41 +2118,59 @@
           )
       )));
       if (seq !== settingsInventoryRequestSeq) return;
-      const payload = {
-        items: responses.flatMap((data) => (Array.isArray(data.items) ? data.items : [])),
-      };
+      if (responses.some((data) => !Array.isArray(data?.items) || data.complete === false)) {
+        throw new Error(t("settings.inventory.invalid_snapshot"));
+      }
+      const payload = { items: responses.flatMap((data) => data.items) };
+      const ids = new Set();
+      for (const item of payload.items) {
+        const id = item?.subject_id;
+        if (typeof id !== "string" || !id.trim() || ids.has(id)) {
+          throw new Error(t("settings.inventory.invalid_snapshot"));
+        }
+        ids.add(id);
+      }
       setCachePayload(cacheEntry, payload);
+      // Returning to a fresh cached tab does not advance the request sequence.
+      if (settingsClientsTab !== tab) return payload;
       renderSettingsInventoryPayload(payload);
       clearDynamicStatus("settingsClientsState");
       if (!includeLiveObservations && payload.items.some((item) => item?.health?.reason === "HEALTH_EVIDENCE_NOT_LOADED")) {
-        void hydrateSettingsInventoryHealth(settingsClientsTab, roles, seq, cacheEntry, payload);
+        void hydrateSettingsInventoryHealth(tab, roles, seq, cacheEntry, payload);
       }
       return payload;
     })();
-    cacheEntry.promise = request.finally(() => {
-      cacheEntry.promise = null;
-    });
-
-    try {
-      return await cacheEntry.promise;
-    } catch (e) {
-      if (e?.name === "AbortError") return;
-      if (seq !== settingsInventoryRequestSeq) return;
+    const pending = request.catch((e) => {
+      if (e?.name === "AbortError" || seq !== settingsInventoryRequestSeq) return;
+      cacheEntry.payload = null;
+      cacheEntry.loadedAt = 0;
+      dataStore?.invalidate?.(["settingsInventory"]);
+      if (settingsClientsTab !== tab) return;
       settingsInventoryItems = [];
       renderSettingsClients();
       setText("settingsClientsState", t("status.error_prefix", { message: actionMessage(e) }));
-    } finally {
-      if (seq === settingsInventoryRequestSeq) {
-        settingsInventoryAbortController = null;
-      }
-    }
+    }).finally(() => {
+      if (cacheEntry.promise === pending) cacheEntry.promise = null;
+      if (seq === settingsInventoryRequestSeq) settingsInventoryAbortController = null;
+    });
+    cacheEntry.promise = pending;
+    return pending;
   }
 
   async function loadSettingsWorkspace() {
     try {
-      const j = dataStore
-        ? await dataStore.getSettingsWorkspace()
-        : await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+      const readWorkspace = () => dataStore
+        ? dataStore.getSettingsWorkspace()
+        : (window.FwrouterUI?.fetchSettingsWorkspace?.()
+          ?? fetchApiV2("/ui/settings/workspace", { cache: "no-store" }));
+      let revision = settingsWorkspaceRevision;
+      let j = await readWorkspace();
+      // Invalidating the cache does not cancel a read already in flight.
+      if (revision !== settingsWorkspaceRevision) {
+        revision = settingsWorkspaceRevision;
+        j = await readWorkspace();
+        if (revision !== settingsWorkspaceRevision) return;
+      }
       settingsWorkspace = j.workspace || {};
       const subscription = settingsWorkspace.subscription || {};
       const backendUrl = normalizeSubscriptionPayload(subscription);
@@ -2309,9 +2511,7 @@
       const effectiveCounts = effectiveMeta.metadata_json?.effective_counts || {};
       const sourceCounts = effectiveMeta.metadata_json?.source_counts || {};
       const configuredVpn = Array.isArray(configured.big_vpn) ? configured.big_vpn : [];
-      const sourceLabel = configuredVpn.some((url) => String(url || "").includes("Re-filter"))
-        ? "Re-filter"
-        : (configuredVpn.length ? t("settings.rules.source.vpn_list") : t("settings.rules.source.not_set"));
+      const sourceLabel = configuredVpn.length ? t("settings.rules.source.vpn_list") : t("settings.rules.source.not_set");
       const apply = {
         pending: ["running", "pending", "applying"].includes(String(state.status || "").toLowerCase()),
         done: Boolean(state.last_apply_job_id || state.last_update_job_id),
@@ -2392,8 +2592,10 @@
   function renderRulesPolicy(payload) {
     const wrap = el("rulesPolicyView");
     if (!wrap) return;
+    const wasOpen = wrap.querySelector(".settings-policy-decisions")?.open;
     lastRulesPolicyPayload = payload || {};
     wrap.innerHTML = renderRoutingPolicyHtml(payload || {});
+    if (wasOpen) restoreDisclosureOpen(wrap.querySelector(".settings-policy-decisions"));
   }
 
   async function loadRoutingPolicyProjection(rulesSummary) {
@@ -2412,7 +2614,7 @@
       }
       [rulesState, subjectsState, routingState] = await Promise.all([
         fetchApiV2("/state/rules", { cache: "no-store" }),
-        fetchApiV2("/state/subjects?limit=500&include_legacy=false", { cache: "no-store" }),
+        fetchApiV2("/state/subjects?limit=500", { cache: "no-store" }),
         fetchApiV2("/state/routing", { cache: "no-store" }),
       ]);
       deferredReconcile = fetchJson("/api/v2/reconcile", { cache: "no-store" });
@@ -2421,11 +2623,11 @@
         new Promise((resolve) => window.setTimeout(() => resolve({}), 1200)),
       ]);
     } catch (_) {
-      rulesState = rulesSummary ? { rules: { legacy: { raw: rulesSummary } } } : {};
+      rulesState = {};
     }
     const payload = {
       rules: rulesState || {},
-      rulesSummary: rulesSummary || rulesState?.rules?.legacy?.raw || {},
+      rulesSummary: rulesSummary || {},
       subjects: subjectsState?.subjects || {},
       routing: routingState || {},
       reconcile: reconcileState || {},
@@ -2437,8 +2639,8 @@
         const rulesCache = settingsReadCache.rules;
         if (rulesCache.payload?.policyPayload === payload) {
           rulesCache.payload = { ...rulesCache.payload, policyPayload: nextPayload };
+          renderRulesPolicy(nextPayload);
         }
-        renderRulesPolicy(nextPayload);
       }).catch(() => {});
     }
     return payload;
@@ -2561,11 +2763,156 @@
     return rulesValidationMessage(error) || lastRulesValidationMessage || actionMessage(error);
   }
 
+  // Only fresh summaries and confirmed saves own the editor. Cached and
+  // policy-only renders can update status but never write into the textarea.
+  const rulesEditor = { base: null, issue: "", revision: 0, busy: "", reading: null };
+
+  function manualSnapshot(rules) {
+    const manual = rules?.manual;
+    const validation = manual?.draft_validation;
+    const status = rules?.state?.status;
+    if (!["not_configured", "pending", "success", "failed", "idle", "clean", "active",
+        "running", "queued", "applying"].includes(status) ||
+        typeof manual?.draft_present !== "boolean" ||
+        typeof manual.draft_version !== "string" || !/^[0-9a-f]{64}$/.test(manual.draft_version) ||
+        (manual.draft_present ? typeof manual.draft_text !== "string" : manual.draft_text !== null) ||
+        (manual.active_text !== null && typeof manual.active_text !== "string") ||
+        typeof validation?.valid !== "boolean" || typeof validation.normalized_text !== "string" ||
+        !Array.isArray(validation.errors) || validation.valid !== (validation.errors.length === 0) ||
+        !Array.isArray(validation.rules) || Boolean(validation.rules.length) !== Boolean(validation.normalized_text) ||
+        (!manual.draft_text && (!validation.valid || validation.normalized_text))) return null;
+    return {
+      version: manual.draft_version,
+      present: manual.draft_present,
+      text: manual.draft_present ? manual.draft_text : (manual.active_text ?? ""),
+      active: manual.active_text ?? "",
+      valid: validation.valid,
+      normalized: validation.normalized_text,
+      running: ["running", "queued", "applying"].includes(status),
+    };
+  }
+
+  function sameManualSource(a, b) {
+    return Boolean(a && b && a.version === b.version && a.present === b.present && a.text === b.text &&
+      a.valid === b.valid && a.normalized === b.normalized);
+  }
+
+  function manualEdited() {
+    rulesEditor.revision += 1;
+    syncRulesEditor();
+  }
+
+  function manualDirty() {
+    return rulesEditor.base
+      ? el("rulesText").value !== rulesEditor.base.text
+      : rulesEditor.revision > 0;
+  }
+
+  function syncRulesEditor() {
+    if (!el("rulesText")) return;
+    const { base, issue, busy, reading } = rulesEditor;
+    const pending = Boolean(busy) || reading === settingsReadCache.rules;
+    const blocked = pending || !base || Boolean(issue) || base.running;
+    const dirty = manualDirty();
+    el("rulesSave").disabled = blocked || (base.present && !dirty);
+    el("rulesRefresh").disabled = blocked || !base.present || dirty || !base.valid;
+    el("rulesReload").disabled = pending;
+    el("rulesRefreshAll").disabled = pending || Boolean(base?.running) || issue === "running";
+    const label = issue || (!base ? "unknown" : base.running ? "running" : dirty ? "dirty"
+      : !base.present ? "absent" : !base.valid ? "invalid" : !base.text ? "empty"
+      : !base.normalized ? "clear" : "draft");
+    setText("rulesDraftInfo", t("settings.rules.editor." + label));
+  }
+
+  function observeManualRules(rules) {
+    const next = manualSnapshot(rules);
+    const input = el("rulesText");
+    if (!next) rulesEditor.issue = "unknown";
+    else if (!rulesEditor.issue || rulesEditor.issue === "running") {
+      if (sameManualSource(rulesEditor.base, next)) {
+        rulesEditor.base = next;
+        // A fresh snapshot of the same draft clears the block when no job is running.
+        if (rulesEditor.issue === "running" && !next.running) rulesEditor.issue = "";
+      } else if (rulesEditor.base || manualDirty() || document.activeElement === input) {
+        rulesEditor.issue = "conflict";
+      } else {
+        rulesEditor.base = next;
+        input.value = next.text;
+      }
+    }
+    syncRulesEditor();
+  }
+
+  function beginRulesAction(kind, button) {
+    syncRulesEditor();
+    if (el(button).disabled) return null;
+    rulesEditor.busy = kind;
+    syncRulesEditor();
+    return { base: rulesEditor.base, revision: rulesEditor.revision, text: el("rulesText").value,
+      cache: settingsReadCache.rules };
+  }
+
+  function finishRulesAction() {
+    rulesEditor.busy = "";
+    syncRulesEditor();
+  }
+
+  function editorUnchanged(start) {
+    return start.cache === settingsReadCache.rules && start.revision === rulesEditor.revision &&
+      start.text === el("rulesText").value;
+  }
+
+  async function reloadManualRules() {
+    const start = beginRulesAction("reload", "rulesReload");
+    if (!start) return;
+    try {
+      const result = await fetchApiV2("/rules/summary", { cache: "no-store" });
+      const next = manualSnapshot(result.rules);
+      if (!next) {
+        rulesEditor.issue = "unknown";
+        return;
+      }
+      if (!editorUnchanged(start)) return;
+      if (manualDirty() && !window.confirm(t("settings.rules.editor.discard"))) return;
+      if (!editorUnchanged(start)) return;
+      invalidateSettingsCaches(["rules"]);
+      const payload = rulesSummaryPayload(result.rules);
+      setCachePayload(settingsReadCache.rules, payload);
+      rulesEditor.base = next;
+      rulesEditor.issue = "";
+      el("rulesText").value = next.text;
+      renderRulesPayload(payload);
+      clearDynamicStatus("rulesState");
+    } catch (_) {
+      rulesEditor.issue = "unknown";
+    } finally {
+      finishRulesAction();
+    }
+  }
+
+  async function checkManualSource(start) {
+    let next;
+    try {
+      next = manualSnapshot((await fetchApiV2("/rules/summary", { cache: "no-store" })).rules);
+    } catch (_) {
+      next = null;
+    }
+    // Never rebase a reviewed edit onto the version returned by this preflight.
+    if (!next) rulesEditor.issue = "unknown";
+    else if (next.running) rulesEditor.issue = "running";
+    else if (!sameManualSource(start.base, next)) rulesEditor.issue = "conflict";
+    else if (editorUnchanged(start)) return;
+    throw new Error(t("settings.rules.editor." + (rulesEditor.issue || "dirty")));
+  }
+
+  function requireRulesReadback(ok) {
+    if (ok) return;
+    rulesEditor.issue = "unverified";
+    throw new Error(t("settings.rules.editor.unverified"));
+  }
+
   function renderRulesPayload(payload) {
     const rules = payload?.rules || {};
-    if (el("rulesText")) {
-      el("rulesText").value = String(rules?.manual?.draft_text || rules?.manual?.active_text || "");
-    }
     if (payload?.policyPayload) renderRulesPolicy(payload.policyPayload);
     renderRulesStatus(rules, payload?.policyPayload || {});
   }
@@ -2573,6 +2920,7 @@
   async function refreshRulesPolicyPayload(rules, cacheEntry) {
     try {
       const policyPayload = await loadRoutingPolicyProjection(rules || {});
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return null;
       const payload = { rules: rules || {}, policyPayload };
       setCachePayload(cacheEntry, payload);
       if (settingsTab === "rules") {
@@ -2581,7 +2929,7 @@
       }
       return payload;
     } catch (e) {
-      if (settingsTab === "rules") {
+      if (cacheEntry === settingsReadCache.rules && settingsTab === "rules" && !rulesEditor.busy) {
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
       }
       return null;
@@ -2596,6 +2944,7 @@
     rulesPolicyRefreshTimer = window.setTimeout(() => {
       rulesPolicyRefreshTimer = null;
       if (settingsTab !== "rules") return;
+      if (cacheEntry !== settingsReadCache.rules || rulesEditor.busy) return;
       if (cacheEntry.promise) return;
       cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
         cacheEntry.promise = null;
@@ -2604,85 +2953,92 @@
   }
 
   function rulesPolicyDetailsLoaded() {
-    const items = lastRulesPolicyPayload?.subjects?.items;
+    const items = settingsReadCache.rules.payload?.policyPayload?.subjects?.items;
     return Array.isArray(items) && items.length > 0;
   }
 
   function ensureRulesPolicyDetailsLoaded() {
-    if (settingsTab !== "rules" || rulesPolicyDetailsLoaded()) return;
+    if (settingsTab !== "rules" || rulesEditor.busy || rulesPolicyDetailsLoaded()) return;
     const cacheEntry = settingsReadCache.rules;
-    if (cacheEntry.promise) return;
-    const rules = cacheEntry.payload?.rules || lastRulesStatusPayload || {};
+    if (cacheEntry.promise) return cacheEntry.promise;
+    const rules = cacheEntry.payload?.rules;
+    if (!rules) return loadRules({ force: true });
     setText("rulesState", t("status.refreshing"));
     cacheEntry.promise = refreshRulesPolicyPayload(rules, cacheEntry).finally(() => {
       cacheEntry.promise = null;
     });
+    return cacheEntry.promise;
   }
 
-  async function fetchRulesPayload({ renderSummary, summaryOnly } = {}) {
+  function rulesSummaryPayload(rules) {
+    return {
+      rules,
+      policyPayload: { rulesSummary: rules, subjects: { items: [] }, routing: {}, reconcile: {} },
+    };
+  }
+
+  async function fetchRulesPayload({ summaryOnly }) {
     const j = await fetchApiV2("/rules/summary", { cache: "no-store" });
     const rules = j.rules || {};
-    const summaryPolicyPayload = {
-      rulesSummary: rules,
-      subjects: { items: [] },
-      routing: {},
-      reconcile: {},
-    };
-    if (renderSummary) {
-      renderRulesPayload({ rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload });
-    }
-    if (summaryOnly) return { rules, policyPayload: lastRulesPolicyPayload || summaryPolicyPayload };
+    if (summaryOnly) return rulesSummaryPayload(rules);
     const policyPayload = await loadRoutingPolicyProjection(rules);
     return { rules, policyPayload };
   }
 
   async function loadRules(options) {
     const opts = options || {};
+    if (rulesEditor.busy && !opts.force) return null;
+    // A forced read supersedes both pending summary and policy-only requests.
+    if (opts.force) settingsReadCache.rules = { payload: null, loadedAt: 0, promise: null };
     const cacheEntry = settingsReadCache.rules;
     clearDynamicStatus("rulesState");
 
-    if (!opts.force && cacheEntry.payload) {
+    if (cacheEntry.payload) {
       renderRulesPayload(cacheEntry.payload);
-      clearDynamicStatus("rulesState");
       if (cacheFresh(cacheEntry, READ_CACHE_TTL_MS.rules)) return cacheEntry.payload;
-      if (cacheEntry.promise) return cacheEntry.promise;
       setText("rulesState", t("status.refreshing"));
     }
-
-    if (!opts.force && cacheEntry.promise) return cacheEntry.promise;
+    if (cacheEntry.promise) return cacheEntry.promise;
 
     const summaryOnly = !opts.force && !cacheEntry.payload;
-    cacheEntry.promise = fetchRulesPayload({ renderSummary: !cacheEntry.payload, summaryOnly })
+    rulesEditor.reading = cacheEntry;
+    syncRulesEditor();
+    cacheEntry.promise = fetchRulesPayload({ summaryOnly })
       .then((payload) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
         setCachePayload(cacheEntry, payload);
+        if (!rulesEditor.busy || rulesEditor.busy === "full") observeManualRules(payload.rules);
         renderRulesPayload(payload);
         clearDynamicStatus("rulesState");
         return payload;
       })
       .catch((e) => {
+        if (cacheEntry !== settingsReadCache.rules) return null;
+        rulesEditor.issue = "unknown";
         setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
         return null;
       })
       .finally(() => {
         cacheEntry.promise = null;
+        if (rulesEditor.reading === cacheEntry) {
+          rulesEditor.reading = null;
+          syncRulesEditor();
+        }
       });
     return cacheEntry.promise;
   }
 
   async function loadRulesUpstreamStatus() {
-    try {
-      const payload = await fetchRulesPayload({ renderSummary: true });
-      setCachePayload(settingsReadCache.rules, payload);
-      renderRulesPayload(payload);
-      return lastRulesStatusPayload;
-    } catch (e) {
-      setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-
-      return null;
-    }
+    return loadRules({ force: true });
   }
 
   async function refreshRules() {
+    const start = beginRulesAction("apply", "rulesRefresh");
+    if (!start) return;
+    if (!start.base.normalized && !window.confirm(t("settings.rules.editor.confirm"))) {
+      finishRulesAction();
+      return;
+    }
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.apply",
       button: el("rulesRefresh"),
@@ -2695,10 +3051,12 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual/apply", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              expected_draft_version: start.base.version,
               requested_by: "ui",
               run_now: true,
             }),
@@ -2708,18 +3066,28 @@
           throw e;
         }
       },
-      refresh: async () => {
+      refresh: async (response) => {
         invalidateSettingsCaches(["rules", "health"]);
-        await loadRules({ force: true });
+        const payload = await loadRules({ force: true });
+        const next = manualSnapshot(payload?.rules);
+        const state = payload?.rules?.state;
+        requireRulesReadback(sameManualSource(start.base, next) && next.active === start.base.normalized &&
+          state.status === "success" && response.job?.job_id && state.last_apply_job_id === response.job.job_id);
+        rulesEditor.base = next;
       },
     }).catch(async (e) => {
-      await loadRulesUpstreamStatus();
-      renderRulesStatus(e?.payload?.data?.rules || {});
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
+      if (!rulesEditor.issue) {
+        const payload = await loadRulesUpstreamStatus();
+        if (payload) observeManualRules(payload.rules);
+        renderRulesStatus(e?.payload?.data?.rules || payload?.rules || {});
+      }
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function updateAllRules() {
+    if (!beginRulesAction("full", "rulesRefreshAll")) return;
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.full_update",
       button: el("rulesRefreshAll"),
@@ -2746,27 +3114,47 @@
         }
       },
       refresh: async (j) => {
-        const changed = Boolean((j.job || {}).result?.changed ?? j.changed);
-        const stage = String((j.job || {}).result?.stage || j.stage || "");
-
+        const job = j?.job;
+        const result = job?.result;
         invalidateSettingsCaches(["rules", "health", "inventory"]);
-        await loadRules({ force: true });
+        const snapshot = await loadRules({ force: true });
         await loadSettingsWorkspace();
 
-        if (stage === "noop" || !changed) {
+        const state = snapshot?.rules?.state;
+        const verified = job?.status === "success" && typeof job.job_id === "string" && job.job_id.trim() &&
+          result?.job_id === job.job_id && result.job_status === "success" && result.status === "success" &&
+          !result.__truncated__ && state?.status === "success" && state.last_update_job_id === job.job_id;
+        if (verified && result.changed === false && ["noop", "version_noop"].includes(result.stage)) {
           setText("rulesState", t("settings.rules.result.already_current"));
-          return;
+        } else if (verified && result.changed === true && result.stage === "commit") {
+          setText("rulesState", t(result.reconcile_complete === true
+            ? "settings.rules.result.updated" : "settings.rules.result.saved_unconfirmed"));
+        } else {
+          setText("rulesState", t("settings.rules.editor.unverified"));
         }
-
-        setText("rulesState", t("settings.rules.result.updated"));
       },
     }).catch(async (e) => {
       await loadRulesUpstreamStatus();
       setText("rulesState", t("status.error_prefix", { message: rulesActionMessage(e) }));
-    });
+    }).finally(finishRulesAction);
   }
 
   async function saveRules() {
+    const start = beginRulesAction("save", "rulesSave");
+    if (!start) return;
+
+    async function confirmSave(response, valid) {
+      clearDynamicStatus("rulesState");
+      invalidateSettingsCaches(["rules", "health"]);
+      const saved = manualSnapshot(response?.rules);
+      const payload = await loadRulesUpstreamStatus();
+      const next = manualSnapshot(payload?.rules);
+      requireRulesReadback(saved?.present && saved.text === start.text && saved.valid === valid &&
+        sameManualSource(saved, next));
+      // Leave any newer input alone. Dirtiness is relative to what was saved.
+      rulesEditor.base = next;
+    }
+
     await window.FwrouterUIAction.runAction({
       id: "settings.rules.save",
       button: el("rulesSave"),
@@ -2779,24 +3167,35 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         try {
+          await checkManualSource(start);
           return await fetchApiV2("/rules/manual", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: el("rulesText")?.value || "", requested_by: "ui" }),
+            body: JSON.stringify({ text: start.text, expected_draft_version: start.base.version, requested_by: "ui" }),
           });
         } catch (e) {
           e.message = rulesActionMessage(e);
           throw e;
         }
       },
-      refresh: async () => {
-        clearDynamicStatus("rulesState");
-        invalidateSettingsCaches(["rules", "health"]);
-        await loadRulesUpstreamStatus();
-      },
-    }).catch((e) => {
-      renderRulesStatus(e?.payload?.data?.rules || {});
-    });
+      refresh: async (response) => confirmSave(response, true),
+    }).catch(async (e) => {
+      if (e.code === "RULES_DRAFT_CONFLICT") rulesEditor.issue = "conflict";
+      else if (e.code === "RULES_VALIDATION_FAILED") {
+        // This API reports a saved, invalid draft as ok:false.
+        try {
+          await confirmSave(e.payload?.data, false);
+        } catch (error) {
+          setText("rulesState", t("status.error_prefix", { message: error.message }));
+        }
+      } else if (!rulesEditor.issue && editorUnchanged(start)) {
+        // Only a confirmed lock refusal can clear on a fresh read of the same draft.
+        const job = e.payload?.data?.active_job;
+        const locked = e.payload?.ok === false && e.payload.error?.code === "JOB_CONFLICT" &&
+          typeof job?.job_id === "string" && job.job_id.trim() !== "" && ["queued", "running"].includes(job.status);
+        rulesEditor.issue = locked ? "running" : "unknown";
+      }
+    }).finally(finishRulesAction);
   }
 
   async function saveVpnSubscriptionUrl() {
@@ -3006,15 +3405,16 @@
   }
 
   async function createSettingsProxy() {
+    const proxyType = String(el("settingsProxyType")?.value || "http").trim();
     const payload = {
       server_name: String(el("settingsProxyName")?.value || "").trim(),
-      proxy_type: String(el("settingsProxyType")?.value || "http").trim(),
+      proxy_type: proxyType,
       host: String(el("settingsProxyHost")?.value || "").trim(),
       port: Number(el("settingsProxyPort")?.value || 0),
       username: String(el("settingsProxyUsername")?.value || "").trim() || null,
       password: String(el("settingsProxyPassword")?.value || "").trim() || null,
       requested_by: "ui",
-      tls: true,
+      tls: proxyType === "http",
       global_list: true,
       vpn_auto: true,
     };
@@ -3076,8 +3476,13 @@
     if (!normalized) return;
 
     const items = Array.isArray(settingsInventoryItems) ? settingsInventoryItems : [];
-    const client = items.find((item) => String(item.subject_id || "") === normalized);
+    const matches = items.filter((item) => String(item.subject_id || "") === normalized);
+    const [client] = matches;
     if (!client) return;
+    if (matches.length > 1 && matches.some(item => item.supports_expected_alias === true)) {
+      setText("settingsClientsState", t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+      return;
+    }
 
     const aliasInput = document.querySelector(`[data-settings-alias-for="${CSS.escape(normalized)}"]`);
     const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
@@ -3086,13 +3491,15 @@
     const saveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
     const quickButtons = Array.from(document.querySelectorAll(`[data-settings-quick-mode="${CSS.escape(normalized)}"]`));
     const alias = aliasInput ? String(aliasInput.value || "").trim() : "";
-    const mode = String(forcedMode || (modeSelect ? modeSelect.value : "") || "").trim().toLowerCase();
-    const selectedTraffic = trafficChoiceButtons
-      .filter((button) => button.classList.contains("is-selected"))
-      .map((button) => String(button.dataset.metric || "").trim())
-      .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-
-    if (selectedTraffic.length !== 2) {
+    const aliasDirty = aliasInput && alias !== String(client.alias ?? "").trim();
+    const submittedValue = modeSelect?.value;
+    const mode = String(forcedMode ?? submittedValue ?? "").trim().toLowerCase();
+    const original = modeSelect?.dataset.settingsModeOriginal;
+    const shouldWriteMode = (forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1") && mode !== original;
+    if (shouldWriteMode && (!original || !settingsModeOptions(client).includes(mode))) return;
+    const selectedTraffic = trafficDrafts.get(normalized);
+    if (!aliasDirty && !shouldWriteMode && !selectedTraffic) return;
+    if (selectedTraffic && selectedTraffic.selected.length !== 2) {
       setText("settingsClientsState", t("status.error_prefix", { message: t("settings.traffic.pick_two") }));
       return;
     }
@@ -3110,6 +3517,7 @@
       ...quickButtons,
     ];
 
+    let modePending = false;
     await window.FwrouterUIAction.runAction({
       id: "settings.client.save",
       button: actionButton,
@@ -3122,7 +3530,8 @@
       failedMessage: "status.error_prefix",
       action: async () => {
         const actionAdapter = settingsClientActionAdapter(client);
-        if (actionAdapter?.action === "xray_client") {
+        const guard = client.supports_expected_alias === true ? client : null;
+        if (aliasDirty && !guard && actionAdapter?.action === "xray_client") {
           const clientId = String(client.client_id || client.client_uuid || "").trim();
           if (clientId) {
             await fetchApiV2(`/xray/clients/${encodeURIComponent(clientId)}`, {
@@ -3134,17 +3543,24 @@
               }),
             });
           }
-        } else {
-          await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
+        } else if (aliasDirty) {
+          const payload = subjectAliasPayload(alias, guard);
+          if (!payload) throw new Error(t("api_error.SUBJECT_ALIAS_UNSUPPORTED"));
+          const saved = await fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/alias`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ alias: alias || null }),
+            body: JSON.stringify(payload),
           });
+          if (guard) invalidateSettingsCaches(["inventory"]);
+          if (guard ? !subjectAliasConfirmed(saved.subject, normalized, payload, guard)
+              : saved.subject?.subject_id !== normalized || saved.subject.alias === undefined || (saved.subject.alias ?? "") !== alias) {
+            throw new Error(t("state.apply_unconfirmed"));
+          }
+          client.alias = saved.subject.alias;
         }
 
-        const shouldWriteMode = forcedMode !== undefined || modeSelect?.dataset.settingsModeDirty === "1";
         if (!shouldWriteMode) return { alias_only: true };
-
+        modePending = true;
         return fetchApiV2(`/subjects/${encodeURIComponent(normalized)}/mode`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3158,32 +3574,55 @@
       },
       job: (modeAction) => modeAction?.job?.job_id,
       onProgress: (status) => status === "queued" ? "status.queued" : "status.applying",
-      refresh: async () => {
-        settingsTrafficPreferences[normalized] = selectedTraffic;
-
-        const payload = getSettingsDisplayPayload();
-        const j = await fetchApiV2("/ui/settings/display", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || payload;
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsTrafficPreferences = normalizeTrafficPreferences(settingsWorkspace.display_settings.subject_traffic_preferences);
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
+      refresh: async (action, job) => {
+        modePending = false;
+        const modeSaved = job?.job_id && job.status === "success" && job.job_id === action?.job?.job_id;
+        if (modeSaved && modeSelect) {
+          modeSelect.dataset.settingsModeOriginal = mode;
+          if (modeSelect.value !== submittedValue && modeSelect.value !== mode) modeSelect.dataset.settingsModeDirty = "1";
+          else delete modeSelect.dataset.settingsModeDirty;
+        }
+        let trafficError;
+        if (selectedTraffic) {
+          const displayRevision = settingsWorkspaceRevision;
+          const displayWorkspace = settingsWorkspace;
+          const displaySnapshot = displayWorkspace?.display_settings;
+          const display = await saveTrafficPreference(normalized, selectedTraffic).catch((error) => {
+            trafficError = error;
+          });
+          // A locale repaint rebuilds the hidden-ID set without replacing the accepted snapshot.
+          if (display && displayRevision === settingsWorkspaceRevision
+              && displayWorkspace === settingsWorkspace && displaySnapshot === settingsWorkspace?.display_settings) {
+            settingsWorkspaceRevision += 1;
+            settingsWorkspace = { ...settingsWorkspace, display_settings: display };
+            applyDisplaySettings();
+            document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
+              detail: { display_settings: display },
+            }));
+          }
+        }
+        // Keep the confirmed display while the replacement workspace is pending or unavailable.
+        const workspace = settingsWorkspace;
         invalidateSettingsCaches(["workspace", "inventory", "display", "rules", "health"]);
-        await loadSettingsWorkspace();
-        clearSettingsClientsDirty();
+        settingsWorkspace = workspace;
+        const currentMode = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
+        if (!currentMode?.dataset.settingsModeDirty && (!trafficError || modeSaved)) {
+          await loadSettingsWorkspace();
+          clearSettingsClientsDirty();
+        }
+        if (trafficError) throw trafficError;
 
         const freshRow = getSettingsClientRow(normalized);
         const freshModeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`);
         const freshSaveButton = document.querySelector(`[data-settings-save-item="${CSS.escape(normalized)}"]`);
         return { resultTarget: freshRow || freshSaveButton || freshModeSelect || actionButton };
       },
-    }).catch(() => {});
+    }).catch((error) => {
+      if (modePending && subjectModeRejected(error) && submittedValue === mode && modeSelect.value === mode
+          && document.querySelector(`[data-settings-mode-for="${CSS.escape(normalized)}"]`) === modeSelect) {
+        setSettingsModeValue(normalized, original);
+      }
+    });
   }
 
   async function deleteSettingsExternalClient(clientId, triggerNode) {
@@ -3293,7 +3732,9 @@
       .filter((item) => item.classList.contains("is-selected"))
       .map((item) => String(item.dataset.metric || "").trim())
       .filter((metric) => TRAFFIC_METRIC_KEYS.includes(metric));
-    settingsTrafficPreferences[subjectId] = nextSelected;
+    const base = trafficDrafts.get(subjectId)?.base || selected.map(item => item.dataset.metric);
+    trafficDrafts.set(subjectId, { base, selected: nextSelected });
+    markSettingsRowDirty(subjectId);
     setText("settingsClientsState", nextSelected.length === 2 ? "" : t("settings.traffic.pick_two"));
   }
 
@@ -3317,130 +3758,76 @@
   }
 
   function toggleSettingsPower(button) {
-    if (!button) return "";
-    const subjectId = String(button.dataset.settingsPowerToggle || "").trim();
-    if (!subjectId) return "";
-
-    const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-    const enabled = String(button.dataset.enabled || "1") !== "0";
-    const nextEnabled = !enabled;
-    const restoreMode = String(button.dataset.restoreMode || "").trim().toLowerCase() || "global";
-    const nextMode = nextEnabled ? restoreMode : "disabled";
-
-    if (modeSelect) {
-      if (!nextEnabled && modeSelect.value !== "disabled") {
-        button.dataset.restoreMode = String(modeSelect.value || restoreMode).toLowerCase();
-      }
-      setSettingsModeValue(subjectId, nextMode);
-    }
-
-    button.dataset.enabled = nextEnabled ? "1" : "0";
-    button.setAttribute("aria-pressed", nextEnabled ? "true" : "false");
-    button.classList.toggle("is-on", nextEnabled);
-    button.classList.toggle("is-off", !nextEnabled);
-    button.textContent = nextEnabled ? t("inventory.power_on") : t("inventory.power_off");
-    markSettingsClientsDirty();
-    markSettingsRowDirty(subjectId);
-    return subjectId;
+    const subjectId = button.dataset.settingsPowerToggle;
+    const mode = button.dataset.enabled === "0" ? button.dataset.restoreMode : "disabled";
+    // Keep power and ARIA at the last confirmed state until the normal inventory refresh.
+    return saveSettingsItem(subjectId, mode, button);
   }
 
-  async function toggleSettingsAdminVisibility(button) {
-    if (!button) return;
+  async function toggleSettingsVisibility(button) {
     const subjectId = String(button.dataset.settingsAdminVisibility || "").trim();
-    if (!subjectId) return;
+    const systemId = slugifySystemId(button.dataset.settingsSystemToggle);
+    if (!subjectId && !systemId) return;
+    const visible = button.getAttribute("aria-pressed") === "false";
+    const row = systemId ? getSettingsSystemRow(systemId) : getSettingsClientRow(subjectId);
+    const selector = systemId
+      ? `[data-settings-system-toggle="${CSS.escape(systemId)}"]`
+      : `[data-settings-admin-visibility="${CSS.escape(subjectId)}"]`;
+    const payload = systemId
+      ? { system_visibility: [{ system_id: systemId, visible }] }
+      : { hidden_subject_ids: [{ subject_id: subjectId, hidden: !visible }] };
 
-    const nextHidden = !settingsHiddenSubjectIds.has(subjectId);
-    if (nextHidden) {
-      settingsHiddenSubjectIds.add(subjectId);
-    } else {
-      settingsHiddenSubjectIds.delete(subjectId);
-    }
-
-    renderSettingsClients();
-    const row = getSettingsClientRow(subjectId);
     await window.FwrouterUIAction.runAction({
-      id: "settings.display.subject_visibility",
+      id: systemId ? "settings.display.system_visibility" : "settings.display.subject_visibility",
       button,
       scope: row || button,
       resultTarget: el("settingsClientsState"),
       messageTarget: el("settingsClientsState"),
-      disable: [button],
+      disable: Array.from(document.querySelectorAll(selector)),
       pendingMessage: "status.saving",
-      successMessage: null,
+      successMessage: systemId ? "status.ok" : null,
       failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
+      action: () => queueDisplayWrite(() => fetchApiV2("/ui/settings/display", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
-      }),
-      refresh: async (j) => {
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        settingsHiddenSubjectIds = new Set(
-          Array.isArray(settingsWorkspace.display_settings.hidden_subject_ids)
-            ? settingsWorkspace.display_settings.hidden_subject_ids.map((item) => String(item || "").trim()).filter(Boolean)
-            : []
-        );
-        applyDisplaySettings();
-        renderSettingsClients();
-        invalidateSettingsCaches(["workspace", "display"]);
+        body: JSON.stringify(payload),
+      })),
+      refresh: (result) => {
+        const display = result?.display_settings;
+        if (systemId) {
+          const systems = display?.system_visibility;
+          if (Array.isArray(systems) || systems?.[systemId] !== visible) throw new Error(t("settings.unsaved"));
+          settingsSystemVisibility[systemId] = visible;
+          const currentRow = getSettingsSystemRow(systemId);
+          currentRow?.classList.toggle("is-visible", visible);
+          currentRow?.classList.toggle("is-hidden", !visible);
+          syncSettingsClientTabs();
+        } else {
+          const hidden = display?.hidden_subject_ids;
+          if (!Array.isArray(hidden) || !hidden.every(id => typeof id === "string") || hidden.includes(subjectId) === visible) {
+            throw new Error(t("settings.unsaved"));
+          }
+          if (visible) settingsHiddenSubjectIds.delete(subjectId);
+          else settingsHiddenSubjectIds.add(subjectId);
+        }
+        for (const control of document.querySelectorAll(selector)) {
+          control.setAttribute("aria-pressed", String(visible));
+          control.classList.toggle("is-shown", visible);
+          control.classList.toggle("is-hidden", !visible);
+          if (!systemId) control.textContent = t(visible ? "inventory.in_admin" : "inventory.hidden");
+          else if (control.closest(".settings-connection-detail")) {
+            control.textContent = t(visible ? "settings.connections.disable_display" : "settings.connections.enable_display");
+          } else control.textContent = t(visible ? "settings.connections.show" : "settings.connections.hidden");
+        }
+        settingsWorkspaceRevision += 1;
+        const workspace = settingsWorkspace;
+        invalidateSettingsCaches(systemId ? ["workspace", "inventory", "display"] : ["workspace", "display"]);
+        settingsWorkspace = { ...workspace, display_settings: display };
         document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
-        }));
-        return { resultTarget: getSettingsClientRow(subjectId) || row || button };
-      },
-    }).catch(() => {
-      if (nextHidden) {
-        settingsHiddenSubjectIds.delete(subjectId);
-      } else {
-        settingsHiddenSubjectIds.add(subjectId);
-      }
-      renderSettingsClients();
-    });
-  }
-
-  async function saveSettingsDisplayFromSystems(triggerNode) {
-    await window.FwrouterUIAction.runAction({
-      id: "settings.display.system_visibility",
-      button: triggerNode,
-      scope: triggerNode,
-      resultTarget: el("settingsClientsState"),
-      messageTarget: el("settingsClientsState"),
-      disable: [triggerNode],
-      pendingMessage: "status.saving",
-      successMessage: "status.ok",
-      failedMessage: "status.error_prefix",
-      action: async () => fetchApiV2("/ui/settings/display", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(getSettingsDisplayPayload()),
-      }),
-      refresh: async (j) => {
-        settingsWorkspace = settingsWorkspace || {};
-        settingsWorkspace.display_settings = j.display_settings || getSettingsDisplayPayload();
-        settingsSystemVisibility = systemVisibilityFromSettings(settingsWorkspace.display_settings);
-        applyDisplaySettings();
-        invalidateSettingsCaches(["workspace", "inventory", "display"]);
-        await loadSettingsWorkspace();
-        document.dispatchEvent(new CustomEvent("fwrouter:display-settings-updated", {
-          detail: { display_settings: settingsWorkspace.display_settings },
+          detail: { display_settings: display },
         }));
       },
     }).catch(() => {});
-  }
-
-  function toggleSettingsSystemVisibility(button) {
-    const displayKey = slugifySystemId(button?.dataset.settingsSystemToggle);
-    if (!displayKey) return;
-    const openDetailKey = slugifySystemId(document.querySelector(".settings-connection-detail")?.dataset.settingsConnectionDetailSystem);
-    const nextVisible = !(settingsSystemVisibility[displayKey] !== false);
-    settingsSystemVisibility[displayKey] = nextVisible;
-    renderSettingsConnections();
-    if (openDetailKey === displayKey) {
-      openSettingsConnectionDetails(displayKey);
-    }
-    saveSettingsDisplayFromSystems(getSettingsSystemRow(displayKey) || button);
   }
 
   function getSettingsSystemRow(systemId) {
@@ -3476,6 +3863,7 @@
             >
               <option value="external_management">${escapeHtml(t("settings.connections.type_option.external_management"))}</option>
               <option value="external_vpn_module" selected>${escapeHtml(t("settings.connections.type_option.external_vpn_module"))}</option>
+              <option value="display_only">${escapeHtml(t("settings.connections.type.display_only"))}</option>
               <option value="external_network_source">${escapeHtml(t("settings.connections.type_option.external_network_source"))}</option>
             </select>
             <small class="settings-connection-type-hint" data-settings-connection-type-hint></small>
@@ -3504,9 +3892,9 @@
           <label class="field" data-settings-replacement-field>
             <span>${escapeHtml(t("settings.connections.info.replaces"))}</span>
             <select class="input" name="replacement_target" title="${escapeHtml(t("settings.connections.replacement_title"))}">
-              <option value="">${escapeHtml(t("settings.connections.replacement_none"))}</option>
-              <option value="mihomo" selected>${escapeHtml(t("settings.connections.replacement_vpn_dataplane"))}</option>
-              <option value="xray">${escapeHtml(t("settings.connections.replacement_external_client"))}</option>
+              ${runtimeReplacementTargets().map((item) => `
+                <option value="${escapeHtml(item.target)}" ${item.default ? "selected" : ""}>${escapeHtml(replacementTargetLabel(item.target))}</option>
+              `).join("")}
             </select>
           </label>
           <label class="field settings-connection-dialog__wide" data-settings-endpoints-field>
@@ -3556,7 +3944,9 @@
     if (!root) return;
     const connectionType = String(root.querySelector("[name='connection_type']")?.value || "external_vpn_module");
     const hint = root.querySelector("[data-settings-connection-type-hint]");
-    if (hint) hint.textContent = externalConnectionTypeHint(connectionType);
+    const target = root.querySelector("[name='replacement_target']")?.value;
+    const role = runtimeReplacementTargets().find((item) => item.target === target)?.role;
+    if (hint) hint.textContent = externalConnectionTypeHint(connectionType, role);
     const runtimeField = root.querySelector("[data-settings-runtime-field]");
     const replacementField = root.querySelector("[data-settings-replacement-field]");
     const endpointsField = root.querySelector("[data-settings-endpoints-field]");
@@ -3565,12 +3955,19 @@
     const refreshModeInput = root.querySelector("[name='refresh_mode']");
     const collectorInput = root.querySelector("[name='collector_config']");
     const collectorHint = root.querySelector("[data-settings-collector-hint]");
-    const showRuntime = connectionType !== "external_management";
+    const displayOnly = connectionType === "display_only";
+    const showRuntime = !displayOnly && connectionType !== "external_management";
+    for (const control of [root.querySelector("[name='integration_mode']"), refreshModeInput, collectorInput]) {
+      if (!control) continue;
+      control.disabled = displayOnly;
+      const field = control.closest("label");
+      if (field) field.hidden = displayOnly;
+    }
     if (runtimeField) runtimeField.hidden = !showRuntime;
-    if (replacementField) replacementField.hidden = connectionType === "external_management";
-    if (endpointsField) endpointsField.hidden = connectionType === "external_management";
+    if (replacementField) replacementField.hidden = connectionType !== "external_vpn_module";
+    if (endpointsField) endpointsField.hidden = !showRuntime;
     if (endpointsInput && !endpointsInput.dataset.userEdited) {
-      endpointsInput.value = externalConnectionEndpointPlaceholder(connectionType);
+      endpointsInput.value = externalConnectionEndpointPlaceholder(connectionType, role);
     }
     if (refreshModeInput && integrationMode === "api_push") {
       refreshModeInput.value = "on_change";
@@ -3593,11 +3990,18 @@
     const rawLocation = String(formData.get("location") || "manual").trim().toLowerCase();
     const location = ["docker", "host", "ip", "manual"].includes(rawLocation) ? rawLocation : "manual";
     const address = String(formData.get("address") || "").trim();
+    if (connectionType === "display_only") {
+      return { label, connection_type: connectionType, location, address };
+    }
     const runtimeType = connectionType === "external_management"
       ? ""
       : String(formData.get("runtime_type") || "generic").trim();
     const rawReplacementTarget = String(formData.get("replacement_target") || "").trim().toLowerCase();
-    const replacementTarget = ["mihomo", "xray"].includes(rawReplacementTarget) ? rawReplacementTarget : "";
+    const replacementTarget = connectionType === "external_vpn_module" ? rawReplacementTarget : "";
+    const replacement = runtimeReplacementTargets().find((item) => item.target === replacementTarget);
+    if (connectionType === "external_vpn_module" && !replacement) {
+      throw new Error(t("settings.connections.target_unavailable"));
+    }
     const endpoints = connectionType === "external_management"
       ? {}
       : parseKeyValueList(String(formData.get("endpoints") || ""));
@@ -3617,7 +4021,7 @@
       integration_mode: integrationMode,
       refresh_mode: refreshMode,
       collector_config: collectorConfig,
-      description: externalConnectionDescription(connectionType),
+      description: externalConnectionRoleDescription(connectionType, replacement?.role),
     };
   }
 
@@ -3668,12 +4072,28 @@
   function buildSettingsConnectionPatchPayload(form) {
     const formData = new FormData(form);
     const connectionType = String(form.dataset.settingsConnectionEditType || "external_management");
+    if (connectionType === "display_only") {
+      return {
+        label: String(formData.get("label") || "").trim(),
+        location: String(formData.get("location") || "manual").trim().toLowerCase(),
+        address: String(formData.get("address") || "").trim(),
+      };
+    }
     const integrationMode = normalizeIntegrationMode(formData.get("integration_mode"));
     const refreshMode = normalizeRefreshMode(formData.get("refresh_mode"), integrationMode);
     const endpoints = connectionType === "external_management"
       ? {}
       : parseKeyValueList(String(formData.get("endpoints") || ""));
+    const assignment = {};
+    if (connectionType === "external_vpn_module" && formData.has("replacement_target")) {
+      const target = String(formData.get("replacement_target") || "").trim().toLowerCase();
+      if (!runtimeReplacementTargets().some((item) => item.target === target)) {
+        throw new Error(t("settings.connections.target_unavailable"));
+      }
+      assignment.replacement_target = target;
+    }
     return {
+      ...assignment,
       label: String(formData.get("label") || "").trim(),
       location: String(formData.get("location") || "manual").trim().toLowerCase(),
       address: String(formData.get("address") || "").trim(),
@@ -3746,7 +4166,11 @@
     }
   }
 
-  function externalConnectionTypeHint(connectionType) {
+  function externalConnectionTypeHint(connectionType, role) {
+    if (connectionType === "display_only") return t("settings.connections.hint.display_only");
+    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+      return t("settings.connections.hint.explicit_client_runtime");
+    }
     if (connectionType === "external_management") {
       return t("settings.connections.hint.external_management");
     }
@@ -3756,12 +4180,15 @@
     return t("settings.connections.hint.external_vpn_module");
   }
 
-  function externalConnectionEndpointPlaceholder(connectionType) {
+  function externalConnectionEndpointPlaceholder(connectionType, role) {
+    if (connectionType === "external_vpn_module" && role === "explicit_client_runtime") {
+      return "controller_url=http://127.0.0.1:8080, client_inventory_url=http://127.0.0.1:8080/clients";
+    }
     if (connectionType === "external_vpn_module") {
       return "http_proxy_url=http://127.0.0.1:7890, socks_proxy_url=socks5://127.0.0.1:7891, tcp_redir_port=7892, udp_tproxy_port=7893, controller_url=http://127.0.0.1:9090, healthcheck_url=http://127.0.0.1:9090/version";
     }
     if (connectionType === "external_network_source") {
-      return "client_inventory_url=http://127.0.0.1:8080/clients, interface_name=wg0, client_cidr=100.64.0.0/10, healthcheck_url=http://127.0.0.1:8080/health";
+      return "client_inventory_url=http://127.0.0.1:8080/clients, interface_name=wg0, client_cidr=192.0.2.0/24, healthcheck_url=http://127.0.0.1:8080/health";
     }
     return "";
   }
@@ -3826,13 +4253,21 @@
   }
 
   function externalConnectionDescription(connectionType) {
-    if (connectionType === "external_vpn_module") {
-      return t("settings.connections.description.external_vpn_module");
+    const raw = String(connectionType || "").trim().toLowerCase();
+    const key = raw === "external_vpn_module"
+      ? "settings.connections.description.external_vpn_module"
+      : raw === "external_network_source"
+        ? "settings.connections.description.external_network_source"
+        : "settings.connections.description.external_management";
+    return t(key);
+  }
+
+  function externalConnectionRoleDescription(connectionType, role) {
+    if (String(connectionType || "").trim().toLowerCase() === "external_vpn_module"
+        && role === "explicit_client_runtime") {
+      return t("settings.connections.description.explicit_client_runtime");
     }
-    if (connectionType === "external_network_source") {
-      return t("settings.connections.description.external_network_source");
-    }
-    return t("settings.connections.description.external_management");
+    return externalConnectionDescription(connectionType);
   }
 
   function parseKeyValueList(value) {
@@ -3947,7 +4382,7 @@
 
     el("adminLogsRefresh")?.addEventListener("click", () => {
       if (settingsTab === "rules") {
-        loadRules({ force: true });
+        if (!rulesEditor.busy) loadRules({ force: true });
         return;
       }
       if (settingsTab === "diagnostics") {
@@ -4078,6 +4513,8 @@
       });
     });
 
+    el("rulesText")?.addEventListener("input", manualEdited);
+    el("rulesReload")?.addEventListener("click", reloadManualRules);
     el("rulesRefresh")?.addEventListener("click", refreshRules);
     el("rulesRefreshAll")?.addEventListener("click", updateAllRules);
     el("rulesSave")?.addEventListener("click", saveRules);
@@ -4104,6 +4541,30 @@
       runProviderManagedAction(button);
     });
     el("providerManagedControls")?.addEventListener("change", (event) => {
+      const providerChoice = event.target.closest?.("[data-provider-id]");
+      if (providerChoice) {
+        const root = el("providerManagedControls");
+        const binding = settingsWorkspace?.subscription?.provider_managed?.bindings?.find(
+          (item) => item.source_ref === root.dataset.sourceRef
+        );
+        if (binding?.provider_id === providerChoice.value) {
+          renderProviderManagedControls();
+          return;
+        }
+        // A different provider must never inherit the previous account or discovery results.
+        const key = root.querySelector("[data-provider-key]");
+        const replace = root.querySelector("[data-provider-replace-key]");
+        if (key) { key.disabled = false; key.value = ""; key.placeholder = ""; }
+        if (replace) { replace.checked = true; replace.disabled = true; }
+        const resource = root.querySelector("[data-provider-resource-id]");
+        if (resource) resource.value = "";
+        const configs = root.querySelector("[data-provider-config-choice]");
+        if (configs) { configs.value = ""; configs.disabled = true; }
+        root.querySelectorAll("[data-provider-action]").forEach((button) => {
+          button.disabled = button.dataset.providerAction !== "save_config";
+        });
+        return;
+      }
       const toggle = event.target.closest?.("[data-provider-intent]");
       if (toggle) runProviderIntentToggle(toggle);
       const autoSwitchToggle = event.target.closest?.("[data-provider-auto-switch]");
@@ -4172,23 +4633,13 @@
 
       const powerToggle = ev.target.closest("[data-settings-power-toggle]");
       if (powerToggle) {
-        const subjectId = toggleSettingsPower(powerToggle);
-        if (subjectId) {
-          const modeSelect = document.querySelector(`[data-settings-mode-for="${CSS.escape(subjectId)}"]`);
-          saveSettingsItem(subjectId, modeSelect?.value || undefined, powerToggle);
-        }
+        toggleSettingsPower(powerToggle);
         return;
       }
 
-      const adminVisibilityToggle = ev.target.closest("[data-settings-admin-visibility]");
-      if (adminVisibilityToggle) {
-        toggleSettingsAdminVisibility(adminVisibilityToggle);
-        return;
-      }
-
-      const systemVisibilityToggle = ev.target.closest("[data-settings-system-toggle]");
-      if (systemVisibilityToggle) {
-        toggleSettingsSystemVisibility(systemVisibilityToggle);
+      const visibilityToggle = ev.target.closest("[data-settings-admin-visibility], [data-settings-system-toggle]");
+      if (visibilityToggle) {
+        toggleSettingsVisibility(visibilityToggle);
         return;
       }
 
@@ -4326,7 +4777,7 @@
         syncSettingsConnectionEditForm(ev.target);
         return;
       }
-      if (!ev.target.closest?.("[data-settings-connection-type], [data-settings-integration-mode], [data-settings-refresh-mode]")) return;
+      if (!ev.target.closest?.("[data-settings-connection-type], [name='replacement_target'], [data-settings-integration-mode], [data-settings-refresh-mode]")) return;
       const dialog = ev.target.closest(".settings-connection-dialog");
       const endpointsInput = dialog?.querySelector("[name='endpoints']");
       const collectorInput = dialog?.querySelector("[name='collector_config']");
@@ -4396,8 +4847,7 @@
     renderProviderManagedControls();
     renderSubscriptionMeta();
     renderProxyList();
-    renderSettingsClients();
-    renderSettingsConnections();
+    if (settingsClientsTab !== "connections") renderSettingsInventoryPayload({ items: settingsInventoryItems });
     if (isJournalTab(settingsTab)) {
       if (settingsReadCache.events.payload) {
         renderSettingsLogsPayload(settingsReadCache.events.payload, settingsTab);
@@ -4412,6 +4862,7 @@
         loadDiagnostics();
       }
     } else if (settingsTab === "rules") {
+      syncRulesEditor();
       if (lastRulesPolicyPayload) renderRulesPolicy(lastRulesPolicyPayload);
       if (lastRulesStatusPayload) renderRulesContext(lastRulesStatusPayload);
     } else {

@@ -5,10 +5,15 @@ import json
 import sqlite3
 
 import pytest
+from _example_provider import provider_catalog as provider_catalog
+
 
 from fwrouter_api.services import provider_managed, provider_recovery
 from fwrouter_api.services.routing_manifest import build_dataplane_manifest_from_state
 from fwrouter_api.services.dataplane_nft_render import render_owned_table_candidate
+
+pytestmark = pytest.mark.usefixtures("provider_catalog")
+
 
 _REAL_PREPARE_VERIFIED_REENTRY_RUNTIME = provider_recovery._prepare_verified_reentry_runtime
 
@@ -98,7 +103,7 @@ class _RecoveryController:
 
 
 class _RecoveryAdapter:
-    provider_id = "stealthsurf"
+    provider_id = "example"
     supported_protocols = ("hysteria2",)
 
     def __init__(self, status="down"):
@@ -131,7 +136,7 @@ def _provider_binding():
         "source_ref": "source-provider",
         "binding_revision": 7,
         "logical_server_id": "logical-provider",
-        "provider_id": "stealthsurf",
+        "provider_id": "example",
         "resource_id": 1234,
         "current_member_id": "server-current",
         "current_location_id": 26,
@@ -533,7 +538,7 @@ def test_emergency_xray_mode_directives_follow_projected_policy_without_unblocki
     by_id = {item["subject_id"]: item for item in first}
     assert by_id["explicit:enabled"]["desired_mode"] == "enabled"
     assert by_id["explicit:enabled"]["effective_mode"] == "direct"
-    assert by_id["explicit:enabled"]["mode_support_state"] == "legacy_supported_direct"
+    assert by_id["explicit:enabled"]["mode_support_state"] == "direct_supported"
     assert by_id["explicit:disabled"]["effective_mode"] == "disabled"
     assert by_id["explicit:disabled"]["mode_support_state"] == "supported"
     assert by_id["explicit:direct"]["effective_mode"] == "direct"
@@ -1018,7 +1023,7 @@ def test_real_recovery_snapshot_fences_revision_exclusive_runtime_and_pending(mo
         conn.execute("INSERT INTO servers(server_id,server_name,provider_name,inventory_state,raw_json) VALUES('logical-provider','Logical provider','pytest','active','{}')")
         conn.execute("INSERT INTO server_preferences(server_id,vpn_auto,vpn_auto_priority,manually_deleted_at) VALUES('logical-provider',1,0,'')")
         conn.execute("INSERT INTO logical_server_topology(logical_server_id,topology_kind,selection_policy) VALUES('logical-provider','logical_multi','fallback')")
-        binding = save_binding(conn, source_ref, "stealthsurf", 1234, "logical-provider", "hysteria2", True)
+        binding = save_binding(conn, source_ref, "example", 1234, "logical-provider", "hysteria2", True)
         conn.execute("UPDATE provider_bindings SET current_member_id='member-1',current_location_id='26',observed_protocol='hysteria2',observed_at=100 WHERE source_ref=?", (source_ref,))
         vpn_auto_selection_state.read_selection_fence(conn)
     pending = {"provider_managed": True, "source_ref": source_ref,
@@ -1029,7 +1034,7 @@ def test_real_recovery_snapshot_fences_revision_exclusive_runtime_and_pending(mo
     monkeypatch.setattr(provider_recovery, "_runtime_incarnation", lambda: "runtime-a")
     from fwrouter_api.services import selector
     from fwrouter_api.services.provider_managed import provider_runtime_member_id
-    runtime_member = provider_runtime_member_id({"provider_id": "stealthsurf", "source_ref": source_ref}, "member-1", "hysteria2")
+    runtime_member = provider_runtime_member_id({"provider_id": "example", "source_ref": source_ref}, "member-1", "hysteria2")
     with db_session() as conn:
         conn.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,is_active,member_config_json,transport_fingerprint,member_order) VALUES(?,?,?,1,'{}','fingerprint',0)",
                      ("logical-provider", runtime_member, "member-runtime-1"))
@@ -1277,11 +1282,11 @@ def test_ambiguous_switch_confirmation_reuses_read_budget_and_owned_inventory_re
               "runtime_incarnation": "runtime-a", "desired_mode": "vpn", "exclusive": "",
               "credential_fingerprint": "credential-fp", "active_target_id": "logical-provider",
               "path_key": "lan", "eligible": True,
-              "binding": ("source-provider", 7, "stealthsurf", 1234, "logical-provider", 1,
+              "binding": ("source-provider", 7, "example", 1234, "logical-provider", 1,
                           "hysteria2", "900", "26", "hysteria2", 100.0, "900", "hysteria2", 7)}
     after = {**before, "pending": {**pending, "switch_confirmation_attempted": True},
              "selection_fence": {"revision": 11}, "pool": "pool-after",
-             "binding": ("source-provider", 7, "stealthsurf", 1234, "logical-provider", 1,
+             "binding": ("source-provider", 7, "example", 1234, "logical-provider", 1,
                          "hysteria2", "901", "26", "hysteria2", 200.0, "901", "hysteria2", 7)}
     captures = iter([before, after])
     monkeypatch.setattr(provider_recovery, "_capture_recovery_context", lambda *_args: next(captures))
@@ -1347,9 +1352,9 @@ def test_real_reentry_orchestration_defers_after_probe_fence_change(monkeypatch,
         conn.execute("INSERT INTO server_preferences(server_id,vpn_auto,vpn_auto_priority,manually_deleted_at) VALUES('logical-provider',1,0,'')")
         conn.execute("UPDATE routing_global_state SET desired_mode='vpn',applied_mode='direct' WHERE id=1")
         conn.execute("INSERT INTO logical_server_topology(logical_server_id,topology_kind,selection_policy) VALUES('logical-provider','logical_multi','fallback')")
-        binding = save_binding(conn, source_ref, "stealthsurf", 1234, "logical-provider", "hysteria2", True)
+        binding = save_binding(conn, source_ref, "example", 1234, "logical-provider", "hysteria2", True)
         conn.execute("UPDATE provider_bindings SET current_member_id='member-1',current_location_id='26',observed_protocol='hysteria2',observed_at=100,applied_member_id='member-1',applied_protocol='hysteria2',applied_revision=? WHERE source_ref=?", (binding["binding_revision"], source_ref))
-        canonical_member = provider_runtime_member_id({"provider_id": "stealthsurf", "source_ref": source_ref}, "member-1", "hysteria2")
+        canonical_member = provider_runtime_member_id({"provider_id": "example", "source_ref": source_ref}, "member-1", "hysteria2")
         conn.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,member_config_json,transport_fingerprint,member_order,is_active) VALUES('logical-provider',?,'member-runtime','{}','fingerprint',0,1)", (canonical_member,))
         conn.execute("INSERT OR REPLACE INTO watchdog_state(id,path_key,failure_candidate_json,last_processed_decision_id) VALUES(1,'lan',?,NULL)", (json.dumps({"kind":"traffic_recovery","path_key":"lan"}, sort_keys=True),))
     pending = {"provider_managed": True, "emergency_direct": True, "phase": "emergency_direct",
@@ -1420,7 +1425,7 @@ def test_real_reentry_orchestration_defers_after_probe_fence_change(monkeypatch,
 def _reentry_prepare_context(pending, *, incarnation="runtime-a"):
     return {
         "pending": dict(pending), "selection_fence": {"revision": 12}, "pool": "pool-signature",
-        "desired_mode": "vpn", "exclusive": "", "binding": ("source-provider", 7, "stealthsurf"),
+        "desired_mode": "vpn", "exclusive": "", "binding": ("source-provider", 7, "example"),
         "eligible": True, "credential_fingerprint": "credential-fingerprint",
         "runtime_incarnation": incarnation, "active_target_id": "logical-provider", "path_key": "lan",
     }
@@ -1661,7 +1666,7 @@ def _run_reentry_prepare_with_owned_revision(monkeypatch, *, receipt_overrides=N
     after = {**before, "runtime_incarnation": "runtime-b",
              "selection_fence": {"revision": 13, "owner": "vpn-auto"}}
     if changed_field == "binding":
-        after["binding"] = ("source-provider", 8, "stealthsurf")
+        after["binding"] = ("source-provider", 8, "example")
     receipt = _reentry_generation_receipt(before, after, **(receipt_overrides or {}))
     snapshots = iter([before, after])
     monkeypatch.setattr(provider_recovery, "_capture_recovery_context", lambda *_args: next(snapshots))
@@ -1785,7 +1790,7 @@ def test_verified_reentry_does_not_prepare_mihomo_if_context_changes_during_chec
     monkeypatch.setattr(provider_recovery, "_prepare_verified_reentry_runtime",
                         _REAL_PREPARE_VERIFIED_REENTRY_RUNTIME)
     before = _reentry_prepare_context(pending)
-    after = {**before, "binding": ("source-provider", 8, "stealthsurf")}
+    after = {**before, "binding": ("source-provider", 8, "example")}
     snapshots = iter([before, after])
     events = []
     monkeypatch.setattr(provider_recovery, "_capture_recovery_context",
@@ -1931,7 +1936,7 @@ def test_verified_reentry_prepare_refuses_to_rebase_changed_fences(monkeypatch, 
     elif changed_field == "selection_fence":
         after[changed_field] = {"revision": 13}
     elif changed_field == "binding":
-        after[changed_field] = ("source-provider", 8, "stealthsurf")
+        after[changed_field] = ("source-provider", 8, "example")
     elif changed_field == "active_target_id":
         after[changed_field] = "other-target"
     elif changed_field == "path_key":
@@ -1991,10 +1996,10 @@ def test_ambiguous_confirmation_uses_sql_owned_pipeline_receipt(monkeypatch, tmp
         conn.execute("INSERT INTO server_preferences(server_id,vpn_auto,vpn_auto_priority,manually_deleted_at) VALUES('logical-provider',1,0,'')")
         conn.execute("UPDATE routing_global_state SET desired_mode='vpn' WHERE id=1")
         conn.execute("INSERT INTO logical_server_topology(logical_server_id,topology_kind,selection_policy) VALUES('logical-provider','logical_multi','fallback')")
-        binding = save_binding(conn, source_ref, "stealthsurf", 1234, "logical-provider", "hysteria2", True)
+        binding = save_binding(conn, source_ref, "example", 1234, "logical-provider", "hysteria2", True)
         conn.execute("UPDATE provider_bindings SET current_member_id='900',current_location_id='26',observed_protocol='hysteria2',observed_at=100,applied_member_id='900',applied_protocol='hysteria2',applied_revision=? WHERE source_ref=?", (binding["binding_revision"], source_ref))
         for member_id, runtime_name in (("900", "runtime-old"), ("901", "runtime-requested")):
-            canonical = provider_runtime_member_id({"provider_id": "stealthsurf", "source_ref": source_ref}, member_id, "hysteria2")
+            canonical = provider_runtime_member_id({"provider_id": "example", "source_ref": source_ref}, member_id, "hysteria2")
             conn.execute("INSERT INTO logical_server_members(logical_server_id,member_id,member_runtime_name,member_config_json,transport_fingerprint,member_order,is_active) VALUES('logical-provider',?,?, '{}','fingerprint',?,1)", (canonical, runtime_name, int(member_id)))
         conn.execute("INSERT OR REPLACE INTO watchdog_state(id,path_key,failure_candidate_json,last_processed_decision_id) VALUES(1,'lan',?,NULL)",
                      (json.dumps({"kind":"traffic_recovery","path_key":"lan"}, sort_keys=True),))

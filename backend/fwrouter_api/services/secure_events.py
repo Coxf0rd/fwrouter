@@ -197,7 +197,8 @@ def _project(row: sqlite3.Row, filters: dict[str, str | None]) -> dict[str, Any]
             policy_revision = identity.get("policy_revision")
             api_request_id = identity.get("api_request_id")
             display = safe_display_tag(tag, kind=kind)
-            if (event_id is not None and identity.get("assurance") == "credential_bound"
+            if (event_id is not None and not details.get("event_id_generated")
+                    and identity.get("assurance") == "credential_bound"
                     and identity.get("verified") is True
                     and isinstance(client_id, str) and re.fullmatch(r"[0-9a-f]{32}", client_id)
                     and isinstance(credential_id, str) and re.fullmatch(r"[0-9a-f]{32}", credential_id)

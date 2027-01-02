@@ -23,7 +23,7 @@
           <div><strong>FWRouter</strong><small>VPN ROUTER</small></div></a
         >
         <div class="nav-label" data-t="workspace">Рабочая область</div>
-        <nav class="nav-seg" aria-label="Разделы">
+        <nav class="nav-seg" data-aria="navigation" aria-label="Разделы">
           <button class="nav-btn is-active" type="button" data-view="admin">
             <svg class="icon" aria-hidden="true">
               <use href="./static/img/icons.svg#i-dashboard" /></svg
@@ -110,23 +110,6 @@
                 <div class="language-caption" data-t="language">
                   Язык интерфейса
                 </div>
-                <button
-                  type="button"
-                  class="language-option"
-                  data-locale="ru"
-                  lang="ru"
-                  aria-pressed="true"
-                >
-                  <strong>Русский</strong><small>RU</small></button
-                ><button
-                  type="button"
-                  class="language-option"
-                  data-locale="en"
-                  lang="en"
-                  aria-pressed="false"
-                >
-                  <strong>English</strong><small>EN</small>
-                </button>
               </div>
             </div>
           </div>
@@ -138,6 +121,7 @@
             role="status"
             hidden
           ></span>
+          <a class="btn" href="/" referrerpolicy="no-referrer" data-t="mainUI">Основной интерфейс</a>
           <section id="admin-top" data-scope="admin">
             <div class="heading">
               <div>
@@ -148,7 +132,7 @@
                 </div>
                 <h1 data-t="dashboard">Панель управления</h1>
                 <p data-t="subtitle">
-                  Управление VPN-серверами, трафиком и устройствами сети.
+                  Просмотр доступных данных FWRouter.
                 </p>
               </div>
               <button class="btn" id="refreshAll">
@@ -179,12 +163,9 @@
                 </div>
                 <div class="hero-server">
                   <span data-t="activeServer">Активный сервер</span
-                  ><i class="flag de" id="activeFlag" aria-hidden="true"></i
+                  ><i class="flag" hidden id="activeFlag" aria-hidden="true"></i
                   ><strong id="adminServerCurrent">—</strong
-                  ><span id="adminVpnState" class="badge green"
-                    ><i class="dot"></i
-                    ><span data-t="vpnActive">Нет данных</span></span
-                  >
+                  ><span id="adminVpnState" class="badge neutral">Нет данных</span>
                 </div>
                 <div class="mode-wrap">
                   <span class="tiny-label" data-t="routeMode"
@@ -194,21 +175,21 @@
                     class="seg mode-seg"
                     id="adminModeSeg"
                     role="group"
-                    aria-label="Режим маршрутизации"
+                    data-aria="routeMode" aria-label="Режим маршрутизации"
                   >
-                    <button id="adminModeDirectBtn" data-mode="DIRECT">
+                    <button id="adminModeDirectBtn" data-mode="DIRECT" disabled>
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-arrow" /></svg
                       ><span data-t="direct">Напрямую</span></button
                     ><button
                       id="adminModeSelectiveBtn"
-                      class="is-active"
+                      disabled
                       data-mode="SELECTIVE"
                     >
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-route" /></svg
                       ><span data-t="selective">Выборочно</span></button
-                    ><button id="adminModeTunnelBtn" data-mode="VPN">
+                    ><button id="adminModeTunnelBtn" data-mode="VPN" disabled>
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-shield" />
                       </svg>
@@ -217,19 +198,19 @@
                   </div>
                 </div>
                 <p class="mode-help" id="modeHelp">
-                  Трафик направляется напрямую или через VPN по правилам.
+                  Режим маршрутизации неизвестен.
                 </p>
               </div>
               <div class="hero-footer">
-                <label class="hero-field" id="adminSelectiveInline"
+                <label class="hero-field" id="adminSelectiveInline" hidden
                   ><svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-route" /></svg
                   ><span data-t="defaultRule">Маршрут по умолчанию</span
-                  ><select id="selectiveDefault">
+                  ><select id="selectiveDefault" disabled>
                     <option>DIRECT</option>
                     <option>VPN</option>
                   </select></label
-                ><i class="hero-divider" id="modeDivider"></i>
+                ><i class="hero-divider" id="modeDivider" hidden></i>
                 <div class="hero-field">
                   <svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-lock" /></svg
@@ -239,9 +220,7 @@
                 <div class="hero-source">
                   <svg class="icon" aria-hidden="true">
                     <use href="./static/img/icons.svg#i-database" /></svg
-                  ><span id="activeServerSource" data-t="sourceAuto"
-                    >Источник: VPN-auto</span
-                  >
+                  ><span id="activeServerSource">—</span>
                 </div>
               </div>
             </section>
@@ -337,7 +316,7 @@
                       </svg></button
                     ><button
                       id="autolistPing"
-                      class="btn ping-trigger"
+                      class="btn ping-trigger" disabled
                       data-title="checkPing"
                       title="Проверить задержку"
                     >
@@ -350,6 +329,7 @@
                 <div class="server-overview">
                   <span class="badge neutral" id="serverScope">VPN-AUTO</span
                   ><span class="mono" id="serverCount"></span>
+                  <a id="serverAdminLink" class="btn" hidden href="/?view=admin#admin-autolist" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"></a>
                 </div>
                 <div class="table-scroll" id="autoServerTable"></div>
                 <div class="server-resume" id="serverResumeRow" hidden>
@@ -375,7 +355,7 @@
                   id="serverFeedback"
                   role="status"
                 ></div>
-                <details id="demoAutoParams">
+                <details id="demoAutoParams" hidden>
                   <summary class="card-footer">
                     <span class="summary-title"
                       ><svg class="icon" aria-hidden="true">
@@ -467,7 +447,7 @@
                     <div>
                       <h2 data-t="devices">Устройства</h2>
                       <p class="card-subtitle" data-t="deviceSubtitle">
-                        Клиенты сети · трафик за последние 7 дней
+                        Устройства из инвентаря FWRouter
                       </p>
                     </div>
                   </div>
@@ -489,7 +469,7 @@
                   class="seg device-tabs"
                   id="deviceTabs"
                   role="group"
-                  aria-label="Категории устройств"
+                  data-aria="deviceCategories" aria-label="Категории устройств"
                 ></div>
                 <div class="table-scroll" id="adminDevicesWrap"></div>
                 <div class="card-footer">
@@ -541,7 +521,7 @@
                 <div
                   class="seg journal-tabs"
                   id="settingsSourceTabs"
-                  aria-label="Журнал и инструменты"
+                  data-aria="journalTools" aria-label="Журнал и инструменты"
                 ></div>
                 <div
                   class="inventory-status note table-load-status"
@@ -560,8 +540,8 @@
                 >
                   <div class="tool-status">
                     <div>
-                      <div class="eyebrow">REFILTER / CONFIG</div>
-                      <h3>Re-filter</h3>
+                      <div class="eyebrow">RULES / CONFIG</div>
+                      <h3>Источники правил</h3>
                       <p class="note" id="refilterSummary"></p>
                     </div>
                     <button
@@ -571,7 +551,7 @@
                     >
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-refresh" /></svg
-                      ><span data-t="updateRefilter">Обновить Re-filter</span>
+                      ><span data-t="updateRefilter">Обновить правила</span>
                     </button>
                   </div>
                   <dl id="refilterFacts" class="tool-facts"></dl>
@@ -582,7 +562,7 @@
                     aria-live="polite"
                   ></div>
                   <div class="split tool-heading">
-                    <h3 data-t="currentPolicy">Текущая политика</h3>
+                    <h3 id="rulesHeading" data-t="currentPolicy">Текущая политика</h3>
                     <button class="btn" id="refreshPolicy">
                       <svg class="icon" aria-hidden="true">
                         <use href="./static/img/icons.svg#i-refresh" /></svg
@@ -590,7 +570,11 @@
                     </button>
                   </div>
                   <div id="rulesPolicyView" class="tool-list"></div>
-                  <details class="tool-detail">
+                  <div id="rulesEditorLink" hidden>
+                    <a class="btn" href="/?view=settings" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-t="mainSettings">Открыть настройки основного интерфейса</a>
+                    <p class="note" data-t="mainRulesHint">В новой вкладке выберите «Правила» → «Исходные правила». Сохранение и применение выполняются отдельно. Вернитесь сюда и нажмите «Считать состояние».</p>
+                  </div>
+                  <details id="rawRulesEditor" class="tool-detail">
                     <summary class="card-footer">
                       <span class="summary-title"
                         ><svg class="icon" aria-hidden="true">
@@ -697,7 +681,7 @@
                       <div class="toolbar source-toolbar">
                         <button
                           class="btn"
-                          id="subscriptionsRefreshAll"
+                          id="subscriptionsRefreshAll" hidden
                           type="button"
                           data-t="refreshAllSources"
                         >
@@ -729,7 +713,7 @@
                         </button>
                       </div>
                     </div>
-                    <form class="source-form" id="subscriptionForm">
+                    <form class="source-form" id="subscriptionForm" hidden>
                       <label class="field"
                         ><span data-t="sourceUrl">URL подписки</span
                         ><input
@@ -770,7 +754,7 @@
                     </div>
                     <div id="subscriptionResults"></div>
                   </section>
-                  <details>
+                  <details hidden>
                     <summary class="card-footer no-inline-padding">
                       <span class="summary-title"
                         ><svg class="icon" aria-hidden="true">
@@ -878,7 +862,7 @@
                     <div>
                       <h3 data-t="inventory">Инвентарь</h3>
                       <p class="card-subtitle" data-t="deviceSubtitle">
-                        Клиенты сети · трафик за последние 7 дней
+                        Устройства из инвентаря FWRouter
                       </p>
                     </div>
                   </div>
@@ -896,7 +880,7 @@
                   class="seg device-tabs"
                   id="settingsClientTabs"
                   role="group"
-                  aria-label="Категории инвентаря"
+                  data-aria="inventoryCategories" aria-label="Категории инвентаря"
                 ></div>
                 <div
                   id="inventoryStatus"
@@ -958,7 +942,8 @@
               ><span data-t="footerDemo"
                 >Источник данных FWRouter</span
               ></span
-            ><span class="mono" id="updatedAt"></span>
+            >
+            <span class="mono" id="updatedAt"></span>
           </footer>
           <section id="statistics-top" data-scope="statistics" hidden>
             <div class="heading">
@@ -974,8 +959,8 @@
               <div class="report-controls" id="trafficPeriodControls">
                 <label class="field report-period"
                   ><span id="trafficPeriodLabel">Период</span
-                  ><select class="input" id="trafficPeriod"></select></label
-                ><span
+                  ><select class="input" id="trafficPeriod"></select></label>
+                <span
                   class="report-spinner"
                   id="trafficSpinner"
                   aria-hidden="true"
@@ -987,6 +972,12 @@
                 </button>
               </div>
             </div>
+            <div class="report-controls measured-controls" id="trafficMeasuredControls" hidden>
+              <label class="field report-period"><span id="trafficMeasuredPeriodLabel"></span><select class="input" id="trafficMeasuredPeriod"></select></label>
+              <label class="field report-period"><span id="trafficMeasuredStartLabel"></span><input class="input" id="trafficMeasuredStart" type="datetime-local"></label>
+              <label class="field report-period"><span id="trafficMeasuredEndLabel"></span><input class="input" id="trafficMeasuredEnd" type="datetime-local"></label>
+              <button id="trafficMeasuredApply" class="btn" type="button"></button>
+            </div>
             <div class="report-context">
               <p class="note" id="trafficRange"></p>
               <p class="note" id="trafficStatus" role="status"></p>
@@ -995,12 +986,33 @@
             <section class="card report-panel monthly-traffic" id="monthlyTrafficPanel" hidden>
               <div class="split report-panel-head">
                 <h3 data-t="monthlyTrafficTitle">Трафик по календарным месяцам</h3>
-                <button id="monthlyTrafficRefresh" class="btn icon-btn" type="button" data-title="refreshMonthlyTraffic" aria-label="Обновить месячную статистику">
+                <button id="monthlyTrafficRefresh" class="btn icon-btn" type="button" data-title="refreshMonthlyTraffic" data-aria="refreshMonthlyTraffic" aria-label="Обновить месячную статистику">
                   <svg class="icon" aria-hidden="true"><use href="./static/img/icons.svg#i-refresh" /></svg>
                 </button>
               </div>
+              <label class="field report-period" id="monthlyTrafficFilter" hidden>
+                <span id="monthlyTrafficMonthLabel"></span>
+                <select class="input" id="monthlyTrafficMonth"></select>
+              </label>
               <p class="note" id="monthlyTrafficStatus" role="status"></p>
               <div class="table-scroll" id="monthlyTrafficTable"></div>
+            </section>
+            <section class="card report-panel" id="domainsPanel" hidden>
+              <div class="split report-panel-head">
+                <h3 id="domainsTitle"></h3>
+                <button class="btn" type="button" id="domainsToggle" aria-expanded="false" aria-controls="domainsContent"></button>
+              </div>
+              <div id="domainsContent" hidden>
+                <div class="report-controls">
+                  <label class="field report-period">
+                    <span id="domainsPeriodLabel"></span>
+                    <select class="input" id="domainsPeriod"></select>
+                  </label>
+                  <button class="btn" type="button" id="domainsRefresh"></button>
+                </div>
+                <p class="note" role="status" id="domainsStatus"></p>
+                <div class="table-scroll" id="domainsTable"></div>
+              </div>
             </section>
           </section>
         </main>
@@ -1109,6 +1121,16 @@
               </div>
               <p class="note" role="status" id="clientProfileStatus"></p>
               <div id="clientOverview"></div>
+            </section>
+            <section class="report-panel" id="clientMeasuredPanel" hidden>
+              <h3 id="clientMeasuredTitle"></h3>
+              <div class="report-controls measured-controls" id="clientMeasuredControls">
+                <label class="field report-period"><span id="clientMeasuredPeriodLabel"></span><select class="input" id="clientMeasuredPeriod"></select></label>
+                <label class="field report-period"><span id="clientMeasuredStartLabel"></span><input class="input" id="clientMeasuredStart" type="datetime-local"></label>
+                <label class="field report-period"><span id="clientMeasuredEndLabel"></span><input class="input" id="clientMeasuredEnd" type="datetime-local"></label>
+                <button id="clientMeasuredApply" class="btn" type="button"></button>
+              </div>
+              <div id="clientMeasuredTraffic"></div>
             </section>
             <section class="report-panel">
               <div class="split report-panel-head">

@@ -257,9 +257,22 @@ def test_xray_generation_snapshot_commit_gap_stays_pending_on_restart(monkeypatc
     assert snapshot["nodes_json"] == "[]"
 
 
+def _set_generation_selector_readback(monkeypatch, *, fixed: bool):
+    from fwrouter_api.services import selector
+    from fwrouter_api.services.logical_topology import get_logical_runtime_name
+
+    runtime_target = get_logical_runtime_name("server-1")
+    # Keep controller observations independent of subsequent DB drift.
+    monkeypatch.setattr(selector, "get_vpn_auto_state", lambda **_kwargs: {
+        "server_mode": "fixed" if fixed else "auto",
+        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": runtime_target if fixed else "vpn-auto"},
+        "active_auto_server_id": "server-1", "active_auto_target_valid": True,
+        "config_consistent": True,
+    })
+
+
 def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_account_client: bool = False):
     import fwrouter_api.adapters.mihomo as mihomo_adapter_module
-    import fwrouter_api.services.selector as selector_module
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _patch_runtime(monkeypatch)
@@ -287,13 +300,7 @@ def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_
             )
     _seed_server("server-1")
     _seed_routing_state(desired_mode="vpn", active_auto_server_id="server-1")
-    from fwrouter_api.services.logical_topology import get_logical_runtime_name
-    runtime_target = get_logical_runtime_name("server-1")
-    monkeypatch.setattr(selector_module, "get_vpn_auto_state", lambda **_kwargs: {
-        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": runtime_target},
-        "active_auto_server_id": "server-1", "active_auto_target_valid": True,
-        "config_consistent": True,
-    })
+    _set_generation_selector_readback(monkeypatch, fixed=False)
     config_path, _ = _xray_paths()
     _write_xray_config(config_path, [])
     adapter = _build_adapter(tmp_path, runner=_FakeRunner())
@@ -313,6 +320,54 @@ def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_
     }), encoding="utf-8")
     checkpoint.chmod(0o600)
     return adapter, checkpoint
+
+
+def test_bootstrap_recovers_generation_before_retrying_subject_migration(monkeypatch, tmp_path: Path):
+    from fwrouter_api.services import bootstrap
+
+    _, checkpoint = _seed_current_generation_for_recovery(monkeypatch, tmp_path)
+    with db_session() as db:
+        db.execute("""INSERT INTO subjects(subject_id,subject_type,stable_key,desired_mode,is_active)
+                      VALUES ('host:ssh-service','host','host:ssh-service','direct',1)""")
+        db.execute("INSERT INTO subject_host(subject_id,systemd_unit) VALUES ('host:ssh-service','ssh.service')")
+        db.execute("""INSERT INTO traffic_monthly(subject_id,period_month,direct_rx_bytes)
+                      VALUES ('host:ssh-service','2026-10',913)""")
+        db.execute("""INSERT INTO traffic_counter_snapshots(counter_key,subject_id,path)
+                      VALUES ('ssh-local','host:ssh-service','direct')""")
+
+    for name in ("recover_startup_live_routing_from_persisted_mode", "recover_startup_mihomo_selector",
+                 "recover_startup_intended_routing", "recover_startup_scoped_subject_routing",
+                 "_run_startup_dnsmasq_reconcile_step"):
+        monkeypatch.setattr(bootstrap, name, lambda: {"skipped": True})
+    monkeypatch.setattr(bootstrap, "managed_component_available", lambda name: name == "xray")
+    monkeypatch.setenv("FWROUTER_STARTUP_RECOVERY_ENABLED", "false")
+    get_settings.cache_clear()
+    blocked = bootstrap.bootstrap_backend()["startup_foundation"]["subject_identities"]
+    assert blocked["deferred"] == "XRAY_GENERATION_CHECKPOINT_RECOVERY_REQUIRED"
+    assert checkpoint.is_file()
+    with db_session() as db:
+        assert not db.execute("SELECT 1 FROM subjects WHERE subject_id='host:ssh'").fetchone()
+
+    monkeypatch.setenv("FWROUTER_STARTUP_RECOVERY_ENABLED", "true")
+    get_settings.cache_clear()
+    for expected in (1, 0):
+        result = bootstrap.bootstrap_backend()
+        assert result["startup_xray_subscription_profiles"]["ok"] is True, result["startup_xray_subscription_profiles"]
+        assert not checkpoint.exists()
+        assert result["startup_foundation"]["subject_identities"]["system"] == expected
+        with TestClient(create_app(enable_startup_tasks=False)) as client:
+            response = client.get("/s/recovery-real")
+            assert response.status_code == 200 and response.content
+            assert client.get("/s/recovery-real-other").status_code == 404
+        with db_session() as db:
+            assert not db.execute("SELECT 1 FROM subjects WHERE subject_id='host:ssh-service'").fetchone()
+            assert [tuple(row) for row in db.execute(
+                "SELECT subject_id,direct_rx_bytes FROM traffic_monthly WHERE period_month='2026-10'"
+            )] == [("host:ssh", 913)]
+            assert db.execute(
+                "SELECT subject_id FROM traffic_counter_snapshots WHERE counter_key='ssh-local'"
+            ).fetchone()[0] == "host:ssh"
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_current_recovery_uses_real_sql_bindings_modes_and_virtual_public_alias(monkeypatch, tmp_path: Path) -> None:
@@ -506,6 +561,424 @@ def test_public_wrapper_deferred_staged_generation_finalizes_and_is_idempotent(m
         for client in (second_inbound.get("settings") or {}).get("clients", [])
         if client.get("id") and client.get("email")
     )
+
+
+def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False, prepare_fixed_target=False):
+    from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, subscription
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services.core_intent import CORE_INTENT_REVISION_KEY, read_core_intent_revision
+
+    adapter, checkpoint = _seed_current_generation_for_recovery(monkeypatch, tmp_path)
+    checkpoint.unlink()
+    with db_session() as connection:
+        connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='server-1'")
+        if fixed or prepare_fixed_target:
+            connection.execute(
+                "UPDATE servers SET raw_json=? WHERE server_id='server-1'",
+                (json.dumps({"name": "server-1", "type": "socks5", "server": "198.18.0.9", "port": 12345}),),
+            )
+        digest, count = subscription._subscription_inventory_digest(connection)
+        assert count == 1
+        marker = {
+            "schema": 1, "status": "verified", "verified_digest": digest, "candidate_digest": digest,
+            "verified_revision": 7, "candidate_revision": 7,
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY, json.dumps(marker)),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, '1', CURRENT_TIMESTAMP)",
+            (CORE_INTENT_REVISION_KEY,),
+        )
+        if fixed:
+            connection.execute("UPDATE routing_global_state SET server_mode='fixed', desired_fixed_server_id='server-1', "
+                               "applied_fixed_server_id='server-1', fixed_server_until='2099-01-01' WHERE id=1")
+            connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                               "apply_state='clean' WHERE module_name='core'")
+            connection.execute("INSERT INTO modules (module_name, desired_state, lifecycle_mode, runtime_state, apply_state) "
+                               "VALUES ('vpn', 'enabled', 'managed', 'running', 'clean') ON CONFLICT(module_name) DO UPDATE "
+                               "SET desired_state='enabled', lifecycle_mode='managed', runtime_state='running', apply_state='clean'")
+            connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
+                               "VALUES ('fixed-startup', 'fixture', 'applied', '2099', ?)", (read_core_intent_revision(connection),))
+            monkeypatch.setattr(xray_subscription_service, "_collect_generation_admission_core_native_proof", lambda: {
+                "ok": True, "apply_id": "fixed-startup", "manifest_hash": "1" * 64,
+                "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
+            })
+    monkeypatch.setattr(subscription, "get_subscription_state", lambda: {"status": "success", "last_success_at": "test"})
+    if fixed:
+        _set_generation_selector_readback(monkeypatch, fixed=True)
+    warm = bootstrap.recover_startup_xray_subscription_profiles()
+    assert bootstrap._has_completed_staged_xray_publication(warm), warm
+
+    selection = xray_subscription_service._capture_generation_auto_selection()
+    fingerprint = fingerprints.current_mihomo_input_fingerprint(selection["routing"])
+    assert fingerprint["hash"] != fingerprints.current_mihomo_input_fingerprint()["hash"]
+    xsha, msha = adapter.get_runtime_config_sha256(), fingerprints.active_config_hash()
+    assert fingerprints.write_mihomo_reconcile_fingerprint_state(
+        fingerprint=fingerprint, result={"reconcile_reason": "proof_only_generation_admission"},
+        native_proof=mihomo_reconcile._native_udp_policy_proof(),
+        expected_active_hash=msha, expected_runtime_incarnation=fingerprints._current_runtime_incarnation(),
+    )
+    image = {"runtime_image_digest": "sha256:" + "d" * 64}
+    with db_session() as connection:
+        proof = native_proof._make_native_generation_proof(
+            hashlib.sha256(b"fixture backend").hexdigest(), inventory_digest=digest, generation_revision=7,
+            xray={**image, "config_sha256": xsha, "runtime_config_sha256": xsha,
+                  "runtime_incarnation_sha256": "b" * 64},
+            mihomo={**image, "config_sha256": msha, "runtime_receipt_config_sha256": msha,
+                    "input_fingerprint_sha256": fingerprint["hash"], "runtime_incarnation_sha256": "c" * 64,
+                    "runtime_receipt_fingerprint_sha256": fingerprint["hash"]},
+            core={"core_intent_revision": read_core_intent_revision(connection),
+                  "selection_revision": selection["selection_revision"]},
+        )
+        for group in ("xray", "mihomo", "core"):
+            for name, value in proof[group].items():
+                if value is None:
+                    assert name.endswith("_sha256")
+                    proof[group][name] = "e" * 64
+        assert native_proof._valid_native_generation_proof(proof, generation=marker, inventory_digest=digest)
+        marker["native_proof"] = proof
+        connection.execute(
+            "UPDATE settings SET value_json=? WHERE key=?",
+            (json.dumps(marker), subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY),
+        )
+    return adapter, checkpoint, marker
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "stale_manifest", "ordinary_none", "runtime_action", "receipt_flags", "version", "incarnation",
+    "native_guard", "first_receipt_race", "receipt_race", "checkpoint_race", "selection_race", "api_race",
+    "marker_race", "revision_race", "digest_race", "input_race", "none_input_race",
+])
+def test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop(monkeypatch, tmp_path, case):
+    _exercise_staged_startup_profile(monkeypatch, tmp_path, case, fixed=False)
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "stale_manifest", "ordinary_none", "ordinary_fixed", "runtime_action", "receipt_flags",
+    "version", "incarnation", "native_guard", "first_receipt_race", "receipt_race", "checkpoint_race",
+    "selection_race", "api_race", "marker_race", "revision_race", "digest_race", "input_race",
+    "fixed_input_race", "target_race", "deadline_race", "core_race", "lifecycle_race", "workflow_race",
+    "selection_revision_race", "source_race", "stale_input", "routing_target_race",
+])
+def test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop(monkeypatch, tmp_path, case):
+    _exercise_staged_startup_profile(monkeypatch, tmp_path, case, fixed=True)
+
+
+def _exercise_staged_startup_profile(monkeypatch, tmp_path, case, *, fixed):
+    from fwrouter_api.services import bootstrap, mihomo_reconcile, native_proof, servers, subscription
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path, fixed=fixed)
+    path = fingerprints._state_path()
+    routed = fingerprints._load_state()["fingerprint_hash"]
+    ordinary = fingerprints.current_mihomo_input_fingerprint()["hash"]
+    if fixed:
+        selection = xray_subscription_service._capture_generation_auto_selection()
+        projection = xray_subscription_service._fixed_xray_routing_projection(selection["routing"])
+        ordinary_fixed = fingerprints.current_mihomo_input_fingerprint(projection)["hash"]
+        assert len({routed, ordinary_fixed, ordinary}) == 3
+        ordinary = ordinary_fixed
+    reloads = adapter._runner.reload_count
+    observed = []
+    publish = xray_subscription_service._publish_xray_generation_mihomo_udp_receipt
+    write = fingerprints.write_mihomo_reconcile_fingerprint_state
+    current = fingerprints.current_mihomo_input_fingerprint
+    native = mihomo_reconcile._native_udp_policy_proof
+
+    verify_target = xray_subscription_service._verify_generation_selection_readback
+
+    def read_target(selection):
+        result = verify_target(selection)
+        if "native" not in observed:
+            return result
+        if case == "target_race":
+            return {**result, "effective_target": "another-peer"}
+        # Drift during the final native target read, after the publisher's owner check.
+        with db_session() as connection:
+            if case == "routing_target_race":
+                connection.execute("UPDATE routing_global_state SET applied_fixed_server_id=NULL WHERE id=1")
+            if case == "deadline_race":
+                connection.execute("UPDATE routing_global_state SET fixed_server_until='2000-01-01' WHERE id=1")
+            if case == "core_race":
+                connection.execute("UPDATE apply_versions SET core_intent_revision=NULL WHERE apply_id='fixed-startup'")
+            if case == "lifecycle_race":
+                connection.execute("UPDATE modules SET lifecycle_mode='external' WHERE module_name='vpn'")
+            if case == "workflow_race":
+                from fwrouter_api.services import xray_vpn_auto_pending
+                xray_vpn_auto_pending._save(connection, {"revision": 8, "pending": True,
+                                                         "workflow": {"kind": "global_fixed_server"}})
+            if case == "selection_revision_race":
+                from fwrouter_api.services.vpn_auto_selection_state import advance_selection_revision
+                advance_selection_revision(connection, expected_revision=selection["selection_revision"])
+            if case == "source_race":
+                connection.execute("UPDATE subscription_accounts SET enabled=0 WHERE slug='recovery-real'")
+        return result
+
+    def change_marker():
+        if case == "revision_race":
+            marker.update(candidate_revision=8, verified_revision=8)
+        elif case == "digest_race":
+            marker.update(candidate_digest="f" * 64, verified_digest="f" * 64)
+        else:
+            marker["native_proof"]["backend_manifest_sha256"] = "invalid"
+        with db_session() as connection:
+            connection.execute("UPDATE settings SET value_json=? WHERE key=?",
+                               (json.dumps(marker), subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY))
+
+    if case == "stale_manifest":
+        change_marker()
+
+    def change_receipt(**fields):
+        path.write_text(json.dumps({**fingerprints._load_state(), **fields}), encoding="utf-8")
+
+    def read_input(routing=None):
+        value = current(routing)
+        if routing is not None and case == "first_receipt_race" and not observed:
+            change_receipt(updated_at="another-owner")
+        race = "none_input_race" if routing is None else "input_race"
+        if fixed and routing == projection:
+            race = "fixed_input_race"
+        if "native" in observed and case == race:
+            return {**value, "hash": "0" * 64}
+        return value
+
+    def fresh_proof():
+        observed.append("native")
+        if case == "native_guard":
+            return {**native(), "guarded_rules_match": False}
+        if case == "receipt_race":
+            change_receipt(updated_at="another-owner")
+        if case == "checkpoint_race":
+            changed = json.loads(checkpoint.read_text())
+            changed["auto_selection_after"]["selection_decision_id"] = "another-decision"
+            checkpoint.write_text(json.dumps(changed))
+        if case == "selection_race":
+            with db_session() as connection:
+                connection.execute("UPDATE routing_global_state SET active_auto_server_id=NULL WHERE id=1")
+        if case == "api_race":
+            api = servers.get_routing_global_state(expire_ttl=False)
+            api["updated_at"] = "changed"
+            api["active_auto_server_id"] = None
+        if case in {"marker_race", "revision_race", "digest_race"}:
+            change_marker()
+        return native()
+
+    def track_write(**kwargs):
+        observed.append("write")
+        assert xray_subscription_service.xray_writer_guard_is_held()
+        return write(**kwargs)
+
+    def publish_with_boundary(**kwargs):
+        pending, saved = kwargs["staged_publication"]
+        if case == "exact":
+            def pinned(**changes):
+                return xray_subscription_service._pin_staged_receipt_profile(pending, {**saved, **changes}) is not None
+
+            with monkeypatch.context() as patch:
+                patch.setitem(pending, "inventory_admission", object())
+                assert not pinned()
+            for excluded in ({"fixed_workflow_revision": 1}, {"fixed_routing_snapshot": {}},
+                             {"fixed_origin_selection_revision": 1}, {"operation_mode": "proof_only_generation_admission"},
+                             {"selection_verification_required": True}, {"supersession": {}},
+                             {"phase": "restore_started"}, {"phase": "selection_verified"}):
+                assert not pinned(**excluded)
+            if fixed:
+                assert pinned()
+                values = pending["result_values"]
+                for name, key in (("transition", "applied_transition"), ("final", "applied_final_mihomo")):
+                    validation = values["staged_generation"]["native_validation"][name]
+                    with monkeypatch.context() as patch:
+                        patch.setitem(validation, "runtime_noop_proof_required", True)
+                        patch.setitem(values[key], "runtime_verified", None)
+                        assert not pinned()
+                        patch.setitem(validation, "runtime_noop_proof_required", False)
+                        patch.setitem(values[key], "runtime_verified", True)
+                        assert not pinned()
+                        patch.setitem(values[key], "runtime_verified", None)
+                        patch.setitem(values[key], "selection_revision", None)
+                        assert not pinned()
+        if case == "runtime_action":
+            pending["result_values"]["applied_transition"]["container"]["action"] = "restart"
+        if case == "ordinary_none":
+            change_receipt(fingerprint_hash=current()["hash"])
+        if case == "ordinary_fixed":
+            change_receipt(fingerprint_hash=ordinary_fixed)
+        if case == "stale_input":
+            change_receipt(fingerprint_hash="0" * 64)
+        if case == "receipt_flags":
+            change_receipt(subrule_config_guard_match=False)
+        if case == "version":
+            change_receipt(udp_policy_version=-1)
+        if case == "incarnation":
+            change_receipt(runtime_incarnation="stale")
+        with monkeypatch.context() as patch:
+            patch.setattr(fingerprints, "current_mihomo_input_fingerprint", read_input)
+            patch.setattr(mihomo_reconcile, "_native_udp_policy_proof", fresh_proof)
+            patch.setattr(fingerprints, "write_mihomo_reconcile_fingerprint_state", track_write)
+            if fixed:
+                patch.setattr(xray_subscription_service, "_verify_generation_selection_readback", read_target)
+            if case == "api_race":
+                api = servers.get_routing_global_state(expire_ttl=False)
+                patch.setattr(servers, "get_routing_global_state", lambda *, expire_ttl: api if not expire_ttl else None)
+            return publish(**kwargs)
+
+    monkeypatch.setattr(xray_subscription_service, "_publish_xray_generation_mihomo_udp_receipt", publish_with_boundary)
+    for _ in range(2 if case == "exact" else 1):
+        observed.clear()
+        before = path.read_bytes()
+        result = bootstrap.recover_startup_xray_subscription_profiles()
+        with db_session() as connection:
+            stored = connection.execute("SELECT value_json FROM settings WHERE key=?",
+                                        (subscription.SUBSCRIPTION_NATIVE_GENERATION_KEY,)).fetchone()
+        if json.loads(stored["value_json"]) != marker:
+            pytest.fail("startup replaced the generation marker")
+        assert adapter._runner.reload_count == reloads
+        if case.endswith("_race") or case == "native_guard":
+            assert observed == ([] if case == "first_receipt_race" else ["native"])
+            assert result["status"] == "pending" and checkpoint.exists(), result
+            assert result["error_code"] == "MIHOMO_UDP_POLICY_RECEIPT_UNCONFIRMED"
+            assert "staged_publication_receipt" not in result
+            if case.endswith("receipt_race"):
+                assert fingerprints._load_state()["updated_at"] == "another-owner"
+            elif path.read_bytes() != before:
+                pytest.fail("failed publication modified the existing receipt")
+            return
+        assert bootstrap._has_completed_staged_xray_publication(result), result
+        assert not checkpoint.exists() and result["final_mihomo_reconcile"]["skipped"] is True
+        assert observed == ["native", "write"]
+        receipt = fingerprints._load_state()
+        assert receipt["reconcile_reason"] == "xray_staged_generation"
+        assert receipt["fingerprint_hash"] == (routed if case in {"exact", "stale_manifest"} else ordinary)
+        if case == "exact":
+            proof = json.loads(stored["value_json"])["native_proof"]["mihomo"]
+            live = xray_subscription_service._capture_generation_auto_selection()
+            current_hash = current(live["routing"])["hash"]
+            assert proof["input_fingerprint_sha256"] == current_hash == routed
+            assert proof["runtime_receipt_fingerprint_sha256"] == receipt["fingerprint_hash"] == routed
+            assert proof["config_sha256"] == proof["runtime_receipt_config_sha256"] == receipt["active_config_hash"]
+            for stage in ("xray", "transition_mihomo", "final_mihomo"):
+                assert result["generation_apply"][stage]["stage"] == "unchanged"
+        if case == "stale_manifest":
+            assert not native_proof._valid_native_generation_proof(
+                marker["native_proof"], generation=marker, inventory_digest=marker["candidate_digest"],
+            )
+
+
+@pytest.mark.parametrize("case", [
+    None, "input_fingerprint_sha256", "runtime_receipt_fingerprint_sha256", "config_sha256", "runtime_receipt_config_sha256",
+    "provider_error",
+])
+def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory(monkeypatch, tmp_path, case):
+    from copy import deepcopy
+    from fwrouter_api.services import bootstrap, native_proof, subscription, subscription_pipeline
+    from fwrouter_api.services import mihomo_reconcile_fingerprint as fingerprints
+    from fwrouter_api.services import xray_generation_observation as observations
+    from fwrouter_api.services.core_intent import read_core_intent_revision
+
+    monkeypatch.setattr(subscription_pipeline, "resolve_mihomo_validator_image_id", lambda: None)
+    adapter, checkpoint, marker = _seed_staged_proof_only_owner(monkeypatch, tmp_path, prepare_fixed_target=True)
+    _seed_server("new-peer", raw={"name": "new-peer", "type": "socks5", "server": "198.18.0.10", "port": 12345})
+    with db_session() as connection:
+        connection.execute("UPDATE servers SET provider_name='subscription' WHERE server_id='new-peer'")
+        connection.execute("UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+                           "apply_state='clean' WHERE module_name='core'")
+        connection.execute("UPDATE routing_global_state SET server_mode='fixed', desired_fixed_server_id='server-1', "
+                           "applied_fixed_server_id='server-1', fixed_server_until='2099-01-01' WHERE id=1")
+        core_revision = read_core_intent_revision(connection)
+        connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
+                           "VALUES ('fixed-owner', 'fixture', 'applied', '2099', ?)", (core_revision,))
+    _set_generation_selector_readback(monkeypatch, fixed=True)
+    monkeypatch.setattr(xray_subscription_service, "_collect_generation_admission_core_native_proof", lambda: {
+        "ok": True, "apply_id": "fixed-owner", "manifest_hash": "1" * 64,
+        "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
+    })
+    monkeypatch.setattr(subscription_pipeline, "_maybe_select_vpn_auto_after_refresh",
+                        lambda **kw: pytest.fail("ordinary fixed refresh must not run a selector"))
+    captures = []
+    mismatch = case if case != "provider_error" else None
+    if case == "provider_error":
+        import sqlite3
+        from fwrouter_api.services import provider_managed
+        attempts, terminals, logs = [], [], []
+
+        def fail_once(prepared):
+            attempts.append("provider")
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("synthetic write failure")
+
+        monkeypatch.setattr(provider_managed, "record_provider_applied", fail_once)
+        monkeypatch.setattr(subscription_pipeline, "_write_subscription_terminal_event", lambda result: terminals.append(dict(result)))
+        monkeypatch.setattr(subscription_pipeline, "write_technical_log", lambda **kw: logs.append(kw))
+        monkeypatch.setattr(subscription_pipeline, "_promote_subscription_inventory_generation", lambda *a: pytest.fail("outer write"))
+
+    def capture(*, expected_digest, expected_revision):
+        selection = observations.capture_generation_selection()
+        fixed = observations.fixed_routing_projection(selection["routing"])
+        state = fingerprints._load_state()
+        assert state["fingerprint_hash"] == fingerprints.current_mihomo_input_fingerprint(fixed)["hash"]
+        assert state["fingerprint_hash"] != fingerprints.current_mihomo_input_fingerprint()["hash"]
+        proof = deepcopy(marker["native_proof"])
+        proof.update(inventory_digest=expected_digest, generation_revision=expected_revision)
+        proof["core"].update(core_intent_revision=core_revision, selection_revision=selection["selection_revision"],
+                             latest_apply_id_sha256=hashlib.sha256(b"fixed-owner").hexdigest())
+        proof["xray"].update(config_sha256=adapter.get_runtime_config_sha256(),
+                             runtime_config_sha256=adapter.get_runtime_config_sha256())
+        proof["mihomo"].update(input_fingerprint_sha256=state["fingerprint_hash"],
+                               runtime_receipt_fingerprint_sha256=state["fingerprint_hash"],
+                               config_sha256=state["active_config_hash"], runtime_receipt_config_sha256=state["active_config_hash"])
+        if mismatch:
+            proof["mihomo"][mismatch] = "f" * 64
+        captures.append(proof)
+        return {"status": "PASS", "proof": proof}
+
+    def runtime_identity():
+        return (
+            adapter.get_runtime_config_sha256(), fingerprints.active_config_hash(),
+            adapter.get_runtime_incarnation(), fingerprints._current_runtime_incarnation(),
+        )
+
+    monkeypatch.setattr(native_proof, "capture_native_generation_proof", capture)
+    for index, status in enumerate(("pending", "verified"), 1):
+        with db_session() as connection:
+            subscription._write_subscription_inventory_candidate(connection)
+        before = subscription.get_subscription_native_generation_state()
+        assert before["status"] == status and before["candidate_digest"] != marker["candidate_digest"]
+        unchanged_refresh = case is None and index == 2
+        if unchanged_refresh:
+            identity_before = runtime_identity()
+            assert all(identity_before)
+            reloads_before = adapter._runner.reload_count
+        result = subscription_pipeline.apply_prepared_subscription_refresh(
+            {"ok": True, "refresh": {"ok": True, "stage": "inventory_synced"}},
+        )
+        if unchanged_refresh:
+            assert runtime_identity() == identity_before
+            assert adapter._runner.reload_count == reloads_before
+            assert result["container_restarted"] is False
+            for stage in ("xray", "transition_mihomo", "final_mihomo"):
+                assert result["xray_profile_reconcile"]["generation_apply"][stage]["stage"] == "unchanged"
+        if mismatch:
+            assert len(captures) == 1 and not result["ok"] and checkpoint.exists(), result
+            assert result["error"]["code"] == "SUBSCRIPTION_INVENTORY_GENERATION_PROMOTION_UNVERIFIED"
+            assert subscription.get_subscription_native_generation_state() == before
+            return
+        assert bootstrap._has_completed_staged_xray_publication(result["xray_profile_reconcile"])
+        assert len(captures) == index and not checkpoint.exists()
+        with db_session() as connection:
+            stored = subscription._read_subscription_native_generation(connection)
+        assert stored["verified_revision"] == before["candidate_revision"]
+        assert stored["verified_digest"] == before["candidate_digest"] and stored["native_proof"] == captures[-1]
+        if case == "provider_error":
+            assert attempts == ["provider"] and len(terminals) == len(logs) == 1
+            assert logs[0]["event_type"] == "subscription_refresh_partial"
+            assert terminals[0]["outcome"] == result["outcome"] == "partial"
+            assert not result["ok"] and not result["applied"] and not result["runtime_verified"]
+            assert result["runtime_outcome"] == "unverified" and result["reconcile_pending"]
+            return
+        assert result["ok"] and result["runtime_verified"], result
+        assert result["inventory_generation_promotion"] == result["xray_profile_reconcile"]["inventory_generation_promotion"]
 
 
 def test_staged_publication_promotes_the_exact_claimed_inventory_generation(
@@ -2110,7 +2583,7 @@ def _patch_runtime(monkeypatch) -> None:
     monkeypatch.setattr(runtime_service, "DEFAULT_DATAPLANE_ADAPTER", adapter)
     monkeypatch.setattr(dataplane_global_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
     monkeypatch.setattr(mihomo_adapter_module, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
-    monkeypatch.setattr(runtime_service, "DEFAULT_MIHOMO_ADAPTER", _ReadyMihomoAdapter())
+    monkeypatch.setattr(runtime_service, "_cached_mihomo_health", _ReadyMihomoAdapter().health)
     monkeypatch.setattr(mihomo_config_service, "reconcile_mihomo_runtime", lambda *_args, **_kwargs: {"ok": True})
     monkeypatch.setattr(mihomo_config_service, "validate_mihomo_candidate_config", lambda **_kwargs: {"ok": True})
     import fwrouter_api.services.subscription_pipeline as subscription_pipeline_service
@@ -2400,7 +2873,6 @@ def test_xray_create_subscription_identity_is_not_persisted_in_event_logs(monkey
     monkeypatch.setattr(xray_clients_service, "_xray_adapter", lambda: _Adapter())
     monkeypatch.setattr(xray_clients_service, "_sync_xray_inventory", lambda requested_by: None)
     monkeypatch.setattr(xray_clients_service, "_set_local_alias", lambda client_id, alias: None)
-    monkeypatch.setattr(xray_clients_service, "ensure_subscription_identity", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "fwrouter_api.services.xray_subscription_service.reconcile_xray_subscription_profile_nodes",
         lambda **kwargs: {"ok": True},
@@ -2415,6 +2887,7 @@ def test_xray_create_subscription_identity_is_not_persisted_in_event_logs(monkey
         lambda client_id: {"ok": True, "subscription_uri": "vless://private@example.test?token=secret"},
     )
 
+    monkeypatch.setattr(xray_clients_service, "_profile_available", lambda _token: True)
     payload = xray_clients_service.create_xray_client(alias="Sentinel", email=sentinel)
 
     assert payload["ok"] is True
@@ -2450,7 +2923,7 @@ def test_xray_client_create_is_blocked_before_mutation_when_checkpoint_is_pendin
     if checkpoint_state == "ordinary":
         checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
     elif checkpoint_state == "proof_only":
-        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+        checkpoint.write_text('{"operation_mode":"proof_only_generation_admission"}', encoding="utf-8")
 
     adapter_create_calls: list[bool] = []
     inventory_calls: list[bool] = []
@@ -2501,7 +2974,7 @@ def test_xray_client_create_is_blocked_before_mutation_when_checkpoint_is_pendin
         assert checkpoint.read_text(encoding="utf-8") == (
             '{"operation_mode":"inventory_generation"}'
             if checkpoint_state == "ordinary"
-            else '{"operation_mode":"proof_only_legacy_admission"}'
+            else '{"operation_mode":"proof_only_generation_admission"}'
         )
     with db_session() as connection:
         events = connection.execute(
@@ -2525,7 +2998,7 @@ def test_subscription_inventory_checkpoint_write_gate_is_read_only_and_fails_clo
     if checkpoint_state == "ordinary":
         checkpoint.write_text('{"operation_mode":"inventory_generation"}', encoding="utf-8")
     elif checkpoint_state == "proof_only":
-        checkpoint.write_text('{"operation_mode":"proof_only_legacy_admission"}', encoding="utf-8")
+        checkpoint.write_text('{"operation_mode":"proof_only_generation_admission"}', encoding="utf-8")
     elif checkpoint_state == "dangling_symlink":
         checkpoint.symlink_to(checkpoint.parent / "missing-checkpoint-target")
     monkeypatch.setattr(xray_subscription_service, "_xray_adapter", lambda: object())
@@ -2808,7 +3281,7 @@ def test_alias_update_does_not_change_uuid(monkeypatch, tmp_path: Path) -> None:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -2838,7 +3311,7 @@ def test_list_clients_feeds_subject_inventory_discover_xray(monkeypatch, tmp_pat
     result = inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     alice = get_subject("xray:uuid-a")
@@ -2910,7 +3383,7 @@ def test_export_xray_subscription_includes_fwrouter_binding_context(monkeypatch,
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -4597,7 +5070,7 @@ def test_materialize_xray_bindings_fails_when_scoped_rule_missing(monkeypatch, t
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     monkeypatch.setattr(
@@ -4691,7 +5164,7 @@ def test_materialize_xray_bindings_fails_when_client_rule_points_to_fwrouter_api
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     monkeypatch.setattr(
@@ -4977,7 +5450,7 @@ def test_external_client_create_materializes_subscription_profile_and_delete_har
     assert len(before_delete_subjects) >= 2
     assert len(before_delete_overrides) >= 1
     assert len(other_subjects_before) >= 1
-    assert deleted_payload["deleted_compatibility_clients_count"] == 1
+    assert deleted_payload["deleted_linked_clients_count"] == 1
     assert deleted_payload["cleanup"]["subjects_deleted"] == len(before_delete_subjects)
     assert deleted_payload["cleanup"]["server_overrides_deleted"] == len(before_delete_overrides)
     assert deleted_again_payload["ok"] is False
@@ -5426,7 +5899,7 @@ def _seed_proof_only_empty_profile_delete(monkeypatch, tmp_path: Path, *, runtim
     checkpoint.parent.mkdir(mode=0o700)
     checkpoint.parent.chmod(0o700)
     xray_subscription_service._atomic_write_private_checkpoint(checkpoint, json.dumps({
-        "schema": 1, "operation_mode": "proof_only_legacy_admission",
+        "schema": 1, "operation_mode": "proof_only_generation_admission",
         "operation_id": "a" * 32, "phase": "proof_complete", "require_native_proof": True,
         "candidate_digest": "b" * 64, "candidate_revision": 1,
         "source_fingerprint": "c" * 64, "selection_revision": 0,
@@ -5666,7 +6139,31 @@ def test_subscription_profile_delete_preserves_database_rows_when_materialize_fa
     assert "misha" not in json.dumps(details)
 
 
-def test_subscription_profile_delete_failure_writes_external_client_event(monkeypatch, tmp_path: Path) -> None:
+def test_linked_client_delete_retry_requires_disabled_owner_and_absent_identifiers(monkeypatch, tmp_path):
+    from fwrouter_api.services.subscription_profiles import ensure_subscription_identity, disable_subscription_identity
+    from fwrouter_api.services.xray_profile_owner import (
+        ProfileOwnerConflict, bind_created_profile_client, owned_profile_client,
+    )
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    token = "retry-client"
+    profile = ensure_subscription_identity(token)
+    native = {"client_id": "id-one", "client_uuid": "uuid-one", "email": token}
+    bind_created_profile_client(token, profile, native)
+    with pytest.raises(ProfileOwnerConflict):
+        owned_profile_client(token, [], deleting=True)
+    disable_subscription_identity(token)
+    assert owned_profile_client(token, [], deleting=True) is None
+    with pytest.raises(ProfileOwnerConflict):
+        owned_profile_client(token, [])
+    for change in ({"email": "renamed"}, {"client_uuid": "uuid-other"}, {"client_id": "id-other"}):
+        other = XrayClient(**{**native, **change}, alias=None, enabled=True, raw={})
+        with pytest.raises(ProfileOwnerConflict):
+            owned_profile_client(token, [other], deleting=True)
+
+
+def test_subscription_profile_delete_refuses_unowned_native_client_before_disable(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _patch_runtime(monkeypatch)
@@ -5706,12 +6203,7 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
             ]
 
         def delete_client(self, client_id: str) -> XrayApplyResult:
-            return XrayApplyResult(
-                ok=False,
-                message=f"delete failed for {client_id}",
-                error_code="XRAY_DELETE_FAILED",
-                details={"client_id": client_id},
-            )
+            pytest.fail("An email match cannot authorize native deletion")
 
     adapter = _FailingDeleteAdapter()
     monkeypatch.setattr(xray_service, "DEFAULT_XRAY_ADAPTER", adapter)
@@ -5730,9 +6222,12 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
     assert deleted.status_code == 200
     payload = deleted.json()["data"]["subscription_profile"]
     assert payload["ok"] is False
-    assert payload["stage"] == "delete_compatibility_client"
+    assert payload["stage"] == "verify_profile_owner"
+    assert payload["error_code"] == "SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN"
 
     with db_session() as connection:
+        assert connection.execute("SELECT enabled FROM subscription_accounts WHERE slug='misha'").fetchone()[0] == 1
+        assert connection.execute("SELECT enabled FROM subscription_clients WHERE token='misha'").fetchone()[0] == 1
         event = connection.execute(
             """
             SELECT level, event_type, details_json
@@ -5749,7 +6244,7 @@ def test_subscription_profile_delete_failure_writes_external_client_event(monkey
     assert details["subscription_ref"].startswith("sub-profile:")
     assert "uuid-misha" not in json.dumps(details)
     assert "misha" not in json.dumps(details)
-    assert details["error_code"] == "XRAY_DELETE_FAILED"
+    assert details["error_code"] == "SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN"
 
 
 def test_public_subscription_route_detects_happ(monkeypatch, tmp_path: Path) -> None:
@@ -5853,7 +6348,7 @@ def test_public_subscription_request_id_header_policy(monkeypatch, tmp_path: Pat
             if method == "HEAD":
                 assert response.content == b""
             if path == "/s/unknown-alias":
-                assert response.text == "Subscription token is not registered: unknown-alias"
+                assert response.text == "Subscription unavailable."
 
 
 def test_public_subscription_middleware_preserves_context_and_propagates_errors(monkeypatch) -> None:
@@ -6076,21 +6571,30 @@ def test_public_subscription_route_does_not_reconcile_on_get(monkeypatch, tmp_pa
     assert _database_snapshot() == before
 
 
-def test_public_subscription_route_unknown_alias_does_not_create_legacy_identity(monkeypatch, tmp_path: Path) -> None:
+def test_public_subscription_route_requires_exact_enabled_client_token(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    config_path, _ = _xray_paths()
+    _write_xray_config(config_path, [])
+    _patch_xray_adapters(monkeypatch, _build_adapter(tmp_path, runner=_FakeRunner()))
     _seed_server("server-1")
+    _seed_subscription_identity(slug="team", token="client-key")
+    _seed_subscription_identity(slug="inactive", token="disabled-key")
+    with db_session() as connection:
+        connection.execute("UPDATE subscription_clients SET enabled=0 WHERE token='disabled-key'")
     app = create_app(enable_startup_tasks=False)
     before = _database_snapshot()
-
     with TestClient(app) as client:
-        response = client.get("/s/unknown-alias")
-
-    assert response.status_code == 404
+        granted = client.get("/s/client-key")
+        assert granted.status_code == 200 and granted.headers["profile-title"] == "Team"
+        for value in ("unknown-alias", "team", "TEAM", "client-key%20", "disabled-key"):
+            response = client.get(f"/s/{value}")
+            assert response.status_code == 404
+            assert response.text == "Subscription unavailable."
     assert _database_snapshot() == before
 
 
-def test_xray_client_subscription_text_get_is_read_only(monkeypatch, tmp_path: Path) -> None:
+def test_xray_client_subscription_text_route_is_removed(monkeypatch, tmp_path: Path) -> None:
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     config_path, _ = _xray_paths()
@@ -6104,8 +6608,7 @@ def test_xray_client_subscription_text_get_is_read_only(monkeypatch, tmp_path: P
     with TestClient(app) as client:
         response = client.get("/api/v2/xray/clients/uuid-stepan/subscription.txt")
 
-    assert response.status_code == 200
-    assert base64.b64decode(response.text).decode("utf-8").startswith("vless://uuid-stepan@")
+    assert response.status_code == 404
     assert runner.calls == []
     assert _database_snapshot() == before
 
@@ -6147,7 +6650,6 @@ def test_vpn_auto_subscription_text_get_does_not_create_or_materialize(monkeypat
         response = client.get("/api/v2/xray/clients/vpn-auto/subscription.txt")
 
     assert response.status_code == 404
-    assert "not materialized" in response.text
     assert runner.calls == []
     assert _database_snapshot() == before
 
@@ -6508,7 +7010,7 @@ def test_materialize_xray_bindings_reconciles_stale_inactive_override_status(mon
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -6618,7 +7120,7 @@ def test_xray_effective_state_for_enabled_subject(monkeypatch, tmp_path: Path) -
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -6639,7 +7141,7 @@ def test_xray_server_override_exposes_pending_scoped_runtime(monkeypatch, tmp_pa
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -6706,7 +7208,7 @@ def test_xray_server_override_endpoint_persists_pending_runtime_gap(monkeypatch,
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -6755,7 +7257,7 @@ def test_xray_virtual_vpn_auto_override_post_is_persisted_and_materialized(monke
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7020,7 +7522,7 @@ def test_xray_binding_materialization_writes_runtime_metadata(monkeypatch, tmp_p
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server("server-1")
@@ -7067,7 +7569,7 @@ def test_xray_collects_vpn_auto_bindings_without_active_auto_server_id(monkeypat
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7106,7 +7608,7 @@ def test_xray_manual_only_custom_proxy_is_fixed_logical_handoff(monkeypatch, tmp
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_server(
@@ -7181,7 +7683,7 @@ def test_xray_collects_bindings_without_per_subject_runtime_snapshot_calls(monke
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
     _seed_routing_state(desired_mode="vpn", active_auto_server_id=None)
@@ -7207,7 +7709,7 @@ def test_xray_user_override_is_forbidden(monkeypatch, tmp_path: Path) -> None:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
@@ -7228,11 +7730,11 @@ def test_list_subjects_with_effective_state_includes_xray(monkeypatch, tmp_path:
     inventory_service.sync_subject_inventory(
         requested_by="pytest",
         discover_docker=False,
-        discover_tailscale=False,
+        discover_external_ingress=False,
         discover_xray=True,
     )
 
-    subjects = list_subjects_with_effective_state(subject_type="xray")
+    subjects = list_subjects_with_effective_state(subject_type="explicit_external_client")
 
     assert len(subjects) == 1
     assert subjects[0]["lifecycle"]["visible_in_ui"] is True
@@ -7560,3 +8062,122 @@ def test_xray_subject_sync_fails_when_runtime_binding_materialization_fails(monk
     assert operational[0]["event_type"] == "xray_subjects_sync_failed"
     assert operational[0]["level"] == "warning"
     assert technical[0]["event_type"] == "xray_subjects_sync_failed"
+
+
+@pytest.mark.parametrize("action", ["compose_ps", "runtime_config_archive", "reload", "test_config"])
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_xray_docker_unavailable_returns_bounded_failure(monkeypatch, tmp_path, action, timed_out):
+    calls = []
+
+    def unavailable(command, **kwargs):
+        calls.append(command)
+        if action != "runtime_config_archive":
+            assert 0 < kwargs["timeout"] <= 60
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, 1)
+        raise FileNotFoundError("sensitive path")
+
+    monkeypatch.setattr(xray_real, "DOCKER_CLI_STATE_DIR", tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", unavailable)
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    adapter = xray_real.RealXrayAdapter(config_path=tmp_path / "config.json", compose_path=tmp_path / "compose.yml")
+    result = adapter._default_runner(action, {"container_id": "a" * 64, "path": tmp_path / "candidate.json"})
+    assert not result.ok and len(calls) == 1
+    assert result.error_code in {"XRAY_CONTAINER_UNAVAILABLE", "XRAY_RUNTIME_READBACK_TIMEOUT",
+                                 "XRAY_CONTAINER_OPERATION_TIMEOUT"}
+    assert "sensitive path" not in repr(result)
+
+
+@pytest.mark.parametrize("clients", [None, {}, [None], [{}], [{"id": "one"}, {"id": "one"}],
+                                        [{"id": "one", "enable": "false"}]])
+def test_split_xray_invalid_inventory_is_never_an_empty_snapshot(tmp_path, clients):
+    config = tmp_path / "config.json"
+    _write_xray_config(config, [])
+    data = json.loads(config.read_text())
+    data["inbounds"][0]["settings"]["clients"] = clients
+    config.write_text(json.dumps(data))
+    adapter = RealXrayAdapter(config_path=config)
+    with pytest.raises(XrayAdapterError) as error:
+        adapter.list_clients()
+    assert error.value.code == "XRAY_CLIENTS_INVALID"
+    config.write_text('{"inbounds":[],' + json.dumps(data)[1:])
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+
+
+@pytest.mark.parametrize(("output", "running"), [
+    ('{"Service":"fwrouter-xray","State":"running"}', True),
+    ('[{"Service":"fwrouter-xray","State":"running","Health":"healthy"}]', True),
+    ('{"Service":"other","State":"running"}', False),
+    ('{"Service":"fwrouter-xray","State":"exited","Status":"not running"}', False),
+    ('{"Service":"fwrouter-xray","State":"running","Health":"unhealthy"}', False),
+    ('{"Service":"fwrouter-xray","State":"exited","State":"running"}', False),
+    ('{"Service":"fwrouter-xray","State":"running"}\n{"Service":"fwrouter-xray","State":"running"}', False),
+    ('not running', False),
+])
+def test_split_xray_compose_requires_exact_service_state(monkeypatch, tmp_path, output, running):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    config_path, _ = _xray_paths()
+    _write_xray_config(config_path, [])
+    runner = _FakeRunner()
+    runner.compose_stdout = output
+    adapter = _build_adapter(tmp_path, runner=runner)
+    result = adapter.health()
+    assert (result.runtime_state == XrayRuntimeState.RUNNING) is running
+    assert "stdout" not in result.details["compose"]
+    assert result.details["traffic_available"] is False
+
+
+@pytest.mark.parametrize("output", ["a", "a" * 65, "a" * 64 + "\n" + "b" * 64, "z" * 64])
+def test_split_xray_requires_one_container_for_proof_and_config(monkeypatch, tmp_path, output):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.runtime_container_id_stdout = output
+    adapter = _build_adapter(tmp_path, runner=runner)
+    for probe in (adapter.get_runtime_incarnation, adapter.get_runtime_config_sha256):
+        with pytest.raises(XrayAdapterError) as error:
+            probe()
+        assert error.value.code == "XRAY_RUNTIME_ID_UNAVAILABLE"
+    assert runner.calls == [("runtime_container_id", {})] * 2
+
+
+@pytest.mark.parametrize("tail", ["|true|2026-10-04", "f|true|2026-10-04T12:00:00Z", "|true|2026-02-31T12:00:00Z"])
+def test_split_xray_rejects_malformed_process_evidence(monkeypatch, tmp_path, tail):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.runtime_inspect_stdout = "a" * 64 + tail
+    with pytest.raises(XrayAdapterError):
+        _build_adapter(tmp_path, runner=runner).get_runtime_incarnation()
+
+
+def test_split_xray_inventory_agrees_with_managed_readback_tag(tmp_path):
+    config = tmp_path / "config.json"
+    _write_xray_config(config, [{"id": "managed"}])
+    data = json.loads(config.read_text())
+    target = data["inbounds"][0]
+    other = {**target, "settings": {"clients": []}}
+    data["inbounds"].insert(0, other)
+    adapter = RealXrayAdapter(config_path=config)
+    config.write_text(json.dumps(data))
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+    target["tag"] = "vless-ws"
+    config.write_text(json.dumps(data))
+    assert [client.client_id for client in adapter.list_clients()] == ["managed"]
+    other["tag"] = target["tag"]
+    config.write_text(json.dumps(data))
+    with pytest.raises(XrayAdapterError):
+        adapter.list_clients()
+
+
+@pytest.mark.parametrize("email, client_id", [(42, "user"), ("u@example.test", ["user"])])
+def test_split_xray_loaded_identity_requires_strings(monkeypatch, tmp_path, email, client_id):
+    _configure_env(monkeypatch, tmp_path)
+    runner = _FakeRunner()
+    runner.loaded_users_stdout = json.dumps({"users": [{
+        "email": email, "account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": client_id},
+    }]})
+    with pytest.raises(XrayAdapterError) as error:
+        _build_adapter(tmp_path, runner=runner).list_loaded_client_identities()
+    assert error.value.code == "XRAY_API_READBACK_INVALID_IDENTITY"

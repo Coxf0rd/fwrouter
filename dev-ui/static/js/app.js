@@ -15,7 +15,7 @@ import {
   loadModules,
 } from "./settings/modules.js";
 import { renderLanguage, setupLanguage } from "./core/language.js";
-import { renderTraffic, setupTraffic, enterTraffic } from "./core/traffic.js";
+import { closeDomains, renderTraffic, setupTraffic, enterTraffic } from "./core/traffic.js";
 import {
   renderSubscriptions,
   loadSubscriptions,
@@ -28,7 +28,7 @@ import {
 import { $ } from "./core/dom.js";
 import { t, tr as l } from "./core/i18n.js";
 import { state } from "./core/state.js";
-import { api, readOnly } from "./core/backend.js";
+import { api, readOnly, readDenied } from "./core/backend.js";
 import { touch, announce, renderUpdated } from "./core/activity.js";
 import { setupRouting, renderRouting } from "./admin/routing.js";
 import {
@@ -37,7 +37,8 @@ import {
   loadInitialEgress,
   loadEgress,
 } from "./admin/egress.js";
-import { setupInventory, renderDevices, loadInventory } from "./inventory.js";
+import { renderClientDetails } from "./settings/client-details.js";
+import { setupInventory, renderDevices, loadInventory, loadInitialInventory } from "./inventory.js";
 import {
   setupJournal,
   renderEvents,
@@ -83,12 +84,15 @@ function render() {
   document
     .querySelectorAll("[data-title]")
     .forEach((e) => (e.title = t(e.dataset.title)));
+  document.querySelectorAll("[data-aria]").forEach((el) =>
+    el.setAttribute("aria-label", t(el.dataset.aria)));
   renderLanguage();
   $("trafficToggle").setAttribute("aria-label", t("trafficTitle"));
   switchView();
   renderRouting();
   renderDevices();
   renderDevices(true);
+  renderClientDetails();
   renderEvents();
   renderTools();
   renderProxies();
@@ -101,12 +105,13 @@ function render() {
 }
 function renderTools() {
   renderEgress();
+  $("proxyForm").closest("details").hidden = readOnly;
+  $("subscriptionForm").hidden = $("subscriptionsRefreshAll").hidden = readOnly;
   if (readOnly) {
     document.documentElement.classList.add("read-only-mode");
     const badge = $("readOnlyBadge");
     badge.hidden = false;
     badge.textContent = l("Только чтение", "Read-only");
-    $("proxyForm").closest("details").hidden = true;
     $("settingsProxyList").replaceChildren();
     document.querySelector("[data-t=footerDemo]").textContent = l(
       "Показаны только доступные данные FWRouter",
@@ -117,18 +122,18 @@ function renderTools() {
       ? l("Источник данных недоступен", "Data source unavailable")
       : l("Режим чтения", "Read-only mode");
     document.querySelector("[data-t=subtitle]").textContent = l(
-      "Текущее состояние сети и сервисов FWRouter.",
-      "Current FWRouter network and service state.",
+      "Снимки данных FWRouter. Время проверки указано, когда оно известно.",
+      "FWRouter snapshots. Check times are shown where available.",
     );
     document.querySelectorAll("[data-t=deviceSubtitle]").forEach((el) => {
       el.textContent = l(
-        "Трафик за неделю показан только при наличии измерений.",
-        "Weekly traffic is shown only when measurements are available.",
+        "Группы указаны по данным API. Трафик за неделю недоступен.",
+        "Groups are reported by the API. Weekly traffic is unavailable.",
       );
     });
     document.querySelector("[data-t=trafficIntro]").textContent = l(
-      "Периодный отчёт и календарные месяцы — отдельные источники данных.",
-      "Period reports and calendar-month aggregates are separate data sources.",
+      "Итоги трафика доступны по календарным месяцам. Для произвольного периода итогов нет.",
+      "Traffic totals are available by calendar month only.",
     );
   }
   if (api) {
@@ -151,17 +156,19 @@ function enterView() {
   const previous = section,
     next = route();
   if (previous !== next) viewScroll[previous] = window.scrollY;
+  if (previous === "statistics" && next !== previous) closeDomains();
   switchView();
   if (previous !== next)
     window.scrollTo({ top: viewScroll[next], behavior: "instant" });
   if (section === "settings") {
-    loadInventory();
-    loadModules();
+    if (!readDenied("inventory")) loadInventory();
+    if (!readDenied("modules")) loadModules();
     loadVisibleJournal();
   } else if (section === "statistics") enterTraffic();
   else {
     loadInitialEgress();
     loadInitialServers();
+    if (readOnly) loadInitialInventory();
   }
 }
 document.querySelectorAll(".nav-btn[data-view]").forEach((b) => {
@@ -192,7 +199,9 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
           loadPolicy,
           loadHealth,
         ]
-      : [loadServerInventory, loadInventory, loadEgress];
+      : readOnly
+        ? [loadServerInventory, loadInventory]
+        : [loadServerInventory, loadInventory, loadEgress];
     const states = await Promise.allSettled(
       reads.map((read) => Promise.resolve().then(() => read())),
     );
@@ -201,7 +210,8 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
         (s) =>
           s.status === "rejected" ||
           s.value === false ||
-          s.value?.status === "unknown",
+          s.value?.status === "unknown" ||
+          (readOnly && s.value !== true && s.value?.status !== "success"),
       )
     )
       notify(
@@ -211,8 +221,11 @@ $("refreshAll").onclick = $("refreshSettings").onclick = async (e) => {
     else if (
       states.some((s) => s.value === true || s.value?.status === "success")
     ) {
-      touch("refreshed");
-      notify(t("refreshed"));
+      if (readOnly) notify(l("Данные раздела считаны", "Section data read"));
+      else {
+        touch("refreshed");
+        notify(t("refreshed"));
+      }
     } else
       notify(
         l("Не удалось запустить новое чтение", "No new read was started"),
@@ -241,4 +254,4 @@ setupSubscriptions(loadServerInventory);
 setupModules(() => renderDevices(true));
 render();
 enterView();
-if (section === "admin") loadInventory();
+if (!readOnly && section === "admin") loadInventory();

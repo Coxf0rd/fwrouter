@@ -12,18 +12,20 @@ from fwrouter_api.services.external_provider_registry import (
 NATIVE_INGRESS_SUBJECT_TYPES = frozenset({"lan"})
 EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE = "external_network_client"
 EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE = "explicit_external_client"
-LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES = {
-    "tailscale": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
-    "tailscale_node": EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
+SYSTEM_SUBJECT_ROLE_BY_TYPE = {
+    "docker": "docker_runtime",
+    "host": "host_runtime",
+    "fwrouter": "router_core",
 }
-LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES = {
-    "xray": EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
+SUBJECT_ROLE_BY_TYPE = {
+    "lan": "lan_client",
+    EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: "external_network_source",
+    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
+    **SYSTEM_SUBJECT_ROLE_BY_TYPE,
 }
-
-EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset(
-    str(provider["subject_type"])
-    for provider in external_ingress_provider_contracts()
-)
+# The stored role survives disabling or removing the last ingress adapter.
+# Actual observation and routing still require the installed provider contract.
+EXTERNAL_INGRESS_SUBJECT_TYPES = frozenset({EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE})
 
 TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES = frozenset(
     {*NATIVE_INGRESS_SUBJECT_TYPES, *EXTERNAL_INGRESS_SUBJECT_TYPES}
@@ -40,26 +42,16 @@ CLIENT_PLANE_SUBJECT_TYPES = frozenset(
 
 SYSTEM_SCOPED_SUBJECT_TYPES = frozenset({"host", "docker"})
 CONTROL_PLANE_DIRECT_SAFE_SUBJECT_TYPES = frozenset({"host", "docker", "fwrouter"})
-LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES = frozenset(LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES)
-LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES = frozenset(
-    LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES
-)
+UI_ACTIVE_SUBJECT_TYPES = CLIENT_PLANE_SUBJECT_TYPES
+SERVER_OVERRIDE_SUBJECT_TYPES = frozenset({
+    *TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES,
+    *EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
+    *SYSTEM_SCOPED_SUBJECT_TYPES,
+})
 
-UI_ACTIVE_SUBJECT_TYPES = frozenset(
-    {
-        *CLIENT_PLANE_SUBJECT_TYPES,
-        *LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES,
-        *LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
-    }
-)
-SERVER_OVERRIDE_SUBJECT_TYPES = frozenset(
-    {
-        *TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES,
-        *LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES,
-        *EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPES,
-        *SYSTEM_SCOPED_SUBJECT_TYPES,
-    }
-)
+
+def subject_slug(value: str) -> str:
+    return "".join(character.lower() if character.isalnum() else "-" for character in value).strip("-")
 
 
 def external_ingress_contracts() -> list[dict[str, Any]]:
@@ -95,10 +87,12 @@ def transparent_ingress_contract(subject_type: str | None) -> dict[str, Any] | N
             "subject_type": normalized,
             "identity_kind": "ip_address",
         }
-    for provider in external_ingress_provider_contracts():
-        if str(provider["subject_type"]) == normalized:
-            return dict(provider)
-    return None
+    matches = [item for item in external_ingress_provider_contracts() if item["subject_type"] == normalized]
+    return dict(matches[0]) if len(matches) == 1 else None
+
+
+def _implementation_kind(subject_type: str | None, implementation_kind: str | None) -> str:
+    return str(implementation_kind or "").strip().lower()
 
 
 def transparent_ingress_contract_for_subject(
@@ -108,13 +102,22 @@ def transparent_ingress_contract_for_subject(
     normalized = normalize_subject_type(subject_type)
     if normalized in NATIVE_INGRESS_SUBJECT_TYPES:
         return transparent_ingress_contract(normalized)
-    provider = str(implementation_kind or "").strip().lower()
-    return external_ingress_contract(provider)
+    kind = _implementation_kind(subject_type, implementation_kind)
+    for contract in external_ingress_provider_contracts():
+        if (contract["subject_type"] == normalized
+                and (contract.get("implementation_kind") or contract["provider"]) == kind):
+            return dict(contract)
+    return None
 
 
-def external_network_source_display_contract(subject_type: str | None) -> dict[str, Any] | None:
-    contract = transparent_ingress_contract(subject_type)
-    if not contract or not contract.get("module_concept"):
+def external_network_source_display_contract(
+    subject_type: str | None, implementation_kind: str | None = None,
+) -> dict[str, Any] | None:
+    contract = (
+        transparent_ingress_contract_for_subject(subject_type, implementation_kind)
+        if implementation_kind is not None else transparent_ingress_contract(subject_type)
+    )
+    if not contract or contract.get("provider") == "native_lan":
         return None
     provider = str(contract.get("provider") or "").strip().lower()
     module_concept = str(contract.get("module_concept") or provider).strip().lower()
@@ -136,23 +139,16 @@ def external_network_source_display_contract(subject_type: str | None) -> dict[s
     }
 
 
+def stored_subject_types_for_filter(subject_type: str) -> tuple[str, ...]:
+    return (normalize_subject_type(subject_type),)
+
+
 def normalize_subject_type(subject_type: str | None) -> str:
-    normalized = str(subject_type or "").strip().lower()
-    return LEGACY_EXPLICIT_EXTERNAL_CLIENT_SUBJECT_ALIASES.get(
-        normalized,
-        LEGACY_TRANSPARENT_INGRESS_SUBJECT_ALIASES.get(normalized, normalized),
-    )
+    return str(subject_type or "").strip().lower()
 
 
-def is_transparent_ingress_subject_type(
-    subject_type: str | None,
-    *,
-    include_legacy: bool = True,
-) -> bool:
-    normalized = str(subject_type or "").strip().lower()
-    if normalized in TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES:
-        return True
-    return include_legacy and normalized in LEGACY_TRANSPARENT_INGRESS_SUBJECT_TYPES
+def is_transparent_ingress_subject_type(subject_type: str | None) -> bool:
+    return normalize_subject_type(subject_type) in TRANSPARENT_INGRESS_CLIENT_SUBJECT_TYPES
 
 
 def is_explicit_external_client_subject_type(subject_type: str | None) -> bool:
@@ -164,15 +160,13 @@ def is_system_scoped_subject_type(subject_type: str | None) -> bool:
 
 
 def subject_follows_global_mode(subject_type: str | None) -> bool:
-    return is_transparent_ingress_subject_type(subject_type, include_legacy=True)
+    return is_transparent_ingress_subject_type(subject_type)
 
 
 def explicit_external_client_contract(subject_type: str | None) -> dict[str, Any] | None:
     normalized = normalize_subject_type(subject_type)
-    for provider in explicit_external_client_provider_contracts():
-        if str(provider["subject_type"]) == normalized:
-            return dict(provider)
-    return None
+    matches = [item for item in explicit_external_client_provider_contracts() if item["subject_type"] == normalized]
+    return dict(matches[0]) if len(matches) == 1 else None
 
 
 def explicit_external_client_contract_for_subject(
@@ -180,14 +174,14 @@ def explicit_external_client_contract_for_subject(
     implementation_kind: str | None,
 ) -> dict[str, Any] | None:
     normalized = normalize_subject_type(subject_type)
-    provider = str(implementation_kind or "").strip().lower()
+    provider = _implementation_kind(subject_type, implementation_kind)
     for contract in explicit_external_client_provider_contracts():
         if (
             str(contract["subject_type"]) == normalized
             and str(contract.get("implementation_kind") or contract.get("provider") or "").strip().lower() == provider
         ):
             return dict(contract)
-    return explicit_external_client_contract(normalized)
+    return None
 
 
 def explicit_external_client_runtime_binding(subject_type: str | None) -> str | None:

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import hashlib
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.jobs import get_active_lock_lease, get_job_without_cleanup
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 from fwrouter_api.services.subject_policy import list_subjects_with_effective_state
-from fwrouter_api.services.subject_taxonomy import external_network_source_display_contract
-from fwrouter_api.services.subject_groups import XRAY_SUBSCRIPTION_GROUP_PREFIX, xray_subscription_group_from_row
+from fwrouter_api.services.subject_taxonomy import (
+    external_ingress_provider_contracts,
+    SUBJECT_ROLE_BY_TYPE,
+    external_network_source_display_contract,
+    normalize_subject_type,
+    stored_subject_types_for_filter,
+)
+from fwrouter_api.services.subject_groups import subscription_group_id, xray_subscription_group_from_row
 from fwrouter_api.services.ui_text import _ui_text_title
 from fwrouter_api.services.health_contract import max_health, normalize_health_state
 from fwrouter_api.services.traffic import ExternalTrafficOwnerConflict, ExternalTrafficSourceUnavailable, get_external_traffic_accounting_owner, get_external_traffic_monthly
@@ -24,14 +29,7 @@ TRAFFIC_METRIC_KEYS = (
     "vpn_tx_bytes",
 )
 DEFAULT_TRAFFIC_PANEL_KEYS = ["vpn_rx_bytes", "vpn_tx_bytes"]
-INVENTORY_ROLE_BY_KIND = {
-    "lan": "lan_client",
-    "external_network_client": "external_network_source",
-    "explicit_external_client": "vless_client",
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
-}
+INVENTORY_ROLE_BY_KIND = dict(SUBJECT_ROLE_BY_TYPE)
 INVENTORY_ROLE_ALIASES = {
     "lan": "lan_client",
     "lan_client": "lan_client",
@@ -48,12 +46,8 @@ INVENTORY_ROLE_ALIASES = {
     "router_core": "router_core",
 }
 KINDS_BY_INVENTORY_ROLE = {
-    "lan_client": {"lan"},
-    "external_network_source": {"external_network_client", "tailscale", "tailscale_node"},
-    "vless_client": {"explicit_external_client", "xray"},
-    "docker_runtime": {"docker"},
-    "host_runtime": {"host"},
-    "router_core": {"fwrouter"},
+    role: set(stored_subject_types_for_filter(kind))
+    for kind, role in INVENTORY_ROLE_BY_KIND.items()
 }
 
 
@@ -69,25 +63,23 @@ IMPLEMENTATION_LABELS = {
     "lan": "LAN",
     "xray": "Xray/VLESS",
     "explicit_external_client": "Xray/VLESS",
-    "tailscale": "Tailscale",
-    "tailscale_node": "Tailscale",
     "docker": "Docker",
     "host": "Host",
     "fwrouter": "FWRouter",
     "mihomo": "Mihomo",
 }
+for _contract in external_ingress_provider_contracts():
+    _provider = str(_contract.get("implementation_kind") or _contract["provider"]).strip().lower()
+    _label = str(_contract.get("display_label") or _provider).strip()
+    if _provider and _label:
+        IMPLEMENTATION_LABELS[_provider] = _label
 
 
-__all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 'TRAFFIC_METRIC_KEYS', 'DEFAULT_TRAFFIC_PANEL_KEYS', 'INVENTORY_ROLE_BY_KIND', 'INVENTORY_ROLE_ALIASES', 'KINDS_BY_INVENTORY_ROLE', 'DOMAIN_CATEGORY_BY_INVENTORY_ROLE', 'IMPLEMENTATION_LABELS', 'list_subjects_with_effective_state', '_inventory_role_for_kind', '_domain_category_for_inventory_role', '_implementation_label_for_kind', '_display_system_id_for_external_network_source', '_normalize_inventory_role', '_month_key', '_parse_ui_timestamp', '_subscription_group_token', '_subscription_client_for_group', '_subscription_client_recent', '_confirmed_activity_state', '_activity_state', '_xray_subject_recent_activity_ids', '_subject_health_by_subject_for_ui', '_aggregate_subject_health', '_normalize_traffic_metric_keys', '_subject_traffic_metric_keys', '_panel_traffic_metrics', '_traffic_maps', '_load_traffic_maps', '_traffic_source_meta', '_populate_traffic', '_subscription_client_map', '_load_subscription_client_map', '_list_effective_subjects_for_ui', '_effective_state_by_subject_for_ui', '_active_user_override_modes', '_human_xray_email', '_xray_internal', '_xray_service_subject', '_xray_legacy_subscription_shadow', '_localpart', '_xray_subscription_group', '_sum_month_breakdowns', '_latest_text', '_xray_group_mode', '_xray_opaque_subscription_label', '_row_bool', '_active_job', '_job_summary', '_system_subject_counts']
+__all__ = ['XRAY_INTERNAL_PREFIXES', 'XRAY_SUBSCRIPTION_ACTIVE_WINDOW_SECONDS', 'TRAFFIC_METRIC_KEYS', 'DEFAULT_TRAFFIC_PANEL_KEYS', 'INVENTORY_ROLE_BY_KIND', 'INVENTORY_ROLE_ALIASES', 'KINDS_BY_INVENTORY_ROLE', 'DOMAIN_CATEGORY_BY_INVENTORY_ROLE', 'IMPLEMENTATION_LABELS', 'list_subjects_with_effective_state', '_inventory_role_for_kind', '_domain_category_for_inventory_role', '_implementation_label_for_kind', '_display_system_id_for_external_network_source', '_normalize_inventory_role', '_month_key', '_parse_ui_timestamp', '_subscription_clients_by_group', '_subscription_client_recent', '_confirmed_activity_state', '_activity_state', '_xray_subject_recent_activity_ids', '_subject_health_by_subject_for_ui', '_aggregate_subject_health', '_normalize_traffic_metric_keys', '_subject_traffic_metric_keys', '_panel_traffic_metrics', '_traffic_maps', '_load_traffic_maps', '_traffic_source_meta', '_populate_traffic', '_subscription_client_map', '_load_subscription_client_map', '_list_effective_subjects_for_ui', '_effective_state_by_subject_for_ui', '_active_user_override_modes', '_human_xray_email', '_xray_internal', '_xray_service_subject', '_xray_subscription_shadow', '_localpart', '_xray_subscription_group', '_subscription_group_label', '_sum_month_breakdowns', '_latest_text', '_xray_group_mode', '_row_bool', '_active_job', '_job_summary', '_system_subject_counts']
 
 
 def _inventory_role_for_kind(kind: Any) -> str:
-    normalized = str(kind or "").strip().lower()
-    if normalized in {"tailscale", "tailscale_node"}:
-        return "external_network_source"
-    if normalized == "xray":
-        return "vless_client"
-    return INVENTORY_ROLE_BY_KIND.get(normalized, "unknown")
+    return INVENTORY_ROLE_BY_KIND.get(normalize_subject_type(kind), "unknown")
 
 
 def _domain_category_for_inventory_role(role: Any) -> str:
@@ -102,7 +94,7 @@ def _implementation_label_for_kind(kind: Any) -> str:
 
 def _display_system_id_for_external_network_source(value: Any) -> str:
     normalized = str(value or "").strip().lower()
-    contract = external_network_source_display_contract(normalized)
+    contract = external_network_source_display_contract("external_network_client", normalized)
     if contract:
         return str(contract["system_id"])
     slug = "".join(character if character.isalnum() else "-" for character in normalized).strip("-")
@@ -134,20 +126,13 @@ def _parse_ui_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _subscription_group_token(group_subject_id: str) -> str:
-    normalized = str(group_subject_id or "").strip().lower()
-    if not normalized.startswith(XRAY_SUBSCRIPTION_GROUP_PREFIX):
-        return ""
-    return normalized[len(XRAY_SUBSCRIPTION_GROUP_PREFIX):].strip()
-
-
-def _subscription_client_for_group(group_subject_id: str, subscription_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    key = _subscription_group_token(group_subject_id)
-    if key.startswith("sub-") and len(key) == 14:
-        for token, client in subscription_map.items():
-            if hashlib.sha1(token.encode("utf-8")).hexdigest()[:10] == key[4:]:
-                return client
-    return subscription_map.get(key, {})
+def _subscription_clients_by_group(subscription_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Index profiles once per snapshot. No client owns an ambiguous group ID."""
+    result: dict[str, dict[str, Any]] = {}
+    for token, client in subscription_map.items():
+        key = subscription_group_id(token)
+        result[key] = {} if key in result else client
+    return result
 
 
 def _subscription_client_recent(subscription_client: dict[str, Any]) -> bool:
@@ -237,6 +222,7 @@ def _activity_state(
 
 def _xray_subject_recent_activity_ids() -> set[str]:
     subscription_map = _subscription_client_map()
+    group_clients = _subscription_clients_by_group(subscription_map)
     with db_session() as connection:
         rows = connection.execute(
             """
@@ -259,8 +245,10 @@ def _xray_subject_recent_activity_ids() -> set[str]:
     result: set[str] = set()
     for row in rows:
         group = _xray_subscription_group(row)
+        if group is None and _xray_internal(row["email"]):
+            continue
         subscription_client = (
-            _subscription_client_for_group(group[0], subscription_map)
+            group_clients.get(group[0])
             if group is not None
             else subscription_map.get(_localpart(str(row["email"] or "")))
         )
@@ -432,7 +420,7 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
                         COALESCE(vpn_tx_bytes, 0) +
                         COALESCE(blocked_rx_bytes, 0) +
                         COALESCE(blocked_tx_bytes, 0)
-                    ELSE 0 END
+                    END
                 ) AS current_month_bytes
             FROM traffic_monthly
             GROUP BY subject_id
@@ -446,7 +434,8 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
     for row in rows:
         subject_id = str(row["subject_id"])
         total_map[subject_id] = int(row["total_bytes"] or 0)
-        month_map[subject_id] = int(row["current_month_bytes"] or 0)
+        if row["current_month_bytes"] is not None:
+            month_map[subject_id] = int(row["current_month_bytes"])
         month_breakdown_map[subject_id] = {
             "direct_rx_bytes": int(row["direct_rx_month_bytes"] or 0),
             "direct_tx_bytes": int(row["direct_tx_month_bytes"] or 0),
@@ -462,21 +451,20 @@ def _load_traffic_maps() -> tuple[dict[str, int], dict[str, int], dict[str, dict
 
 def _traffic_source_meta(month_breakdown_map: dict[str, dict[str, int]]) -> dict[str, Any]:
     value = month_breakdown_map.get("_traffic_source_meta")
-    return value if isinstance(value, dict) else {"traffic_source": "fwrouter", "traffic_state": "available"}
+    return value if isinstance(value, dict) else {
+        "traffic_source": "fwrouter", "traffic_state": "available", "traffic_history_only": True,
+    }
 
 
 def _populate_traffic(
     item: dict[str, Any], display_settings: dict[str, Any],
     total_map: dict[str, int], month_map: dict[str, int], breakdowns: dict[str, dict[str, Any]],
 ) -> None:
-    """Project one subject or subscription without turning missing external counters into zero."""
+    """Keep missing external and system counters distinct from recorded zeroes."""
     subject_id = item["subject_id"]
     members = item.get("subject_ids") or [subject_id]
     meta = dict(_traffic_source_meta(breakdowns))
     external = meta.get("traffic_external", False)
-    if not external and "traffic_panel_metrics" in item:  # Existing system-only inventory placeholders.
-        item.update(meta)
-        return
     breakdown = (_sum_month_breakdowns(members, breakdowns) if item.get("subject_ids")
                  else dict(breakdowns.get(subject_id, {})))
 
@@ -485,7 +473,19 @@ def _populate_traffic(
             return None
         return sum(values.get(key, 0) for key in members)
 
-    total, month = aggregate(total_map), aggregate(month_map)
+    if not external and item.get("inventory_role") in {"docker_runtime", "host_runtime", "router_core"}:
+        total, month = total_map.get(subject_id), month_map.get(subject_id)
+        meta["traffic_available"] = month is not None or total is not None
+        if month is None:
+            breakdown.update(dict.fromkeys(TRAFFIC_METRIC_KEYS))
+        elif item.get("inventory_role") == "docker_runtime" and month > 0:
+            # Archived deltas populated only their path. In a positive Docker month
+            # zero directions cannot be distinguished from SQLite defaults.
+            for key in TRAFFIC_METRIC_KEYS:
+                if breakdown.get(key) in (None, 0):
+                    breakdown[key] = None
+    else:
+        total, month = aggregate(total_map), aggregate(month_map)
     if external:
         meta["traffic_available"] = month is not None or total is not None
         meta["traffic_blocked_observed"] = all(
@@ -519,6 +519,9 @@ def _load_subscription_client_map() -> dict[str, dict[str, Any]]:
     for row in rows:
         token = str(row["token"] or "").strip().lower()
         if not token:
+            continue
+        if token in result:
+            result[token] = {}
             continue
         result[token] = {
             "subscription_client_id": row["client_id"],
@@ -647,7 +650,7 @@ def _xray_service_subject(email: str) -> bool:
     return normalized.startswith("vpn-auto-")
 
 
-def _xray_legacy_subscription_shadow(email: str, subscription_map: dict[str, dict[str, Any]]) -> bool:
+def _xray_subscription_shadow(email: str, subscription_map: dict[str, dict[str, Any]]) -> bool:
     normalized = str(email or "").strip().lower()
     if not normalized or normalized.startswith(XRAY_INTERNAL_PREFIXES):
         return False
@@ -660,6 +663,15 @@ def _localpart(email: str) -> str:
 
 def _xray_subscription_group(row: Any) -> tuple[str, str] | None:
     return xray_subscription_group_from_row(row)
+
+
+def _subscription_group_label(client: dict[str, Any], group: tuple[str, str]) -> str:
+    # Only the generated fallback is opaque. A user label can start with sub-.
+    label = str(client.get("display_name") or "").strip()
+    if label:
+        return label
+    subject_id, fallback = group
+    return "" if fallback == subject_id.partition(":")[2] else fallback
 
 
 def _sum_month_breakdowns(subject_ids: list[str], month_breakdown_map: dict[str, dict[str, int]]) -> dict[str, int]:
@@ -695,10 +707,6 @@ def _xray_group_mode(values: list[Any], default: str = "enabled") -> str:
     if len(set(present)) == 1:
         return present[0].upper()
     return "MIXED"
-
-
-def _xray_opaque_subscription_label(label: Any) -> bool:
-    return str(label or "").strip().lower().startswith("sub-")
 
 
 def _row_bool(row: Any, key: str) -> bool:

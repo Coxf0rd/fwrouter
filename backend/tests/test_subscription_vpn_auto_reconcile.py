@@ -333,3 +333,94 @@ def test_generation_restore_cas_restores_selector_provenance_after_failed_public
     assert xray_subscription_service._restore_generation_auto_selection(
         before=before, after=after,
     ) is False
+
+
+@pytest.mark.parametrize(
+    ("case", "same_active", "observed", "expected_error"),
+    [
+        ("missing", False, "runtime-candidate", "VPN_AUTO_RUNTIME_APPLY_UNAVAILABLE"),
+        ("noncallable", False, "runtime-candidate", "VPN_AUTO_RUNTIME_APPLY_UNAVAILABLE"),
+        ("same-active-matched", True, "runtime-last-good", None),
+        ("same-active-mismatch", True, "runtime-candidate", "VPN_AUTO_ROLLBACK_READBACK_UNCONFIRMED"),
+    ],
+    ids=["missing", "noncallable", "same-active-matched", "same-active-mismatch"],
+)
+def test_generation_restore_requires_callable_apply_only_for_a_target_change(
+    monkeypatch, tmp_path, case, same_active, observed, expected_error,
+) -> None:
+    from pathlib import Path
+
+    from fwrouter_api.adapters.xray_common import xray_writer_guard_is_held
+    from fwrouter_api.services import selector
+    from fwrouter_api.services.mihomo_config_paths import _resolved_base_config_path
+    from fwrouter_api.services.vpn_auto_selection_state import commit_active_selection, read_selection_fence
+
+    # Use the autouse fixture's private SQLite, configuration and writer lock.
+    config_path = Path(_resolved_base_config_path())
+    assert config_path.resolve().is_relative_to(tmp_path.resolve())
+    assert get_settings().paths.run_dir.resolve().is_relative_to(tmp_path.resolve())
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text("proxy-groups: []\n", encoding="utf-8")
+    ensure_routing_global_state()
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO servers (server_id, server_name, inventory_state, raw_json) VALUES (?, ?, 'active', ?)",
+            [(server_id, server_id, json.dumps({"name": f"runtime-{server_id}"}))
+             for server_id in ("last-good", "candidate")],
+        )
+        connection.executemany(
+            "INSERT INTO server_preferences (server_id, vpn_auto, vpn_auto_priority) VALUES (?, 1, 0)",
+            [("last-good",), ("candidate",)],
+        )
+
+    def persist_selection(server_id: str) -> None:
+        with db_session() as connection:
+            fence = read_selection_fence(connection)
+            assert commit_active_selection(
+                connection,
+                expected_revision=fence["revision"],
+                expected_active_server_id=fence["active_server_id"],
+                expected_provenance_decision_id=fence["decision_id"],
+                server_id=server_id,
+                provenance={"selected_server_id": server_id, "decision_id": f"decision-{server_id}"},
+            ) == fence["revision"] + 1
+
+    persist_selection("last-good")
+    before = xray_subscription_service._capture_generation_auto_selection()
+    if not same_active:
+        persist_selection("candidate")
+    after = xray_subscription_service._capture_generation_auto_selection()
+
+    health_under_guard: list[bool] = []
+
+    def health():
+        health_under_guard.append(xray_writer_guard_is_held())
+        return SimpleNamespace(details={"selectors": {
+            "vpn_auto_now": observed,
+            "vpn_auto_targets": ["runtime-last-good", "runtime-candidate"],
+        }})
+
+    runtime = SimpleNamespace(health=health, runtime_incarnation=lambda: "test-incarnation")
+    if case == "noncallable":
+        runtime.apply_server = object()
+    monkeypatch.setattr(selector, "_active_selector_runtime", lambda: (
+        {"adapter_id": "mihomo", "capabilities": ["health", "apply_server"]}, runtime,
+    ))
+
+    result = selector.restore_auto_selection_snapshot(before=before, after=after)
+    if expected_error is None:
+        assert result == {
+            "ok": True, "changed": False, "selection_revision": after["selection_revision"],
+            "runtime_target": "runtime-last-good",
+        }
+        assert result["changed"] is False
+    elif same_active:
+        assert result == {"ok": False, "error_code": expected_error, "runtime_observed": observed}
+    else:
+        assert result == {"ok": False, "error_code": expected_error}
+    assert result["ok"] is (expected_error is None)
+    assert xray_subscription_service._restore_generation_auto_selection(
+        before=before, after=after,
+    ) is (expected_error is None)
+    assert health_under_guard == [False, True, False, True]
+    assert xray_subscription_service._capture_generation_auto_selection() == after

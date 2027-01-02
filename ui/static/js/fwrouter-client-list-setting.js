@@ -8,11 +8,6 @@
   const ETAG_PATTERN = /^"cli1-[0-9a-f]{64}"$/;
   const RESOURCE_PATH = "/api/v2/ui/settings/client-list";
 
-  function legacyDisplayPayload(value) {
-    const payload = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    return Object.fromEntries(Object.entries(payload).filter(([key]) => key !== "show_inactive" && key !== "_show_inactive_contract"));
-  }
-
   function create(options) {
     const opts = options || {};
     const request = opts.fetch || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
@@ -305,5 +300,5 @@
     return controller;
   }
 
-  return Object.freeze({ create, mount, legacyDisplayPayload, RESOURCE_PATH });
+  return Object.freeze({ create, mount, RESOURCE_PATH });
 });

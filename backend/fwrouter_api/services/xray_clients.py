@@ -28,6 +28,9 @@ from fwrouter_api.services.xray_common import (
     _xray_managed_runtime_blocked,
 )
 from fwrouter_api.services.xray_materialize import verify_xray_client_runtime_convergence
+from fwrouter_api.services.xray_profile_owner import (
+    ProfileOwnerConflict, bind_created_profile_client, owned_profile_client, unlink_deleted_client,
+)
 
 
 XRAY_CLIENT_CREATE_JOB_TYPE = "xray_client_create"
@@ -48,17 +51,36 @@ def _existing_xray_client_by_email(email: str | None) -> dict[str, Any] | None:
     normalized = str(email or "").strip().lower()
     if not normalized:
         return None
+    client = owned_profile_client(normalized, list(_xray_adapter().list_clients()))
+    if client is None:
+        return None
     aliases = _client_alias_map()
-    for client in _xray_adapter().list_clients():
-        if str(client.email or "").strip().lower() != normalized:
-            continue
-        payload = _serialize_client(
-            client,
-            alias_override=aliases.get(client.client_id) or aliases.get(client.client_uuid),
-        )
-        payload.pop("raw", None)
-        return payload
-    return None
+    payload = _serialize_client(client, alias_override=aliases.get(client.client_id))
+    payload.pop("raw", None)
+    return payload
+
+
+def _profile_available(token: str) -> bool:
+    from fwrouter_api.services.xray_subscription_service import export_subscription_profile_text
+
+    profile = export_subscription_profile_text(token, user_agent=None, requested_format="raw-vless")
+    return profile.get("ok") is True and bool(profile.get("uris"))
+
+
+def _profile_publication_failure() -> dict[str, Any]:
+    return _xray_lifecycle_failure(
+        operation=XRAY_CLIENT_CREATE_OPERATION, stage="verify_profile_publication",
+        code="XRAY_SUBSCRIPTION_PROFILE_UNAVAILABLE",
+        message="The subscription has no verified public nodes.",
+    )
+
+
+def _profile_owner_failure() -> dict[str, Any]:
+    return _xray_lifecycle_failure(
+        operation=XRAY_CLIENT_CREATE_OPERATION, stage="verify_profile_owner",
+        code="SUBSCRIPTION_PROFILE_CLIENT_OWNER_UNPROVEN",
+        message="Subscription client ownership could not be verified.",
+    )
 
 
 def _xray_lifecycle_failure(
@@ -192,6 +214,8 @@ def create_xray_client(
     client_payload = dict(result.details.get("client") or {})
     client_id = str(client_payload.get("client_id") or "")
 
+    if result.ok and (not client_id or not client_payload.get("client_uuid")):
+        return _profile_owner_failure()
     if not result.ok:
         subscription = {"ok": False, "subscription_uri": None}
     else:
@@ -202,7 +226,11 @@ def create_xray_client(
 
             link_token = str(email or "").strip().lower()
             if link_token:
-                ensure_subscription_identity(link_token, display_name=alias)
+                identity = ensure_subscription_identity(link_token, display_name=alias)
+                try:
+                    bind_created_profile_client(link_token, identity, client_payload)
+                except ProfileOwnerConflict:
+                    return _profile_owner_failure()
                 from fwrouter_api.services.xray_subscription_service import reconcile_xray_subscription_profile_nodes
 
                 profile_reconcile = reconcile_xray_subscription_profile_nodes(
@@ -249,6 +277,8 @@ def create_xray_client(
                         }),
                     )
                     return payload
+                if not _profile_available(link_token):
+                    return _profile_publication_failure()
             else:
                 materialize = _materialize_xray_runtime_bindings(requested_by=requested_by)
                 if not materialize.get("ok"):
@@ -299,7 +329,7 @@ def create_xray_client(
                 component="xray",
                 level="warning",
                 event_type="xray_client_subscription_export_failed",
-                message="Xray client was created, but compatibility subscription export failed.",
+                message="Xray client was created, but subscription export failed.",
                 details={"client_id": client_id, "error": str(exc), "requested_by": requested_by, "workflow_id": workflow_id, "causation_id": causation_id},
             )
             subscription = {"ok": False, "subscription_uri": None}
@@ -313,7 +343,7 @@ def create_xray_client(
             _serialize_client(
                 XrayClient(
                     client_id=client_payload.get("client_id", client_id),
-                    client_uuid=client_payload.get("client_uuid", client_id),
+                    client_uuid=client_payload.get("client_uuid") or "",
                     email=client_payload.get("email"),
                     alias=alias,
                     enabled=bool(client_payload.get("enabled", True)),
@@ -406,8 +436,13 @@ def submit_xray_client_create(
             },
         }
 
-    existing = _existing_xray_client_by_email(email)
+    try:
+        existing = _existing_xray_client_by_email(email)
+    except ProfileOwnerConflict:
+        return _profile_owner_failure()
     if existing is not None:
+        if not _profile_available(str(email).strip().lower()):
+            return _profile_publication_failure()
         return {
             "ok": True,
             "status": "success",
@@ -625,6 +660,7 @@ def delete_xray_client(client_id: str, *, requested_by: str = "api") -> dict[str
                 details=payload,
             )
             return payload
+        unlink_deleted_client(client_details)
 
     payload = {
         "ok": result.ok,

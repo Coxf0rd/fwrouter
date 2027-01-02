@@ -163,7 +163,7 @@ def _table_fingerprint() -> dict[str, Any]:
                    l.ip_address AS lan_ip,
                    json_extract(s.metadata_json, '$.detail.provider_ip') AS external_provider_ip,
                    json_extract(s.metadata_json, '$.detail.ip_address') AS external_ip,
-                   json_extract(s.metadata_json, '$.detail.tailscale_ip') AS legacy_external_ip,
+                   json_extract(s.metadata_json, '$.detail.provider_ip') AS legacy_external_ip,
                    d.ip_address AS docker_ip,
                    o.selected_server_id,
                    o.selected_target_kind,
@@ -263,18 +263,27 @@ def _source_fingerprint() -> dict[str, Any]:
         "xray_handoff.py",
         "xray_subscription_service.py",
         "xray_admission_config_proof.py",
+        "xray_inventory_admission.py",
+        "xray_identity_migration.py",
         "xray_generation_checkpoint.py",
         "xray_generation_fingerprint.py",
         "xray_profile_planning.py",
         "xray_generation_observation.py",
+        "core_native_proof.py",
         "xray_generation_views.py",
         "xray_generation_staging.py",
         "module_attribute_aliases.py",
         "artifacts.py",
     ]
     fingerprints = {name: _file_hash(service_dir / name) for name in files}
-    adapter_path = service_dir.parent / "adapters" / "mihomo.py"
-    fingerprints["adapters/mihomo.py"] = _file_hash(adapter_path)
+    # The facades can remain unchanged when an optional implementation is
+    # updated or removed. Bind receipts to the actual adapter source as well.
+    for name in (
+        "managed_components.py", "container_identity.py",
+        "mihomo.py", "mihomo_common.py", "mihomo_http.py",
+        "xray.py", "xray_common.py", "xray_real.py",
+    ):
+        fingerprints[f"adapters/{name}"] = _file_hash(service_dir.parent / "adapters" / name)
     return fingerprints
 
 

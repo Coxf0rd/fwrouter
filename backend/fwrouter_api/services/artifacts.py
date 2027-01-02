@@ -3,11 +3,65 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from fwrouter_api.core.config import get_settings
+
+
+MAX_CORE_MANIFEST_BYTES = 64 * 1024 * 1024
+
+
+class ArtifactTooLarge(ValueError):
+    def __init__(self) -> None:
+        super().__init__("NATIVE_ARTIFACT_TOO_LARGE")
+
+
+def decode_artifact_json(raw: bytes | str) -> Any:
+    """Reject ambiguous objects and non-JSON values in owner evidence."""
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("Duplicate artifact key")
+        return record
+
+    def reject_constant(_value: str) -> None:
+        raise ValueError("Invalid artifact number")
+
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        return json.loads(text, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+    except RecursionError as exc:
+        raise ValueError("Artifact nesting too deep") from exc
+
+
+@contextmanager
+def open_regular_artifact(path: Path, *, maximum_bytes: int) -> Iterator[BinaryIO]:
+    """Never wait for a FIFO writer or accept a replaced file as current."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("NATIVE_ARTIFACT_INVALID")
+        if before.st_size > maximum_bytes:
+            raise ArtifactTooLarge()
+        yield stream
+        after = os.fstat(fd)
+        if (stream.tell() != before.st_size or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+                or not os.path.samestat(after, path.lstat())):
+            raise ValueError("NATIVE_ARTIFACT_CHANGED")
+
+
+def read_regular_artifact(path: Path, *, maximum_bytes: int = 16 * 1024 * 1024) -> bytes:
+    with open_regular_artifact(path, maximum_bytes=maximum_bytes) as stream:
+        raw = stream.read(maximum_bytes + 1)
+        if len(raw) > maximum_bytes:
+            raise ArtifactTooLarge()
+        return raw
 
 
 def _json_dumps(data: dict[str, Any]) -> str:

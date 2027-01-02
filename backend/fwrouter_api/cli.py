@@ -5,7 +5,6 @@ import json
 import os
 import stat
 import re
-from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,8 +46,28 @@ def _print_reconcile_check() -> int:
     response = build_reconcile_response()
     results = response.entities
     summary = response.summary
-    system_ok = summary["drift"] == 0 and summary["stale"] == 0 and summary["failed"] == 0
-    print("SYSTEM OK" if system_ok else "SYSTEM DRIFT")
+    unknown_count = subject_unknown_count = 0
+    inventory_incomplete = False
+    for result in results:
+        if result.reconcile_state == "unknown":
+            unknown_count += 1
+            if result.entity_type == "subject":
+                subject_unknown_count += 1
+        elif (
+            result.entity_type == "subject_inventory"
+            and result.reconcile_state == "stale"
+            and result.reason == "SUBJECT_INVENTORY_INCOMPLETE"
+        ):
+            inventory_incomplete = True
+
+    # The incomplete inventory contributes one stale entry, but is not stale device evidence.
+    if summary["drift"] or summary["failed"] or summary["stale"] > int(inventory_incomplete):
+        status = "DRIFT"
+    elif subject_unknown_count or inventory_incomplete:
+        status = "UNKNOWN"
+    else:
+        status = "OK"
+    print(f"SYSTEM {status}")
     print()
 
     print("XRay:")
@@ -64,15 +83,19 @@ def _print_reconcile_check() -> int:
     print(f"  rules={routing_state}")
     print(f"  dataplane={dataplane_state}")
 
-    extra = Counter(result.reconcile_state for result in results)
-    if not system_ok:
+    if status != "OK":
         print()
         print("Summary:")
-        for state in ("drift", "stale", "failed", "unknown"):
-            count = extra.get(state, 0)
-            if count:
-                print(f"  {state}={count}")
-    return 0 if system_ok else 1
+        for state in ("drift", "stale", "failed"):
+            if summary[state]:
+                print(f"  {state}={summary[state]}")
+        if unknown_count:
+            print(f"  unknown={unknown_count}")
+        if subject_unknown_count:
+            print(f"  subjects_unknown={subject_unknown_count}")
+        if inventory_incomplete:
+            print("  subject_inventory=incomplete")
+    return 0 if status == "OK" else 1
 
 
 def _print_diagnose(*, json_output: bool = False) -> int:
@@ -135,7 +158,7 @@ def _run_identity_migration(args: argparse.Namespace) -> int:
             raise ValueError("IDENTITY_MIGRATION_PLAN_DIGEST_REQUIRED")
         if not args.apply and args.expected_plan_sha256:
             raise ValueError("IDENTITY_MIGRATION_PLAN_DIGEST_UNEXPECTED")
-        from fwrouter_api.services.xray_subscription_service import migrate_subscription_profile_identities
+        from fwrouter_api.services.xray_identity_migration import migrate_subscription_profile_identities
 
         result = migrate_subscription_profile_identities(
             manifest["mappings"],
@@ -241,15 +264,15 @@ def _is_root_process() -> bool:
     return os.geteuid() == 0
 
 
-def _run_legacy_inventory_admission(args: argparse.Namespace) -> int:
+def _run_inventory_admission(args: argparse.Namespace) -> int:
     try:
-        from fwrouter_api.services.xray_subscription_service import (
-            admit_legacy_subscription_inventory, inspect_legacy_subscription_inventory_admission,
+        from fwrouter_api.services.xray_inventory_admission import (
+            admit_subscription_inventory, inspect_subscription_inventory_admission,
         )
 
         if args.plan:
             plan_kwargs = {"require_native_proof": True} if args.require_native_proof else {}
-            result = inspect_legacy_subscription_inventory_admission(**plan_kwargs)
+            result = inspect_subscription_inventory_admission(**plan_kwargs)
             safe_keys = {
                 "ok", "status", "eligible", "action", "native_proof_required", "inventory_digest", "inventory_count",
                 "generation_status", "generation_reason", "checkpoint_mode", "checkpoint_phase",
@@ -268,7 +291,7 @@ def _run_legacy_inventory_admission(args: argparse.Namespace) -> int:
         }
         if args.require_native_proof:
             admission_kwargs["require_native_proof"] = True
-        result = admit_legacy_subscription_inventory(**admission_kwargs)
+        result = admit_subscription_inventory(**admission_kwargs)
         safe_keys = {
             "ok", "status", "reason", "digest", "revision", "already_admitted",
             "last_good_retained",
@@ -310,6 +333,30 @@ def _validate_database_path(path: Path) -> None:
         raise ValueError("DATABASE_PATH_INVALID")
 
 
+def _run_schema27_normalization(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    from fwrouter_api.db.schema27_normalization import Schema27NormalizationError, normalize_schema27_copy
+
+    if not args.confirm_offline:
+        print(json.dumps({"ok": False, "error_code": "DATABASE_NORMALIZATION_OFFLINE_CONFIRMATION_REQUIRED"}))
+        return 2
+    try:
+        result = normalize_schema27_copy(
+            args.source, args.output, expected_profile=args.compatibility_profile,
+        )
+    except Schema27NormalizationError as exc:
+        result = {"ok": False, "error_code": str(exc)}
+    except sqlite3.IntegrityError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_CANONICAL_CONSTRAINT_FAILED"}
+    except sqlite3.DatabaseError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_SQLITE_FAILED"}
+    except OSError:
+        result = {"ok": False, "error_code": "DATABASE_NORMALIZATION_IO_FAILED"}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["ok"] else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(argv) if argv is not None else None
     if arguments is None:
@@ -324,50 +371,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         upgrade_parser.add_argument("--expected-schema", required=True, type=int)
         upgrade_parser.add_argument("--apply", action="store_true")
         upgrade_parser.add_argument("--confirm-offline", action="store_true")
-        preflight_parser = database_subparsers.add_parser(
-            "preflight", help="Read-only admission for a named, reviewed schema profile."
-        )
+        preflight_parser = database_subparsers.add_parser("preflight")
         preflight_parser.add_argument("--expected-schema", required=True, type=int)
-        preflight_parser.add_argument("--compatibility-profile", required=True)
+        compatibility_profiles = (
+            "legacy_migrated_schema27_from_7",
+            "legacy_migrated_schema27_from_10_or_11",
+            "legacy_migrated_schema27_manual_ping_additive",
+        )
+        preflight_parser.add_argument("--compatibility-profile", choices=compatibility_profiles)
+        normalize_parser = database_subparsers.add_parser(
+            "normalize-schema27", help="Normalize a private offline copy into a new file",
+        )
+        normalize_parser.add_argument("--source", required=True, type=Path, help="Standalone SQLite copy")
+        normalize_parser.add_argument("--output", required=True, type=Path, help="New canonical SQLite file")
+        normalize_parser.add_argument("--confirm-offline", action="store_true")
+        normalize_parser.add_argument("--compatibility-profile", choices=compatibility_profiles)
         upgrade_args = database_parser.parse_args(arguments[1:])
-        if upgrade_args.database_command == "preflight":
-            expected_profile = "legacy_migrated_schema27_manual_ping_additive"
-            if (upgrade_args.expected_schema != 27
-                    or upgrade_args.compatibility_profile != expected_profile):
-                print(json.dumps({"ok": False,
-                                  "error_code": "DATABASE_COMPATIBILITY_PROFILE_UNSUPPORTED"},
-                                 sort_keys=True))
-                return 2
-            try:
-                from fwrouter_api.core.config import get_settings
-                from fwrouter_api.services.database_admin import validate_database_file
-
-                path = get_settings().paths.db_path
-                _validate_database_path(path)
-                state = validate_database_file(
-                    path, accepted_compatibility_profiles=(expected_profile,),
-                )
-                if str(state.get("actual_schema_version")) != "27":
-                    raise ValueError("DATABASE_SCHEMA_VERSION_MISMATCH")
-                profile = state.get("compatibility_profile")
-                if profile != expected_profile:
-                    raise ValueError("DATABASE_COMPATIBILITY_PROFILE_MISMATCH")
-                print(json.dumps({
-                    "ok": True,
-                    "status": "already_current",
-                    "current_schema": 27,
-                    "target_schema": 27,
-                    "database_changed": False,
-                    "compatibility_profile": profile,
-                    "integrity": "ok",
-                    "foreign_key_violations": 0,
-                }, sort_keys=True))
-                return 0
-            except Exception as exc:
-                code = str(exc) if str(exc).startswith("DATABASE_") else type(exc).__name__
-                print(json.dumps({"ok": False, "error_code": code}, sort_keys=True))
-                return 1
-        if upgrade_args.database_command != "upgrade":
+        if upgrade_args.database_command == "normalize-schema27":
+            return _run_schema27_normalization(upgrade_args)
+        if upgrade_args.database_command not in {"upgrade", "preflight"}:
             database_parser.print_help()
             return 2
         if upgrade_args.expected_schema == 27:
@@ -381,8 +403,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
                 connection.row_factory = sqlite3.Row
                 try:
+                    connection.execute("PRAGMA query_only=ON")
+                    connection.execute("BEGIN")
                     state = inspect_database_schema(
-                        connection, allow_legacy_schema27_profiles=False,
+                        connection,
+                        allow_legacy_schema27_profiles=bool(getattr(upgrade_args, "compatibility_profile", None)),
                     )
                     integrity = [str(row[0]) for row in connection.execute("PRAGMA integrity_check")]
                     foreign_keys = list(connection.execute("PRAGMA foreign_key_check"))
@@ -390,8 +415,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     connection.close()
                 if not state["ok"] or integrity != ["ok"] or foreign_keys:
                     raise ValueError("DATABASE_SCHEMA_PREFLIGHT_FAILED")
-                print(json.dumps({"ok": True, "status": "already_current", "current_schema": 27,
-                                  "target_schema": 27, "database_changed": False}, sort_keys=True))
+                profile = state.get("compatibility_profile")
+                if upgrade_args.database_command == "preflight":
+                    requested = getattr(upgrade_args, "compatibility_profile", None)
+                    if requested is not None and profile != requested:
+                        raise ValueError("DATABASE_SCHEMA_COMPATIBILITY_PROFILE_MISMATCH")
+                elif profile is not None:
+                    raise ValueError("DATABASE_SCHEMA_PREFLIGHT_FAILED")
+                output = {"ok": True, "status": "already_current", "current_schema": 27,
+                          "target_schema": 27, "database_changed": False}
+                if profile is not None:
+                    output.update({"compatibility_profile": profile, "integrity": "ok",
+                                   "foreign_key_violations": 0})
+                print(json.dumps(output, sort_keys=True))
                 return 0
             except Exception as exc:
                 code = str(exc) if str(exc).startswith("DATABASE_") else type(exc).__name__
@@ -410,6 +446,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         # importing lifecycle, diagnostic, or domain mutation services.
         from fwrouter_api.services.config_cli import main as config_main
         return config_main(arguments[1:])
+    if arguments and arguments[0] in {"status", "modules", "routing", "events", "rules", "clients", "jobs"}:
+        from fwrouter_api.services.local_api_cli import main as read_main
+
+        return read_main(arguments[0], arguments[1:])
     if arguments[:2] == ["core", "ip-receipt-reattest"] and not _is_root_process():
         print(json.dumps({"status": "BLOCKED", "reason": "CORE_IP_RECEIPT_REATTEST_ROOT_REQUIRED"}))
         return 1
@@ -420,6 +460,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fwrouter")
     subparsers = parser.add_subparsers(dest="command")
     subparsers.add_parser("config", help="Read or conditionally update presentation configuration through the API.")
+    subparsers.add_parser("status", help="Read API and SQLite health through the local API.")
+    subparsers.add_parser("modules", help="List module states through the local API.")
+    subparsers.add_parser("routing", help="Read global routing state through the local API.")
+    subparsers.add_parser("jobs", help="List persisted job statuses through the local API.")
+    subparsers.add_parser("events", help="Count a bounded sample of operational events through the local API.")
+    subparsers.add_parser("rules", help="Read rules state through the local API.")
+    subparsers.add_parser(
+        "clients", help="Summarize one client sample; the local API may run probes, including DNS.",
+    )
     subparsers.add_parser("api-clients", help="Manage protected host-owned API client credentials.")
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_subparsers = reconcile_parser.add_subparsers(dest="reconcile_command")
@@ -429,8 +478,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     native_proof_parser = subparsers.add_parser("native-proof")
     native_proof_parser.add_argument("--scope", choices=("ui",), required=True)
     native_proof_parser.add_argument("--expected-backend-manifest-sha256", required=True)
-    native_proof_parser.add_argument("--expected-xray-image-digest", required=True)
-    native_proof_parser.add_argument("--expected-mihomo-image-digest", required=True)
+    native_proof_parser.add_argument("--expected-xray-image-digest")
+    native_proof_parser.add_argument("--expected-mihomo-image-digest")
     core_parser = subparsers.add_parser("core", help="Bounded Core-owned evidence operations.")
     core_subparsers = core_parser.add_subparsers(dest="core_command")
     core_reattest_parser = core_subparsers.add_parser(
@@ -455,11 +504,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     supersede_parser.add_argument("--checkpoint-sha256", required=True)
     supersede_parser.add_argument("--migration-plan-sha256", required=True)
     supersede_parser.add_argument("--apply", action="store_true")
-    legacy_admission_parser = generation_subparsers.add_parser("admit-legacy")
-    legacy_admission_parser.add_argument("--plan", action="store_true")
-    legacy_admission_parser.add_argument("--expected-inventory-digest")
-    legacy_admission_parser.add_argument("--confirm")
-    legacy_admission_parser.add_argument(
+    generation_admission_parser = generation_subparsers.add_parser("admit-generation")
+    generation_admission_parser.add_argument("--plan", action="store_true")
+    generation_admission_parser.add_argument("--expected-inventory-digest")
+    generation_admission_parser.add_argument(
+        "--confirm", help="explicitly authorize admission with PROOF_ONLY_GENERATION_ADMISSION",
+    )
+    generation_admission_parser.add_argument(
         "--require-native-proof", action="store_true",
         help="require a complete persisted Native Generation proof when re-proving a verified generation",
     )
@@ -519,8 +570,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_identity_migration(args)
         if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "supersede":
             return _run_checkpoint_supersession(args)
-        if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "admit-legacy":
-            return _run_legacy_inventory_admission(args)
+        if args.command == "xray" and args.xray_command == "generation" and args.generation_command == "admit-generation":
+            return _run_inventory_admission(args)
         parser.print_help()
         return 2
 

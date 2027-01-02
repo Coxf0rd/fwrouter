@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+
+import httpx
+import yaml
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -8,7 +11,7 @@ from fwrouter_api.services.auto_eligibility import (
     exclusive_pool_sql,
     exclusive_source_ref_sql,
     is_auto_eligible,
-    provider_managed_legacy_sql,
+    provider_managed_sql,
     provider_internal_member_sql,
     source_refs_sql,
 )
@@ -58,6 +61,7 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
         "last_seen_at": row["last_seen_at"],
         "missing_since": row["missing_since"],
         "updated_at": row["updated_at"],
+        "preferences_version_supported": True,
         "preferences": {
             "vpn_auto": bool(row["vpn_auto"]) if row["vpn_auto"] is not None else False,
             "vpn_auto_priority": int(row["vpn_auto_priority"] or 0),
@@ -102,16 +106,16 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
             },
         },
     }
-    legacy = bool(row["provider_managed_legacy"])
+    managed = bool(row["provider_managed"])
     internal = bool(row["provider_internal_member"])
     server["source_refs"] = json.loads(row["source_refs_json"] or "[]")
-    server["provider_managed_legacy"] = legacy
+    server["provider_managed"] = managed
     server["provider_internal_member"] = internal
     preferences = server["preferences"]
     base_auto_eligible = is_auto_eligible(
         vpn_auto=preferences["vpn_auto"], vpn_auto_priority=preferences["vpn_auto_priority"],
         inventory_state=server["inventory_state"], manually_deleted_at=preferences["manually_deleted_at"],
-        provider_managed_legacy=legacy, provider_internal_member=internal)
+        provider_managed=managed, provider_internal_member=internal)
     exclusive_ref = str(row["vpn_auto_exclusive_source_ref"] or "").strip() or None
     in_exclusive_pool = bool(row["in_vpn_auto_exclusive_pool"])
     server["vpn_auto_exclusive_source_ref"] = exclusive_ref
@@ -119,12 +123,12 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
         exclusive_ref
         and server["inventory_state"] == "active"
         and not preferences["manually_deleted_at"]
-        and not legacy
+        and not managed
         and not internal
         and not in_exclusive_pool
     )
     server["auto_eligible"] = bool(base_auto_eligible and in_exclusive_pool)
-    server["selectable"] = bool(not legacy and not internal and server["inventory_state"] == "active"
+    server["selectable"] = bool(not managed and not internal and server["inventory_state"] == "active"
         and not preferences["manually_deleted_at"] and (preferences["global_list"] or base_auto_eligible))
     if topology is None:
         topology = (
@@ -153,19 +157,27 @@ def _row_to_server(row: Any, *, observe_runtime: bool = False, topology: dict[st
     return server
 
 
+class StoredServerInventoryPage(list[dict[str, Any]]):
+    def __init__(self, servers: list[dict[str, Any]], *, has_more: bool) -> None:
+        super().__init__(servers)
+        self.has_more = has_more
+
+
 def list_servers(
     *,
     inventory_state: str | None = None,
     vpn_auto: bool | None = None,
     global_list: bool | None = None,
     limit: int = 500,
-    include_provider_legacy: bool = False,
+    include_provider_managed: bool = False,
     observe_runtime: bool = False,
     server_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    catalog_order: bool = False,
 ) -> list[dict[str, Any]]:
     """Return VPN server inventory with preferences and ping state.
 
     This is read-only and does not refresh subscription or run ping checks.
+    Opt into the business catalog order before limiting its filtered page.
     """
 
     safe_limit = max(1, min(limit, 1000))
@@ -174,7 +186,7 @@ def list_servers(
     params: list[Any] = []
 
     if inventory_state:
-        where.append(f"(s.inventory_state = ? OR ({provider_managed_legacy_sql()}))" if include_provider_legacy else "s.inventory_state = ?")
+        where.append(f"(s.inventory_state = ? OR ({provider_managed_sql()}))" if include_provider_managed else "s.inventory_state = ?")
         params.append(inventory_state)
 
     if vpn_auto is not None:
@@ -182,7 +194,7 @@ def list_servers(
         params.append(1 if vpn_auto else 0)
 
     if vpn_auto is True or global_list is True:
-        where.append(f"NOT ({provider_managed_legacy_sql()} OR {provider_internal_member_sql()})")
+        where.append(f"NOT ({provider_managed_sql()} OR {provider_internal_member_sql()})")
     if global_list is not None:
         where.append("COALESCE(p.global_list, 1) = ?")
         params.append(1 if global_list else 0)
@@ -193,16 +205,58 @@ def list_servers(
         params.extend(selected_ids)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    return _read_server_page(
+        where_sql, params, safe_limit, observe_runtime=observe_runtime, catalog_order=catalog_order,
+    )
 
+
+def list_servers_for_readonly_inventory(
+    *, limit: int = 1000, observe_runtime: bool = False,
+) -> list[dict[str, Any]]:
+    """Return a bounded, unfiltered page and proof of overflow from the same stored read."""
+    if observe_runtime:
+        raise ValueError("Readonly inventory does not observe runtime")
+    return _read_server_page("", [], max(1, min(limit, 1000)), include_overflow=True)
+
+
+def _read_server_page(
+    where_sql: str,
+    params: list[Any],
+    safe_limit: int,
+    *,
+    observe_runtime: bool = False,
+    include_overflow: bool = False,
+    catalog_order: bool = False,
+) -> list[dict[str, Any]]:
+    # The unfiltered read needs only the existence of one more base row, not its data.
+    overflow_column = "EXISTS (SELECT 1 FROM servers LIMIT 1 OFFSET ?) AS inventory_overflow," if include_overflow else ""
+    query_params = (safe_limit, *params, safe_limit) if include_overflow else (*params, safe_limit)
+    order_by = "s.inventory_state = 'active' DESC, s.server_name ASC"
     with db_session() as connection:
+        if catalog_order:
+            # Match the catalog's Python lower(), not SQLite's ASCII-only lower().
+            connection.create_function(
+                "fwrouter_catalog_lower", 1, lambda name: str(name or "").lower(), deterministic=True,
+            )
+            # Existing projection identifies Custom by owner row, not the ID prefix.
+            # Keep the original raw ordering as the secondary tie-break.
+            order_by = f"""
+                EXISTS (
+                    SELECT 1 FROM server_custom_https_proxy c WHERE c.server_id = s.server_id
+                ) DESC,
+                fwrouter_catalog_lower(s.server_name) ASC,
+                {order_by},
+                s.server_id ASC
+            """
         rows = connection.execute(
             f"""
             SELECT
+                {overflow_column}
                 s.server_id,
                 ({exclusive_source_ref_sql()}) AS vpn_auto_exclusive_source_ref,
                 ({exclusive_pool_sql()}) AS in_vpn_auto_exclusive_pool,
                 ({source_refs_sql()}) AS source_refs_json,
-                ({provider_managed_legacy_sql()}) AS provider_managed_legacy,
+                ({provider_managed_sql()}) AS provider_managed,
                 ({provider_internal_member_sql()}) AS provider_internal_member,
                 s.server_name,
                 s.provider_name,
@@ -239,12 +293,10 @@ def list_servers(
             LEFT JOIN server_preferences p ON p.server_id = s.server_id
             LEFT JOIN server_ping_state ps ON ps.server_id = s.server_id
             {where_sql}
-            ORDER BY
-                s.inventory_state = 'active' DESC,
-                s.server_name ASC
+            ORDER BY {order_by}
             LIMIT ?
             """,
-            (*params, safe_limit),
+            query_params,
         ).fetchall()
 
     topology_by_id = (
@@ -252,7 +304,7 @@ def list_servers(
         if observe_runtime
         else get_logical_topologies([str(row["server_id"]) for row in rows])
     )
-    return [
+    servers = [
         _row_to_server(
             row,
             observe_runtime=observe_runtime,
@@ -260,16 +312,25 @@ def list_servers(
         )
         for row in rows
     ]
+    if include_overflow:
+        return StoredServerInventoryPage(servers, has_more=bool(rows and rows[0]["inventory_overflow"]))
+    return servers
 
 
 def get_server(server_id: str, *, observe_runtime: bool = False) -> dict[str, Any] | None:
     """Return one server by server_id."""
 
-    servers = list_servers(limit=1000, observe_runtime=observe_runtime)
+    if not server_id or server_id != server_id.strip():
+        return None
+    servers = list_servers(server_ids=[server_id], limit=1, observe_runtime=observe_runtime)
     for server in servers:
         if server["server_id"] == server_id:
             return server
     return None
+
+
+class MihomoInventoryUnavailable(RuntimeError):
+    """The controller did not supply a usable snapshot. Keep the prior selection."""
 
 
 def sync_servers_from_mihomo() -> dict[str, Any]:
@@ -293,7 +354,10 @@ def sync_servers_from_mihomo() -> dict[str, Any]:
     with db_session() as connection:
         snapshot_revision = read_selection_revision(connection)
 
-    mihomo_servers = DEFAULT_MIHOMO_ADAPTER.list_servers()
+    try:
+        mihomo_servers = DEFAULT_MIHOMO_ADAPTER.list_servers()
+    except (OSError, httpx.HTTPError, ValueError, yaml.YAMLError) as exc:
+        raise MihomoInventoryUnavailable("MIHOMO_INVENTORY_UNAVAILABLE") from exc
     seen_ids = {server.server_id for server in mihomo_servers}
 
     with xray_writer_guard(timeout_seconds=5.0), db_session() as connection:

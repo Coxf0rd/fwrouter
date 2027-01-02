@@ -6,7 +6,8 @@ import os
 from time import monotonic
 from uuid import uuid4
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.jobs.extended_handlers import register_extended_handlers
@@ -183,6 +184,17 @@ def create_app(
         swagger_ui_parameters={"docExpansion": "none"},
         lifespan=lifespan,
     )
+
+    from fwrouter_api.schemas import ApiResponse
+    from fwrouter_api.services.server_inventory import MihomoInventoryUnavailable
+
+    @app.exception_handler(MihomoInventoryUnavailable)
+    async def inventory_unavailable(_request: Request, _error: MihomoInventoryUnavailable) -> JSONResponse:
+        response = ApiResponse(ok=False, error={
+            "code": "MIHOMO_INVENTORY_UNAVAILABLE",
+            "message": "Mihomo inventory is unavailable. The previous inventory was retained.",
+        })
+        return JSONResponse(status_code=503, content=response.model_dump(mode="json"))
 
     @app.middleware("http")
     async def event_request_context(request, call_next):

@@ -3,6 +3,11 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from fwrouter_api.adapters.dns_events import dns_endpoint
+from fwrouter_api.adapters.external_services.payloads import select_payload_adapter
+from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
+from fwrouter_api.adapters.http_transport import validate_http_url
+from fwrouter_api.adapters.registry import AdapterContractError
 from fwrouter_api.services.ui_display_settings_common import (
     EXTERNAL_CAPABILITY_KEYS,
     EXTERNAL_COLLECTOR_BASE_KEYS,
@@ -31,13 +36,13 @@ from fwrouter_api.services.ui_client_list_settings import merge_external_visibil
 
 def preview_custom_external_connection(payload: dict[str, Any], *, connection_id: str | None = None) -> dict[str, Any]:
     item = _normalize_external_connection_input(payload, connection_id=connection_id, existing=None, partial=False)
-    return _external_connection_response(item)
+    return _external_connection_response(item, observe_active=False)
 
 
 def _generate_external_connection_id(payload: dict[str, Any]) -> str:
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    connection_type = str(payload.get("connection_type") or "external_management").strip().lower()
+    connection_type = str(payload.get("connection_type") or "external_vpn_module").strip().lower()
     prefix = _external_connection_prefix(connection_type)
     for _ in range(10):
         candidate = _slugify_system_id(f"{prefix}-{uuid4().hex[:12]}")
@@ -50,25 +55,31 @@ def _generate_external_connection_id(payload: dict[str, Any]) -> str:
     )
 
 
-def create_custom_external_connection(payload: dict[str, Any]) -> dict[str, Any]:
-    generated_id = _generate_external_connection_id(payload if isinstance(payload, dict) else {})
-    return upsert_custom_external_connection(generated_id, payload, partial=False)
-
-
-def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
-    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
-
-    normalized_id = _slugify_system_id(connection_id)
-    if not normalized_id:
+def _validated_connection_id(connection_id: str) -> str:
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
         raise ExternalConnectionValidationError(
             "INVALID_EXTERNAL_CONNECTION_ID",
-            "External connection id is required.",
-            {"connection_id": "required"},
+            "Use the exact connection id returned by the registry.",
+            {"connection_id": "invalid"},
         )
+    return connection_id
+
+
+def create_custom_external_connection(payload: dict[str, Any]) -> dict[str, Any]:
+    generated_id = _generate_external_connection_id(payload if isinstance(payload, dict) else {})
+    return upsert_custom_external_connection(generated_id, payload, create_only=True)
+
+
+def upsert_custom_external_connection(
+    connection_id: str, payload: dict[str, Any], *, partial: bool = False, create_only: bool = False,
+) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+
+    normalized_id = _validated_connection_id(connection_id)
 
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    existing = get_external_connection(normalized_id)
+    existing = None if create_only else get_external_connection(normalized_id)
     if partial and existing is None:
         raise ExternalConnectionValidationError(
             "EXTERNAL_CONNECTION_NOT_FOUND",
@@ -82,7 +93,7 @@ def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any
         partial=partial,
     )
     item["connection_id"] = existing.get("connection_id") if existing else normalized_id
-    stored = upsert_external_connection_record(item)
+    stored = upsert_external_connection_record(item, expected_config=existing or {})
     merge_external_visibility_delta({normalized_id: True})
     saved = _load_display_settings_raw()
     return {
@@ -94,13 +105,7 @@ def upsert_custom_external_connection(connection_id: str, payload: dict[str, Any
 def delete_custom_external_connection(connection_id: str) -> dict[str, Any]:
     from fwrouter_api.services.external_connections_registry import delete_external_connection_record
 
-    normalized_id = _slugify_system_id(connection_id)
-    if not normalized_id:
-        raise ExternalConnectionValidationError(
-            "INVALID_EXTERNAL_CONNECTION_ID",
-            "External connection id is required.",
-            {"connection_id": "required"},
-        )
+    normalized_id = _validated_connection_id(connection_id)
     if not delete_external_connection_record(normalized_id):
         raise ExternalConnectionValidationError(
             "EXTERNAL_CONNECTION_NOT_FOUND",
@@ -112,7 +117,7 @@ def delete_custom_external_connection(connection_id: str) -> dict[str, Any]:
     return {"display_settings": _normalized_display_settings_for_response(saved)}
 
 
-def _external_connection_response(item: dict[str, Any]) -> dict[str, Any]:
+def _external_connection_response(item: dict[str, Any], *, observe_active: bool = True) -> dict[str, Any]:
     enriched = dict(item)
     identity = external_connection_identity(enriched)
     enriched["identity"] = identity
@@ -120,7 +125,7 @@ def _external_connection_response(item: dict[str, Any]) -> dict[str, Any]:
     enriched["requested_by"] = identity["requested_by"]
     enriched["collector"] = identity["collector"]
     enriched["api_guide"] = _external_connection_guide(enriched)
-    enriched["readiness"] = _external_connection_readiness(enriched)
+    enriched["readiness"] = _external_connection_readiness(enriched, observe_active=observe_active)
     return {
         "external_connection": enriched,
         "contract": enriched.get("api_guide"),
@@ -187,10 +192,23 @@ def _normalize_external_connection_input(
     if existing:
         if "connection_type" in payload and connection_type != str(existing.get("connection_type") or ""):
             field_errors["connection_type"] = "immutable"
-        if "replacement_target" in payload:
-            next_replacement = _normalize_replacement_target(payload.get("replacement_target"))
-            if next_replacement != str(existing.get("replacement_target") or ""):
-                field_errors["replacement_target"] = "immutable"
+    from fwrouter_api.services.runtime_adapters import (
+        RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE, runtime_role_for_replacement_target,
+    )
+
+    replacement_target = _normalize_replacement_target(source.get("replacement_target"))
+    previous_target = _normalize_replacement_target((existing or {}).get("replacement_target"))
+    if "replaces" in payload:
+        field_errors["replaces"] = "unsupported"
+    previous_role = runtime_role_for_replacement_target(previous_target) if previous_target else None
+    replacement_role = runtime_role_for_replacement_target(replacement_target) if replacement_target else None
+    valid_roles = {RUNTIME_ROLE_EXPLICIT_CLIENT, RUNTIME_ROLE_VPN_DATAPLANE}
+    if connection_type == "external_vpn_module" and not replacement_target:
+        field_errors["replacement_target"] = "required"
+    elif previous_target and replacement_target != previous_target and previous_role in valid_roles:
+        field_errors["replacement_target"] = "immutable"
+    elif replacement_target and replacement_role not in valid_roles:
+        field_errors["replacement_target"] = "unsupported"
 
     location = str(source.get("location") or "manual").strip().lower()
     if location not in EXTERNAL_LOCATIONS:
@@ -214,6 +232,33 @@ def _normalize_external_connection_input(
         field_errors=field_errors,
     )
 
+    role = connection_role({
+        "connection_type": connection_type, "replacement_target": replacement_target,
+        "collector_config": collector_config,
+    }, runtime_role_for_replacement_target)
+    if collector_config.get("dns_events_source"):
+        try:
+            dns_endpoint({"connection_type": connection_type, "collector_config": collector_config,
+                          "runtime_type": str(source.get("runtime_type") or "").strip().lower(),
+                          "integration_mode": integration_mode})
+        except (ValueError, OSError):
+            field_errors["collector_config.dns_events_source"] = "invalid_dns_observer"
+    if "payload_adapter" in collector_config:
+        try:
+            select_payload_adapter(collector_config, role)
+        except AdapterContractError:
+            field_errors["collector_config.payload_adapter"] = "incompatible_adapter"
+        if integration_mode == "api_push":
+            field_errors["collector_config.payload_adapter"] = "requires_pull"
+    if collector_config.get("apply_traffic") and role != "traffic_accounting" and (
+        "traffic_samples" not in ROLE_OPERATIONS[role]
+    ):
+        field_errors["collector_config.apply_traffic"] = "unsupported_role"
+    if collector_config.get("accounting_source") and (
+        connection_type != "external_network_source" or not collector_config.get("apply_traffic")
+    ):
+        field_errors.setdefault("collector_config.accounting_source", "requires_network_source_with_traffic")
+
     if field_errors:
         raise ExternalConnectionValidationError(
             "INVALID_EXTERNAL_CONNECTION",
@@ -221,7 +266,6 @@ def _normalize_external_connection_input(
             field_errors,
         )
 
-    replacement_target = _normalize_replacement_target(source.get("replacement_target") or source.get("replaces"))
     return {
         "connection_id": normalized_connection_id,
         "system_id": normalized_system_id,
@@ -290,18 +334,33 @@ def _strict_external_collector_config(
         integration_mode=integration_mode,
         refresh_mode=refresh_mode,
     )
+    if "apply_traffic" in source and type(source["apply_traffic"]) is not bool:
+        field_errors["collector_config.apply_traffic"] = "boolean_required"
+    if "payload_adapter" in source and not isinstance(source["payload_adapter"], str):
+        field_errors["collector_config.payload_adapter"] = "string_required"
     if "accounting_source" in source and type(source.get("accounting_source")) is not bool:
         field_errors["collector_config.accounting_source"] = "boolean_required"
+    if "dns_events_source" in source and type(source.get("dns_events_source")) is not bool:
+        field_errors["collector_config.dns_events_source"] = "boolean_required"
     if result.get("accounting_source") and (
         integration_mode != "http_poll" or refresh_mode != "interval"
     ):
         field_errors["collector_config.accounting_source"] = "requires_interval_http_poll"
-    if result.get("accounting_source") and "timeout_seconds" in source:
+    if (result.get("accounting_source") or result.get("dns_events_source")) and "timeout_seconds" in source:
         timeout = source["timeout_seconds"]
         if type(timeout) is not int or not 1 <= timeout <= 5:
             field_errors["collector_config.timeout_seconds"] = "integer_1_to_5"
-    if integration_mode == "http_poll" and not result.get("url"):
-        field_errors["collector_config.url"] = "required"
+    if integration_mode == "http_poll":
+        if not result.get("url"):
+            field_errors["collector_config.url"] = "required"
+        else:
+            raw_url = str(source.get("url") or source.get("status_url") or source.get("data_url") or "").strip()
+            try:
+                validate_http_url(raw_url)
+            except ValueError:
+                field_errors["collector_config.url"] = "invalid_http_endpoint"
+            if raw_url != result["url"]:
+                field_errors["collector_config.url"] = "too_long"
     if integration_mode == "command_probe" and not result.get("script_id"):
         field_errors["collector_config.script_id"] = "required"
     if integration_mode == "file_read" and not result.get("path"):
@@ -312,21 +371,9 @@ def _strict_external_collector_config(
 def external_connection_contract(connection_id: str) -> dict[str, Any] | None:
     from fwrouter_api.services.external_connections_registry import get_external_connection
 
-    normalized = _slugify_system_id(connection_id)
-    if not normalized:
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
         return None
-    system = get_external_connection(normalized)
-    if system:
-        item = dict(system)
-    else:
-        item = None
-    if not item:
+    system = get_external_connection(connection_id)
+    if not system:
         return None
-    identity = external_connection_identity(item)
-    item["identity"] = identity
-    item["external_system_id"] = identity["external_system_id"]
-    item["requested_by"] = identity["requested_by"]
-    item["collector"] = identity["collector"]
-    item["api_guide"] = _external_connection_guide(item)
-    item["readiness"] = _external_connection_readiness(item)
-    return item
+    return _external_connection_response(system)["external_connection"]

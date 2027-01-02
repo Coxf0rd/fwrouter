@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from time import time
 from typing import Any
 
 from fwrouter_api.db.connection import db_session
@@ -12,9 +13,8 @@ from fwrouter_api.services.modules import fetch_modules
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.subjects import get_subject
 from fwrouter_api.services.subscription import (
-    compact_subscription_metadata,
     get_subscription_state,
-    redact_subscription_public_value,
+    public_subscription_state,
 )
 from fwrouter_api.services.traffic import get_traffic_accounting_state
 from fwrouter_api.services.xray import get_xray_status
@@ -140,6 +140,46 @@ def _build_ui_router_summary() -> dict[str, Any]:
     }
 
 
+def _settings_workspace_with_current_provider_evidence(workspace: dict[str, Any]) -> dict[str, Any]:
+    subscription = workspace.get("subscription")
+    provider = subscription.get("provider_managed") if isinstance(subscription, dict) else None
+    bindings = provider.get("bindings") if isinstance(provider, dict) else None
+    if not isinstance(bindings, list):
+        return workspace
+
+    from fwrouter_api.services.provider_recovery import _provider_down_evidence_seconds_left
+
+    now = time()
+    public_bindings = []
+    for binding in bindings:
+        evidence = binding.get("provider_evidence") if isinstance(binding, dict) else None
+        if not isinstance(evidence, dict):
+            public_bindings.append(binding)
+            continue
+        observed_at = evidence.get("observed_at")
+        remaining = None
+        if (
+            evidence.get("fresh") is True
+            and evidence.get("status") in ("up", "down", "unavailable")
+            and isinstance(observed_at, (int, float))
+            and not isinstance(observed_at, bool)
+        ):
+            try:
+                remaining = _provider_down_evidence_seconds_left(observed_at, now=now)
+            except OverflowError:
+                pass
+        public_evidence = dict(evidence)
+        # This is the budget at response assembly, not at cache fill.
+        valid_for_ms = int(remaining * 1000) if remaining is not None else 0
+        if valid_for_ms > 0:
+            public_evidence["valid_for_ms"] = valid_for_ms
+        else:
+            public_evidence.update(status="unknown", fresh=False)
+            public_evidence.pop("valid_for_ms", None)
+        public_bindings.append({**binding, "provider_evidence": public_evidence})
+    return {**workspace, "subscription": {**subscription, "provider_managed": {**provider, "bindings": public_bindings}}}
+
+
 def get_ui_settings_workspace() -> dict[str, Any]:
     for _attempt in range(2):
         snapshot = get_ui_display_snapshot()
@@ -152,7 +192,7 @@ def get_ui_settings_workspace() -> dict[str, Any]:
             ),
         )
         if read_client_list_settings()["etag"] == snapshot["etag"]:
-            return workspace
+            return _settings_workspace_with_current_provider_evidence(workspace)
     raise ClientListSettingsError("CONFIG_READ_MODEL_STALE", 503, retryable=True)
 
 
@@ -160,12 +200,9 @@ def _build_ui_settings_workspace(*, display_settings: dict[str, Any] | None = No
     display_settings = display_settings if display_settings is not None else get_ui_display_settings()
     counts = _ui_workspace_counts(display_settings=display_settings)
     modules = fetch_modules()
-    subscription = dict(get_subscription_state() or {})
-    subscription_url = subscription.pop("url", None)
-    subscription["url_saved"] = bool(subscription_url)
-    subscription["metadata"] = compact_subscription_metadata(subscription.get("metadata"), redact_urls=True)
-    subscription = redact_subscription_public_value(subscription)
+    subscription = public_subscription_state(get_subscription_state()) or {}
     from fwrouter_api.services.provider_managed import provider_projection
+    from fwrouter_api.services.runtime_adapters import runtime_replacement_choices
     subscription["provider_managed"] = provider_projection()
     xray = get_xray_status()
     counts.update(_system_subject_counts())
@@ -176,6 +213,7 @@ def _build_ui_settings_workspace(*, display_settings: dict[str, Any] | None = No
     ]
     return {
         "display_settings": display_settings,
+        "runtime_replacement_targets": runtime_replacement_choices(),
         "display_systems": _display_systems(display_settings=display_settings, counts=counts, modules=modules),
         "modules": modules,
         "router": get_ui_router_summary(),

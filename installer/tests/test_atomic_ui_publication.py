@@ -119,7 +119,7 @@ class AtomicUiPublicationTests(unittest.TestCase):
         source = self.root / "disposable-source"
         (source / "installer").mkdir(parents=True)
         for name in ("install.sh", "ui_publication.py", "controlled_backend_lifecycle.py",
-                     "component_install_lock.py", "obsolete-backend-paths.txt"):
+                     "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, source / "installer" / name)
         (source / "backend").mkdir()
         (source / "backend" / "source.py").write_text("compatible backend source\n")
@@ -147,6 +147,12 @@ class AtomicUiPublicationTests(unittest.TestCase):
         protected = target / "var/lib/fwrouter-v2/operator-data"
         protected.parent.mkdir(parents=True)
         protected.write_bytes(b"user data must survive source cleanup")
+        local = source / ".private/adapters/demo/__init__.py"
+        retained = target / "etc/fwrouter/private/adapters/demo/__init__.py"
+        for path in (local, retained):
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_bytes(b"LOCAL = True")
+            path.chmod(0o600)
         with self.assertRaisesRegex(ui_publication.PublicationError, "installed backend does not match"):
             ui_publication.publish(source / "ui", active, source / "backend", target / "opt/fwrouter-api")
         result = subprocess.run(
@@ -158,6 +164,10 @@ class AtomicUiPublicationTests(unittest.TestCase):
         self.assertFalse(retired.exists())
         self.assertEqual((active / "index.html").read_text(), "new immutable ui\n")
         self.assertEqual(protected.read_bytes(), b"user data must survive source cleanup")
+        for path in (local, retained):
+            self.assertEqual(path.read_bytes(), b"LOCAL = True")
+            self.assertEqual(stat_mode(path), 0o600)
+        self.assertFalse((target / "opt/fwrouter-api/.private").exists())
 
     def test_ui_only_installer_avoids_backend_post_actions(self) -> None:
         source, target, active = self._actual_installer_fixture()
@@ -184,7 +194,8 @@ class AtomicUiPublicationTests(unittest.TestCase):
         source = self.root / "copy-failure-source"
         installer = source / "installer"
         installer.mkdir(parents=True)
-        for name in ("install.sh", "component_install_lock.py", "obsolete-backend-paths.txt"):
+        for name in ("install.sh", "component_install_lock.py", "backend_retirement.py",
+                     "controlled_backend_lifecycle.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, installer / name)
         backend = source / "backend"
         (backend / "scripts").mkdir(parents=True)
@@ -258,6 +269,9 @@ class AtomicUiPublicationTests(unittest.TestCase):
         install = str(ROOT / "installer" / "install.sh")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "backend"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "all"]), "exclusive")
+        self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "host"]), "exclusive")
+        self.assertEqual(component_install_lock._maintenance_mode(
+            [install, "--component", "ui", "--component", "host"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode(
             [install, "--deploy", "--component", "host", "--host-plan", "/tmp/plan.json"]), "exclusive")
         self.assertEqual(component_install_lock._maintenance_mode([install, "--component", "ui"]), "shared")
@@ -842,7 +856,7 @@ else:
         source = self.root / "concurrent-ui-source"
         (source / "installer").mkdir(parents=True)
         for name in ("install.sh", "ui_publication.py", "controlled_backend_lifecycle.py",
-                     "component_install_lock.py", "obsolete-backend-paths.txt"):
+                     "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt"):
             shutil.copy2(ROOT / "installer" / name, source / "installer" / name)
         publisher = source / "installer/ui_publication.py"
         code = publisher.read_text()
@@ -886,7 +900,7 @@ def _exchange(left: Path, right: Path) -> None:
 
         backend_b_source = self.root / "concurrent-backend-source"
         (backend_b_source / "installer").mkdir(parents=True)
-        for name in ("install.sh", "component_install_lock.py", "obsolete-backend-paths.txt",
+        for name in ("install.sh", "component_install_lock.py", "backend_retirement.py", "obsolete-backend-paths.txt",
                      "controlled_backend_lifecycle.py"):
             shutil.copy2(ROOT / "installer" / name, backend_b_source / "installer" / name)
         backend_b = backend_b_source / "backend"
@@ -937,6 +951,15 @@ def _exchange(left: Path, right: Path) -> None:
             self.publish()
         self.assertFalse(self.active.is_symlink())
         self.assertEqual((self.active / "old.txt").read_text(), "complete prior tree")
+
+    def test_nested_private_directory_cannot_be_published(self) -> None:
+        local = self.ui / "static/.private/site.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("local only")
+        with self.assertRaisesRegex(ui_publication.PublicationError, "Private files"):
+            self.publish()
+        self.assertEqual(local.read_text(), "local only")
+        self.assertFalse(self.active.is_symlink())
 
     def test_symlink_source_is_rejected(self) -> None:
         (self.ui / "unsafe").symlink_to("/etc/passwd")
@@ -1398,6 +1421,135 @@ def _exchange(left: Path, right: Path) -> None:
         (self.ui / "ui-next").mkdir()
         with self.assertRaisesRegex(ui_publication.PublicationError, "already owns"):
             self.publish()
+
+
+class SeparateUIContainerTests(unittest.TestCase):
+    def test_container_bundle_pins_static_clients_and_preserves_previous_release(self):
+        import ui_container
+        import yaml
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "source/ui"
+            for client in (source, source.parent / "dev-ui"):
+                (client / "static").mkdir(parents=True)
+                (client / "index.html").write_text(client.name)
+                (client / "static/app.js").write_text("v1")
+                (client / "tests").mkdir()
+                (client / "tests/private.js").write_text("excluded")
+            expected, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            first = root / "first"
+            audit = ui_container.stage_bundle(source, first, expected_release=expected)
+            self.assertEqual(audit["bundle_sha256"], ui_publication._walk_tree(first, owner_uid=os.geteuid())[0])
+            self.assertEqual(set(p.name for p in first.iterdir()), {"compose.yaml", "nginx.conf", "html"})
+            compose = yaml.safe_load((first / "compose.yaml").read_text())
+            service = compose["services"]["fwrouter-ui"]
+            self.assertEqual([v["source"] for v in service["volumes"]], ["./html", "./nginx.conf"])
+            self.assertTrue(all(v["read_only"] for v in service["volumes"]))
+            self.assertEqual((first / "html/index.html").read_text(), "ui")
+            self.assertEqual((first / "html/ui-next/index.html").read_text(), "dev-ui")
+            self.assertFalse(list(first.rglob("private.js")))
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, first, expected_release=expected)
+            (source / "static/app.js").write_text("v2")
+            second = root / "second"
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, second, expected_release=expected)
+            self.assertFalse(second.exists())
+            new, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            ui_container.stage_bundle(source, second, expected_release=new)
+            self.assertEqual((first / "html/static/app.js").read_text(), "v1")
+            self.assertEqual((second / "html/static/app.js").read_text(), "v2")
+            (source / "static/.hidden.js").write_text("excluded")
+            unsafe, _ = ui_publication._source_tree(source, owner_uid=os.geteuid())
+            with self.assertRaises(ui_publication.PublicationError):
+                ui_container.stage_bundle(source, root / "unsafe", expected_release=unsafe)
+            self.assertFalse((root / "unsafe").exists())
+
+    def test_static_only_container_preserves_both_publication_entries(self):
+        import yaml
+
+        component = ROOT / "integrations/ui-container"
+        compose = yaml.safe_load((component / "compose.yaml").read_text())
+        self.assertEqual(set(compose), {"name", "services"})
+        self.assertEqual(set(compose["services"]), {"fwrouter-ui"})
+        service = compose["services"]["fwrouter-ui"]
+        self.assertEqual(service["ports"], [{
+            "host_ip": "127.0.0.1", "target": 8080, "published": "${FWROUTER_UI_PORT:-8081}", "protocol": "tcp",
+        }])
+        self.assertNotIn("network_mode", service)
+        self.assertNotIn("privileged", service)
+        self.assertNotIn("cap_add", service)
+        self.assertEqual(service["cap_drop"], ["ALL"])
+        self.assertEqual(service["pull_policy"], "never")
+        self.assertIn("@sha256:", service["image"])
+        self.assertEqual(service["user"], "101:101")
+        self.assertIs(service["read_only"], True)
+        self.assertEqual(service["security_opt"], ["no-new-privileges:true"])
+        self.assertEqual(service["entrypoint"], ["nginx"])
+        self.assertEqual(service["volumes"], [
+            {"type": "bind", "source": source, "target": target,
+             "read_only": True, "bind": {"create_host_path": False}}
+            for source, target in (("/opt/fwrouter-ui", "/usr/share/nginx/html"),
+                                   ("./nginx.conf", "/etc/nginx/fwrouter.conf"))
+        ])
+        config = (component / "nginx.conf").read_text()
+        self.assertIn("listen 8080;", config)
+        self.assertIn("try_files /index.html =404;", config)
+        self.assertIn("try_files /ui-next/index.html =404;", config)
+        self.assertIn("location / { return 404; }", config)
+        self.assertIn("disable_symlinks on;", config)
+        self.assertNotRegex(config, r"(?:proxy|fastcgi|uwsgi|scgi)_pass|[.]sock|/var/lib/fwrouter")
+
+
+class RuntimePublicationTests(unittest.TestCase):
+    def _runtime_source(self, root: Path, name: str, compose: str, readme: str) -> Path:
+        source = root / name
+        source.mkdir(parents=True)
+        (source / "docker-compose.yml").write_text(compose, encoding="utf-8")
+        (source / "README.md").write_text(readme, encoding="utf-8")
+        return source
+
+    def test_runtime_update_atomically_replaces_compose_and_readme(self) -> None:
+        import hashlib
+        import runtime_publication
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source_root = root / "runtimes"
+            self._runtime_source(source_root, "xray", "image: v2\n", "runtime docs v2\n")
+            parent = root / "opt"
+            parent.mkdir()
+            with mock.patch.object(runtime_publication, "RUNTIME_ROOT", source_root), mock.patch.object(
+                runtime_publication.component_install_lock, "verify_inherited_lock"):
+                first = runtime_publication.publish(parent, 9, "xray", None)
+                self.assertEqual(first, hashlib.sha256(b"image: v2\n").hexdigest())
+                target = parent / "fwrouter-xray"
+                self.assertEqual((target / "README.md").read_text(), "runtime docs v2\n")
+                (source_root / "xray/docker-compose.yml").write_text("image: v3\n", encoding="utf-8")
+                (source_root / "xray/README.md").write_text("runtime docs v3\n", encoding="utf-8")
+                second = runtime_publication.publish(parent, 9, "xray", first)
+
+            self.assertEqual(second, hashlib.sha256(b"image: v3\n").hexdigest())
+            self.assertEqual((target / "docker-compose.yml").read_text(), "image: v3\n")
+            self.assertEqual((target / "README.md").read_text(), "runtime docs v3\n")
+
+    def test_runtime_update_rejects_unmanaged_bundle_entries(self) -> None:
+        import runtime_publication
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source_root = root / "runtimes"
+            self._runtime_source(source_root, "mihomo", "image: v1\n", "runtime docs v1\n")
+            parent = root / "opt"
+            parent.mkdir()
+            with mock.patch.object(runtime_publication, "RUNTIME_ROOT", source_root), mock.patch.object(
+                runtime_publication.component_install_lock, "verify_inherited_lock"):
+                digest = runtime_publication.publish(parent, 9, "mihomo", None)
+                (parent / "fwrouter-mihomo/operator-note").write_text("keep me\n", encoding="utf-8")
+                (source_root / "mihomo/docker-compose.yml").write_text("image: v2\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unmanaged"):
+                    runtime_publication.publish(parent, 9, "mihomo", digest)
 
 
 if __name__ == "__main__":

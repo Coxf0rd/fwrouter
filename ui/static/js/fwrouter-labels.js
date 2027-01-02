@@ -2,31 +2,36 @@
 (function () {
   const t = (key) => window.FwrouterI18n?.t(key) || key;
 
+  const domainCategories = {
+    local_client: "local_client",
+    lan: "local_client",
+    lan_client: "local_client",
+    external_client: "external_client",
+    explicit_external_client: "external_client",
+    vless_client: "external_client",
+    xray: "external_client",
+    external_network_source: "external_network_source",
+    external_network_client: "external_network_source",
+    service: "service",
+    docker: "service",
+    docker_runtime: "service",
+    host: "service",
+    host_runtime: "service",
+    infrastructure: "infrastructure",
+    fwrouter: "infrastructure",
+    router_core: "infrastructure",
+  };
+
   function subjectDomainCategory(value) {
-    const raw = typeof value === "object" && value !== null
-      ? String(value.domain_category || value.subject_role || value.inventory_role || value.implementation_kind || "").toLowerCase()
-      : String(value || "").toLowerCase();
-    return ({
-      local_client: "local_client",
-      lan: "local_client",
-      lan_client: "local_client",
-      external_client: "external_client",
-      explicit_external_client: "external_client",
-      vless_client: "external_client",
-      xray: "external_client",
-      external_network_source: "external_network_source",
-      external_network_client: "external_network_source",
-      tailscale: "external_network_source",
-      tailscale_node: "external_network_source",
-      service: "service",
-      docker: "service",
-      docker_runtime: "service",
-      host: "service",
-      host_runtime: "service",
-      infrastructure: "infrastructure",
-      fwrouter: "infrastructure",
-      router_core: "infrastructure",
-    }[raw] || "local_client");
+    const candidates = value && typeof value === "object"
+      ? [value.domain_category, value.subject_role, value.inventory_role, value.subject_type, value.kind, value.implementation_kind]
+      : [value];
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const key = candidate.trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(domainCategories, key)) return domainCategories[key];
+    }
+    return "local_client";
   }
 
   function domainCategoryLabel(category) {
@@ -40,21 +45,24 @@
     }[value] || t("subject.kind.client"));
   }
 
+  const implementationLabels = {
+    lan: "LAN",
+    xray: "Xray/VLESS",
+    explicit_external_client: "Xray/VLESS",
+    docker: "Docker",
+    host: "Host",
+    fwrouter: "FWRouter",
+    mihomo: "Mihomo",
+  };
+
   function implementationLabel(value) {
-    const raw = typeof value === "object" && value !== null
-      ? String(value.implementation_label || value.implementation_kind || value.subject_type || "").toLowerCase()
-      : String(value || "").toLowerCase();
-    return ({
-      lan: "LAN",
-      xray: "Xray/VLESS",
-      explicit_external_client: "Xray/VLESS",
-      tailscale: "Tailscale",
-      tailscale_node: "Tailscale",
-      docker: "Docker",
-      host: "Host",
-      fwrouter: "FWRouter",
-      mihomo: "Mihomo",
-    }[raw] || String(value?.implementation_label || value || "").trim());
+    const label = value?.implementation_label;
+    if (typeof label === "string" && label.trim()) return label.trim();
+    const kind = typeof value === "string" ? value : value?.implementation_kind || value?.subject_type;
+    if (typeof kind !== "string") return "";
+    const key = kind.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(implementationLabels, key)
+      ? implementationLabels[key] : kind.trim();
   }
 
   function settingsSubjectKindLabel(kind) {
@@ -241,10 +249,41 @@
   }
 
   function settingsModeOptions(client) {
-    const category = subjectDomainCategory(client);
-    if (category === "external_client") return ["direct", "selective", "vpn", "disabled"];
-    if (category === "service" || category === "infrastructure") return ["direct", "vpn", "disabled"];
-    return ["global", "direct", "selective", "vpn", "disabled"];
+    const role = client.inventory_role;
+    let choices;
+    if (role === "router_core") choices = ["direct"];
+    else if (role === "host_runtime" || role === "docker_runtime") choices = ["direct", "vpn", "disabled"];
+    else if (role === "vless_client") choices = String(client.implementation_kind).toLowerCase() === "xray"
+      ? ["vpn", "disabled"] : ["direct", "selective", "vpn", "disabled"];
+    else if (role === "lan_client" || role === "external_network_source") choices = ["global", "direct", "selective", "vpn", "disabled"];
+    else return [];
+
+    const declared = client.supported_admin_modes;
+    if (declared === undefined) return choices;
+    if (!Array.isArray(declared)) return [];
+    const supported = declared.map(value => typeof value === "string" ? value.trim().toLowerCase() : "");
+    return choices.filter(mode => supported.includes(mode));
+  }
+
+  function subjectAliasPayload(alias, guard) {
+    const payload = { alias: alias || null };
+    if (!guard) return payload;
+    if ((guard.alias !== null && typeof guard.alias !== "string") || typeof guard.mac_address !== "string" || !guard.mac_address
+        || guard.is_active !== true || guard.inventory_role !== "lan_client" || guard.implementation_kind !== "lan") return null;
+    payload.expected_alias = guard.alias;
+    return payload;
+  }
+
+  function subjectAliasConfirmed(subject, id, payload, guard) {
+    return subject?.subject_id === id && subject.alias === payload.alias
+      && subject.detail?.mac_address === guard.mac_address && subject.subject_role === guard.inventory_role
+      && subject.implementation_kind === guard.implementation_kind;
+  }
+
+  function subjectModeRejected(error) {
+    // POST may return a conflict in an HTTP 200 envelope. Poll failures carry the terminal job.
+    const status = error.job?.status || error.payload?.data?.status;
+    return ["conflict", "failed", "cancelled"].includes(status) || error.status === 422;
   }
 
   function defaultEnabledModeFor(client) {
@@ -275,6 +314,9 @@
     presentationState,
     presentationLevelClass,
     settingsModeOptions,
+    subjectAliasPayload,
+    subjectAliasConfirmed,
+    subjectModeRejected,
     defaultEnabledModeFor,
     safeHumanServerLabel,
   };

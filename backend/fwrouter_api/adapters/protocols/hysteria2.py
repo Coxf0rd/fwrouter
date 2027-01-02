@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from . import xray
 from .base import ProtocolHookResult, ProtocolIntegration, ProtocolValidationIssue, capabilities
 
 
@@ -76,7 +77,19 @@ def _project(proxy: dict[str, Any]) -> ProtocolHookResult:
     return ProtocolHookResult(True, proxy=projected)
 
 
+def _project_xray(proxy: dict[str, Any]) -> ProtocolHookResult:
+    xray.check_fields(proxy, xray.TLS_FIELDS | {"server", "port", "password"})
+    tls = xray.tls_settings(proxy)
+    if tls.setdefault("alpn", ["h3"]) != ["h3"]:
+        raise ValueError
+    return xray.output("hysteria", {"version": 2, **xray.endpoint(proxy)}, {
+        "network": "hysteria", "security": "tls", "tlsSettings": tls,
+        "hysteriaSettings": {"version": 2, "auth": xray.string(proxy["password"])},
+    })
+
+
 INTEGRATION = ProtocolIntegration(
+    project_xray=_project_xray,
     capabilities=capabilities("hysteria2", "tls", ("plain_uri_lines", "base64_subscription", "clash_yaml"), transport="Mihomo v1.19.31 native validation required"),
     matcher=_matches, normalizer=dict, validator=_validate, parse_uri=_parse_uri, project_mihomo=_project,
 )

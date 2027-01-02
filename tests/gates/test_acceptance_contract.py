@@ -630,6 +630,32 @@ class AcceptanceContractTests(unittest.TestCase):
             compare(after_server, changed_second_startup, user_rows, copy.deepcopy(user_rows),
                     allow_first_startup_owner=False)
 
+    def test_startup_comparison_copies_only_structured_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            for name in ("hosted-acceptance-report.json", "runtime-scale-metrics.json",
+                         "application-acceptance-receipt.json", "config.json",
+                         "config.yaml", "worker-service-logs.json", "packet-tcp.pcap"):
+                (source / name).write_text(json.dumps({
+                    "status": "passed", "startup_ready": True, "pytest_output_tail": "synthetic-secret",
+                    "config": {"password": "synthetic-secret"},
+                }), encoding="utf-8")
+            destination = root / "output"
+            startup_comparison._copy_attempt_artifacts(source, destination)
+            self.assertEqual({p.name for p in destination.iterdir()}, {
+                "hosted-acceptance-report.json", "runtime-scale-metrics.json",
+                "application-acceptance-receipt.json"})
+            for path in destination.iterdir():
+                self.assertNotIn("synthetic-secret", path.read_text())
+                field = "startup_ready" if path.name == "runtime-scale-metrics.json" else "status"
+                self.assertIn(field, json.loads(path.read_text()))
+            (source / "hosted-acceptance-report.json").unlink()
+            (source / "hosted-acceptance-report.json").symlink_to(source / "config.json")
+            with self.assertRaises(startup_comparison.ComparisonError):
+                startup_comparison._copy_attempt_artifacts(source, root / "unsafe")
+
     def test_startup_comparison_has_three_distinct_immutable_arms_and_nine_runs(self):
         candidate = "c" * 40
         schedule = startup_comparison.comparison_schedule(candidate)
@@ -998,7 +1024,13 @@ class AcceptanceContractTests(unittest.TestCase):
                       workflow)
         self.assertIn("needs.select-stage.outputs.stage == 'startup-comparison'", workflow)
         self.assertIn("tests/acceptance/startup_comparison.py", workflow)
-        self.assertIn("${{ runner.temp }}/phase-d-startup-comparison/**", workflow)
+        comparison = "${{ runner.temp }}/phase-d-startup-comparison/"
+        self.assertNotIn(comparison + "**", workflow)
+        for artifact in ("comparison-summary.json", "source-provenance.json",
+                         "attempt-*/attempt.json", "attempt-*/artifacts/hosted-acceptance-report.json",
+                         "attempt-*/artifacts/runtime-scale-metrics.json",
+                         "attempt-*/artifacts/application-acceptance-receipt.json"):
+            self.assertIn(comparison + artifact, workflow)
         self.assertIn("Provision exact hosted Xray/Mihomo/browser inputs", workflow)
         self.assertIn("FWROUTER_ACCEPTANCE_PLAN_DIGEST", workflow)
         self.assertEqual(2, workflow.count(
@@ -1825,7 +1857,7 @@ class AcceptanceContractTests(unittest.TestCase):
                     "suite_root": root, "state": root / "state", "rpc_socket": root / "state" / "rpc.sock",
                     "parent_root": root, "provider_bridge": provider_bridge, "request": request,
                     "worker_path": "/opt/fwrouter-test/bin:/usr/sbin:/sbin:/usr/bin:/bin",
-                    "owned_workers": [],
+                    "owned_workers": [], "rescue_index": 7, "re": re,
                     "startup_failures": failures, "_free_loopback_port": lambda: 5000,
                     "subprocess": SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=PopenFactory,
                                                    TimeoutExpired=subprocess.TimeoutExpired),
@@ -3955,19 +3987,35 @@ class AcceptanceContractTests(unittest.TestCase):
                       if isinstance(node, ast.FunctionDef)
                       and node.name == "acceptance_provider_recovery_controller")
         calls = [node for node in ast.walk(helper) if isinstance(node, ast.Call)]
-        self.assertTrue(any(isinstance(call.func, ast.Attribute)
-                            and call.func.attr == "active_watchdog_vpn_adapter"
-                            and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps"
-                            for call in calls))
-        factory = next(call for call in calls if isinstance(call.func, ast.Attribute)
-                       and call.func.attr == "get_vpn_runtime_controller"
-                       and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps")
-        self.assertTrue(factory.args and isinstance(factory.args[0], ast.Name)
-                        and factory.args[0].id == "vpn_adapter")
-        routing = next(keyword.value for keyword in factory.keywords if keyword.arg == "routing")
-        self.assertIsInstance(routing, ast.Call)
-        self.assertIsInstance(routing.func, ast.Attribute)
-        self.assertEqual("load_routing_state", routing.func.attr)
+        factories = [call for call in calls if isinstance(call.func, ast.Attribute)
+                     and call.func.attr == "get_vpn_runtime_controller"
+                     and isinstance(call.func.value, ast.Name) and call.func.value.id == "deps"]
+        self.assertEqual(len(factories), 1)
+        self.assertEqual(ast.unparse(factories[0]), "deps.get_vpn_runtime_controller(routing=deps.load_routing_state())")
+
+        # Selection now lives inside the production factory. Check both the
+        # dependency binding and the handoff of the exact selected registration.
+        watchdog_path = WORKER_PATH.parents[2] / "backend/fwrouter_api/services/watchdog.py"
+        watchdog = ast.parse(watchdog_path.read_text(encoding="utf-8"))
+        functions = {node.name: node for node in watchdog.body if isinstance(node, ast.FunctionDef)}
+        deps_call = next(node for node in ast.walk(functions["_watchdog_flow_deps"])
+                         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                         and node.func.id == "WatchdogFlowDeps")
+        binding = next(kw.value for kw in deps_call.keywords if kw.arg == "get_vpn_runtime_controller")
+        self.assertEqual(ast.unparse(binding), "_watchdog_runtime_controller")
+        production = functions["_watchdog_runtime_controller"]
+        selections = [node for node in ast.walk(production) if isinstance(node, ast.Assign)
+                      and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+                      and node.value.func.id == "active_runtime_adapter_selection"]
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(len(selections[0].targets), 1)
+        target = selections[0].targets[0]
+        self.assertIsInstance(target, ast.Tuple)
+        self.assertEqual([ast.unparse(item) for item in target.elts], ["adapter", "registration"])
+        self.assertEqual(ast.unparse(selections[0].value),
+                         "active_runtime_adapter_selection(RUNTIME_ROLE_VPN_DATAPLANE)")
+        self.assertEqual(ast.unparse(production.body[-1]),
+                         "return get_vpn_runtime_controller(adapter, routing=routing, registration=registration)")
         self.assertTrue(any(isinstance(call.func, ast.Name)
                             and call.func.id == "_capture_controller_selection_fence"
                             and call.args and isinstance(call.args[0], ast.Name)
@@ -4352,16 +4400,26 @@ class AcceptanceContractTests(unittest.TestCase):
             self.assertEqual(expected, set(complete["node_status"]))
             self.assertTrue(required_recovery <= set(complete["node_status"]))
 
-            omitted_node = (
-                "backend/tests/test_xray.py::test_failed_new_generation_restores_last_good_runtime_and_public_snapshot[success]"
-            )
-            missing = write_report([node for node in scenarios["nodeids"] if node != omitted_node])
-            self.assertFalse(missing["contract_valid"])
-            skipped = write_report(scenarios["nodeids"], skipped={omitted_node})
-            self.assertFalse(skipped["contract_valid"])
+            unreviewed = "backend/tests/test_xray.py::test_unreviewed_generation_case"
+            for omitted_node in (
+                "backend/tests/test_xray.py::test_failed_new_generation_restores_last_good_runtime_and_public_snapshot[success]",
+                "backend/tests/test_xray.py::test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop[exact]",
+                "backend/tests/test_xray.py::test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop[exact]",
+                "backend/tests/test_xray.py::test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory[None]",
+                "backend/tests/test_traffic_accounting.py::test_native_duplicate_rejects_whole_batch_before_writes[equal-True]",
+                "backend/tests/test_traffic_accounting.py::test_timer_rejects_script_arguments_without_reading_or_writing[False]",
+            ):
+                with self.subTest(omitted_node=omitted_node):
+                    remaining = [node for node in scenarios["nodeids"] if node != omitted_node]
+                    self.assertFalse(write_report(remaining)["contract_valid"])
+                    self.assertFalse(write_report(scenarios["nodeids"], skipped={omitted_node})["contract_valid"])
+                    replacement = unreviewed
+                    if omitted_node.startswith("backend/tests/test_traffic_accounting.py::"):
+                        replacement = omitted_node.split("[", 1)[0] + "[unreviewed]"
+                    with self.assertRaisesRegex(qualified_child.launcher.NotRun, "unrecognized test identity"):
+                        write_report([*remaining, replacement])
             with self.assertRaisesRegex(qualified_child.launcher.NotRun, "unrecognized test identity"):
-                write_report([*scenarios["nodeids"],
-                              "backend/tests/test_xray.py::test_unreviewed_generation_case"])
+                write_report([*scenarios["nodeids"], unreviewed])
 
             root = ET.Element("testsuite")
             ET.SubElement(root, "testcase", {
@@ -4380,13 +4438,30 @@ class AcceptanceContractTests(unittest.TestCase):
             encoding="utf-8"))
         expected = [nodeid.removeprefix("backend/") for nodeid in scenarios["nodeids"]]
         self.assertEqual(expected, qualified_child._qualified_child_pytest_selectors())
-        self.assertEqual(43, len(expected))
+        self.assertEqual(105, len(expected))
         self.assertTrue(all("::" in selector for selector in expected))
         self.assertIn(
-            "tests/test_protocol_native_validation.py::test_stealthsurf_vless_server_envelope_generates_native_grpc_reality_without_sni_or_seed",
+            "tests/test_protocol_native_validation.py::test_provider_vless_generates_native_grpc_reality_without_sni_or_seed",
             expected,
         )
+        traffic = "tests/test_traffic_accounting.py::"
+        required_traffic_nodes = {
+            traffic + "test_diagnostic_requires_optional_metrics_and_never_uses_legacy_collectors",
+        }
+        required_traffic_nodes.update(
+            f"{traffic}test_native_duplicate_rejects_whole_batch_before_writes[{case}-{dry_run}]"
+            for case in ("equal", "different-value", "trimmed-invalid", "different-subject-path")
+            for dry_run in ("True", "False")
+        )
+        required_traffic_nodes.update(
+            f"{traffic}test_timer_rejects_script_arguments_without_reading_or_writing[{dry_run}]"
+            for dry_run in ("True", "False")
+        )
+        self.assertEqual(11, len(required_traffic_nodes))
+        self.assertEqual(required_traffic_nodes, {selector for selector in expected if selector.startswith(traffic)})
+
         required_xray_nodes = {
+            "tests/test_xray.py::test_xray_writer_guard_serializes_processes",
             "tests/test_xray.py::test_profile_generation_preserves_specific_nested_native_validation_failure",
             "tests/test_xray.py::test_generation_failure_operation_rejects_untrusted_nested_codes[lowercase]",
             "tests/test_xray.py::test_generation_failure_operation_rejects_untrusted_nested_codes[bad-punctuation]",
@@ -4403,7 +4478,37 @@ class AcceptanceContractTests(unittest.TestCase):
             "tests/test_xray.py::test_failed_new_generation_restores_last_good_runtime_and_public_snapshot[readback_failure]",
             "tests/test_xray.py::test_failed_generation_after_inventory_sync_restores_scoped_derived_rows",
         }
-        self.assertTrue(required_xray_nodes <= set(expected))
+        # Pin the reviewed parameter IDs independently of the scenario registry.
+        generation_cases = {
+            "test_staged_startup_reissues_the_same_input_profile_only_on_an_exact_noop": (
+                "exact", "stale_manifest", "ordinary_none", "runtime_action", "receipt_flags",
+                "version", "incarnation", "native_guard", "first_receipt_race", "receipt_race",
+                "checkpoint_race", "selection_race", "api_race", "marker_race", "revision_race",
+                "digest_race", "input_race", "none_input_race",
+            ),
+            "test_fixed_startup_preserves_proof_only_input_only_on_an_exact_noop": (
+                "exact", "stale_manifest", "ordinary_none", "ordinary_fixed", "runtime_action",
+                "receipt_flags", "version", "incarnation", "native_guard", "first_receipt_race",
+                "receipt_race", "checkpoint_race", "selection_race", "api_race", "marker_race",
+                "revision_race", "digest_race", "input_race", "fixed_input_race", "target_race",
+                "deadline_race", "core_race", "lifecycle_race", "workflow_race",
+                "selection_revision_race", "source_race", "stale_input", "routing_target_race",
+            ),
+            "test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_inventory": (
+                "None", "input_fingerprint_sha256", "runtime_receipt_fingerprint_sha256",
+                "config_sha256", "runtime_receipt_config_sha256", "provider_error",
+            ),
+        }
+        required_xray_nodes.update(
+            f"tests/test_xray.py::{name}[{case}]"
+            for name, cases in generation_cases.items()
+            for case in cases
+        )
+        self.assertEqual(68, len(required_xray_nodes))
+        self.assertEqual(
+            required_xray_nodes,
+            {selector for selector in expected if selector.startswith("tests/test_xray.py::")},
+        )
 
     def test_qualified_xray_junit_normalizes_only_observed_tests_prefix(self):
         test_name = "test_loaded_client_readback_against_isolated_xray_26_2_6"
@@ -7060,6 +7165,18 @@ class AcceptanceContractTests(unittest.TestCase):
         launcher.mark_cleanup_unconfirmed(receipt, "synthetic")
         self.assertEqual("NOTRUN", receipt["status"])
 
+    def test_failure_sites_are_bounded_and_exclude_free_text(self):
+        case = ET.Element("testcase")
+        ET.SubElement(case, "failure").text = (
+            "tests/application_acceptance/unknown.py:8: AssertionError: private value\n"
+            + "/workspace/tests/application_acceptance/conftest.py:12: in setup\n" * 7
+            + "XRAY_GENERATION_CHECKPOINT_FAILED: synthetic-private-value"
+        )
+        self.assertEqual(launcher._failure_sites(case), {
+            "frames": ["conftest.py:12"] * 5,
+            "categories": ["AssertionError", "XRAY_GENERATION_CHECKPOINT_FAILED"],
+        })
+
     def test_junit_requires_exact_suite_node_ids_without_skips_or_duplicates(self):
         suites = ("functional-ordinary", "recovery", "reentry-diagnostic",
                   "identity-diagnostic", "runtime-scale-diagnostic")
@@ -7294,6 +7411,15 @@ class AcceptanceContractTests(unittest.TestCase):
             "test_live_global_mode_does_not_infer_default_from_selective_marker_alone",
             "test_applied_nft_markers_detect_stale_reserved_lan_ingress_rules",
             "test_applied_nft_markers_ignore_current_lan_and_unrelated_rescue_comments",
+            "_selective_scoped_rules",
+            "test_split_conflicting_live_modes_do_not_authorize_recovery",
+            "test_split_nft_timeout_is_unknown_not_table_absence",
+            "test_split_marker_and_probe_evidence_cannot_be_inferred_from_prefixes",
+            "test_split_global_verdict_must_match_comment_and_degraded_policy",
+            "test_split_scoped_selective_identity_requires_complete_same_family_and_mode_set",
+            "test_split_scoped_rule_verdict_mismatch_and_conflicting_duplicates_are_not_evidence",
+            "test_split_global_default_must_be_unconditional_and_last",
+            "test_split_selective_source_and_destination_sets_must_match_manifest",
         }, test_functions)
         source = ast.get_source_segment(test_source, next(
             node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -7389,9 +7515,9 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertIn("tests/gates/gate.py run --plan \"$root/xray-l3-plan.json\"", workflow)
         self.assertIn("Retain sanitized identity qualification evidence", workflow)
         for artifact in (
-            "subscription-l1-report.json", "subscription-l1-run.log", "migration-l3.xml",
-            "migration-l3-report.json", "migration-l3.log", "xray-l3-plan.json",
-            "xray-l3-report.json", "xray-l3-run.log",
+            "subscription-l1-report.json", "migration-l3.xml",
+            "migration-l3-report.json", "xray-l3-plan.json",
+            "xray-l3-report.json", "mihomo-l3-report.json",
         ):
             self.assertIn(f"phase-d-identities/{artifact}", workflow)
         evidence_start = workflow.index("Retain sanitized identity qualification evidence")
@@ -7400,6 +7526,7 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertIn("if: always() && needs.select-stage.outputs.stage == 'identity-diagnostic'", evidence_step)
         self.assertNotIn("fwrouter-acceptance-", evidence_step)
         self.assertNotIn("phase-d-identities/**", evidence_step)
+        self.assertNotIn(".log", evidence_step)
         exact_runner = (Path(__file__).parents[1] / "gates" / "run_exact_nodes.py").read_text(
             encoding="utf-8")
         self.assertIn("gate.redact_failure_output(output)", exact_runner)
@@ -8595,6 +8722,10 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertNotIn("expected_active_server_id", diagnostic)
 
     def test_public_artifact_redaction_masks_uuid_email_and_preserves_junit_ids(self):
+        for redact in (launcher._redact_public, native_runner._redact_diagnostic):
+            for header in ("Authorization: Bearer synthetic-value", "Authorization: Basic synthetic-value",
+                           "https://example.invalid/s/synthetic-value"):
+                self.assertNotIn("synthetic-value", redact(header))
         secret_uuid = "123e4567-e89b-42d3-a456-426614174000"
         secret_email = "collector-user@example.org"
         redacted = launcher._redact_public(
@@ -8647,6 +8778,48 @@ class AcceptanceContractTests(unittest.TestCase):
             "name": "browser_resource_diagnostic_navigation", "value": json.dumps(value),
         })
         return root, nodeid, selected, prop, value
+
+    def test_admin_autolist_sample_only_for_successful_provider_browser(self):
+        nodeid = ("tests/application_acceptance/test_browser_locale.py::"
+                  "test_real_chromium_provider_exclusive_control_persists_and_excludes_auto_candidate")
+        key = "admin_autolist_v1"
+        root = ET.Element("testsuite")
+        cases = {}
+        for expected in launcher.expected_acceptance_nodeids("provider-cohort"):
+            path, _, name = expected.partition("::")
+            cases[expected] = ET.SubElement(root, "testcase", {
+                "classname": path[:-3].replace("/", "."), "name": name,
+            })
+        case = cases.pop(nodeid)
+        with tempfile.TemporaryDirectory() as temp:
+            junit = Path(temp) / "suite.xml"
+
+            def report():
+                ET.ElementTree(root).write(junit, encoding="utf-8")
+                return launcher.validate_junit(junit, "provider-cohort")
+
+            baseline = report()
+            attrs = {"name": key, "value": "[127,0,2]"}
+            ET.SubElement(ET.SubElement(next(iter(cases.values())), "properties"), "property", attrs)
+            self.assertEqual(report(), baseline)
+            props = ET.SubElement(case, "properties")
+            prop = ET.SubElement(props, "property", attrs)
+            sample = {"click_to_candidate_visible_ms": 127, "api_gets": 0, "dom_rows": 2}
+            self.assertEqual(report(), {**baseline, key: sample})
+            for bad in ("[", "[1,2]", "[1,2,3,4]", "[true,2,3]", "[1,-1,3]", "[1,2,1.5]",
+                        "[1,2,2147483648]", '["SECRET_SENTINEL",1,2]', " " * 64 + "[1,2,3]"):
+                prop.set("value", bad)
+                self.assertEqual(report(), baseline)
+            prop.set("value", attrs["value"])
+            duplicate = ET.SubElement(props, "property", attrs)
+            self.assertEqual(report(), baseline)
+            props.remove(duplicate)
+            for tag, status in (("skipped", "skipped"), ("failure", "failed"), ("error", "failed")):
+                outcome = ET.SubElement(case, tag)
+                tests = report()
+                self.assertNotIn(key, tests)
+                self.assertEqual(tests["node_status"][nodeid], status)
+                case.remove(outcome)
 
     def test_browser_resource_junit_survives_receipt_and_failed_diagnostic_projection(self):
         import evidence_bundle
@@ -8795,18 +8968,26 @@ class AcceptanceContractTests(unittest.TestCase):
         self.assertTrue(launcher._safe_source("tests/acceptance/profile_schema.json"))
         self.assertTrue(launcher._safe_source("tests/application_acceptance/fixtures/xray.initial.json"))
 
-    def test_environment_labels_do_not_qualify_root_or_minisk(self):
+    def test_environment_labels_do_not_qualify_root_or_unknown_hosts(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                "GITHUB_WORKSPACE": "/tmp/work", "RUNNER_TEMP": "/tmp/temp"}
         root_reasons = launcher.qualify_host(env, {"uid": 0, "hostname": "runner", "hosted_image_marker": True}, markers=())
         self.assertTrue(any("root" in reason for reason in root_reasons))
-        minisk_reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": "minisk",
-            "hosted_image_marker": True}, markers=())
-        self.assertTrue(any("minisk" in reason for reason in minisk_reasons))
-        self.assertTrue(any("outside" in reason for reason in minisk_reasons))
+        for name in (None, "", "gateway", "gateway.example", "runner-1.example", "runner-1\\n"):
+            reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": name,
+                "hosted_image_marker": True}, markers=())
+            self.assertTrue(any("identity" in reason for reason in reasons))
+            self.assertTrue(any("outside" in reason for reason in reasons))
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "installation"
+            marker.symlink_to("missing")
+            reasons = launcher.qualify_host(env, {"uid": 1000, "hostname": "fv-az12-345",
+                "machine_id_matches_production": True}, markers=(marker,))
+            self.assertTrue(any("machine identity" in reason for reason in reasons))
+            self.assertTrue(any("production marker" in reason for reason in reasons))
 
     def test_application_profile_qualification_predicate_is_fail_closed_without_side_effects(self):
-        facts = {"uid": 10001, "gid": 10001, "hostname": "acceptance-container",
+        facts = {"uid": 10001, "gid": 10001, "hostname": "abc123def456",
                  "docker_marker_regular": True, "production_api_absent": True,
                  "readonly_root": True, "readonly_profile_mount": True, "fixed_workspace": True}
         self.assertIsNone(acceptance_profile._qualification_error(facts))
@@ -8815,7 +8996,8 @@ class AcceptanceContractTests(unittest.TestCase):
             with self.subTest(key=key):
                 rejected = dict(facts, **{key: False})
                 self.assertIsNotNone(acceptance_profile._qualification_error(rejected))
-        self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, hostname="minisk")))
+        for name in (None, "", "gateway", "runner-1", "abc123def456.domain"):
+            self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, hostname=name)))
         self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, uid=0)))
         self.assertIsNotNone(acceptance_profile._qualification_error(dict(facts, gid=0)))
 
@@ -8860,10 +9042,11 @@ class AcceptanceContractTests(unittest.TestCase):
 
     def test_kernel_dataplane_profile_has_exact_root_capability_namespace_and_receipt_scope(self):
         facts = {"uid": 0, "gid": 0, "cap_eff": 1 << 12, "netns_matches_pid1": True,
-                 "netns_differs_from_host": True, "hostname": "acceptance-container",
+                 "netns_differs_from_host": True, "hostname": "abc123def456",
                  "docker_marker_regular": True, "production_api_absent": True,
                  "readonly_root": True, "readonly_profile_mount": True, "fixed_workspace": True}
         self.assertIsNone(acceptance_profile._kernel_qualification_error(facts))
+        self.assertIsNotNone(acceptance_profile._kernel_qualification_error(dict(facts, hostname="gateway")))
         for key, value in (("uid", 10001), ("gid", 10001), ("cap_eff", (1 << 12) | 1),
                            ("netns_matches_pid1", False), ("netns_differs_from_host", False),
                            ("readonly_root", False), ("readonly_profile_mount", False)):
@@ -10005,13 +10188,17 @@ class StartupResourceObservationContract(unittest.TestCase):
 
 class SharedReceiptObserverContractTests(unittest.TestCase):
     def test_actual_observer_forwards_routing_context_and_owner_proof(self):
+        from itertools import product
+
         source = Path(__file__).parents[1] / "application_acceptance" / "worker.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         function = next(node for node in ast.walk(tree)
                         if isinstance(node, ast.FunctionDef) and node.name == "observed_publish")
-        for rollback in (False, True):
-            for routing in (None, {"server_mode": "fixed", "desired_fixed_server_id": "synthetic"}):
-                with self.subTest(rollback=rollback, routing=routing):
+        reader = mock.Mock(side_effect=AssertionError("observer must not read the staged profile"))
+        routings = (None, {"server_mode": "fixed", "desired_fixed_server_id": "synthetic"})
+        for rollback, routing in product((False, True), routings):
+            for profile in ({}, {"read_staged_profile": None}, {"read_staged_profile": reader}):
+                with self.subTest(rollback=rollback, routing=routing, profile=profile):
                     calls, events, owner_calls = [], [], []
                     def owner(fingerprint):
                         owner_calls.append(fingerprint)
@@ -10027,10 +10214,17 @@ class SharedReceiptObserverContractTests(unittest.TestCase):
                         expected_mihomo_runtime="synthetic-incarnation", expected_mihomo_sha="a" * 64,
                         reconcile_reason="xray_generation_rollback" if rollback else "xray_staged_generation",
                         operation_id="synthetic-operation", owner_matches=owner, routing_snapshot=routing,
+                        **profile,
                     )
                     self.assertTrue(result)
                     self.assertEqual(1, len(calls))
                     self.assertEqual(routing, calls[0].get("routing_snapshot"))
+                    if profile.get("read_staged_profile") is None:
+                        self.assertNotIn("read_staged_profile", calls[0])
+                    else:
+                        self.assertIs(reader, calls[0]["read_staged_profile"])
+                    reader.assert_not_called()
+                    self.assertNotIn("read_staged_profile", json.dumps(events))
                     self.assertEqual(["proof-digest"], owner_calls)
                     if rollback:
                         self.assertEqual(1, events[0][1]["owner_callback_count"])

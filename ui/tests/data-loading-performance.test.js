@@ -84,11 +84,11 @@ vm.runInThisContext(common, { filename: "static/js/fwrouter-common.js" });
   ]);
   assert.strictEqual(urls.filter((url) => url.includes("/servers?")).length, 1, "Equivalent servers requests should dedupe.");
 
-  await global.FwrouterDataStore.getServers({ include_provider_legacy: true });
+  await global.FwrouterDataStore.getServers({ include_provider_managed: true });
   assert.strictEqual(urls.filter((url) => url.includes("/servers?")).length, 2,
-    "Provider legacy inventory must use a distinct cache key from the default active server list.");
-  assert.ok(urls.some((url) => url.includes("include_provider_legacy=true")),
-    "Provider legacy inclusion must reach the servers API.");
+    "Provider-managed inventory must use a distinct cache key from the default active server list.");
+  assert.ok(urls.some((url) => url.includes("include_provider_managed=true")),
+    "Provider-managed inclusion must reach the servers API.");
 
   global.FwrouterDataStore.invalidate("servers");
   await global.FwrouterDataStore.getServers();
@@ -106,6 +106,21 @@ vm.runInThisContext(common, { filename: "static/js/fwrouter-common.js" });
   ]);
   assert.strictEqual(urls.filter((url) => url.includes("/ui/settings/inventory?")).length, 1, "Equivalent settings inventory requests should dedupe.");
 
+  const entry = fs.readFileSync(path.join(root, "index.html"), "utf8").replace(/<!--[\s\S]*?-->/g, "");
+  assert.match(entry, /<html\b[^>]*\sdata-view="user"(?=[\s>])/, "The Legacy entry defaults to User.");
+  assert.match(entry, /<section\b(?=[^>]*\sid="user-top"(?=[\s>]))(?=[^>]*\sdata-scope="user"(?=[\s>]))[^>]*>/,
+    "The default view has a User workspace for the shell to reveal.");
+  const bootScripts = [...entry.matchAll(/<script\b[^>]*\ssrc="\/static\/js\/(fwrouter-labels|user|ui)\.js\?v=[^"&?\s]+"[^>]*>/g)];
+  const [labelsScript, userScript, shellScript] = ["fwrouter-labels", "user", "ui"]
+    .map(name => bootScripts.find(tag => tag[1] === name));
+  assert.ok(labelsScript && userScript && shellScript, "Legacy HTML loads versioned labels, User and shell scripts.");
+  const deferred = ([tag]) => /\s(?:defer(?=[\s=>])|type="module"(?=[\s>]))/i.test(tag);
+  assert.ok((!deferred(labelsScript) && deferred(userScript))
+    || (deferred(labelsScript) === deferred(userScript) && labelsScript.index < userScript.index),
+    "Labels load before the User controller that reads them.");
+  assert.ok([labelsScript, userScript, shellScript].every(([tag]) => !/\sasync(?=[\s=>])/i.test(tag)),
+    "The shell and User listener both load before DOMContentLoaded.");
+
   assert.doesNotMatch(user, /window\.addEventListener\("DOMContentLoaded"[\s\S]*wire\(\)/, "User controller must not self-bootstrap before fwrouter:view.");
   assert.doesNotMatch(admin, /window\.addEventListener\("DOMContentLoaded"[\s\S]*wire\(\)/, "Admin controller must not self-bootstrap before fwrouter:view.");
   assert.doesNotMatch(settings, /window\.addEventListener\("DOMContentLoaded"[\s\S]*wire\(\)/, "Settings controller must not self-bootstrap before fwrouter:view.");
@@ -118,8 +133,8 @@ vm.runInThisContext(common, { filename: "static/js/fwrouter-common.js" });
   assert.match(user, /dataStore\.getServers/, "User should read servers through DataStore.");
   assert.match(user, /dataStore\.getRouterSummary/, "User should read router summary through DataStore.");
   assert.match(admin, /dataStore\.getServers/, "Admin should read servers through DataStore.");
-  assert.match(admin, /getServers\(\{ include_provider_legacy: true \}\)/,
-    "Admin inventory must request legacy provider-owned servers explicitly.");
+  assert.match(admin, /getServers\(\{ include_provider_managed: true \}\)/,
+    "Admin inventory must request provider-owned servers explicitly.");
   assert.match(admin, /filter\(\(server\) => !Boolean\(server\.provider_internal_member\)\)/,
     "Admin inventory should omit provider-internal endpoints while retaining ordinary nonselectable servers.");
   assert.match(admin, /dataStore\.getRouterSummary/, "Admin should read router summary through DataStore.");

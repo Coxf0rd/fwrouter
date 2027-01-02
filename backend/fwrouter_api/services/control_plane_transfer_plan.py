@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from fwrouter_api.db.connection import readonly_db_session_scope
+from fwrouter_api.db.connection import db_session, readonly_db_session_scope
 from fwrouter_api.services.core_bypass import BYPASS_SETTINGS_KEY
 from fwrouter_api.services.control_plane_transfer_common import (
     CONTROL_PLANE_TABLES,
+    local_owner_conflict,
     _parse_datetime,
     _state_from_snapshot,
 )
@@ -20,6 +21,7 @@ from fwrouter_api.services.scoped_egress import (
     summarize_scoped_subjects,
 )
 from fwrouter_api.services.subject_policy import enrich_subject_with_effective_state
+from fwrouter_api.services.subscription import normalize_subscription_registry
 
 
 def _snapshot_bypass_state(settings_rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -148,12 +150,23 @@ def _plan_control_plane_import(
 ) -> dict[str, Any]:
     validation = validate_control_plane_snapshot(snapshot)
     state = _state_from_snapshot(snapshot)
+    if validation["ok"]:
+        with db_session() as connection:
+            conflict = local_owner_conflict(connection, snapshot)
+        if conflict:
+            validation["ok"] = False
+            validation["errors"].append({"code": conflict, "message": "Local ownership or traffic history conflicts with the snapshot."})
+    if not validation["ok"]:
+        return {"ok": False, "validation": validation, "normalize_runtime_state": normalize_runtime_state,
+                "import_actions": {}, "warnings": validation["warnings"]}
     simulated = _enriched_subjects_from_snapshot(state)
     modules = [dict(row) for row in (state.get("modules") or []) if isinstance(row, dict)]
     subject_server_overrides = [
         dict(row) for row in (state.get("subject_server_overrides") or []) if isinstance(row, dict)
     ]
-    subscription_state = dict(state.get("subscription_state") or {})
+    subscription_state = (
+        normalize_subscription_registry(state.get("subscription_state") or {}) if validation["ok"] else {}
+    )
     rules_snapshot = state.get("rules") if isinstance(state.get("rules"), dict) else {}
     rules_content = rules_snapshot.get("content") if isinstance(rules_snapshot.get("content"), dict) else {}
     current_rules_paths = get_manual_rules_texts()
@@ -182,6 +195,7 @@ def _plan_control_plane_import(
         "normalize_runtime_state": normalize_runtime_state,
         "import_actions": {
             "replace_tables": list(CONTROL_PLANE_TABLES),
+            "merge_traffic_months": len(state.get("traffic_monthly", [])),
             "restore_rules_files": [
                 {
                     "name": "manual_draft_text",

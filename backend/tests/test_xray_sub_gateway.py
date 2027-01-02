@@ -38,11 +38,7 @@ def test_subscription_gateway_logs_method_and_status_without_request_data(capsys
     handler.wfile = io.BytesIO()
 
     bearer = "synthetic-bearer-fixture"
-    legacy_id = "123e4567-e89b-42d3-a456-426614174000"
-    requestline = (
-        f"GET /s/{bearer}?token={bearer} HTTP/1.1"
-        f"; legacy=/api/v2/xray/clients/{legacy_id}/subscription.txt"
-    )
+    requestline = f"GET /s/{bearer}?token={bearer} HTTP/1.1"
     client_address = "203.0.113.55"
 
     handler.log_request(200, size=12)
@@ -58,7 +54,6 @@ def test_subscription_gateway_logs_method_and_status_without_request_data(capsys
     assert "message method=GET status=-" in output
     assert "access method=OTHER status=-" in output
     assert bearer not in output
-    assert legacy_id not in output
     assert client_address not in output
     assert "/s/" not in output
     assert "token=" not in output

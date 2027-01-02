@@ -431,7 +431,8 @@ def test_discarded_adapter_graph_is_not_retained_by_cached_health_entry() -> Non
     gc.collect()
 
     assert adapter_ref() is None
-    assert any(value is cached_health for _expiry, value, _size in cache._CACHE.values())
+    assert any(value is cached_health and completed is None
+               for _expiry, value, _size, completed in cache._CACHE.values())
     assert cache._CACHE_RETAINED_BYTES <= cache._MAX_CACHE_BYTES
 
 

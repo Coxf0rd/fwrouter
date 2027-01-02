@@ -29,12 +29,12 @@ def test_core_owner_checkpoint_key_sets_match_installer_schema_contract() -> Non
     assert schema2_keys | {"maintenance_operation", "runtime_quiescence"} == lifecycle.CHECKPOINT_KEYS
 
 
-def _install_legacy_admission_cli(monkeypatch, *, admission_result=None, plan_result=None):
+def _install_generation_admission_cli(monkeypatch, *, admission_result=None, plan_result=None):
     from fwrouter_api.services import maintenance_lifecycle_admission
 
-    service_module = types.ModuleType("fwrouter_api.services.xray_subscription_service")
-    service_module.admit_legacy_subscription_inventory = lambda **_kwargs: admission_result
-    service_module.inspect_legacy_subscription_inventory_admission = lambda **_kwargs: plan_result
+    service_module = types.ModuleType("fwrouter_api.services.xray_inventory_admission")
+    service_module.admit_subscription_inventory = lambda **_kwargs: admission_result
+    service_module.inspect_subscription_inventory_admission = lambda **_kwargs: plan_result
     monkeypatch.setitem(sys.modules, service_module.__name__, service_module)
     monkeypatch.setattr(maintenance_lifecycle_admission, "runtime_shared_lease", lambda _root: nullcontext())
 
@@ -144,16 +144,16 @@ def test_generation_supersession_cli_bounds_failure_codes(monkeypatch, capsys) -
     assert output["compensation_reason"] is None
 
 
-def test_legacy_admission_cli_projects_allowlisted_native_proof_reason(monkeypatch, capsys) -> None:
-    _install_legacy_admission_cli(monkeypatch, admission_result={
+def test_generation_admission_cli_projects_allowlisted_native_proof_reason(monkeypatch, capsys) -> None:
+    _install_generation_admission_cli(monkeypatch, admission_result={
         "ok": False, "status": "blocked", "reason": "native_generation_receipt_incomplete",
         "native_proof_reason": "CORE_IP_POLICY_MISMATCH", "private_extra": "must not escape",
     })
 
     exit_code = cli.main([
-        "xray", "generation", "admit-legacy",
+        "xray", "generation", "admit-generation",
         "--expected-inventory-digest", "a" * 64,
-        "--confirm", "PROOF_ONLY_LEGACY_ADMISSION", "--require-native-proof",
+        "--confirm", "PROOF_ONLY_GENERATION_ADMISSION", "--require-native-proof",
     ])
 
     assert exit_code == 1
@@ -171,17 +171,17 @@ def test_legacy_admission_cli_projects_allowlisted_native_proof_reason(monkeypat
     ["CORE_IP_POLICY_MISMATCH"],
     None,
 ])
-def test_legacy_admission_cli_omits_malformed_or_unsafe_native_reason(monkeypatch, capsys, reason) -> None:
-    _install_legacy_admission_cli(monkeypatch, admission_result={
+def test_generation_admission_cli_omits_malformed_or_unsafe_native_reason(monkeypatch, capsys, reason) -> None:
+    _install_generation_admission_cli(monkeypatch, admission_result={
         "ok": False, "status": "blocked", "reason": "native_generation_receipt_incomplete",
         "native_proof_reason": reason,
         "unexpected": "secret-value",
     })
 
     exit_code = cli.main([
-        "xray", "generation", "admit-legacy",
+        "xray", "generation", "admit-generation",
         "--expected-inventory-digest", "a" * 64,
-        "--confirm", "PROOF_ONLY_LEGACY_ADMISSION", "--require-native-proof",
+        "--confirm", "PROOF_ONLY_GENERATION_ADMISSION", "--require-native-proof",
     ])
     output = capsys.readouterr().out
 
@@ -193,17 +193,17 @@ def test_legacy_admission_cli_omits_malformed_or_unsafe_native_reason(monkeypatc
     assert "secret-value" not in output
 
 
-def test_legacy_admission_cli_success_keeps_existing_projection(monkeypatch, capsys) -> None:
-    _install_legacy_admission_cli(monkeypatch, admission_result={
+def test_generation_admission_cli_success_keeps_existing_projection(monkeypatch, capsys) -> None:
+    _install_generation_admission_cli(monkeypatch, admission_result={
         "ok": True, "status": "verified", "digest": "a" * 64, "revision": 7,
         "already_admitted": False, "proof_receipt_written": True,
         "native_proof_reason": "CORE_IP_POLICY_MISMATCH",
     })
 
     exit_code = cli.main([
-        "xray", "generation", "admit-legacy",
+        "xray", "generation", "admit-generation",
         "--expected-inventory-digest", "a" * 64,
-        "--confirm", "PROOF_ONLY_LEGACY_ADMISSION",
+        "--confirm", "PROOF_ONLY_GENERATION_ADMISSION",
     ])
 
     assert exit_code == 0
@@ -213,23 +213,23 @@ def test_legacy_admission_cli_success_keeps_existing_projection(monkeypatch, cap
     }
 
 
-def test_legacy_admission_cli_does_not_expose_owner_exception_text(monkeypatch, capsys) -> None:
+def test_generation_admission_cli_does_not_expose_owner_exception_text(monkeypatch, capsys) -> None:
     from fwrouter_api.services import maintenance_lifecycle_admission
 
-    service_module = types.ModuleType("fwrouter_api.services.xray_subscription_service")
+    service_module = types.ModuleType("fwrouter_api.services.xray_inventory_admission")
 
     def raise_owner_error(**_kwargs):
         raise RuntimeError("synthetic token=secret")
 
-    service_module.admit_legacy_subscription_inventory = raise_owner_error
-    service_module.inspect_legacy_subscription_inventory_admission = lambda **_kwargs: None
+    service_module.admit_subscription_inventory = raise_owner_error
+    service_module.inspect_subscription_inventory_admission = lambda **_kwargs: None
     monkeypatch.setitem(sys.modules, service_module.__name__, service_module)
     monkeypatch.setattr(maintenance_lifecycle_admission, "runtime_shared_lease", lambda _root: nullcontext())
 
     exit_code = cli.main([
-        "xray", "generation", "admit-legacy",
+        "xray", "generation", "admit-generation",
         "--expected-inventory-digest", "a" * 64,
-        "--confirm", "PROOF_ONLY_LEGACY_ADMISSION",
+        "--confirm", "PROOF_ONLY_GENERATION_ADMISSION",
     ])
     output = capsys.readouterr().out
 
@@ -240,25 +240,25 @@ def test_legacy_admission_cli_does_not_expose_owner_exception_text(monkeypatch, 
     assert "secret" not in output
 
 
-def test_legacy_admission_cli_plan_and_confirmation_contract_unchanged(monkeypatch, capsys) -> None:
+def test_generation_admission_cli_plan_and_confirmation_contract_unchanged(monkeypatch, capsys) -> None:
     from fwrouter_api.services import maintenance_lifecycle_admission
 
     calls = []
-    service_module = types.ModuleType("fwrouter_api.services.xray_subscription_service")
-    service_module.inspect_legacy_subscription_inventory_admission = lambda **kwargs: (
+    service_module = types.ModuleType("fwrouter_api.services.xray_inventory_admission")
+    service_module.inspect_subscription_inventory_admission = lambda **kwargs: (
         calls.append(kwargs) or {"ok": True, "status": "ready", "native_proof_reason": "CORE_IP_POLICY_MISMATCH"}
     )
-    service_module.admit_legacy_subscription_inventory = lambda **_kwargs: pytest.fail(
+    service_module.admit_subscription_inventory = lambda **_kwargs: pytest.fail(
         "missing confirmation must not call the admission owner"
     )
     monkeypatch.setitem(sys.modules, service_module.__name__, service_module)
     monkeypatch.setattr(maintenance_lifecycle_admission, "runtime_shared_lease", lambda _root: nullcontext())
 
-    assert cli.main(["xray", "generation", "admit-legacy", "--plan"]) == 0
+    assert cli.main(["xray", "generation", "admit-generation", "--plan"]) == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "status": "ready"}
     assert calls == [{}]
 
-    assert cli.main(["xray", "generation", "admit-legacy"]) == 2
+    assert cli.main(["xray", "generation", "admit-generation"]) == 2
     assert json.loads(capsys.readouterr().out) == {
         "ok": False, "status": "blocked", "error_code": "ADMISSION_CONFIRMATION_REQUIRED",
     }

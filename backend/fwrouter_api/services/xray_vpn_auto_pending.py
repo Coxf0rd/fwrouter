@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
+from fwrouter_api.adapters.managed_components import managed_component_available
 from fwrouter_api.db.connection import db_session
 
 
@@ -70,8 +71,9 @@ def _save_if_revision(connection: Any, value: dict[str, Any], revision: int) -> 
         UPDATE settings
         SET value_json = ?, updated_at = CURRENT_TIMESTAMP
         WHERE key = ?
-          AND CAST(json_extract(value_json, '$.revision') AS INTEGER) = ?
-          AND json_extract(value_json, '$.pending') = 1
+          AND json_type(value_json, '$.revision') = 'integer'
+          AND json_extract(value_json, '$.revision') = ?
+          AND json_type(value_json, '$.pending') = 'true'
         """,
         (
             json.dumps(value, ensure_ascii=False, sort_keys=True),
@@ -173,27 +175,40 @@ def get_xray_vpn_auto_pending_state() -> dict[str, Any]:
     }
 
 
+def _pending_fixed_owner(state: dict[str, Any] | None) -> bool:
+    workflow = state.get("workflow") if state else None
+    return bool(
+        state and state.get("pending") and isinstance(workflow, dict)
+        and workflow.get("kind") == "global_fixed_server"
+    )
+
+
+def _invalid_fixed_revision() -> dict[str, Any]:
+    return {"ok": False, "status": "blocked", "pending": True,
+            "error_code": "GLOBAL_FIXED_SERVER_REVISION_INVALID"}
+
+
 def pending_fixed_workflow_state() -> dict[str, Any] | None:
-    """Return the internal fixed workflow, including private recovery refs."""
+    """Keep corrupted owners visible without granting them a usable revision."""
     with db_session() as connection:
         state = _load_row(connection)
-    workflow = state.get("workflow") if isinstance(state, dict) else None
-    if (
-        not isinstance(state, dict) or not state.get("pending")
-        or not isinstance(workflow, dict)
-        or workflow.get("kind") != "global_fixed_server"
-        or type(state.get("revision")) is not int
-    ):
+    if not state or not _pending_fixed_owner(state):
         return None
-    return {**workflow, "pending_revision": int(state["revision"])}
+    revision = state.get("revision")
+    return {**state["workflow"], "pending_revision": revision if type(revision) is int else None}
+
+
+def _owns_pending_revision(state: dict[str, Any] | None, revision: int) -> bool:
+    return bool(
+        state and state.get("pending") is True
+        and type(revision) is int and type(state.get("revision")) is int
+        and state["revision"] == revision
+    )
 
 
 def _complete_revision_in_connection(connection: Any, revision: int) -> bool:
     state = _load_row(connection)
-    if (
-        not state or not bool(state.get("pending"))
-        or int(state.get("revision") or 0) != int(revision)
-    ):
+    if not state or not _owns_pending_revision(state, revision):
         return False
     state.update({
         "pending": False,
@@ -209,14 +224,9 @@ def _complete_revision_in_connection(connection: Any, revision: int) -> bool:
 
 
 def _admission_fixed_workflow_pending(connection: Any | None = None) -> bool:
-    """Fail closed at legacy admission while a unified fixed workflow is pending."""
+    """Fail closed at generation admission while a unified fixed workflow is pending."""
     if connection is not None:
-        state = _load_row(connection)
-        workflow = state.get("workflow") if isinstance(state, dict) else None
-        return bool(
-            isinstance(state, dict) and state.get("pending")
-            and isinstance(workflow, dict) and workflow.get("kind") == "global_fixed_server"
-        )
+        return _pending_fixed_owner(_load_row(connection))
     return pending_fixed_workflow_state() is not None
 
 
@@ -247,11 +257,37 @@ def pending_is_due(state: dict[str, Any], *, now: datetime | None = None, bypass
     return due is not None and current >= max(due, retry or due)
 
 
-def _begin_attempt(revision: int, *, now: datetime | None = None) -> dict[str, Any] | None:
+def _fixed_workflow_snapshot_matches(
+    saved: Any, expected: dict[str, Any], revision: int,
+) -> bool:
+    """Compare the exact persisted workflow without the synthetic outer revision."""
+    snapshot = dict(expected)
+    expected_revision = snapshot.pop("pending_revision", None)
+    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
+    return bool(
+        type(revision) is int and type(expected_revision) is int and expected_revision == revision
+        and isinstance(saved, dict) and json.dumps(saved, sort_keys=True) == json.dumps(snapshot, sort_keys=True)
+    )
+
+
+def _begin_attempt(
+    revision: int, *, now: datetime | None = None,
+    expected_workflow: dict[str, Any] | None = None, bypass: bool = False,
+) -> dict[str, Any] | None:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
+            return None
+        if expected_workflow is not None:
+            if (
+                not _pending_fixed_owner(state)
+                or not _fixed_workflow_snapshot_matches(state.get("workflow"), expected_workflow, revision)
+                or not pending_is_due(state, now=current, bypass=bypass)
+            ):
+                return None
+        elif _pending_fixed_owner(state):
             return None
         state.update(
             {
@@ -276,8 +312,14 @@ def _finish_revision(
 ) -> bool:
     current = _now(now)
     with db_session() as connection:
+        # Generic success must allow a newer intent to win before the SQL
+        # revision CAS. Only a failure can update an in-flight fixed workflow.
+        if not ok:
+            connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
+            return False
+        if ok and _pending_fixed_owner(state):
             return False
         state["updated_at"] = _timestamp(current)
         if ok:
@@ -307,9 +349,12 @@ def _finish_revision(
 def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
     current = _now(now)
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         state = _load_row(connection)
-        if not state or not bool(state.get("pending")) or int(state.get("revision") or 0) != revision:
+        if not state or not _owns_pending_revision(state, revision):
             return False
+        if state.get("status") == "deferred" and state.get("due_at") is None and state.get("next_retry_at") is None:
+            return True
         state.update(
             {
                 "status": "deferred",
@@ -321,18 +366,24 @@ def _defer_revision(revision: int, *, now: datetime | None = None) -> bool:
         return _save_if_revision(connection, state, revision)
 
 
+def managed_generation_owners_enabled(connection: Any) -> bool:
+    """Read both runtime owners from one SQLite snapshot."""
+    if not managed_component_available("xray") or not managed_component_available("vpn"):
+        return False
+    return connection.execute(
+        "SELECT count(*) FROM modules WHERE module_name IN ('xray', 'vpn') "
+        "AND lifecycle_mode = 'managed' AND desired_state = 'enabled'"
+    ).fetchone()[0] == 2
+
+
 def _inventory_and_runtime_authoritative() -> bool:
     from fwrouter_api.services.subscription import get_subscription_state
-    from fwrouter_api.services.xray_runtime_state import _module_state
 
-    module = _module_state("xray") or {}
+    with db_session() as connection:
+        if not managed_generation_owners_enabled(connection):
+            return False
     state = get_subscription_state() or {}
-    return bool(
-        str(module.get("desired_state") or "") == "enabled"
-        and str(module.get("lifecycle_mode") or "") == "managed"
-        and str(state.get("status") or "") == "success"
-        and bool(state.get("last_success_at"))
-    )
+    return state.get("status") == "success" and bool(state.get("last_success_at"))
 
 
 def _confirmed_applied_config_drift() -> bool:
@@ -340,7 +391,17 @@ def _confirmed_applied_config_drift() -> bool:
 
     from fwrouter_api.adapters.xray_common import xray_writer_guard
 
+    if not managed_component_available("xray") or not managed_component_available("vpn"):
+        return False
     with xray_writer_guard():
+        # A missing row can have recoverable evidence. An explicit handoff
+        # or disable must never trigger inspection of the former runtime.
+        with db_session() as connection:
+            if connection.execute(
+                "SELECT 1 FROM modules WHERE module_name IN ('xray', 'vpn') "
+                "AND (lifecycle_mode != 'managed' OR desired_state != 'enabled') LIMIT 1"
+            ).fetchone():
+                return False
         return _confirmed_applied_config_drift_under_guard()
 
 
@@ -357,9 +418,13 @@ def _confirmed_applied_config_drift_under_guard() -> bool:
     if (
         applied.get("error_code")
         or not applied.get("generated_at")
-        or int(applied.get("applied_count") or 0) != int(applied.get("bindings_count") or 0)
+        or type(applied.get("applied_count")) is not int
+        or type(applied.get("bindings_count")) is not int
         or not isinstance(applied.get("bindings"), list)
         or not isinstance(applied.get("client_modes"), list)
+        or applied["applied_count"] != len(applied["bindings"])
+        or applied["bindings_count"] != len(applied["bindings"])
+        or any(not isinstance(item, dict) for key in ("bindings", "client_modes") for item in applied[key])
     ):
         return False
     active, load_error = _load_active_config_payload()
@@ -382,9 +447,36 @@ def _confirmed_applied_config_drift_under_guard() -> bool:
 def clear_pending_revision_after_success(revision: int | None) -> bool:
     """Clear a bypassed/manual revision only after its full convergence path succeeds."""
 
-    if revision is None:
+    if type(revision) is not int or revision < 1:
         return False
-    return _finish_revision(int(revision), ok=True)
+    return _finish_revision(revision, ok=True)
+
+
+def _verified_promotion_counts(promotion: object) -> bool:
+    return isinstance(promotion, dict) and all(
+        type(promotion.get(key)) is int and promotion[key] >= 0
+        for key in ("profiles_count", "nodes_count")
+    )
+
+
+def _has_completed_staged_xray_publication(result: dict[str, Any]) -> bool:
+    """Accept only the staged finalizer's receipt for already completed native work."""
+
+    if result.get("ok") is not True or result.get("status") != "success":
+        return False
+    receipt = result.get("staged_publication_receipt")
+    generation_apply = result.get("generation_apply")
+    promotion = result.get("public_profile_promote")
+    if not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt.get("schema") != 1:
+        return False
+    if receipt.get("staged_native_publication_complete") is not True:
+        return False
+    if not isinstance(generation_apply, dict) or type(generation_apply.get("public_snapshots_changed")) is not bool:
+        return False
+    final_mihomo = generation_apply.get("final_mihomo")
+    if not isinstance(final_mihomo, dict) or final_mihomo.get("ok") is not True:
+        return False
+    return _verified_promotion_counts(promotion)
 
 
 def _finalize_xray_vpn_auto(*, requested_by: str) -> dict[str, Any]:
@@ -396,15 +488,25 @@ def _finalize_xray_vpn_auto(*, requested_by: str) -> dict[str, Any]:
     from fwrouter_api.services.xray_subscription_service import reconcile_xray_vpn_auto_subscription
 
     reconciled = reconcile_xray_vpn_auto_subscription(requested_by=requested_by)
-    if not reconciled.get("ok"):
+    if not isinstance(reconciled, dict) or reconciled.get("ok") is not True:
         return {"ok": False, "stage": "xray_reconcile", "result": reconciled}
-    if str(reconciled.get("status") or "") == "skipped":
+    if reconciled.get("status") == "skipped":
         return {"ok": True, "status": "skipped", "result": reconciled}
+    if reconciled.get("status") != "success":
+        return {"ok": False, "stage": "xray_reconcile", "result": reconciled}
 
-    final_mihomo = reconcile_mihomo_runtime() or {}
-    if not final_mihomo.get("ok"):
-        return {"ok": False, "stage": "final_mihomo", "result": final_mihomo}
-    promoted = promote_runtime_verified_subscription_nodes(list_desired_subscription_xray_clients())
+    if _has_completed_staged_xray_publication(reconciled):
+        # The staged owner already verified and published this generation.
+        final_mihomo = reconciled["generation_apply"]["final_mihomo"]
+        promoted = reconciled["public_profile_promote"]
+    else:
+        final_mihomo = reconcile_mihomo_runtime()
+        if not isinstance(final_mihomo, dict) or final_mihomo.get("ok") is not True:
+            return {"ok": False, "stage": "final_mihomo", "result": final_mihomo}
+        promoted = promote_runtime_verified_subscription_nodes(list_desired_subscription_xray_clients())
+        if not _verified_promotion_counts(promoted):
+            return {"ok": False, "stage": "public_profile_promote",
+                    "error_code": "XRAY_PROFILE_PUBLICATION_UNVERIFIED"}
     return {
         "ok": True,
         "status": "success",
@@ -427,7 +529,12 @@ def run_xray_vpn_auto_reconcile(
     fixed_workflow = pending_fixed_workflow_state()
     if fixed_workflow is not None:
         state = get_xray_vpn_auto_pending_state()
-        revision = int(state.get("revision") or 0)
+        revision = fixed_workflow["pending_revision"]
+        if revision is None:
+            return _invalid_fixed_revision()
+        if type(state.get("revision")) is not int or state.get("revision") != revision:
+            return {"ok": True, "status": "superseded", "pending": bool(state.get("pending")),
+                    "revision": state.get("revision")}
         if expected_revision is not None and int(expected_revision) != revision:
             return {"ok": True, "status": "superseded", "pending": True, "revision": revision}
         if not pending_is_due(state, bypass=bypass or str(state.get("status") or "") == "deferred"):
@@ -443,9 +550,14 @@ def run_xray_vpn_auto_reconcile(
                     "pending": True,
                     "revision": revision,
                 }
-        attempt = _begin_attempt(revision)
+        attempt = _begin_attempt(revision, expected_workflow=fixed_workflow, bypass=bypass)
         if attempt is None:
-            return {"ok": True, "status": "superseded", "pending": True}
+            current = get_xray_vpn_auto_pending_state()
+            still_pending = _owns_pending_revision(current, revision)
+            return {
+                "ok": True, "status": "pending" if still_pending else "superseded",
+                "pending": bool(current.get("pending")), "revision": current.get("revision"),
+            }
         from fwrouter_api.services.server_global_selection import resume_global_fixed_server_workflow
         try:
             result = resume_global_fixed_server_workflow(
@@ -478,6 +590,8 @@ def run_xray_vpn_auto_reconcile(
         state = get_xray_vpn_auto_pending_state()
         if not bool(state.get("pending")):
             return {"ok": True, "status": "idle", "pending": False}
+        if _pending_fixed_owner(state) and type(state.get("revision")) is not int:
+            return _invalid_fixed_revision()
         revision = int(state.get("revision") or 0)
         workflow = state.get("workflow")
         if isinstance(workflow, dict) and workflow.get("kind") == "global_fixed_server":
@@ -510,14 +624,14 @@ def run_xray_vpn_auto_reconcile(
             return {"ok": True, "status": "superseded", "pending": True}
         try:
             result = _finalize_xray_vpn_auto(requested_by=requested_by)
-        except Exception as exc:  # durable marker remains for bounded retry
+        except Exception:  # durable marker remains for bounded retry
             result = {
                 "ok": False,
                 "stage": "exception",
                 "error_code": "XRAY_VPN_AUTO_RECONCILE_EXCEPTION",
-                "error_message": f"{type(exc).__name__}: {exc}",
+                "error_message": "Xray convergence could not be verified.",
             }
-        if result.get("ok") and result.get("status") == "skipped":
+        if result.get("ok") is True and result.get("status") == "skipped":
             _defer_revision(revision)
             current = get_xray_vpn_auto_pending_state()
             return {
@@ -527,7 +641,7 @@ def run_xray_vpn_auto_reconcile(
                 "pending": bool(current.get("pending")),
                 "superseded": int(current.get("revision") or 0) != revision,
             }
-        if result.get("ok"):
+        if result.get("ok") is True and result.get("status") == "success":
             cleared = _finish_revision(revision, ok=True)
             current = get_xray_vpn_auto_pending_state()
             return {
@@ -593,6 +707,8 @@ def request_xray_vpn_auto_apply_now(*, requested_by: str) -> dict[str, Any]:
         ):
             # Reuse the existing durable owner revision; never replace it with
             # a generic inventory job that could resume the wrong workflow.
+            if type(current.get("revision")) is not int:
+                return _invalid_fixed_revision()
             state = current
         else:
             state = mark_xray_vpn_auto_pending(
@@ -611,11 +727,17 @@ def dispatch_due_xray_vpn_auto_reconcile(*, now: datetime | None = None) -> dict
     state = get_xray_vpn_auto_pending_state()
     if not bool(state.get("pending")):
         return {"ok": True, "status": "not_pending", "pending": False}
-    critical_drift = _confirmed_applied_config_drift()
-    recovery_bypass = critical_drift or str(state.get("status") or "") == "deferred"
+    fixed_owner = _pending_fixed_owner(state)
+    if fixed_owner and type(state.get("revision")) is not int:
+        return _invalid_fixed_revision()
+    # Fixed recovery owns its own native checks. Optional Xray may have
+    # neither a managed runtime nor authoritative subscription inventory.
+    recovery_bypass = not fixed_owner and (
+        _confirmed_applied_config_drift() or state.get("status") == "deferred"
+    )
     if not pending_is_due(state, now=now, bypass=recovery_bypass):
         return {"ok": True, "status": "not_due", "pending": bool(state.get("pending")), "revision": state.get("revision")}
-    if not _inventory_and_runtime_authoritative():
+    if not fixed_owner and not _inventory_and_runtime_authoritative():
         revision = int(state.get("revision") or 0)
         _defer_revision(revision)
         return {"ok": True, "status": "deferred", "pending": True, "revision": revision}

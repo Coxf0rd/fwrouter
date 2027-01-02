@@ -43,16 +43,11 @@ def _current_routing_drift(
         resolved_routing.get("selective_default") or "direct"
     ).strip().lower()
     live_mode = str(live_probe.get("mode") or "unknown").strip().lower()
-    live_selective_default = str(
-        live_probe.get("selective_default") or "direct"
-    ).strip().lower()
-    matches_intent = bool(
-        live_probe.get("ok")
-        and live_mode == expected_mode
-        and (
-            expected_mode != "selective"
-            or live_selective_default == expected_selective_default
-        )
+    from fwrouter_api.services.dataplane_live import live_mode_matches_intent
+
+    live_selective_default = str(live_probe.get("selective_default") or "").strip().lower()
+    matches_intent = live_mode_matches_intent(
+        expected_mode=expected_mode, expected_selective_default=expected_selective_default, probe=live_probe,
     )
     live_artifact_matches = not bool(live_artifact_consistency.get("detected"))
     # A selective ruleset can remain byte-for-byte installed while its VPN

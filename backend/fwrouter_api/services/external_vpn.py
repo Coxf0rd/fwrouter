@@ -7,6 +7,9 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from fwrouter_api.adapters.runtimes.base import (
+    RUNTIME_ID_EXTERNAL_VPN, RUNTIME_ID_MIHOMO, RUNTIME_ROLE_VPN_DATAPLANE, external_selection_cache_key,
+)
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 
@@ -24,7 +27,7 @@ def _json_loads(value: str | None) -> dict[str, Any] | None:
     return loaded if isinstance(loaded, dict) else None
 
 
-def _slugify_system_id(value: Any) -> str:
+def normalize_external_runtime_id(value: Any) -> str:
     normalized = str(value or "").strip().lower()
     result = []
     previous_dash = False
@@ -113,29 +116,27 @@ def _active_external_vpn_module_uncached(
     transparent endpoints.
     """
 
-    from fwrouter_api.services.external_connections_registry import list_external_connections
+    from fwrouter_api.services.external_connections_registry import list_external_connections_for_target
 
     settings = _load_display_settings()
-    systems = list_external_connections(enabled_only=True)
     visibility = settings.get("system_visibility")
     visibility = visibility if isinstance(visibility, dict) else {}
     target = str(replacement_target or "").strip().lower()
+    if not target:
+        return None
+    systems = list_external_connections_for_target(target, enabled_only=True)
 
     for item in systems:
         if not isinstance(item, dict):
             continue
-        if str(item.get("connection_type") or "").strip().lower() != "external_vpn_module":
+        if str(item.get("connection_type") or "").strip().lower() != RUNTIME_ID_EXTERNAL_VPN:
             continue
         item_target = str(item.get("replacement_target") or "").strip().lower()
-        if not item_target and target == "mihomo":
-            item_target = "mihomo"
-        if target and item_target != target:
-            continue
         connection_id = str(item.get("connection_id") or "").strip()
         if not connection_id:
             continue
-        system_id = _slugify_system_id(item.get("system_id") or item.get("connection_id"))
-        connection_id = _slugify_system_id(item.get("connection_id"))
+        system_id = normalize_external_runtime_id(item.get("system_id") or item.get("connection_id"))
+        connection_id = normalize_external_runtime_id(item.get("connection_id"))
         if connection_id and visibility.get(connection_id) is False:
             continue
         endpoints = item.get("endpoints")
@@ -171,7 +172,7 @@ def _active_external_vpn_module_uncached(
 
 
 def active_external_vpn_module() -> dict[str, Any] | None:
-    return active_external_vpn_module_for_replacement_target("mihomo")
+    return active_external_vpn_module_for_replacement_target(RUNTIME_ID_MIHOMO)
 
 
 def active_external_vpn_module_for_replacement_target(target: str) -> dict[str, Any] | None:
@@ -179,7 +180,7 @@ def active_external_vpn_module_for_replacement_target(target: str) -> dict[str, 
     if not normalized:
         return None
     return get_live_probe_cache(
-        f"external_vpn.active_module.{normalized}",
+        external_selection_cache_key(normalized, RUNTIME_ROLE_VPN_DATAPLANE),
         ttl_seconds=2.0,
         loader=lambda: _active_external_vpn_module_uncached(replacement_target=normalized),
     )
@@ -187,7 +188,7 @@ def active_external_vpn_module_for_replacement_target(target: str) -> dict[str, 
 
 def build_external_vpn_contour(module: dict[str, Any]) -> dict[str, Any]:
     return {
-        "adapter": "external_vpn_module",
+        "adapter": RUNTIME_ID_EXTERNAL_VPN,
         "source": "external_connections",
         "connection_id": module["connection_id"],
         "system_id": module["system_id"],
@@ -213,7 +214,7 @@ def external_vpn_mihomo_reconcile_skip() -> dict[str, Any] | None:
     return {
         "ok": True,
         "skipped": True,
-        "adapter": "external_vpn_module",
+        "adapter": RUNTIME_ID_EXTERNAL_VPN,
         "reconcile_action": "none",
         "reconcile_reason": "external_vpn_module_owns_vpn_egress",
         "external_vpn_module": build_external_vpn_contour(module),

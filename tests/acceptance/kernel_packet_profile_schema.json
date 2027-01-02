@@ -43,10 +43,10 @@
       "type": "object", "additionalProperties": false,
       "required": ["dnsmasq_base_package_version", "bind9_dnsutils_package_version", "iptables_package_version", "dnsmasq_version_prefix", "dnsmasq_nftset_required"],
       "properties": {
-        "dnsmasq_base_package_version": {"const": "2.90-4~deb12u2"},
+        "dnsmasq_base_package_version": {"const": "2.93-0+fwrouter1~deb12u1"},
         "bind9_dnsutils_package_version": {"const": "1:9.18.49-1~deb12u1"},
         "iptables_package_version": {"const": "1.8.9-2"},
-        "dnsmasq_version_prefix": {"const": "Dnsmasq version 2.90"},
+        "dnsmasq_version_prefix": {"const": "Dnsmasq version 2.93-fwrouter1"},
         "dnsmasq_nftset_required": {"const": true}
       }
     }

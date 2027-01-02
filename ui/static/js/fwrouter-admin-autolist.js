@@ -81,7 +81,9 @@
 
   function renderTopologyMembersHtml(members, pending) {
     const ordered = (Array.isArray(members) ? members : [])
-      .filter((member) => member && member.is_active !== false)
+      // A provider can advertise a former runtime member again.
+      .filter((member) => member && (member.is_active !== false
+        || (member.is_provider_member === true && member.provider_advertised === true)))
       .slice()
       .sort((left, right) => {
         const order = Number(left.member_order || 0) - Number(right.member_order || 0);
@@ -239,9 +241,9 @@
     const rows = (Array.isArray(names) ? names : []).map((name) => {
       const meta = autolistServerMeta.get(name) || {};
       const providerOnlyGroup = String(meta.kind || "") === "provider_vpn";
-      const providerManagedLegacy = Boolean(meta.providerManagedLegacy);
+      const providerManaged = Boolean(meta.providerManaged);
       const vpnAutoExcluded = Boolean(meta.vpnAutoExcluded);
-      const checkedAuto = currentCandidates.includes(name) && !providerManagedLegacy ? "checked" : "";
+      const checkedAuto = currentCandidates.includes(name) && !providerManaged ? "checked" : "";
       const isVisible = !currentHiddenUser.includes(name);
       const checkedVisible = isVisible ? "checked" : "";
       const delay = autolistDelays.has(name) ? autolistDelays.get(name) : null;
@@ -251,14 +253,14 @@
       const isSelected = selectedAutolistServerKey && name === selectedAutolistServerKey;
       const isActivating = activatingAutolistServerKey && name === activatingAutolistServerKey;
 
-      let nameHtml = renderAdminServerName(meta.label || name, meta, { suppressTitle: providerManagedLegacy });
-      if (providerManagedLegacy) {
-        nameHtml += ` <span class="admin-provider-managed-badge">${escapeHtml(t("admin.provider.managed_legacy"))}</span>`;
+      let nameHtml = renderAdminServerName(meta.label || name, meta, { suppressTitle: providerManaged });
+      if (providerManaged) {
+        nameHtml += ` <span class="admin-provider-managed-badge">${escapeHtml(t("admin.provider.managed"))}</span>`;
       } else if (vpnAutoExcluded) {
         nameHtml += ` <span class="admin-vpn-auto-excluded-badge" title="${escapeHtml(t("admin.autolist.exclusive_excluded_title"))}">${escapeHtml(t("admin.autolist.exclusive_excluded"))}</span>`;
       }
       const topology = meta.topology || {};
-      const hasMemberExpansion = !providerManagedLegacy && topology.totalMembers > 0;
+      const hasMemberExpansion = !providerManaged && topology.totalMembers > 0;
       const topologyHtml = `<div class="admin-server-topology"><span class="admin-server-topology__health-slot">${renderTopologySummary(topology)}</span><span class="admin-server-topology__toggle-slot">${hasMemberExpansion ? `<button type="button" class="admin-server-members-toggle" data-topology-server="${escapeHtml(name)}" aria-label="${escapeHtml(t("admin.autolist.members"))}" title="${escapeHtml(t("admin.autolist.members"))}" aria-expanded="false"><span aria-hidden="true"></span></button>` : ""}</span></div>`;
       const memberExpansionHtml = hasMemberExpansion
         ? `<div class="admin-server-members" data-topology-members="${escapeHtml(name)}" hidden></div>`
@@ -269,18 +271,18 @@
       const rowClass = [
         "server-matrix__row",
         "server-table__row",
-        providerManagedLegacy ? "is-provider-managed-legacy" : "",
+        providerManaged ? "is-provider-managed" : "",
         vpnAutoExcluded ? "is-vpn-auto-excluded" : "",
         isCurrent ? "is-current" : "",
         isSelected ? "is-selected" : "",
         isActivating ? "is-activating" : "",
       ].filter(Boolean).join(" ");
-      const rowTitle = providerManagedLegacy
+      const rowTitle = providerManaged
         ? ""
         : ` title="${escapeHtml(t(vpnAutoExcluded ? "admin.autolist.exclusive_row_title" : "admin.autolist.row_title"))}"`;
 
       return `<div class="${rowClass}" data-auto-server-row="${escapeHtml(name)}"${rowTitle}>
-        <div class="server-matrix__name server-table__cell"${providerManagedLegacy ? "" : ` title="${escapeHtml(vpnAutoExcluded ? t("admin.autolist.exclusive_row_title") : stripLeadingFlagEmoji(String(meta.label || name).replace(/^([a-z]{2})\s+/i, "").trim() || name))}"`}>
+        <div class="server-matrix__name server-table__cell"${providerManaged ? "" : ` title="${escapeHtml(vpnAutoExcluded ? t("admin.autolist.exclusive_row_title") : stripLeadingFlagEmoji(String(meta.label || name).replace(/^([a-z]{2})\s+/i, "").trim() || name))}"`}>
           ${nameHtml}${topologyHtml}
         </div>
 
@@ -288,17 +290,17 @@
           ${renderEffectiveLatency(delay, pingStatus, pingPending)}
         </div>
 
-        <label class="server-switch server-table__cell"${providerManagedLegacy ? "" : ` title="${escapeHtml(vpnAutoExcluded ? t("admin.autolist.exclusive_excluded_title") : t("admin.autolist.auto_title"))}"`}>
-          <input type="checkbox" data-auto-candidate="${escapeHtml(name)}" ${checkedAuto} ${providerOnlyGroup || providerManagedLegacy ? "disabled" : ""}${vpnAutoExcluded ? ` aria-description="${escapeHtml(t("admin.autolist.exclusive_excluded_title"))}"` : ""} />
+        <label class="server-switch server-table__cell"${providerManaged ? "" : ` title="${escapeHtml(vpnAutoExcluded ? t("admin.autolist.exclusive_excluded_title") : t("admin.autolist.auto_title"))}"`}>
+          <input type="checkbox" data-auto-candidate="${escapeHtml(name)}" ${checkedAuto} ${providerOnlyGroup || providerManaged ? "disabled" : ""}${vpnAutoExcluded ? ` aria-description="${escapeHtml(t("admin.autolist.exclusive_excluded_title"))}"` : ""} />
           <span class="server-switch__track"><span class="server-switch__thumb"></span></span>
         </label>
 
-        <label class="server-switch server-table__cell"${providerManagedLegacy ? "" : ` title="${escapeHtml(t("admin.autolist.visible_title"))}"`}>
-          <input type="checkbox" data-auto-visible="${escapeHtml(name)}" ${checkedVisible} ${providerOnlyGroup || providerManagedLegacy ? "disabled" : ""} />
+        <label class="server-switch server-table__cell"${providerManaged ? "" : ` title="${escapeHtml(t("admin.autolist.visible_title"))}"`}>
+          <input type="checkbox" data-auto-visible="${escapeHtml(name)}" ${checkedVisible} ${providerOnlyGroup || providerManaged ? "disabled" : ""} />
           <span class="server-switch__track"><span class="server-switch__thumb"></span></span>
         </label>
 
-        <div class="server-matrix__priority server-table__cell"${providerManagedLegacy ? "" : ` title="${escapeHtml(t("admin.autolist.priority_title"))}"`}>
+        <div class="server-matrix__priority server-table__cell"${providerManaged ? "" : ` title="${escapeHtml(t("admin.autolist.priority_title"))}"`}>
           <input
             class="input input--mono"
             type="number"
@@ -307,7 +309,7 @@
             step="1"
             value="${escapeHtml(String(priority))}"
             data-auto-priority="${escapeHtml(name)}"
-            ${checkedAuto && !providerOnlyGroup && !providerManagedLegacy && !vpnAutoExcluded ? "" : "disabled"}
+            ${checkedAuto && !providerOnlyGroup && !providerManaged && !vpnAutoExcluded ? "" : "disabled"}
           />
         </div>
         ${memberExpansionHtml}

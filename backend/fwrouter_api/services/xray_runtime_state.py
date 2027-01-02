@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
 
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.artifacts import decode_artifact_json, read_regular_artifact
 from fwrouter_api.services.xray_vpn_auto_pending import XRAY_VPN_AUTO_PENDING_KEY
 
 
@@ -17,43 +19,56 @@ def _xray_bindings_path() -> Path:
 
 def _load_xray_bindings_state() -> dict[str, Any]:
     path = _xray_bindings_path()
-    if not path.exists():
-        return {
-            "bindings_version": 1,
-            "generated_at": None,
-            "bindings_count": 0,
-            "applied_count": 0,
-            "bindings": [],
-            "handoff_count": 0,
-            "handoff_listeners": [],
-        }
-
+    empty = {
+        "bindings_version": 1,
+        "generated_at": None,
+        "bindings_count": 0,
+        "applied_count": 0,
+        "bindings": [],
+        "handoff_count": 0,
+        "handoff_listeners": [],
+    }
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {
-            "bindings_version": 1,
-            "generated_at": None,
-            "bindings_count": 0,
-            "applied_count": 0,
-            "bindings": [],
-            "handoff_count": 0,
-            "handoff_listeners": [],
-            "error_code": "XRAY_BINDINGS_INVALID_JSON",
-        }
-
-    if not isinstance(payload, dict):
-        return {
-            "bindings_version": 1,
-            "generated_at": None,
-            "bindings_count": 0,
-            "applied_count": 0,
-            "bindings": [],
-            "handoff_count": 0,
-            "handoff_listeners": [],
-            "error_code": "XRAY_BINDINGS_INVALID_SHAPE",
-        }
+        info = path.lstat()
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        return {**empty, "error_code": "XRAY_BINDINGS_UNREADABLE"}
+    if not stat.S_ISREG(info.st_mode):
+        return {**empty, "error_code": "XRAY_BINDINGS_INVALID_SHAPE"}
+    try:
+        payload = decode_artifact_json(read_regular_artifact(path, maximum_bytes=64 * 1024 * 1024))
+    except OSError:
+        return {**empty, "error_code": "XRAY_BINDINGS_UNREADABLE"}
+    except (ValueError, RecursionError):
+        return {**empty, "error_code": "XRAY_BINDINGS_INVALID_JSON"}
+    if not isinstance(payload, dict) or not _valid_binding_collections(payload):
+        return {**empty, "error_code": "XRAY_BINDINGS_INVALID_SHAPE"}
     return payload
+
+
+def _valid_binding_collections(payload: dict[str, Any]) -> bool:
+    # Older snapshots omit optional collections. Never coerce broken rows
+    # or untrusted listener fields into runtime requests.
+    for key in ("bindings_count", "applied_count", "client_modes_count", "handoff_count"):
+        if key in payload and (type(payload[key]) is not int or payload[key] < 0):
+            return False
+    for key in ("bindings", "client_modes", "handoff_listeners"):
+        rows = payload.get(key, [])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return False
+        for row in rows:
+            handoff = row if key == "handoff_listeners" else row.get("handoff")
+            if handoff is None:
+                continue
+            if not isinstance(handoff, dict):
+                return False
+            port = handoff.get("port")
+            if isinstance(port, str) and port.isascii() and port.isdecimal() and len(port) <= 5:
+                port = int(port)
+            if type(port) is not int or not 1 <= port <= 65535:
+                return False
+    return True
 
 
 def xray_runtime_not_configured(
@@ -94,8 +109,8 @@ def xray_runtime_not_configured(
         return False
     if pending_workflow is not None:
         try:
-            state = json.loads(pending_workflow["value_json"])
-        except (TypeError, json.JSONDecodeError):
+            state = decode_artifact_json(pending_workflow["value_json"])
+        except (TypeError, ValueError):
             return False
         if (
             not isinstance(state, dict)
@@ -145,25 +160,20 @@ def xray_runtime_not_configured(
             return False
 
     try:
-        from fwrouter_api.services.xray_generation_checkpoint import _xray_generation_checkpoint_path
+        from fwrouter_api.services.xray_generation_checkpoint import _xray_generation_checkpoint_path, generation_checkpoint_state
 
         config_path = Path(
             getattr(adapter, "config_path", get_settings().paths.state_dir / "xray" / "config.json")
         )
-        checkpoint_path = _xray_generation_checkpoint_path(adapter)
-        # lstat also treats broken symlinks as residual artifacts. Only a clear
-        # ENOENT proves absence; permission and other I/O errors fail closed.
-        for path in (config_path, checkpoint_path):
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
+        if generation_checkpoint_state(_xray_generation_checkpoint_path(adapter)) != "absent":
             return False
+        try:
+            config_path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
     except (OSError, TypeError, ValueError):
         return False
-    return True
 
 
 def _module_state(module_name: str) -> dict[str, Any] | None:
@@ -181,6 +191,12 @@ def _module_state(module_name: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def xray_ownership_released(module: dict[str, Any] | None) -> bool:
+    # Continue observing registered runtimes, including external ones. Only
+    # a managed owner can attest a managed binding or update the module row.
+    return module is not None and module.get("lifecycle_mode") in {"external", "none"}
+
+
 def _xray_config_egress_summary() -> dict[str, Any]:
     config_path = Path(getattr(DEFAULT_XRAY_ADAPTER, "config_path", get_settings().paths.state_dir / "xray" / "config.json"))
 
@@ -195,8 +211,8 @@ def _xray_config_egress_summary() -> dict[str, Any]:
         }
 
     try:
-        payload = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        payload = decode_artifact_json(read_regular_artifact(config_path, maximum_bytes=64 * 1024 * 1024))
+    except (OSError, ValueError) as exc:
         return {
             "state": "invalid_config",
             "traffic_available": False,
@@ -204,7 +220,7 @@ def _xray_config_egress_summary() -> dict[str, Any]:
             "outbounds_count": 0,
             "outbounds": [],
             "reason": "xray_config_invalid_json",
-            "error": {"line": exc.lineno, "column": exc.colno},
+            "error": {"line": getattr(exc, "lineno", None), "column": getattr(exc, "colno", None)},
         }
 
     raw_outbounds = payload.get("outbounds") if isinstance(payload, dict) else []
@@ -255,22 +271,29 @@ def _xray_config_egress_summary() -> dict[str, Any]:
 def _is_xray_supported_server_config(raw: dict[str, Any] | None) -> tuple[bool, str]:
     if not isinstance(raw, dict):
         return False, "server_raw_missing"
-    if str(raw.get("type") or "").lower() != "vless":
-        return False, "server_type_not_vless"
-    if str(raw.get("network") or "tcp").lower() not in {"tcp", "grpc"}:
-        return False, "server_network_unsupported"
-    if not bool(raw.get("tls")):
-        return False, "server_tls_required"
-    if not isinstance(raw.get("reality-opts"), dict):
-        return False, "server_reality_required"
-    if not str(raw.get("uuid") or "").strip():
-        return False, "server_uuid_missing"
-    if not str(raw.get("server") or "").strip():
-        return False, "server_address_missing"
-    if int(raw.get("port") or 0) <= 0:
-        return False, "server_port_missing"
-    if not str((raw.get("reality-opts") or {}).get("public-key") or "").strip():
-        return False, "server_reality_public_key_missing"
+    # Clients always reach the selected server through Mihomo. Eligibility
+    # follows the downstream adapter, independent of Xray export support.
+    from fwrouter_api.adapters.protocol_integration import integration_for_proxy, project_mihomo_protocol_proxy
+
+    topology = raw.get("_fwrouter_topology")
+    if isinstance(topology, dict) and topology.get("kind") == "logical_profile":
+        endpoints = topology.get("endpoints")
+        if not isinstance(endpoints, list) or not endpoints:
+            return False, "server_endpoints_missing"
+        candidates = [item.get("runtime") if isinstance(item, dict) else None for item in endpoints]
+    else:
+        candidates = [raw]
+    for endpoint in candidates:
+        if not isinstance(endpoint, dict):
+            return False, "server_raw_missing"
+        integration = integration_for_proxy(endpoint)
+        if integration is None or integration.project_mihomo is None:
+            return False, "server_protocol_unsupported"
+        result = project_mihomo_protocol_proxy(endpoint)
+        if result.issues or not result.proxy:
+            return False, "server_projection_invalid"
+        if not str(result.proxy.get("server") or "").strip() or not result.proxy.get("port"):
+            return False, "server_endpoint_missing"
     return True, "supported"
 
 
@@ -369,8 +392,8 @@ def _sync_xray_module_runtime_state(
     forced_vpn_ready: bool,
     traffic_available: bool,
     message: str,
-) -> dict[str, Any]:
-    if str(module.get("desired_state") or "") != "enabled":
+) -> dict[str, Any] | None:
+    if module.get("lifecycle_mode") != "managed" or module.get("desired_state") != "enabled":
         return module
 
     runtime_state = "running" if runtime_running else "not_configured"
@@ -392,7 +415,7 @@ def _sync_xray_module_runtime_state(
         or module.get("error_message") is not None
     ):
         with db_session() as connection:
-            connection.execute(
+            changed = connection.execute(
                 """
                 UPDATE modules
                 SET
@@ -402,10 +425,16 @@ def _sync_xray_module_runtime_state(
                     error_code = NULL,
                     error_message = NULL,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE module_name = 'xray'
+                WHERE module_name = 'xray' AND lifecycle_mode = 'managed' AND desired_state = 'enabled'
                 """,
                 (runtime_state, apply_state, message),
             )
+            if changed.rowcount != 1:
+                return None
+    else:
+        current = _module_state("xray")
+        if not current or current["lifecycle_mode"] != "managed" or current["desired_state"] != "enabled":
+            return None
 
     updated = dict(module)
     updated["runtime_state"] = runtime_state

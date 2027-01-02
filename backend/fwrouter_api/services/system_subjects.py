@@ -6,6 +6,7 @@ from typing import Any
 from fwrouter_api.db.connection import db_session
 from fwrouter_api.jobs.manager import get_default_job_manager
 from fwrouter_api.services.logs import write_operational_log
+from fwrouter_api.services.subject_taxonomy import SYSTEM_SUBJECT_ROLE_BY_TYPE
 from fwrouter_api.services.subject_policy import (
     get_subject_with_effective_state,
     list_subjects_effective_summaries,
@@ -15,11 +16,6 @@ from fwrouter_api.services.subject_policy import (
 
 SYSTEM_SUBJECT_TYPES = {"docker", "host", "fwrouter"}
 DELETABLE_SYSTEM_SUBJECT_TYPES = {"docker", "host"}
-SYSTEM_SUBJECT_ROLE_BY_TYPE = {
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
-}
 DEFAULT_FWROUTER_SUBJECTS = (
     {
         "subject_id": "fwrouter:global",
@@ -73,78 +69,36 @@ def ensure_builtin_system_subjects() -> list[str]:
                 (item["subject_id"],),
             ).fetchone()
             if row is None:
-                legacy_row = connection.execute(
+                connection.execute(
                     """
-                    SELECT subject_id, is_deleted
-                    FROM subjects
-                    WHERE subject_type = ?
-                      AND stable_key = ?
-                    LIMIT 1
+                    INSERT INTO subjects (
+                        subject_id,
+                        subject_type,
+                        subject_role,
+                        implementation_kind,
+                        stable_key,
+                        display_name,
+                        desired_mode,
+                        applied_mode,
+                        runtime_state,
+                        is_active,
+                        metadata_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'direct', 'direct', 'running', 1, json(?))
                     """,
-                    (item["subject_type"], item["subject_id"]),
-                ).fetchone()
-                if legacy_row is not None:
-                    connection.execute(
-                        """
-                        UPDATE subjects
-                        SET
-                            subject_id = ?,
-                            subject_role = ?,
-                            implementation_kind = ?,
-                            display_name = ?,
-                            desired_mode = 'direct',
-                            applied_mode = 'direct',
-                            runtime_state = 'running',
-                            is_active = 1,
-                            is_deleted = 0,
-                            deleted_at = NULL,
-                            metadata_json = json(?),
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE subject_id = ?
-                        """,
-                        (
-                            item["subject_id"],
-                            _subject_role(item["subject_type"]),
-                            item["subject_type"],
-                            item["display_name"],
-                            json.dumps(item["metadata"], ensure_ascii=False),
-                            str(legacy_row["subject_id"]),
-                        ),
-                    )
-                    _upsert_system_detail(connection, item)
-                    created.append(item["subject_id"])
-                    continue
-                else:
-                    connection.execute(
-                        """
-                        INSERT INTO subjects (
-                            subject_id,
-                            subject_type,
-                            subject_role,
-                            implementation_kind,
-                            stable_key,
-                            display_name,
-                            desired_mode,
-                            applied_mode,
-                            runtime_state,
-                            is_active,
-                            metadata_json
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, 'direct', 'direct', 'running', 1, json(?))
-                        """,
-                        (
-                            item["subject_id"],
-                            item["subject_type"],
-                            _subject_role(item["subject_type"]),
-                            item["subject_type"],
-                            item["subject_id"],
-                            item["display_name"],
-                            json.dumps(item["metadata"], ensure_ascii=False),
-                        ),
-                    )
-                    _upsert_system_detail(connection, item)
-                    created.append(item["subject_id"])
-                    continue
+                    (
+                        item["subject_id"],
+                        item["subject_type"],
+                        _subject_role(item["subject_type"]),
+                        item["subject_type"],
+                        item["subject_id"],
+                        item["display_name"],
+                        json.dumps(item["metadata"], ensure_ascii=False),
+                    ),
+                )
+                _upsert_system_detail(connection, item)
+                created.append(item["subject_id"])
+                continue
 
             connection.execute(
                 """
@@ -378,8 +332,9 @@ def request_system_subject_sync(
             "discover_external_ingress_providers": [],
             "include_all_external_ingress_peers": False,
             "lan_clients": [],
-            "tailscale_nodes": [],
+            "external_ingress_nodes": [],
             "host_services": [],
+            "allow_empty_host_inventory": True,
         },
     )
     if run_now:

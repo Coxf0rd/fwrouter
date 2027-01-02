@@ -16,7 +16,7 @@ from pathlib import Path
 from _test_support import configure_test_state_dir
 from fwrouter_api.adapters.xray import RealXrayAdapter
 from fwrouter_api.db.connection import initialize_database
-from fwrouter_api.services import xray_subscription_service
+from fwrouter_api.services import xray_identity_migration, xray_subscription_service
 from test_xray import (
     _configure_env,
     _run_profile_candidate_validation_case,
@@ -99,6 +99,49 @@ def test_vpn_auto_reconcile_removes_stale_identity_and_recreates_one_stable_iden
     assert first_return["deleted_count"] == 0
     assert second_virtual["id"] == first_virtual["id"]
     assert len([client for client in second_clients if client["email"] == virtual_email]) == 1
+
+
+def test_xray_subject_credential_migration_requires_native_owner_and_is_idempotent(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    from fwrouter_api.services.subscription_node_identity import IdentityConflict
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    initialize_database()
+    with db_session() as connection:
+        for index in (1, 2):
+            email = f"owner{index}@example.test"
+            subject_id = f"xray:native-{index}"
+            metadata = {
+                "provider": "xray", "source": "xray_adapter",
+                "detail": {"client_id": f"management-{index}", "email": email,
+                           "source": {"id": f"native-{index}", "email": email}},
+            }
+            if index == 2:
+                metadata["detail"]["source"]["email"] = "different@example.test"
+            connection.execute(
+                """INSERT INTO subjects (subject_id, subject_type, subject_role, implementation_kind,
+                   stable_key, display_name, desired_mode, runtime_state, is_active, is_deleted, metadata_json)
+                   VALUES (?, 'explicit_external_client', 'vless_client', 'xray', ?, ?, 'enabled', 'active', 1, 0, ?)""",
+                (subject_id, subject_id, email, json.dumps(metadata)),
+            )
+        with pytest.raises(IdentityConflict, match="IDENTITY_XRAY_CREDENTIAL_UNPROVEN"):
+            xray_identity_migration.migrate_xray_subject_credentials(connection)
+        assert connection.execute(
+            "SELECT count(*) FROM subjects WHERE json_extract(metadata_json, '$.detail.client_uuid') IS NOT NULL"
+        ).fetchone()[0] == 0
+        connection.execute(
+            """UPDATE subjects SET metadata_json=json_set(metadata_json, '$.detail.source.email', ?)
+               WHERE subject_id='xray:native-2'""", (email,),
+        )
+        assert xray_identity_migration.migrate_xray_subject_credentials(connection) == 2
+        assert xray_identity_migration.migrate_xray_subject_credentials(connection) == 0
+        assert xray_subscription_service._projected_credentials(connection) == {
+            "owner1@example.test": "native-1", "owner2@example.test": "native-2",
+        }
+        assert connection.execute(
+            "SELECT json_extract(metadata_json, '$.detail.client_id') FROM subjects WHERE subject_id='xray:native-1'"
+        ).fetchone()[0] == "management-1"
 
 
 def test_identity_migration_marker_blocks_durable_credentials_before_registration(
@@ -370,7 +413,7 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
     identity_digest = canonical_digest(sorted((value, key) for key, value in persisted.items()))
 
     with pytest.raises(RuntimeError, match="IDENTITY_MIGRATION_SELECTION_STALE"):
-        xray_subscription_service.migrate_subscription_profile_identities(
+        xray_identity_migration.migrate_subscription_profile_identities(
             manifest,
             expected_selection_revision=selection_revision + 1,
             expected_identity_digest=identity_digest,
@@ -391,7 +434,7 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
             connection.execute("UPDATE servers SET raw_json=? WHERE server_id=?",
                                (json.dumps(corrupted, sort_keys=True), new_server.server_id))
         with pytest.raises(RuntimeError, match="IDENTITY_MIGRATION_STORED_WITNESS_MISMATCH"):
-            xray_subscription_service.migrate_subscription_profile_identities(
+            xray_identity_migration.migrate_subscription_profile_identities(
                 manifest, expected_selection_revision=selection_revision,
                 expected_identity_digest=identity_digest,
             )
@@ -403,7 +446,7 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
             connection.execute("UPDATE servers SET raw_json=? WHERE server_id=?",
                                (json.dumps(legacy_target_raw, sort_keys=True), new_server.server_id))
 
-    preview = xray_subscription_service.migrate_subscription_profile_identities(
+    preview = xray_identity_migration.migrate_subscription_profile_identities(
         manifest,
         expected_selection_revision=selection_revision,
         expected_identity_digest=identity_digest,
@@ -430,7 +473,7 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
 
     monkeypatch.setattr(subscription_service, "_write_subscription_inventory_candidate", reject_inventory_marker)
     with pytest.raises(RuntimeError, match="TEST_INVENTORY_MARKER_WRITE_FAILED"):
-        xray_subscription_service.migrate_subscription_profile_identities(
+        xray_identity_migration.migrate_subscription_profile_identities(
             manifest,
             expected_selection_revision=selection_revision,
             expected_identity_digest=identity_digest,
@@ -441,7 +484,7 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
     assert _database_snapshot() == before_failed_apply
     assert subscription_service.get_subscription_native_generation_state() == generation_before
 
-    result = xray_subscription_service.migrate_subscription_profile_identities(
+    result = xray_identity_migration.migrate_subscription_profile_identities(
         manifest,
         expected_selection_revision=selection_revision,
         expected_identity_digest=identity_digest,
@@ -478,13 +521,13 @@ def test_reviewed_profile_identity_mapping_preserves_credentials_without_publish
 
     # Replaying the exact reviewed mapping is idempotent: no inventory bytes
     # change, so it must not advance the candidate fence a second time.
-    replay = xray_subscription_service.migrate_subscription_profile_identities(
+    replay = xray_identity_migration.migrate_subscription_profile_identities(
         manifest,
         expected_selection_revision=result["selection_revision"],
         expected_identity_digest=identity_digest,
     )
     assert replay["ok"] is True and replay["status"] == "dry_run"
-    replay_apply = xray_subscription_service.migrate_subscription_profile_identities(
+    replay_apply = xray_identity_migration.migrate_subscription_profile_identities(
         manifest,
         expected_selection_revision=result["selection_revision"],
         expected_identity_digest=identity_digest,

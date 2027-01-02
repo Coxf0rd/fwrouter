@@ -588,3 +588,287 @@ def test_pending_setting_payload_is_bounded_and_non_sensitive() -> None:
         "attempt_count", "last_attempt_at", "last_error_code", "next_retry_at", "applied_revision",
     }
     assert "server_id" not in payload and "url" not in payload
+
+
+def _mark_fixed_owner():
+    with db_session() as connection:
+        return mark_xray_vpn_auto_pending(
+            connection, trigger="global_fixed_server", immediate=True,
+            workflow={"kind": "global_fixed_server", "phase": "core_verified"},
+        )
+
+
+def test_generic_success_cannot_clear_fixed_owner_but_failure_can_schedule_retry():
+    from fwrouter_api.services.xray_vpn_auto_pending import _load_row
+
+    marker = _mark_fixed_owner()
+    revision = marker["revision"]
+    assert clear_pending_revision_after_success(revision) is False
+    with db_session() as connection:
+        assert _load_row(connection) == marker
+    assert _finish_revision(revision, ok=False, error_code="FIXED_RETRY")
+    with db_session() as connection:
+        failed = _load_row(connection)
+    assert failed["pending"] is True and failed["status"] == "failed"
+    assert failed["workflow"] == marker["workflow"]
+    assert failed["next_retry_at"] and failed["last_error_code"] == "FIXED_RETRY"
+
+
+@pytest.mark.parametrize("next_fixed", [False, True])
+def test_fixed_dispatch_does_not_claim_superseding_revision(monkeypatch, next_fixed):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    first = _mark_fixed_owner()
+    read_owner = pending.pending_fixed_workflow_state
+    replacement = {}
+
+    def replace_after_read():
+        owner = read_owner()
+        with db_session() as connection:
+            replacement.update(mark_xray_vpn_auto_pending(
+                connection, trigger="new_intent", immediate=True, supersede_fixed_workflow=True,
+                workflow=first["workflow"] if next_fixed else None,
+            ))
+        return owner
+
+    monkeypatch.setattr(pending, "pending_fixed_workflow_state", replace_after_read)
+    monkeypatch.setattr(pending, "_begin_attempt", lambda *_: pytest.fail("claimed newer intent"))
+    result = run_xray_vpn_auto_reconcile(requested_by="pytest", bypass=True)
+    assert result["status"] == "superseded"
+    assert result["revision"] == replacement["revision"] > first["revision"]
+    with db_session() as connection:
+        assert pending._load_row(connection) == replacement
+
+
+@pytest.mark.parametrize("invalid", [True, "1", 1.0, None, "invalid"])
+def test_invalid_fixed_revision_blocks_generic_and_owned_generation(invalid):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    marker["revision"] = invalid
+    with db_session() as connection:
+        pending._save(connection, marker)
+        assert pending._admission_fixed_workflow_pending(connection)
+    assert pending._admission_fixed_workflow_pending()
+    assert not pending._assert_xray_generation_authorized()
+    assert not pending._assert_xray_generation_authorized(1)
+    assert not clear_pending_revision_after_success(1)
+    result = run_xray_vpn_auto_reconcile(requested_by="pytest", bypass=True)
+    assert result["pending"] is True and result["ok"] is False
+    assert result["error_code"] == "GLOBAL_FIXED_SERVER_REVISION_INVALID"
+    assert dispatch_due_xray_vpn_auto_reconcile() == result
+    assert pending.request_xray_vpn_auto_apply_now(requested_by="pytest") == result
+    with db_session() as connection:
+        assert pending._load_row(connection) == marker
+
+
+def test_scheduler_dispatches_due_fixed_owner_without_generic_inventory_probes(monkeypatch):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    now = datetime.fromisoformat(marker["due_at"].replace("Z", "+00:00"))
+    monkeypatch.setattr(pending, "_confirmed_applied_config_drift", lambda: pytest.fail("generic drift probe"))
+    monkeypatch.setattr(pending, "_inventory_and_runtime_authoritative", lambda: pytest.fail("generic inventory probe"))
+    calls = []
+    monkeypatch.setattr(pending, "submit_xray_vpn_auto_reconcile", lambda **kw: calls.append(kw) or {"ok": True, "status": "dispatched"})
+    result = pending.dispatch_due_xray_vpn_auto_reconcile(now=now)
+    assert result["status"] == "dispatched"
+    assert calls == [{"requested_by": "runtime_convergence_scheduler", "bypass": False, "expected_revision": marker["revision"]}]
+
+    assert _finish_revision(marker["revision"], ok=False, now=now)
+    retry = now + timedelta(seconds=XRAY_VPN_AUTO_RETRY_SECONDS)
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry - timedelta(seconds=1))["status"] == "not_due"
+    assert len(calls) == 1
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry)["status"] == "dispatched"
+    assert calls[1] == calls[0]
+    assert pending._defer_revision(marker["revision"], now=retry)
+    assert dispatch_due_xray_vpn_auto_reconcile(now=retry)["status"] == "dispatched"
+    assert calls[2] == calls[0]
+
+
+def test_subscription_publication_does_not_claim_fixed_owner(monkeypatch):
+    from fwrouter_api.services import subscription_pipeline, xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    monkeypatch.setattr(pending, "clear_pending_revision_after_success",
+                        lambda *_: pytest.fail("subscription cannot claim fixed completion"))
+    monkeypatch.setattr(
+        subscription_pipeline, "_apply_prepared_subscription_refresh_under_xray_guard",
+        lambda *_args, **_kwargs: {
+            "ok": True, "runtime_verified": True,
+            "xray_vpn_auto_reconcile": {"ok": True, "status": "success"},
+            "xray_profile_reconcile": {"ok": True, "status": "success"},
+            "final_mihomo_reconcile": {"ok": True},
+            "public_profile_promote": {"profiles_count": 1, "nodes_count": 2},
+        },
+    )
+    result = subscription_pipeline.apply_prepared_subscription_refresh({"ok": True})
+    assert result["ok"] and "pending_revision_cleared" not in result
+    with db_session() as connection:
+        assert pending._load_row(connection) == marker
+
+
+@pytest.mark.parametrize("change", ["private_receipt", "phase", "retry_deadline"])
+def test_fixed_attempt_rechecks_owner_and_retry_deadline_before_claim(monkeypatch, change):
+    from fwrouter_api.services import server_global_selection, xray_vpn_auto_pending as pending
+
+    marker = _mark_fixed_owner()
+    read_public = pending.get_xray_vpn_auto_pending_state
+    replacement = {}
+
+    def replace_after_public_read():
+        snapshot = read_public()
+        if replacement:
+            return snapshot
+        with db_session() as connection:
+            current = pending._load_row(connection)
+            if change == "private_receipt":
+                current["workflow"]["mihomo_generation_receipt"] = {"job_id": "other-owner"}
+            elif change == "phase":
+                current["workflow"]["phase"] = "xray_verified"
+            else:
+                current["status"] = "failed"
+                current["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+            pending._save(connection, current)
+            replacement.update(current)
+        return snapshot
+
+    monkeypatch.setattr(pending, "get_xray_vpn_auto_pending_state", replace_after_public_read)
+    monkeypatch.setattr(
+        server_global_selection, "resume_global_fixed_server_workflow",
+        lambda *_args, **_kwargs: pytest.fail("stale claim resumed the workflow"),
+    )
+    result = run_xray_vpn_auto_reconcile(
+        requested_by="pytest", bypass=True, expected_revision=marker["revision"],
+    )
+    assert result["pending"] is True and result["status"] == "pending"
+    assert replacement["revision"] == marker["revision"]
+    with db_session() as connection:
+        assert pending._load_row(connection) == replacement
+
+
+def test_pending_retry_writes_lock_before_reading_the_marker(monkeypatch):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    revision = _mark()["revision"]
+    load = pending._load_row
+    reads = []
+
+    def guarded_read(connection):
+        assert connection.in_transaction
+        reads.append(True)
+        return load(connection)
+
+    monkeypatch.setattr(pending, "_load_row", guarded_read)
+    assert pending._begin_attempt(revision)
+    assert pending._finish_revision(revision, ok=False)
+    assert pending._defer_revision(revision)
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize("field,value", [("revision", "1"), ("revision", True), ("revision", 1.0), ("pending", 1)])
+def test_generic_success_cas_rejects_retyped_marker_after_read(monkeypatch, field, value):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark()
+    revision = marker["revision"]
+    assert revision == 1
+    save = pending._save_if_revision
+
+    def replace_before_save(connection, updated, expected):
+        assert not connection.in_transaction
+        marker[field] = value
+        with db_session() as other:
+            pending._save(other, marker)
+        return save(connection, updated, expected)
+
+    monkeypatch.setattr(pending, "_save_if_revision", replace_before_save)
+    assert not clear_pending_revision_after_success(revision)
+    with db_session() as connection:
+        current = pending._load_row(connection)
+    assert current == marker
+    assert type(current[field]) is type(value)
+
+
+def _staged_profile_receipt():
+    return {
+        "ok": True, "status": "success",
+        "staged_publication_receipt": {"schema": 1, "staged_native_publication_complete": True},
+        "generation_apply": {"public_snapshots_changed": False, "final_mihomo": {"ok": True}},
+        "public_profile_promote": {"profiles_count": 1, "nodes_count": 2},
+    }
+
+
+@pytest.mark.parametrize("missing", ["vpn", "xray"])
+def test_split_absent_wheel_defers_pending_without_touching_runtime(monkeypatch, missing):
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark(now=datetime.now(timezone.utc) - timedelta(seconds=200))
+    monkeypatch.setattr(pending, "managed_component_available", lambda name: name != missing)
+    monkeypatch.setattr(pending, "_confirmed_applied_config_drift_under_guard", lambda: pytest.fail("native probe"))
+    monkeypatch.setattr(pending, "submit_xray_vpn_auto_reconcile", lambda **kw: pytest.fail("job submitted"))
+    assert dispatch_due_xray_vpn_auto_reconcile()["status"] == "deferred"
+    before = get_xray_vpn_auto_pending_state()
+    assert before["revision"] == marker["revision"] and before["pending"] and before["attempt_count"] == 0
+    assert run_xray_vpn_auto_reconcile(requested_by="pytest")["status"] == "deferred"
+    assert get_xray_vpn_auto_pending_state() == before
+
+
+@pytest.mark.parametrize("failure", ["xray", "mihomo", "promotion", "exception", "staged"])
+def test_split_pending_worker_requires_verified_publication(monkeypatch, failure):
+    from fwrouter_api.services import mihomo_config, subscription_profiles, xray_subscription_service
+    from fwrouter_api.services import xray_vpn_auto_pending as pending
+
+    marker = _mark()
+    monkeypatch.setattr(pending, "_inventory_and_runtime_authoritative", lambda: True)
+
+    def reconcile(**kwargs):
+        if failure == "exception":
+            raise ValueError("private diagnostic")
+        if failure == "staged":
+            return _staged_profile_receipt()
+        return {"ok": True, "status": "pending" if failure == "xray" else "success"}
+
+    calls = []
+    monkeypatch.setattr(xray_subscription_service, "reconcile_xray_vpn_auto_subscription", reconcile)
+    monkeypatch.setattr(mihomo_config, "reconcile_mihomo_runtime",
+                        lambda: calls.append("mihomo") or {"ok": 1 if failure == "mihomo" else True})
+    monkeypatch.setattr(subscription_profiles, "list_desired_subscription_xray_clients", lambda: [])
+    monkeypatch.setattr(subscription_profiles, "promote_runtime_verified_subscription_nodes",
+                        lambda _: calls.append("promotion") or {"profiles_count": False, "nodes_count": 0})
+    result = run_xray_vpn_auto_reconcile(requested_by="pytest", bypass=True)
+    state = get_xray_vpn_auto_pending_state()
+    assert "private diagnostic" not in repr(result)
+    assert result["ok"] is (failure == "staged")
+    assert state["revision"] == marker["revision"] and state["pending"] is (failure != "staged")
+    assert calls == {"mihomo": ["mihomo"], "promotion": ["mihomo", "promotion"]}.get(failure, [])
+
+
+@pytest.mark.parametrize("case", ["staged", "wrong-count", "skipped", "failed-final", "unverified", "non-bool"])
+def test_split_refresh_clears_only_matching_completed_generation(monkeypatch, case):
+    from fwrouter_api.services import subscription_pipeline
+
+    marker = _mark()
+    profile = _staged_profile_receipt()
+    result = {
+        "ok": True, "runtime_verified": True,
+        "xray_vpn_auto_reconcile": {"ok": True, "status": "success"},
+        "xray_profile_reconcile": profile, "final_mihomo_reconcile": None,
+        "public_profile_promote": dict(profile["public_profile_promote"]),
+    }
+    if case == "wrong-count":
+        result["public_profile_promote"]["nodes_count"] = 3
+    if case == "skipped":
+        profile["status"] = "skipped"
+    if case == "failed-final":
+        result["final_mihomo_reconcile"] = {"ok": False}
+    if case == "unverified":
+        profile.pop("staged_publication_receipt")
+    if case == "non-bool":
+        result["xray_vpn_auto_reconcile"]["ok"] = "true"
+    monkeypatch.setattr(subscription_pipeline, "_apply_prepared_subscription_refresh_under_xray_guard",
+                        lambda *_args, **_kwargs: dict(result))
+    refreshed = subscription_pipeline.apply_prepared_subscription_refresh({"ok": True})
+    assert bool(refreshed.get("pending_revision_cleared")) is (case == "staged")
+    state = get_xray_vpn_auto_pending_state()
+    assert state["revision"] == marker["revision"] and state["pending"] is (case != "staged")

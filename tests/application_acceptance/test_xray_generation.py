@@ -871,10 +871,8 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
             "error_code": (initial.get("error") or {}).get("code")
             if isinstance(initial.get("error"), dict) else None,
         }
-        # The harness globally keeps VPN disabled so unrelated tests preserve
-        # blocked-egress semantics. This admission contract specifically
-        # requires a managed native owner, so establish it through the normal
-        # public lifecycle using only the saved suite-owned loopback source.
+        # Reconcile the already-owned child through the public lifecycle
+        # only after the saved subscription has passed the loopback guard.
         enable_vpn_from_synthetic_subscription(stack["api"], state, source.url)
         assert_generation_routing(stack["api"])
         assert_native_matches_active(native, active_xray)
@@ -1400,7 +1398,7 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
         assert deleted == 1, "legacy fixture did not remove exactly the synthetic generation marker"
 
         code, generation_digest = http_json(
-            f"{restarted_api}/__acceptance/subscription/legacy-inventory-digest",
+            f"{restarted_api}/__acceptance/subscription/generation-inventory-digest",
         )
         assert code == 200 and generation_digest.get("ok") is True
         expected_digest = generation_digest.get("digest")
@@ -1560,7 +1558,9 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
             payload={"mode": "direct", "requested_by": "hosted-acceptance", "run_now": True},
             timeout=30,
         )
-        assert core_apply_code == 200 and core_apply.get("ok") is True, core_apply
+        assert core_apply_code == 200 and core_apply.get("ok") is True, {
+            "http_status": core_apply_code, "error_code": (core_apply.get("error") or {}).get("code"),
+        }
         core_apply_job = await_job(stack["api"], core_apply)
         assert core_apply_job.get("status") == "success", core_apply_job
         core_apply_receipt = sqlite3.connect(state / "fwrouter.db")
@@ -1601,9 +1601,9 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
         native_before_admission = native_after_core_apply
         persistence_before_admission = _synthetic_table_fingerprints(state / "fwrouter.db")
 
-        def admit_legacy_inventory(api: str) -> tuple[int, dict]:
+        def admit_generation_inventory(api: str) -> tuple[int, dict]:
             return http_json(
-                f"{api}/__acceptance/subscription/admit-legacy-inventory",
+                f"{api}/__acceptance/subscription/admit-generation-inventory",
                 method="POST", payload={"expected_digest": expected_digest}, timeout=90,
             )
 
@@ -1611,7 +1611,7 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
         # checkpoint is durable must leave the inventory unknown. It must not
         # run the ordinary checkpoint restore/reload path.
         native.fail_next_action("api_inbound_users")
-        failed_admission_code, failed_admission = admit_legacy_inventory(restarted_api)
+        failed_admission_code, failed_admission = admit_generation_inventory(restarted_api)
         assert failed_admission_code == 200 and failed_admission.get("ok") is False, {
             "status": failed_admission_code,
             "error_code": failed_admission.get("error_code"),
@@ -1636,7 +1636,7 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
             "checkpoint_exists": checkpoint_path.exists(),
         }
         failed_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        assert failed_checkpoint.get("operation_mode") == "proof_only_legacy_admission"
+        assert failed_checkpoint.get("operation_mode") == "proof_only_generation_admission"
         assert failed_checkpoint.get("phase") == "proof_started"
         assert generation_state(restarted_api) == state_before_admission
         assert _synthetic_table_fingerprints(state / "fwrouter.db") == persistence_before_admission
@@ -1679,7 +1679,7 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
         # Explicitly repeat the owner operation with the same exact digest and
         # confirmation. It must re-read the actual native processes, then
         # atomically promote the legacy generation without changing runtime.
-        resumed_code, resumed_admission = admit_legacy_inventory(restarted_api)
+        resumed_code, resumed_admission = admit_generation_inventory(restarted_api)
         assert resumed_code == 200 and resumed_admission.get("ok") is True, {
             "status": resumed_code,
             "status_name": resumed_admission.get("status"),
@@ -1713,7 +1713,7 @@ def test_unverified_subscription_inventory_stays_pending_across_startup_until_na
 
         # Repeating admission is idempotent: it may collect fresh proof, but it
         # cannot alter inventory, credentials, projections or native processes.
-        repeat_code, repeated_admission = admit_legacy_inventory(restarted_api)
+        repeat_code, repeated_admission = admit_generation_inventory(restarted_api)
         assert repeat_code == 200 and repeated_admission.get("ok") is True
         assert repeated_admission.get("already_admitted") is True
         assert repeated_admission.get("proof_receipt_written") is True
@@ -2711,9 +2711,8 @@ def test_xray_generation_fence_rejects_replaced_native_incarnation(acceptance_st
     stack = acceptance_stack
     native = stack["native"]
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(stack["api"], source_ref)
     token = "incarnation-checkpoint@acceptance.invalid"
@@ -2744,10 +2743,10 @@ def test_xray_generation_fence_rejects_replaced_native_incarnation(acceptance_st
     try:
         native.restart_xray_child()
         assert native.process is not None and native.process.pid != prior_pid
-        current_incarnation = native.rpc("runtime_inspect", {"container_id": f"{native.process.pid:x}"})
+        current_incarnation = native.rpc("runtime_inspect", {"container_id": native.xray_process_id})
         assert current_incarnation.get("ok") is True, current_incarnation
         observed_incarnation = str((current_incarnation.get("details") or {}).get("stdout") or "")
-        assert observed_incarnation and observed_incarnation != expected_incarnation
+        assert observed_incarnation and hashlib.sha256(observed_incarnation.encode()).hexdigest() != expected_incarnation
     finally:
         native.release_checkpoint()
     job = await_job(stack["api"], enable)
@@ -2838,9 +2837,8 @@ def test_real_core_selection_cas_miss_reconciles_after_native_readback_without_p
     stack = acceptance_stack
     api, native, bridge = stack["api"], stack["native"], stack["provider_bridge"]
     from .test_core_provider_mihomo import (
-        _configure_provider, _enable_owned_mihomo_runtime_state, _seed_source,
+        _configure_provider, _seed_source,
     )
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     token = "selection-cas-miss@acceptance.invalid"

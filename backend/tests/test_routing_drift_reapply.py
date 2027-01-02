@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from _core_native_support import seed_native_binding
 from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
 
 import hashlib
@@ -110,7 +112,7 @@ def test_same_global_mode_runs_apply_when_core_enable_is_pending(
         }
     monkeypatch.setattr(orchestrator, "_run_pipeline_for_state", _successful_owned_apply)
     monkeypatch.setattr(
-        "fwrouter_api.services.xray_subscription_service._collect_legacy_admission_core_native_proof",
+        "fwrouter_api.services.core_native_proof.collect_core_native_proof",
         lambda: {
             "ok": True, "apply_id": "fresh-core-enable-apply",
             "manifest_hash": "synthetic-proof-hash",
@@ -162,13 +164,14 @@ def test_same_global_mode_runs_apply_when_core_enable_is_pending(
         return {
             "ok": True, "apply_id": "fresh-core-enable-apply",
             "manifest_hash": _proof_manifest_hash(proof_manifest),
+            "native_binding": seed_native_binding(monkeypatch, tmp_path, proof_manifest),
             "traffic_enforcement_guaranteed": True, "active_mode_matches_intent": True,
             "enforcement_level": "global_direct_enforced", "live_global_mode": "direct",
             "runtime_context": {"boot_id": "00000000-0000-0000-0000-000000000001", "network_namespace_inode": "123"},
         }
 
     monkeypatch.setattr(
-        "fwrouter_api.services.xray_subscription_service._collect_legacy_admission_core_native_proof",
+        "fwrouter_api.services.core_native_proof.collect_core_native_proof",
         _proof_during_owned_global_operation,
     )
 
@@ -292,17 +295,52 @@ def test_core_settlement_holds_write_fence_across_check_and_update(monkeypatch, 
     monkeypatch.setattr(core_intent, "assert_core_intent_current", assert_with_competing_writer)
     proof = {
         "ok": True, "apply_id": "settlement-lock-generation",
+        "native_binding": seed_native_binding(monkeypatch, tmp_path, proof_manifest),
         "manifest_hash": _proof_manifest_hash(proof_manifest),
         "traffic_enforcement_guaranteed": True, "active_mode_matches_intent": True,
         "enforcement_level": "global_direct_enforced", "live_global_mode": "direct",
         "runtime_context": expected_context,
     }
+    from fwrouter_api.services import native_proof
+
+    with monkeypatch.context() as patch:
+        receipt = native_proof._read_core_native_receipt()
+        patch.setattr(native_proof, "_read_core_native_receipt",
+                      lambda: {**receipt, "native_ip_semantics_sha256": "f" * 64})
+        assert not core_intent.settle_core_enable_after_proof(
+            expected_revision=revision, apply_id="settlement-lock-generation", proof=proof,
+            expected_runtime_context=expected_context,
+        )
+    assert get_module_state("core")["apply_state"] == "pending"
+    assert competing_writer_blocked == [True]
+    competing_writer_blocked.clear()
     assert core_intent.settle_core_enable_after_proof(
         expected_revision=revision, apply_id="settlement-lock-generation", proof=proof,
         expected_runtime_context=expected_context,
     )
     assert competing_writer_blocked == [True]
     assert get_module_state("core")["apply_state"] == "clean"
+
+
+def test_core_settlement_rejects_native_semantic_drift_after_proof(monkeypatch, tmp_path: Path) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    ensure_routing_global_state()
+    set_module_desired_state("core", "enabled", requested_by="pytest", run_now=False)
+    manifest = _proof_manifest("native-drift-generation")
+    binding = seed_native_binding(monkeypatch, tmp_path, manifest)
+    from fwrouter_api.services import core_native_proof, native_proof
+    with db_session() as connection:
+        revision = connection.execute(
+            "SELECT CAST(value_json AS INTEGER) FROM settings WHERE key='core.intent_revision'"
+        ).fetchone()[0]
+    assert core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
+    monkeypatch.setattr(native_proof, "read_live_nft_semantic_sha256", lambda: "c" * 64)
+    assert not core_native_proof.verified_owner_binding_current(
+        {"native_binding": binding}, "native-drift-generation", revision,
+    )
 
 
 def test_core_enable_apply_rejects_disable_reenable_aba_before_route_commit(monkeypatch, tmp_path: Path) -> None:

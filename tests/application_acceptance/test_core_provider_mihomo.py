@@ -36,23 +36,11 @@ def _configure_provider(api: str, source_ref: str, *, enabled: bool = True) -> d
     code, response = http_json(
         f"{api}/subscription/sources/{source_ref}/provider/configuration",
         method="POST",
-        payload={"enabled": enabled, "provider_id": "stealthsurf", "api_key": "acceptance-key",
+        payload={"enabled": enabled, "provider_id": "example", "api_key": "acceptance-key",
                  "resource_id": 42, "protocol": "vless", "allow_automatic_member_switch": True},
     )
     assert code == 200 and response.get("ok") is True, response
     return response["data"]["binding"]
-
-
-def _enable_owned_mihomo_runtime_state() -> None:
-    """Mark the isolated application fixture's real Mihomo child as managed."""
-    from fwrouter_api.db.connection import db_session
-
-    with db_session() as connection:
-        connection.execute(
-            """UPDATE modules SET desired_state='enabled', lifecycle_mode='managed',
-                   runtime_state='running', apply_state='clean', status_text='Owned native Mihomo acceptance child'
-               WHERE module_name='vpn'"""
-        )
 
 
 def _record_owned_probe_boundary(record_property, label: str, summary: dict) -> dict:
@@ -226,12 +214,11 @@ def test_core_subscription_provider_discovery_exclusive_intent_and_real_mihomo_c
     """Join API, persistent subscription/Core state, provider HTTP, and native Mihomo readback."""
     stack = acceptance_stack
     api, bridge, native = stack["api"], stack["provider_bridge"], stack["native"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     binding = _configure_provider(api, source_ref)
 
     # Core projection comes through the application API and the provider call
-    # crosses the real StealthSurf HTTP client into the local scripted server.
+    # crosses the example HTTP adapter into the local scripted server.
     code, projection = http_json(f"{api}/subscription")
     assert code == 200 and projection.get("ok") is True, projection
     assert projection["data"]["subscription"]["provider_managed"]["bindings"][0]["source_ref"] == source_ref
@@ -323,7 +310,6 @@ def test_provider_disabled_and_unknown_source_do_not_call_provider_or_patch(acce
 def test_confirmed_provider_failure_applies_emergency_direct_and_failed_reentry_stays_direct(acceptance_stack, record_property):
     stack = acceptance_stack
     api, bridge = stack["api"], stack["provider_bridge"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, accepted = http_json(
@@ -535,7 +521,6 @@ def test_confirmed_provider_failure_applies_emergency_direct_and_failed_reentry_
 def test_provider_patch_failure_preserves_last_good_binding_and_mihomo_apply(acceptance_stack, mode: str):
     stack = acceptance_stack
     api, bridge, native = stack["api"], stack["provider_bridge"], stack["native"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, accepted = http_json(
@@ -575,7 +560,6 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
     """A Core selector change during unlocked real handoff validation fences the older apply."""
     stack = acceptance_stack
     api, bridge = stack["api"], stack["provider_bridge"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     bridge.set_mode("normal")
@@ -681,7 +665,11 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
     assert baseline_fence.get("provenance_server_id") == logical_id, baseline_fence
     assert isinstance(baseline_fence.get("decision_id"), str) and baseline_fence["decision_id"], baseline_fence
 
-    bridge.hold_probe()
+    # Mihomo also sends background health checks to this URL during reload.
+    # Hold the actual controller result, not an arbitrary HTTP request.
+    native = stack["native"]
+    response_count = len(bridge.snapshot_probe_responses())
+    native.hold_action("mihomo_probe_result")
 
     try:
         code, accepted = http_json(
@@ -692,7 +680,10 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
         from fwrouter_api.db.connection import db_session
 
-        assert bridge.probe_entered.wait(timeout=30), "real provider handoff did not reach the HTTP probe barrier"
+        assert native.action_entered.wait(timeout=30), "provider handoff did not complete its native probe"
+        probe = native.last_mihomo_probe_result
+        assert probe and probe["logical_runtime_target"] == provider_runtime_name and probe["probe_ok"] is True
+        assert 204 in bridge.snapshot_probe_responses()[response_count:]
         active = urllib.request.urlopen("http://127.0.0.1:5200/proxies/vpn-auto", timeout=3)
         with active:
             active_at_barrier = json.loads(active.read(256 * 1024))
@@ -723,8 +714,8 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
         assert busy.get("error", {}).get("code") == "SUBSCRIPTION_OPERATION_IN_PROGRESS", busy
         assert bridge.snapshot_calls() == provider_calls_at_barrier
 
-        # This is a public Core selector request. The one held health request
-        # stays at the external HTTP boundary. exclude_active removes the
+        # Keep the older provider result pending while the public Core
+        # selector commits a new decision. exclude_active removes the
         # verified active provider root, leaving the ordinary DB/runtime
         # candidate to be checked and applied through the real Core path.
         code, switched = http_json(
@@ -733,8 +724,11 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
                      "limit": 20, "timeout_ms": 1000, "reason": "acceptance_provider_fence"},
             timeout=90,
         )
-        assert code == 200 and switched.get("ok") is True, switched
-        selector = switched.get("data", {}).get("selector", {})
+        selector = (switched.get("data") or {}).get("selector") or {}
+        assert code == 200 and switched.get("ok") is True, {
+            "http_status": code, "error_code": (switched.get("error") or {}).get("code"),
+            "selector_error": selector.get("error_code"), "outcome": selector.get("selection_outcome"),
+        }
         assert selector.get("ok") is True and selector.get("applied") is True, selector
         assert selector.get("selected_server_id") == ordinary.server_id, selector
         assert selector.get("active_after") == ordinary.server_id, selector
@@ -743,7 +737,7 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
             fence_after = read_selection_fence(connection)
         assert fence_after["revision"] > fence_before["revision"], {"before": fence_before, "after": fence_after}
     finally:
-        bridge.release_probe()
+        native.release_action()
 
     stale_job = await_core_job(api, accepted)
     assert stale_job.get("status") == "failed", stale_job
@@ -781,7 +775,6 @@ def test_provider_handoff_rejects_stale_selection_after_real_selector_wins_probe
 def test_provider_reentry_rejects_old_probe_after_real_mihomo_incarnation_change(acceptance_stack, record_property):
     stack = acceptance_stack
     api, bridge, native = stack["api"], stack["provider_bridge"], stack["native"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, enable = http_json(f"{api}/subscription/sources/{source_ref}/provider", method="POST",
@@ -855,7 +848,6 @@ def test_provider_reentry_rejects_old_probe_after_real_mihomo_incarnation_change
 def test_provider_reentry_fences_concurrent_public_exclusive_intent_change(acceptance_stack, record_property):
     stack = acceptance_stack
     api, bridge, native = stack["api"], stack["provider_bridge"], stack["native"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, enable = http_json(f"{api}/subscription/sources/{source_ref}/provider", method="POST",
@@ -979,7 +971,6 @@ def test_confirmed_recovery_typed_provider_api_errors_are_unknown_not_member_dow
 ):
     stack = acceptance_stack
     api, bridge = stack["api"], stack["provider_bridge"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     code, enable = http_json(f"{api}/subscription/sources/{source_ref}/provider", method="POST",
@@ -1030,7 +1021,6 @@ def test_confirmed_recovery_typed_provider_api_errors_are_unknown_not_member_dow
 def test_provider_status_controls_real_core_apply_and_native_mihomo_parity(acceptance_stack, mode: str, expected_job: str):
     stack = acceptance_stack
     api, bridge = stack["api"], stack["provider_bridge"]
-    _enable_owned_mihomo_runtime_state()
     source_ref = _seed_source(stack)
     _configure_provider(api, source_ref)
     bridge.set_mode(mode)

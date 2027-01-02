@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample FWRouter observations periodically
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=fw-metrics-publish.service
+
+[Install]
+WantedBy=timers.target

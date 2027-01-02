@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread
 import uuid
 
 import pytest
+from _test_support import registry_test_paths
 from fastapi.testclient import TestClient
 
 from fwrouter_api.db.connection import db_session
@@ -27,24 +26,7 @@ def _admin(capsys, args: list[str]) -> dict:
 
 
 def _clients(monkeypatch, tmp_path, capsys, *, bootstrap=False):
-    host = tmp_path / "etc" / "fwrouter"
-    host.mkdir(mode=0o700, parents=True)
-    selector = host / "presentation-client-list-verifier.json"
-    monkeypatch.setattr(registry, "SELECTOR_PATH", selector)
-    monkeypatch.setattr(registry, "REGISTRY_PATH", host / "api-clients.json")
-    monkeypatch.setattr(registry, "FENCE_PATH", host / "api-clients.required")
-    monkeypatch.setattr(registry, "PENDING_PATH", host / "api-clients.pending")
-    monkeypatch.setattr(registry, "LOCK_PATH", host / "api-clients.lock")
-    monkeypatch.setattr(registry, "_trusted_uid", os.getuid)
-    if not bootstrap:
-        legacy_token = secrets.token_hex(32)
-        selector.write_text(json.dumps({
-            "schema_version": 1, "principal": "presentation-operator",
-            "scopes": ["ui.client-list.write"],
-            "token_sha256": hashlib.sha256(legacy_token.encode("ascii")).hexdigest(),
-            "canonical_origin": "https://router.example.test",
-        }), encoding="utf-8")
-        selector.chmod(0o600)
+    host, selector, _, _ = registry_test_paths(monkeypatch, tmp_path)
     _admin(capsys, ["init", "--canonical-origin", "https://router.example.test"])
     if bootstrap:
         _admin(capsys, ["set-origin", "--expected-revision", "1", "--canonical-origin",
@@ -71,9 +53,6 @@ def _clients(monkeypatch, tmp_path, capsys, *, bootstrap=False):
         for scope in scopes:
             secret_tokens[f"{scope}:{kind}"] = token
             secret_tokens[f"record:{scope}:{kind}"] = record
-    from fwrouter_api.services import presentation_client_list_admission as presentation_admission
-    monkeypatch.setattr(presentation_admission, "VERIFIER_PATH", selector)
-    monkeypatch.setattr(presentation_admission, "_trusted_uid", os.getuid)
     _admin(capsys, ["cutover", "--expected-revision", "7" if bootstrap else "6"])
     return host, selector, secret_tokens
 
@@ -551,7 +530,9 @@ def test_secure_event_malformed_identity_snapshots_stay_unverified(
     ))
 
 
-def test_secure_event_legacy_null_and_empty_ids_remain_unverified_across_cursor(monkeypatch, tmp_path, capsys):
+def test_secure_event_generated_ids_remain_unverified_across_cursor(monkeypatch, tmp_path, capsys):
+    from fwrouter_api.services.event_history import upgrade_event_history
+
     _, _, tokens = _clients(monkeypatch, tmp_path, capsys)
     client = _client()
     details = json.dumps({
@@ -560,6 +541,7 @@ def test_secure_event_legacy_null_and_empty_ids_remain_unverified_across_cursor(
             "assurance": "credential_bound", "verified": True,
             "api_client_id": "a" * 32, "api_credential_id": "b" * 32,
             "kind": "integration", "tag_snapshot": "historic-tag",
+            "policy_revision": 1, "api_request_id": str(uuid.uuid4()),
         },
     })
     with db_session() as connection:
@@ -588,6 +570,17 @@ def test_secure_event_legacy_null_and_empty_ids_remain_unverified_across_cursor(
     assert second.status_code == 200
     assert second.json()["events"] == first.json()["events"]
     assert second.json()["next_cursor"] is None
+
+    assert upgrade_event_history()["updated"] == 2
+    migrated = client.get(
+        "/api/v2/events/secure/recent?limit=2&category=audit",
+        headers=_headers(tokens["events.read:integration"]),
+    )
+    assert migrated.status_code == 200
+    events = migrated.json()["events"]
+    assert len({uuid.UUID(event["event_id"]) for event in events}) == 2
+    assert all(event["identity"] == {"assurance": "unverified"} for event in events)
+    assert all("api_request_id" not in event for event in events)
 
 
 def test_secure_event_registry_failures_and_revocation_drain_admitted_read(monkeypatch, tmp_path, capsys):
@@ -670,3 +663,128 @@ def test_secure_event_registry_failures_and_revocation_drain_admitted_read(monke
         revoker.join(timeout=4)
         assert revoked.is_set()
     assert client.get(request_url, headers=_headers(token)).status_code == 401
+
+
+def test_registry_rate_limit_shared_across_scopes_and_rolls_over(monkeypatch, tmp_path, capsys):
+    _, _, tokens = _clients(monkeypatch, tmp_path, capsys)
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    now = [119.0]
+    monkeypatch.setattr(registry, "_rate_clock", lambda: now[0])
+    monkeypatch.setenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", "1")
+    client = _client()
+    events = "/api/v2/events/secure/recent"
+    settings = "/api/v2/ui/settings/client-list"
+    shared = tokens["events.read:integration"]
+    headers = _headers(shared)
+    etag = client.get(settings).headers["etag"]
+    current = client.get(settings).json()["data"]["client_list"]["show_inactive"]
+
+    assert client.get(events, headers=_headers("f" * 64)).status_code == 401
+    assert client.get(events, headers=_headers(tokens["ui.client-list.write:cli"])).status_code == 403
+    assert client.get(events, headers=_headers(shared, origin="https://router.example.test")).status_code == 403
+    assert client.get(events, headers=headers).status_code == 200
+    denied = client.patch(settings, json={"show_inactive": not current},
+                          headers={**headers, "If-Match": etag})
+    assert denied.status_code == 429
+    assert "API_CLIENT_RATE_LIMITED" in denied.text and shared not in denied.text
+    assert client.get(events, headers=_headers(tokens["events.read:cli"])).status_code == 200
+
+    display = "/api/v2/ui/settings/display"
+    for payload in ({"json": {"show_inactive": not current}}, {"content": b"{"}):
+        denied = client.put(display, **payload, headers={**headers, "Content-Type": "application/json"})
+        assert denied.status_code == 429
+        assert denied.json()["error"]["code"] == "API_CLIENT_RATE_LIMITED"
+    assert client.get(settings).headers["etag"] == etag
+
+    now[0] = 120.0
+    changed = client.patch(settings, json={"show_inactive": not current},
+                           headers={**headers, "If-Match": etag})
+    assert changed.status_code == 200, changed.text
+    denied = client.get(events, headers=headers)
+    assert denied.status_code == 429
+    assert "API_CLIENT_RATE_LIMITED" in denied.text and shared not in denied.text
+
+
+def test_registry_rate_limit_default_and_invalid_config(monkeypatch, tmp_path, capsys):
+    _, _, tokens = _clients(monkeypatch, tmp_path, capsys)
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    key = "FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE"
+    monkeypatch.delenv(key, raising=False)
+    client = _client()
+    path = "/api/v2/events/secure/recent"
+    headers = _headers(tokens["events.read:integration"])
+    monkeypatch.setattr(registry, "_rate_clock", lambda: 10.0)
+    owner = tokens["record:events.read:integration"]["client_id"]
+    for _ in range(119):
+        registry.admit_client_request(owner)
+    assert client.get(path, headers=headers).status_code == 200
+    assert client.get(path, headers=headers).status_code == 429
+    assert client.get(path, headers=_headers(tokens["events.read:cli"])).status_code == 200
+    assert registry._RATE_COUNTS[owner] == 120
+    before = registry._RATE_COUNTS.copy()
+    for value in ("", "0", "-1", " 1", "01", "1.0", "100001", "9" * 1000, "١"):
+        monkeypatch.setenv(key, value)
+        response = client.get(path, headers=headers)
+        assert response.status_code == 503
+        assert "EVENTS_AUTH_CONFIG_UNAVAILABLE" in response.text
+    assert registry._RATE_COUNTS == before
+
+
+def test_registered_client_keeps_budget_across_credential_rotation(monkeypatch, tmp_path, capsys):
+    host, _, tokens = _clients(monkeypatch, tmp_path, capsys)
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    now = [59.0]
+    monkeypatch.setattr(registry, "_rate_clock", lambda: now[0])
+    monkeypatch.setenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", "1")
+    client = _client()
+    path = "/api/v2/events/secure/recent"
+    owner = tokens["record:events.read:integration"]["client_id"]
+    assert client.get(path, headers=_headers(tokens["events.read:integration"])).status_code == 200
+    rotated = host / "rotated.token"
+    _admin(capsys, ["rotate", owner, "--expected-revision", "6", "--secret-file", str(rotated)])
+    headers = _headers(rotated.read_text(encoding="ascii").strip())
+    assert client.get(path, headers=headers).status_code == 429
+    now[0] = 60.0
+    assert client.get(path, headers=headers).status_code == 200
+
+
+def test_parallel_admissions_share_one_bounded_client_budget(monkeypatch):
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    monkeypatch.setattr(registry, "_rate_clock", lambda: 10.0)
+    monkeypatch.delenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", raising=False)
+
+    def admit(owner):
+        try:
+            registry.admit_client_request(owner)
+        except registry.RegistryError as error:
+            return error.code
+        return "accepted"
+
+    owners = ["a" * 32, "b" * 32] * 130
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(admit, owners))
+    for group in (results[::2], results[1::2]):
+        assert group.count("accepted") == 120
+        assert group.count("API_CLIENT_RATE_LIMITED") == 10
+
+
+def test_client_churn_does_not_evict_an_exhausted_budget(monkeypatch):
+    monkeypatch.setattr(registry, "_RATE_WINDOW", None)
+    monkeypatch.setattr(registry, "_RATE_COUNTS", {})
+    now = [59.0]
+    monkeypatch.setattr(registry, "_rate_clock", lambda: now[0])
+    monkeypatch.setenv("FWROUTER_API_CLIENT_REQUESTS_PER_MINUTE", "1")
+    for index in range(registry.MAX_CLIENTS):
+        registry.admit_client_request(f"{index:032x}")
+    extra = f"{registry.MAX_CLIENTS:032x}"
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_RATE_CONFIG_UNAVAILABLE"):
+        registry.admit_client_request(extra)
+    with pytest.raises(registry.RegistryError, match="API_CLIENT_RATE_LIMITED"):
+        registry.admit_client_request("0" * 32)
+    now[0] = 60.0
+    registry.admit_client_request(extra)
+    assert registry._RATE_COUNTS == {extra: 1}

@@ -25,6 +25,67 @@ def _configure_env(monkeypatch, tmp_path: Path) -> None:
     get_settings.cache_clear()
 
 
+def test_traffic_history_cleanup_preserves_live_baselines_and_cutoff_month(monkeypatch, tmp_path):
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    monkeypatch.setattr("fwrouter_api.services.traffic._retention_cutoff_month", lambda: "2025-01")
+    with db_session() as connection:
+        connection.executemany(
+            "INSERT INTO subjects(subject_id, subject_type, stable_key, desired_mode, is_active, is_deleted) "
+            "VALUES (?, 'lan', ?, 'global', ?, ?)",
+            [("live", "live", 1, 0), ("removed", "removed", 0, 0), ("deleted", "deleted", 0, 1)],
+        )
+        connection.executemany(
+            "INSERT INTO traffic_monthly(subject_id, period_month, direct_rx_bytes) VALUES ('live', ?, ?)",
+            [("2024-12", 11), ("2025-01", 23), ("2025-12", 41)],
+        )
+        connection.executemany(
+            "INSERT INTO traffic_counter_snapshots(counter_key, subject_id, path, rx_bytes, collected_at) "
+            "VALUES (?, ?, 'direct', ?, ?)",
+            [
+                ("old", "live", 7, "2024-12-01 01:00:00"),
+                ("fresh", "live", 13, "2025-12-01 01:00:00"),
+                ("detached", "removed", 17, "2024-12-01 01:00:00"),
+                ("soft-deleted", "deleted", 19, "2025-12-01 01:00:00"),
+            ],
+        )
+        connection.execute("DELETE FROM subjects WHERE subject_id='removed'")
+
+    def saved_rows():
+        with db_session() as connection:
+            monthly = connection.execute("SELECT * FROM traffic_monthly").fetchall()
+            snapshots = connection.execute("SELECT * FROM traffic_counter_snapshots").fetchall()
+        return (
+            {row["period_month"]: dict(row) for row in monthly},
+            {row["counter_key"]: dict(row) for row in snapshots},
+        )
+
+    months, counters = saved_rows()
+    assert counters["detached"]["subject_id"] is None
+    assert sum(row["direct_rx_bytes"] for row in months.values()) == 75
+    assert sum(row["rx_bytes"] for row in counters.values()) == 56
+    preview = maintenance_service.cleanup_traffic_history(dry_run=True)
+    assert [row["period_month"] for row in preview["candidates"]] == ["2024-12"]
+    assert {row["counter_key"] for row in preview["invalid_snapshot_candidates"]} == {"detached", "soft-deleted"}
+    assert preview["deleted_count"] == preview["deleted_invalid_snapshots_count"] == 0
+    assert saved_rows() == (months, counters)
+
+    result = maintenance_service.cleanup_traffic_history(dry_run=False)
+    assert result["deleted_count"] == 1
+    assert result["deleted_invalid_snapshots_count"] == 2
+    # Age limits monthly aggregates, not counter baselines for a surviving subject.
+    retained = saved_rows()
+    assert retained == (
+        {key: months[key] for key in ("2025-01", "2025-12")},
+        {key: counters[key] for key in ("old", "fresh")},
+    )
+    assert sum(row["direct_rx_bytes"] for row in retained[0].values()) == 64
+    assert sum(row["rx_bytes"] for row in retained[1].values()) == 20
+    repeated = maintenance_service.cleanup_traffic_history(dry_run=False)
+    assert repeated["deleted_count"] == repeated["deleted_invalid_snapshots_count"] == 0
+    assert saved_rows() == retained
+
+
 def test_operational_log_retention_holds_audit_security_unknown_and_malformed_rows(
     monkeypatch, tmp_path: Path,
 ) -> None:
@@ -362,7 +423,7 @@ def test_control_plane_maintenance_compacts_jobs_and_cleans_apply_versions(
     assert compacted_payload["summary"]["stage"] == "legacy"
 
 
-def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows(
+def test_control_plane_maintenance_soft_deletes_xray_subscription_shadows(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -406,13 +467,25 @@ def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows
             ],
         )
 
+        connection.executemany(
+            """INSERT INTO subjects (
+                   subject_id, subject_type, subject_role, implementation_kind, stable_key,
+                   display_name, desired_mode, runtime_state, is_active, metadata_json
+               ) VALUES (?, 'explicit_external_client', ?, 'xray', ?, 'fixture', 'enabled', 'inactive', 0, ?)""",
+            [
+                ("broken", "vless_client", "broken", "{truncated"),
+                ("unrelated", "unknown", "unrelated", '{"detail":{"email":"stepan@fwrouter.local"}}'),
+            ],
+        )
+
     dry_run = run_control_plane_maintenance(dry_run=True)
-    assert dry_run["xray_legacy_shadows"]["candidates_count"] == 1
-    assert dry_run["xray_legacy_shadows"]["soft_deleted_count"] == 0
+    assert dry_run["xray_subscription_shadows"]["candidates_count"] == 1
+    assert dry_run["xray_subscription_shadows"]["soft_deleted_count"] == 0
+    assert [row["subject_id"] for row in dry_run["xray_subscription_shadows"]["candidates"]] == ["xray:legacy-stepan"]
 
     result = run_control_plane_maintenance(dry_run=False)
-    assert result["xray_legacy_shadows"]["candidates_count"] == 1
-    assert result["xray_legacy_shadows"]["soft_deleted_count"] == 1
+    assert result["xray_subscription_shadows"]["candidates_count"] == 1
+    assert result["xray_subscription_shadows"]["soft_deleted_count"] == 1
 
     with db_session() as connection:
         rows = connection.execute(
@@ -436,7 +509,7 @@ def test_control_plane_maintenance_soft_deletes_xray_legacy_subscription_shadows
     assert by_subject["xray:portal"]["is_deleted"] == 0
 
     metadata = json.loads(by_subject["xray:legacy-stepan"]["metadata_json"])
-    assert metadata["cleanup"]["reason"] == "xray_legacy_subscription_shadow"
+    assert metadata["cleanup"]["reason"] == "xray_subscription_shadow"
 
 
 def test_maintenance_cleanup_cli_emits_compact_one_line_summary(monkeypatch, capsys) -> None:

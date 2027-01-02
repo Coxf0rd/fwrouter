@@ -798,7 +798,8 @@ class EvidenceBundleTests(unittest.TestCase):
             self.assertIn('Active host SKIPs (host qualification remains NOT_VERIFIED): host_environment_unavailable (1)', rendered)
             self.assertIn('PASS 3; FAIL 0; SKIP 16', rendered)
             self.assertIn('Actual executed PASS+FAIL case executions (SKIP excluded): **3**', rendered)
-            self.assertIn('Discovered suite files (manifest): **217**', rendered)
+            expected_discovered_suites = len(bundle.gate.load_manifest()['test_files'])
+            self.assertIn(f'Discovered suite files (manifest): **{expected_discovered_suites}**', rendered)
             self.assertIn('Open this run and its job logs', rendered)
             self.assertLess(len(rendered.encode()), 16 * 1024)
 

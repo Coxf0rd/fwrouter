@@ -284,9 +284,9 @@ def test_external_collector_warning_summary_is_localized() -> None:
         "event_type": "external_collector_failed",
         "message": "External connection collector failed.",
         "details": {
-            "connection_id": "external-network-tailscale",
+            "connection_id": "external-network-mesh",
             "error_code": "EXTERNAL_COLLECTOR_FAILED",
-            "error_message": "failed to connect to local tailscaled",
+            "error_message": "failed to connect to local meshd",
         },
     }
 

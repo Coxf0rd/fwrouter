@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
+import subprocess
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,9 +12,14 @@ from typing import Any
 
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptResult, ScriptRunnerError
 from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
+from fwrouter_api.adapters.xray_common import xray_writer_guarded
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.artifacts import decode_artifact_json
 from fwrouter_api.services.external_ingress import external_ingress_clients_from_script_result
+from fwrouter_api.services.external_source_observations import (
+    enabled_ingress_connections, external_subject_id, ingress_probe_enabled, provider_address,
+)
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
 from fwrouter_api.services.subject_taxonomy import (
     EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
@@ -18,6 +27,9 @@ from fwrouter_api.services.subject_taxonomy import (
     EXTERNAL_INGRESS_SUBJECT_TYPES,
     external_ingress_contract,
     normalize_subject_type,
+    SUBJECT_ROLE_BY_TYPE,
+    subject_slug,
+    stored_subject_types_for_filter,
 )
 
 
@@ -44,14 +56,6 @@ INACTIVE_RUNTIME_BY_TYPE = {
     "docker": "missing",
     "host": "missing",
     "fwrouter": "missing",
-}
-SUBJECT_ROLE_BY_TYPE = {
-    "lan": "lan_client",
-    EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: "external_network_source",
-    EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: "vless_client",
-    "docker": "docker_runtime",
-    "host": "host_runtime",
-    "fwrouter": "router_core",
 }
 
 
@@ -90,76 +94,66 @@ def _subject_role(subject_type: str) -> str:
     return SUBJECT_ROLE_BY_TYPE.get(normalize_subject_type(subject_type), "unknown")
 
 
-def _safe_slug(value: str) -> str:
-    return "".join(character.lower() if character.isalnum() else "-" for character in value).strip("-")
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        parsed: dict[str, Any] = {}
-        for chunk in value.split(","):
-            item = chunk.strip()
-            if not item or "=" not in item:
-                continue
-            try:
-                key, raw_value = item.split("=", 1)
-                parsed[key.strip()] = raw_value.strip()
-            except ValueError:
-                continue
-        return parsed
-    return {"value": value}
-
-
-def _load_json_lines(stdout: str) -> list[dict[str, Any]]:
+def _docker_snapshot(stdout: str) -> list[dict[str, Any]]:
+    """Only a complete, unambiguous snapshot can retire a saved Docker subject."""
     items: list[dict[str, Any]] = []
+    identities: set[str] = set()
     for line in stdout.splitlines():
-        raw = line.strip()
-        if not raw:
+        if not line.strip():
             continue
-        try:
-            loaded = json.loads(raw)
-            if isinstance(loaded, dict):
-                items.append(loaded)
-        except json.JSONDecodeError:
-            continue
+        item = decode_artifact_json(line)
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Docker record")
+        container_id = item.get("ID") or item.get("Id")
+        inspect = item.get("Inspect")
+        full_id = inspect.get("Id") if isinstance(inspect, dict) else None
+        if (not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{12,64}", container_id)
+                or not isinstance(full_id, str) or not re.fullmatch(r"[a-f0-9]{64}", full_id)
+                or not full_id.startswith(container_id)):
+            raise ValueError("Incomplete Docker inspect")
+        identity = _docker_subject_id(item)
+        if identity in identities:
+            raise ValueError("Ambiguous Docker identity")
+        identities.add(identity)
+        items.append(item)
     return items
 
 
+def _compose_identity(item: dict[str, Any]) -> tuple[str, str]:
+    labels = item.get("Labels")
+    if not isinstance(labels, dict):
+        raise ValueError("Missing inspected Docker labels")
+    project = labels.get("com.docker.compose.project", "")
+    service = labels.get("com.docker.compose.service", "")
+    if not isinstance(project, str) or not isinstance(service, str):
+        raise ValueError("Invalid Docker Compose labels")
+    project, service = project.strip(), service.strip()
+    if (project or service) and not (subject_slug(project) and subject_slug(service)):
+        raise ValueError("Incomplete Docker Compose identity")
+    return project, service
+
+
 def _docker_subject_id(item: dict[str, Any]) -> str:
-    labels = _as_dict(item.get("Labels") or item.get("Label") or {})
-    project = str(
-        labels.get("com.docker.compose.project")
-        or item.get("Project")
-        or item.get("ComposeProject")
-        or ""
-    ).strip()
-    service = str(
-        labels.get("com.docker.compose.service")
-        or item.get("Service")
-        or item.get("ComposeService")
-        or ""
-    ).strip()
+    project, service = _compose_identity(item)
     container_name = str(item.get("Names") or item.get("Name") or item.get("container_name") or "").strip()
     if project and service:
-        return f"docker:{_safe_slug(project)}:{_safe_slug(service)}"
-    stable = container_name or str(item.get("ID") or item.get("Id") or "container")
-    return f"docker:{_safe_slug(stable)}"
+        return f"docker:{subject_slug(project)}:{subject_slug(service)}"
+    stable = subject_slug(container_name) if container_name else item["Inspect"]["Id"]
+    if not stable:
+        raise ValueError("Invalid Docker container name")
+    return f"docker:{stable}"
 
 
 def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    rows = _load_json_lines(result.stdout)
+    rows = _docker_snapshot(result.stdout)
     records: list[SubjectInventoryRecord] = []
 
     for item in rows:
         if not isinstance(item, dict):
             continue
-        labels = _as_dict(item.get("Labels") or item.get("Label") or {})
-        project = str(labels.get("com.docker.compose.project") or item.get("Project") or "").strip()
-        service = str(labels.get("com.docker.compose.service") or item.get("Service") or "").strip()
-        container_name = str(item.get("Names") or item.get("Name") or "").strip()
-        container_id = str(item.get("ID") or item.get("Id") or "").strip()
+        project, service = _compose_identity(item)
+        container_name = str(item.get("Names") or item.get("Name") or item.get("container_name") or "").strip()
+        container_id = item["Inspect"]["Id"]
         image_name = str(item.get("Image") or item.get("ImageName") or "").strip()
         display_name = service or container_name or image_name or container_id or "docker-service"
         stable_key = _docker_subject_id(item)
@@ -198,32 +192,49 @@ def _extract_docker_records(result: ScriptResult) -> tuple[list[SubjectInventory
     return records, {"script_id": result.script_id, "rows_count": len(rows)}
 
 
-def _discover_lan_records() -> list[SubjectInventoryRecord]:
-    """Parse dnsmasq.leases to discover LAN clients."""
-    leases_path = Path("/var/lib/misc/dnsmasq.leases")
-    if not leases_path.exists():
-        return []
+def _discover_lan_records() -> tuple[list[SubjectInventoryRecord], bool]:
+    """Read MAC-keyed DHCPv4 leases and report whether the snapshot can prove absence."""
+    import re
+    from ipaddress import IPv4Address
 
+    hex_id = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})*", re.IGNORECASE)
+    hw_address = re.compile(
+        r"(?:[0-9a-f]{2}(?::[0-9a-f]{2}){5}|[0-9a-f]{2}-[0-9a-f]{2}(?::[0-9a-f]{2})*)"
+    )
+    leases_path = Path("/var/lib/misc/dnsmasq.leases")
     records: list[SubjectInventoryRecord] = []
+    complete = True
     try:
-        content = leases_path.read_text(encoding="utf-8")
-        for line in content.splitlines():
+        content = leases_path.read_text(encoding="utf-8", errors="surrogateescape")
+        complete = not content or content.endswith("\n") or not content.strip()
+        for line in content.split("\n"):
             parts = line.split()
-            if len(parts) < 4:
+            if not parts:
                 continue
-            # expiry mac ip hostname client_id
-            mac = parts[1].strip().lower()
-            ip = parts[2].strip()
-            hostname = parts[3].strip()
-            
+            if len(parts) == 2 and parts[0] == "duid" and hex_id.fullmatch(parts[1]):
+                continue  # Server DUID is metadata, not a lease.
+            if len(parts) != 5:
+                complete = False
+                continue
+            expiry, hardware_address, ip, hostname, client_id = parts
+            mac = hardware_address.lower()
+            if (
+                not (expiry.isascii() and expiry.isdecimal())
+                or not hw_address.fullmatch(mac)
+                or not hostname.isprintable()
+                or (client_id != "*" and not hex_id.fullmatch(client_id))
+            ):
+                complete = False
+                continue
+            try:
+                IPv4Address(ip)
+            except ValueError:
+                complete = False
+                continue
             if hostname == "*":
                 hostname = ""
 
-            stable = mac or ip or hostname
-            if not stable:
-                continue
-            
-            subject_id = f"lan:{_safe_slug(stable)}"
+            subject_id = f"lan:{subject_slug(mac)}"
             records.append(
                 SubjectInventoryRecord(
                     subject_id=subject_id,
@@ -244,9 +255,9 @@ def _discover_lan_records() -> list[SubjectInventoryRecord]:
                     },
                 )
             )
-    except Exception:
-        pass
-    return records
+    except (OSError, UnicodeError):
+        complete = False
+    return records, complete
 
 
 def _structured_lan_records(items: list[dict[str, Any]]) -> list[SubjectInventoryRecord]:
@@ -260,7 +271,7 @@ def _structured_lan_records(items: list[dict[str, Any]]) -> list[SubjectInventor
         stable = mac or ip or hostname
         if not stable:
             continue
-        subject_id = f"lan:{_safe_slug(stable)}"
+        subject_id = f"lan:{subject_slug(stable)}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -303,15 +314,22 @@ def _external_ingress_records(
         item_connection_id = str(item.get("connection_id") or connection_id or "").strip()
         if not item_connection_id:
             continue
-        subject_id_prefix = str(item.get("subject_id_prefix") or f"{item_connection_id}:")
         node_id = str(item.get("provider_node_id") or item.get("node_id") or item.get("id") or "").strip()
-        provider_ip = str(item.get("ip_address") or item.get("tailscale_ip") or item.get("ip") or "").strip()
+        raw_ip = item.get("ip_address") or item.get(str(contract["identity_kind"])) or item.get("ip")
+        try:
+            provider_ip = provider_address(raw_ip) if raw_ip else ""
+        except ValueError:
+            continue
         hostname = str(item.get("hostname") or item.get("display_name") or item.get("name") or "").strip()
         stable = str(item.get("stable_key") or node_id or provider_ip or hostname).strip()
         if not stable:
             continue
-        subject_id = f"{subject_id_prefix}{_safe_slug(stable)}"
-        online = bool(item.get("online", True))
+        subject_id = external_subject_id(item_connection_id, stable)
+        if not subject_id:
+            continue
+        online = item.get("online", True)
+        if not isinstance(online, bool):
+            continue
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -326,11 +344,12 @@ def _external_ingress_records(
                     "source": item.get("source") or provider,
                     "provider": provider,
                     "connection_id": item_connection_id or None,
-                    "routing_hint": bool(item.get("routing_hint")),
+                    "routing_hint": item.get("routing_hint") is True,
                     "import_reason": item.get("import_reason"),
                     "collected_at": _utc_timestamp(),
                 },
                 detail={
+                    "stable_key": stable,
                     "node_id": node_id or None,
                     "provider_node_id": node_id or None,
                     "provider_ip": provider_ip or None,
@@ -356,7 +375,11 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
         stable = unit or process_name
         if not stable:
             continue
-        subject_id = "host:ssh" if unit == "ssh.service" else f"host:{_safe_slug(stable)}"
+        slug = subject_slug(stable)
+        if not slug or (slug == "ssh" and unit != "ssh.service"):
+            # Process labels must not overwrite the built-in management service.
+            continue
+        subject_id = "host:ssh" if unit == "ssh.service" else f"host:{slug}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -381,13 +404,23 @@ def _structured_host_records(items: list[dict[str, Any]]) -> list[SubjectInvento
     return records
 
 
-def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
-    try:
-        payload = json.loads(result.stdout) if result.stdout.strip() else []
-    except json.JSONDecodeError:
-        payload = []
-    items = payload if isinstance(payload, list) else [payload] if isinstance(payload, dict) else []
-    records = _structured_host_records([item for item in items if isinstance(item, dict)])
+def _extract_host_records(
+    result: ScriptResult,
+    *,
+    allow_empty_inventory: bool = False,
+) -> tuple[list[SubjectInventoryRecord], dict[str, Any]]:
+    payload = (
+        []
+        if allow_empty_inventory and not str(result.stdout or "").strip()
+        else decode_artifact_json(result.stdout)
+    )
+    items = [payload] if isinstance(payload, dict) else payload
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError("Invalid host inventory")
+    records = _structured_host_records(items)
+    if (len(records) != len(items) or len({record.subject_id for record in records}) != len(records)
+            or any(type(item.get("is_active", True)) is not bool for item in items)):
+        raise ValueError("Ambiguous host inventory")
     return records, {
         "source": "host_services",
         "services_count": len(records),
@@ -397,10 +430,15 @@ def _extract_host_records(result: ScriptResult) -> tuple[list[SubjectInventoryRe
 def _xray_records() -> list[SubjectInventoryRecord]:
     records: list[SubjectInventoryRecord] = []
     clients = DEFAULT_XRAY_ADAPTER.list_clients()
-
+    identities: set[str] = set()
     for client in clients:
-        stable_identity = client.client_uuid or client.client_id
-        subject_id = f"xray:{_safe_slug(stable_identity)}"
+        stable_identity = client.client_uuid
+        slug = subject_slug(stable_identity) if isinstance(stable_identity, str) else ""
+        if (not slug or slug in identities or type(client.enabled) is not bool
+                or not isinstance(client.client_id, str) or not client.client_id.strip()):
+            raise ValueError("Ambiguous Xray inventory")
+        identities.add(slug)
+        subject_id = f"xray:{slug}"
         records.append(
             SubjectInventoryRecord(
                 subject_id=subject_id,
@@ -431,8 +469,115 @@ def _xray_records() -> list[SubjectInventoryRecord]:
     return records
 
 
-def _upsert_subject(record: SubjectInventoryRecord) -> None:
+class ExternalSubjectConnectionAssignmentError(ValueError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@xray_writer_guarded
+def assign_external_subject_connection(
+    subject_id: str, connection_id: str, stable_key: str | None = None,
+) -> dict[str, Any]:
+    from fwrouter_api.services.external_connections_registry import _get_external_connection, ingress_owner_kind
+    from fwrouter_api.services.ui_display_settings_common import _slugify_system_id
+    from fwrouter_api.services.system_subject_migration import move_external_subject_identity
+    from fwrouter_api.services.subscription import _subscription_inventory_checkpoint_write_gate
+
+    if not connection_id or _slugify_system_id(connection_id) != connection_id:
+        raise ExternalSubjectConnectionAssignmentError("EXTERNAL_CONNECTION_ID_INVALID")
+    gate = _subscription_inventory_checkpoint_write_gate()
+    if gate.get("ok") is not True:
+        raise ExternalSubjectConnectionAssignmentError(str(gate.get("error_code") or "XRAY_GENERATION_RECOVERY_REQUIRED"))
     with db_session() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        owner = _get_external_connection(connection, connection_id)
+        if not owner or owner.get("connection_type") != "external_network_source":
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_NETWORK_SOURCE_NOT_FOUND")
+        row = connection.execute(
+            """SELECT subject_type, implementation_kind, stable_key, metadata_json FROM subjects
+               WHERE subject_id=? AND is_deleted=0""", (subject_id,),
+        ).fetchone()
+        if row is None:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_NOT_FOUND")
+        if row["subject_type"] != EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_TYPE_UNSUPPORTED")
+        if ingress_owner_kind(owner) != row["implementation_kind"]:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_IMPLEMENTATION_MISMATCH")
+        try:
+            metadata = decode_artifact_json(row["metadata_json"] or "{}")
+        except ValueError as exc:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_METADATA_INVALID") from exc
+        if not isinstance(metadata, dict):
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_METADATA_INVALID")
+        current = _slugify_system_id(metadata.get("connection_id"))
+        if current and current != connection_id:
+            previous = _get_external_connection(connection, current)
+            if ingress_owner_kind(previous) == row["implementation_kind"]:
+                raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_CONNECTION_CONFLICT")
+        provider = str(owner["runtime_type"]).strip().lower()
+        detail = metadata.get("detail") if isinstance(metadata.get("detail"), dict) else {}
+        source = detail.get("source") if isinstance(detail.get("source"), dict) else {}
+        previous_provider = str(metadata.get("provider") or source.get("provider") or "").strip().lower()
+        if previous_provider and previous_provider != provider:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_PROVIDER_MISMATCH")
+        known = str(detail.get("stable_key") or source.get("stable_key")
+                    or detail.get("provider_node_id") or detail.get("node_id") or "").strip()
+        if not known and row["stable_key"] != subject_id:
+            known = row["stable_key"]
+        if stable_key and known and stable_key.strip() != known:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_CONFLICT")
+        key = known or (stable_key or "").strip()
+        new_id = external_subject_id(connection_id, key)
+        if not new_id:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_REQUIRED")
+        if current == connection_id and subject_id.startswith(connection_id + ":") and subject_id != new_id:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_STABLE_KEY_CONFLICT")
+        metadata.update(connection_id=connection_id, provider=provider, detail={**detail, "stable_key": key})
+        try:
+            move_external_subject_identity(connection, subject_id, new_id)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            raise ExternalSubjectConnectionAssignmentError("EXTERNAL_SUBJECT_IDENTITY_CONFLICT") from exc
+        connection.execute(
+            "UPDATE subjects SET metadata_json=json(?), updated_at=CURRENT_TIMESTAMP WHERE subject_id=?",
+            (_json_dumps(metadata), new_id),
+        )
+    from fwrouter_api.services.subjects import get_subject
+
+    return get_subject(new_id) or {}
+
+
+def _upsert_subject(record: SubjectInventoryRecord, *, transaction: sqlite3.Connection | None = None) -> bool:
+    with nullcontext(transaction) if transaction is not None else db_session() as connection:
+        if transaction is None:
+            connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            "SELECT subject_type, implementation_kind, metadata_json FROM subjects WHERE subject_id = ?",
+            (record.subject_id,),
+        ).fetchone()
+        if existing is not None:
+            incoming_kind = record.implementation_kind or record.subject_type
+            if (
+                str(existing["subject_type"] or "") != record.subject_type
+                or str(existing["implementation_kind"] or "") != incoming_kind
+            ):
+                return False
+            if record.subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES:
+                try:
+                    existing_metadata = decode_artifact_json(existing["metadata_json"] or "{}")
+                except ValueError:
+                    return False
+                if not isinstance(existing_metadata, dict):
+                    return False
+                existing_connection_id = str(existing_metadata.get("connection_id") or "").strip()
+                # Two raw node IDs can normalize to the same subject ID.
+                detail = existing_metadata.get("detail")
+                prior = detail.get("stable_key") if isinstance(detail, dict) else None
+                if prior and prior != record.detail.get("stable_key"):
+                    return False
+                incoming_connection_id = str(record.metadata.get("connection_id") or "").strip()
+                if not incoming_connection_id or existing_connection_id != incoming_connection_id:
+                    return False
         connection.execute(
             """
             INSERT INTO subjects (
@@ -496,7 +641,7 @@ def _upsert_subject(record: SubjectInventoryRecord) -> None:
 
         table_name = DETAIL_TABLE_BY_TYPE.get(record.subject_type)
         if table_name is None:
-            return
+            return True
         detail = dict(record.detail)
         detail["subject_id"] = record.subject_id
         columns = ", ".join(detail.keys())
@@ -514,6 +659,7 @@ def _upsert_subject(record: SubjectInventoryRecord) -> None:
             """,
             tuple(_sql_value(value) for value in detail.values()),
         )
+    return True
 
 
 def _mark_missing_subjects(
@@ -521,22 +667,15 @@ def _mark_missing_subjects(
     seen_subject_ids: set[str],
     *,
     connection_id: str | None = None,
+    transaction: sqlite3.Connection | None = None,
 ) -> int:
     runtime_state = INACTIVE_RUNTIME_BY_TYPE[subject_type]
     scoped_connection_id = str(connection_id or "").strip()
-    subject_types = {
-        EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE: (
-            EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,
-            "tailscale",
-            "tailscale_node",
-        ),
-        EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE: (
-            EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE,
-            "xray",
-        ),
-    }.get(subject_type, (subject_type,))
+    if subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES and not scoped_connection_id:
+        return 0
+    subject_types = stored_subject_types_for_filter(subject_type)
     subject_type_placeholders = ", ".join("?" for _ in subject_types)
-    with db_session() as connection:
+    with nullcontext(transaction) if transaction is not None else db_session() as connection:
         if seen_subject_ids:
             placeholders = ", ".join("?" for _ in seen_subject_ids)
             query = f"""
@@ -570,69 +709,14 @@ def _mark_missing_subjects(
             """
             params = [runtime_state, *subject_types]
 
+        if subject_type == "lan":
+            # Structured observations are not an exhaustive lease snapshot.
+            query += " AND json_extract(metadata_json, '$.source') = 'dnsmasq_leases'"
         if scoped_connection_id:
             query += " AND json_extract(metadata_json, '$.connection_id') = ?"
             params.append(scoped_connection_id)
 
         return connection.execute(query, tuple(params)).rowcount
-
-
-def _tombstone_legacy_docker_subjects(records: list[SubjectInventoryRecord]) -> int:
-    legacy_ids: set[str] = set()
-    current_ids: set[str] = {record.subject_id for record in records}
-    for record in records:
-        project = str(record.detail.get("compose_project") or "").strip()
-        service = str(record.detail.get("compose_service") or "").strip()
-        if not project or not service:
-            continue
-        legacy_id = f"docker:{_safe_slug(project)}-{_safe_slug(service)}"
-        if legacy_id != record.subject_id and legacy_id not in current_ids:
-            legacy_ids.add(legacy_id)
-
-    if not legacy_ids:
-        return 0
-
-    with db_session() as connection:
-        placeholders = ", ".join("?" for _ in legacy_ids)
-        return connection.execute(
-            f"""
-            UPDATE subjects
-            SET
-                is_deleted = 1,
-                is_active = 0,
-                runtime_state = 'missing',
-                deleted_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE subject_type = 'docker'
-              AND is_deleted = 0
-              AND is_active = 0
-              AND subject_id IN ({placeholders})
-            """,
-            tuple(legacy_ids),
-        ).rowcount
-
-
-def _tombstone_legacy_host_subjects(records: list[SubjectInventoryRecord]) -> int:
-    subject_ids = {record.subject_id for record in records}
-    if "host:ssh" not in subject_ids:
-        return 0
-
-    with db_session() as connection:
-        return connection.execute(
-            """
-            UPDATE subjects
-            SET
-                is_deleted = 1,
-                is_active = 0,
-                runtime_state = 'missing',
-                deleted_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE subject_type = 'host'
-              AND subject_id = 'host:ssh-service'
-              AND is_deleted = 0
-              AND is_active = 0
-            """
-        ).rowcount
 
 
 def _tombstone_missing_system_subjects(subject_type: str, grace_seconds: int) -> int:
@@ -663,26 +747,45 @@ def _run_script(script_id: str, extra_args: list[str] | None = None) -> ScriptRe
     return DEFAULT_SCRIPT_RUNNER.run(script_id, extra_args=extra_args)
 
 
-def _external_ingress_connections_for_requested_providers(
-    providers: set[str],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    if not providers:
-        return [], set()
+def _verified_external_inventory_records(
+    provider: str,
+    result: ScriptResult,
+    contract: dict[str, Any],
+    clients: list[dict[str, Any]],
+    connection_id: str,
+    *,
+    include_all_peers: bool,
+) -> tuple[list[SubjectInventoryRecord], bool]:
+    from collections import Counter
 
-    from fwrouter_api.services.external_connections_registry import list_external_connections
+    from fwrouter_api.services.external_ingress import external_ingress_clients_from_payload
+    from fwrouter_api.services.external_source_observations import external_peer_collection
 
-    connections: list[dict[str, Any]] = []
-    covered: set[str] = set()
-    for item in list_external_connections(enabled_only=True):
-        if str(item.get("connection_type") or "") != "external_network_source":
-            continue
-        provider = str(item.get("runtime_type") or "").strip().lower()
-        if provider not in providers:
-            continue
-        connections.append(item)
-        covered.add(provider)
-    connections.sort(key=lambda item: str(item.get("connection_id") or ""))
-    return connections, providers - covered
+    payload = decode_artifact_json(result.stdout)
+    if not isinstance(payload, dict) or not connection_id or payload.get("ok", True) is not True:
+        return [], False
+
+    mapping = contract.get("status_mapping") or {}
+    peers, complete = external_peer_collection(payload, mapping)
+    candidates = _external_ingress_records(provider, clients, connection_id=connection_id)
+    all_candidates = candidates
+    if candidates and not include_all_peers and len(peers) > len(clients):
+        # An offline row filtered out by the admission policy can still repeat a scoped ID.
+        all_clients = external_ingress_clients_from_payload(
+            provider, payload, connection_id=connection_id, include_all_peers=True,
+        )
+        all_candidates = _external_ingress_records(provider, all_clients, connection_id=connection_id)
+
+    occurrences = Counter(record.subject_id for record in all_candidates)
+    online_field = str(mapping.get("peer_online_field") or "online")
+    records = [
+        record for record in candidates
+        if record.metadata.get("connection_id") == connection_id
+        and occurrences[record.subject_id] == 1
+        and isinstance((raw := record.detail.get("source")), dict)
+        and isinstance(raw.get(online_field), bool)
+    ]
+    return records, complete and len(peers) == len(records)
 
 
 def sync_subject_inventory(
@@ -690,14 +793,14 @@ def sync_subject_inventory(
     requested_by: str = "api",
     discover_docker: bool = True,
     discover_host: bool = False,
-    discover_tailscale: bool = False,
+    discover_external_ingress: bool = False,
     discover_external_ingress_providers: list[str] | None = None,
     discover_xray: bool = False,
     include_all_external_ingress_peers: bool = False,
-    include_all_tailscale_peers: bool = False,
     lan_clients: list[dict[str, Any]] | None = None,
-    tailscale_nodes: list[dict[str, Any]] | None = None,
+    external_ingress_nodes: list[dict[str, Any]] | None = None,
     host_services: list[dict[str, Any]] | None = None,
+    allow_empty_host_inventory: bool = False,
 ) -> dict[str, Any]:
     records_by_type: dict[str, list[SubjectInventoryRecord]] = {
         "lan": _structured_lan_records(lan_clients or []),
@@ -709,56 +812,81 @@ def sync_subject_inventory(
         records_by_type.setdefault(subject_type, [])
     sources: dict[str, Any] = {}
     warnings: list[dict[str, Any]] = []
-    scoped_tailscale_nodes_count = 0
-    if tailscale_nodes:
-        scoped_tailscale_nodes = [
-            item
-            for item in tailscale_nodes
-            if isinstance(item, dict) and str(item.get("connection_id") or "").strip()
-        ]
-        scoped_tailscale_nodes_count = len(scoped_tailscale_nodes)
-        if scoped_tailscale_nodes:
-            records_by_type[EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE].extend(
-                _external_ingress_records("tailscale", scoped_tailscale_nodes)
-            )
-        if len(scoped_tailscale_nodes) != len(tailscale_nodes):
-            warnings.append(
-                {
-                    "source": "tailscale_nodes",
-                    "error_code": "EXTERNAL_INGRESS_CONNECTION_REQUIRED",
-                    "message": "External ingress subjects require a registered connection_id.",
-                }
-            )
+    requested_external_ingress_providers = {
+        str(provider).strip().lower()
+        for provider in (discover_external_ingress_providers or [])
+        if str(provider).strip()
+    }
+    # Bind both direct observations and probes to one snapshot of enabled connections.
+    connections = (
+        enabled_ingress_connections()
+        if external_ingress_nodes or discover_external_ingress or requested_external_ingress_providers
+        else {}
+    )
+    providers_by_connection = {
+        key: str(item["runtime_type"]).strip().lower() for key, item in connections.items()
+    }
+    probes = {key: provider for key, provider in providers_by_connection.items()
+              if ingress_probe_enabled(connections[key])}
+    if discover_external_ingress and not requested_external_ingress_providers:
+        requested_external_ingress_providers.update(probes.values())
+    external_ingress_connections = [
+        connections[key] for key in sorted(probes) if probes[key] in requested_external_ingress_providers
+    ]
+    missing_provider_connections = requested_external_ingress_providers.difference(probes.values())
 
-    # Auto-discovery for LAN from dnsmasq leases
-    records_by_type["lan"].extend(_discover_lan_records())
+    nodes_by_provider: dict[str, list[dict[str, Any]]] = {}
+    rejected_external_nodes = False
+    for item in external_ingress_nodes or ():
+        key = str(item.get("connection_id") or "").strip() if isinstance(item, dict) else ""
+        provider = providers_by_connection.get(key)
+        if not provider or external_ingress_contract(provider) is None:
+            rejected_external_nodes = True
+            continue
+        nodes_by_provider.setdefault(provider, []).append(item)
+    if rejected_external_nodes:
+        warnings.append({
+            "source": "external_ingress_nodes",
+            "error_code": "EXTERNAL_INGRESS_CONNECTION_REQUIRED",
+            "message": "External nodes require an enabled connection with a registered ingress provider.",
+        })
+    for provider, items in nodes_by_provider.items():
+        records_by_type.setdefault(EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE, []).extend(
+            _external_ingress_records(provider, items)
+        )
+
+    # Explicit rows are positive observations, not permission to retire other rows.
+    leases, leases_complete = _discover_lan_records()
+    records_by_type["lan"].extend(leases)
+    sources["lan"] = {"source": "dnsmasq_leases", "complete": leases_complete}
+    # External connection IDs can coincide with built-in source names.
+    # Authorize missing-row updates at the successful read, not from a label.
+    refreshed_subject_types: set[str] = {"lan"} if leases_complete else set()
 
     if discover_docker:
         try:
-            try:
-                docker_result = _run_script("docker_inventory")
-            except ScriptRunnerError:
-                docker_result = _run_script("docker_ps")
-            if not docker_result.ok and docker_result.script_id == "docker_inventory":
-                docker_result = _run_script("docker_ps")
+            # A bare docker ps after a failed inspect has no address or
+            # process evidence and cannot replace the last complete snapshot.
+            docker_result = _run_script("docker_inventory")
             if docker_result.ok:
                 docker_records, docker_source = _extract_docker_records(docker_result)
                 records_by_type["docker"].extend(docker_records)
                 sources["docker"] = docker_source
+                refreshed_subject_types.add("docker")
             else:
                 warnings.append(
                     {
-                        "source": "docker_ps",
-                        "error_code": "DOCKER_PS_FAILED",
-                        "message": docker_result.stderr.strip() or "docker_ps failed.",
+                        "source": "docker_inventory",
+                        "error_code": "DOCKER_INVENTORY_FAILED",
+                        "message": "Docker inventory unavailable. Previous observations retained.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, RecursionError, subprocess.SubprocessError):
             warnings.append(
                 {
-                    "source": "docker_ps",
+                    "source": "docker_inventory",
                     "error_code": "DOCKER_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Docker inventory could not be verified.",
                 }
             )
 
@@ -766,38 +894,28 @@ def sync_subject_inventory(
         try:
             host_result = _run_script("host_services")
             if host_result.ok:
-                host_records, host_source = _extract_host_records(host_result)
+                host_records, host_source = _extract_host_records(host_result, allow_empty_inventory=allow_empty_host_inventory)
                 records_by_type["host"].extend(host_records)
                 sources["host"] = host_source
+                refreshed_subject_types.add("host")
             else:
                 warnings.append(
                     {
                         "source": "host_services",
                         "error_code": "HOST_DISCOVERY_FAILED",
-                        "message": host_result.stderr.strip() or "host_services failed.",
+                        "message": "Host services unavailable.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, subprocess.SubprocessError):
             warnings.append(
                 {
                     "source": "host_services",
                     "error_code": "HOST_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Host inventory could not be verified.",
                 }
             )
 
-    requested_external_ingress_providers = {
-        str(provider).strip().lower()
-        for provider in (discover_external_ingress_providers or [])
-        if str(provider).strip()
-    }
-    if discover_tailscale:
-        requested_external_ingress_providers.add("tailscale")
-    include_all_provider_peers = include_all_external_ingress_peers or include_all_tailscale_peers
-    external_ingress_connections, missing_provider_connections = (
-        _external_ingress_connections_for_requested_providers(requested_external_ingress_providers)
-    )
-
+    include_all_provider_peers = include_all_external_ingress_peers
     for provider in sorted(missing_provider_connections):
         warnings.append(
             {
@@ -830,11 +948,9 @@ def sync_subject_inventory(
         contract_collector_config = (
             contract.get("collector_config") if isinstance(contract.get("collector_config"), dict) else {}
         )
-        script_id = str(
-            collector_config.get("script_id")
-            or contract_collector_config.get("script_id")
-            or ""
-        ).strip()
+        script_id = str(contract_collector_config.get("script_id") or "").strip()
+        if collector_config.get("script_id") and collector_config["script_id"] != script_id:
+            script_id = ""
         if not script_id:
             warnings.append(
                 {
@@ -854,102 +970,111 @@ def sync_subject_inventory(
                     connection_id=connection_id,
                     include_all_peers=include_all_provider_peers,
                 )
-                provider_records = _external_ingress_records(
-                    provider,
-                    provider_clients,
-                    connection_id=connection_id,
+                provider_records, complete = _verified_external_inventory_records(
+                    provider, probe_result, contract, provider_clients, connection_id,
+                    include_all_peers=include_all_provider_peers,
                 )
                 records_by_type.setdefault(subject_type, []).extend(provider_records)
                 sources[connection_id] = {
                     **provider_source,
                     "provider": provider,
                     "connection_id": connection_id,
+                    "peers_imported_count": len(provider_records),
+                    "complete": complete,
                 }
-                refreshed_external_connections_by_type.setdefault(subject_type, set()).add(connection_id)
+                if complete:
+                    refreshed_external_connections_by_type.setdefault(subject_type, set()).add(connection_id)
             else:
                 warnings.append(
                     {
                         "source": script_id,
                         "error_code": f"{provider.upper()}_STATUS_FAILED",
-                        "message": probe_result.stderr.strip() or f"{script_id} failed.",
+                        "message": "External inventory unavailable.",
                     }
                 )
-        except (ScriptRunnerError, json.JSONDecodeError) as exc:
+        except (ScriptRunnerError, OSError, ValueError, subprocess.SubprocessError):
             warnings.append(
                 {
                     "source": script_id,
                     "error_code": f"{provider.upper()}_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Inventory could not be verified. Previous observations retained.",
                 }
             )
 
     if discover_xray:
         try:
             records_by_type[EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE].extend(_xray_records())
+            refreshed_subject_types.add(EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE)
             sources["xray"] = {
                 "adapter": "xray",
                 "clients_count": len(records_by_type[EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE]),
             }
-        except Exception as exc:
+        except Exception:
             warnings.append(
                 {
                     "source": "xray_adapter",
                     "error_code": "XRAY_DISCOVERY_ERROR",
-                    "message": str(exc),
+                    "message": "Inventory could not be verified. Previous observations retained.",
                 }
             )
 
     synced_counts: dict[str, int] = {}
     stale_counts: dict[str, int] = {}
     tombstoned_counts: dict[str, int] = {}
-    seen_by_type: dict[str, set[str]] = {}
-    refreshed_subject_types: set[str] = {"lan"}
     settings = get_settings()
-
-    if sources.get("docker"):
-        refreshed_subject_types.add("docker")
-    if sources.get("host"):
-        refreshed_subject_types.add("host")
-    for subject_type, connection_ids in refreshed_external_connections_by_type.items():
-        if connection_ids:
-            refreshed_subject_types.add(subject_type)
-    if sources.get("xray"):
-        refreshed_subject_types.add(EXPLICIT_EXTERNAL_CLIENT_SUBJECT_TYPE)
-    if scoped_tailscale_nodes_count:
-        refreshed_subject_types.add(EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE)
-    if host_services:
-        refreshed_subject_types.add("host")
-
     for subject_type, records in records_by_type.items():
-        seen_subject_ids: set[str] = set()
-        seen_by_connection_id: dict[str, set[str]] = {}
+        external = subject_type in EXTERNAL_INGRESS_SUBJECT_TYPES
+        complete_ids = refreshed_external_connections_by_type.get(subject_type, set())
+        groups: dict[str, list[SubjectInventoryRecord]] = {key: [] for key in sorted(complete_ids)}
         for record in records:
-            _upsert_subject(record)
-            seen_subject_ids.add(record.subject_id)
-            record_connection_id = str(record.metadata.get("connection_id") or "").strip()
-            if record_connection_id:
-                seen_by_connection_id.setdefault(record_connection_id, set()).add(record.subject_id)
-        if subject_type in refreshed_subject_types:
-            scoped_connection_ids = refreshed_external_connections_by_type.get(subject_type) or set()
-            if scoped_connection_ids:
-                stale_counts[subject_type] = sum(
-                    _mark_missing_subjects(
-                        subject_type,
-                        seen_by_connection_id.get(connection_id, set()),
-                        connection_id=connection_id,
+            key = str(record.metadata.get("connection_id") or "") if external else ""
+            groups.setdefault(key, []).append(record)
+
+        accepted = 0
+        seen: set[str] = set()
+        for key, batch in groups.items():
+            # Only hold the lock during persistence. Even a verified empty response
+            # must still belong to the same enabled instance before retiring peers.
+            with db_session() if external else nullcontext() as transaction:
+                if external:
+                    from fwrouter_api.services.external_connections_registry import (
+                        _get_external_connection, collection_identity,
                     )
-                    for connection_id in scoped_connection_ids
-                )
-            else:
-                stale_counts[subject_type] = _mark_missing_subjects(subject_type, seen_subject_ids)
-            if subject_type == "docker":
-                legacy_tombstoned = _tombstone_legacy_docker_subjects(records)
-                if legacy_tombstoned:
-                    tombstoned_counts["docker_legacy"] = legacy_tombstoned
-            if subject_type == "host":
-                legacy_tombstoned = _tombstone_legacy_host_subjects(records)
-                if legacy_tombstoned:
-                    tombstoned_counts["host_legacy"] = legacy_tombstoned
+
+                    transaction.execute("BEGIN IMMEDIATE")
+                    if key not in connections or (
+                        collection_identity(_get_external_connection(transaction, key))
+                        != collection_identity(connections[key])
+                    ):
+                        warnings.append({
+                            "source": key,
+                            "error_code": "EXTERNAL_INGRESS_SOURCE_CONFLICT",
+                            "message": "Connection changed during inventory. Previous observations retained.",
+                        })
+                        if key in sources and sources[key].get("connection_id") == key:
+                            sources[key].update(complete=False, peers_imported_count=0)
+                        continue
+
+                seen.clear()
+                for record in batch:
+                    # A conflicting identity is not evidence that the stored peer disappeared.
+                    seen.add(record.subject_id)
+                    if not _upsert_subject(record, transaction=transaction):
+                        warnings.append({
+                            "source": "subject_inventory",
+                            "error_code": "SUBJECT_IDENTITY_CONFLICT",
+                            "message": "A subject identity collides with an existing subject owner.",
+                        })
+                        continue
+                    accepted += 1
+                if key in complete_ids:
+                    stale_counts.setdefault(subject_type, 0)
+                    stale_counts[subject_type] += _mark_missing_subjects(
+                        subject_type, seen, connection_id=key, transaction=transaction,
+                    )
+
+        if subject_type in refreshed_subject_types:
+            stale_counts[subject_type] = _mark_missing_subjects(subject_type, seen)
             if settings.subject_inventory_tombstone_missing_system_subjects:
                 tombstoned = _tombstone_missing_system_subjects(
                     subject_type,
@@ -957,11 +1082,13 @@ def sync_subject_inventory(
                 )
                 if tombstoned:
                     tombstoned_counts[subject_type] = tombstoned
-        synced_counts[subject_type] = len(records)
-        seen_by_type[subject_type] = seen_subject_ids
+        synced_counts[subject_type] = accepted
 
     result = {
-        "ok": not any(item["error_code"].endswith("_ERROR") for item in warnings if "error_code" in item),
+        "ok": not any(
+            str(item["error_code"]).endswith(("_ERROR", "_CONFLICT"))
+            for item in warnings if "error_code" in item
+        ),
         "requested_by": requested_by,
         "synced_counts": synced_counts,
         "stale_counts": stale_counts,
@@ -977,9 +1104,9 @@ def sync_subject_inventory(
             ],
             "include_all_peers": include_all_provider_peers,
             "note": (
-                "Routed peers and online peers with usable provider IP identity are "
-                "auto-imported by default. include_all_peers additionally keeps "
-                "offline overlay-only peers with usable IP identity."
+                "Provider discovery is scoped by registered connection and requires a non-empty inventory key. "
+                "By default, peers also need a routing hint or both an online flag and a non-empty mapped provider address. "
+                "include_all_peers relaxes this extra filter. Listing a peer neither verifies connectivity nor applies policy."
             ),
         },
     }

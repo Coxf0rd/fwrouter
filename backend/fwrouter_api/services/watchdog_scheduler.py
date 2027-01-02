@@ -33,24 +33,26 @@ def run_scheduler_tick(
             reason="scheduler_watchdog_check",
             log_events=settings.watchdog_scheduler_log_events,
         )
-    except Exception as exc:  # pragma: no cover - defensive background safety
+    except Exception:
+        # Adapter exceptions may contain private endpoints or credentials.
+        message = "Watchdog scheduler tick failed."
         updated_module = update_module(
             runtime_state=runtime_failed_state,
-            status_text="Watchdog scheduler tick failed.",
+            status_text=message,
             error_code="WATCHDOG_SCHEDULER_FAILED",
-            error_message=str(exc),
+            error_message=message,
         )
         details = {
             "error_code": "WATCHDOG_SCHEDULER_FAILED",
-            "error_message": str(exc),
+            "error_message": message,
             "timestamp": timestamp(),
         }
-        if should_log_issue(str(exc)):
+        if should_log_issue("WATCHDOG_SCHEDULER_FAILED"):
             write_technical(
                 component="watchdog",
                 level="error",
                 event_type="watchdog_scheduler_failed",
-                message="Watchdog scheduler tick failed.",
+                message=message,
                 details=details,
             )
         return {
@@ -64,10 +66,10 @@ def run_scheduler_tick(
             "active_check": None,
             "selector": None,
             "action": "none",
-            "message": "Watchdog scheduler tick failed.",
+            "message": message,
             "module": updated_module,
             "error_code": "WATCHDOG_SCHEDULER_FAILED",
-            "error_message": str(exc),
+            "error_message": message,
         }
 
 

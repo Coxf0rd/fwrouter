@@ -347,7 +347,7 @@
       vpn_auto: opts.vpn_auto,
       global_list: opts.global_list,
       include_virtual_xray_vpn_auto: opts.include_virtual_xray_vpn_auto,
-      include_provider_legacy: opts.include_provider_legacy === undefined ? false : Boolean(opts.include_provider_legacy),
+      include_provider_managed: opts.include_provider_managed === undefined ? false : Boolean(opts.include_provider_managed),
       limit: opts.limit === undefined ? 1000 : opts.limit,
     };
   }
@@ -361,6 +361,29 @@
       include_inactive: opts.include_inactive === undefined ? false : Boolean(opts.include_inactive),
       live_observations: opts.live_observations === undefined ? true : Boolean(opts.live_observations),
     };
+  }
+
+  const settingsProviderEvidenceStarts = new WeakMap();
+
+  async function fetchSettingsWorkspace() {
+    // Stamp only the actual request; cache hits and cloned evidence get no new budget.
+    const started = window.performance?.now?.();
+    const response = await fetchApiV2("/ui/settings/workspace", { cache: "no-store" });
+    const bindings = response?.workspace?.subscription?.provider_managed?.bindings;
+    if (Number.isFinite(started) && Array.isArray(bindings)) {
+      for (const binding of bindings) {
+        const evidence = binding?.provider_evidence;
+        if (evidence && typeof evidence === "object") {
+          const previous = settingsProviderEvidenceStarts.get(evidence);
+          settingsProviderEvidenceStarts.set(evidence, Math.min(previous ?? started, started));
+        }
+      }
+    }
+    return response;
+  }
+
+  function settingsProviderEvidenceStart(evidence) {
+    return settingsProviderEvidenceStarts.get(evidence);
   }
 
   const FwrouterDataStore = {
@@ -398,7 +421,7 @@
       return readCached(
         "settingsWorkspace",
         DATA_STORE_TTL_MS.settingsWorkspace,
-        () => fetchApiV2("/ui/settings/workspace", { cache: "no-store" }),
+        fetchSettingsWorkspace,
         opts
       );
     },
@@ -626,6 +649,8 @@
   window.FwrouterUI = {
     fetchJson,
     fetchApiV2,
+    fetchSettingsWorkspace,
+    settingsProviderEvidenceStart,
     actionMessage,
     apiErrorMessage,
     translateBackendMessage,

@@ -1,16 +1,16 @@
 from __future__ import annotations
-from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
-from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import initialize_database
-
 
 from pathlib import Path
 
-from fwrouter_api.services.runtime import get_runtime_summary, get_scoped_egress_runtime_summary
+import pytest
+
+from _test_support import configure_test_state_dir_and_clear_live_probe_cache as _configure_env
+from fwrouter_api.core.config import get_settings
+from fwrouter_api.db.connection import initialize_database
 from fwrouter_api.services.artifacts import atomic_write_json, atomic_write_text
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
+from fwrouter_api.services.runtime import get_runtime_summary, get_scoped_egress_runtime_summary
 from fwrouter_api.services.system_summary import build_system_summary
-
-
 
 
 def test_runtime_summary_contains_layout_and_modules(
@@ -31,6 +31,76 @@ def test_runtime_summary_contains_layout_and_modules(
     assert summary["dataplane"]["supported_modes"]["selective"] is False
     assert isinstance(summary["dataplane"]["supported_modes"]["vpn"], bool)
     assert summary["traffic_accounting"]["retention_months"] == 12
+
+
+def test_runtime_summary_survives_optional_adapter_failures(
+    monkeypatch,
+    tmp_path: Path,
+    isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+
+    def _adapter_failure():
+        raise RuntimeError("private adapter diagnostic")
+
+    monkeypatch.setattr("fwrouter_api.services.runtime._cached_mihomo_health", _adapter_failure)
+    monkeypatch.setattr("fwrouter_api.services.runtime._cached_xray_health", _adapter_failure)
+
+    summary = get_runtime_summary()
+
+    assert summary["backend"]["database"]["ok"] is True
+    assert summary["mihomo"]["runtime_state"] == "unknown"
+    assert summary["mihomo"]["details"] == {
+        "adapter": "mihomo",
+        "error_code": "MIHOMO_HEALTH_PROBE_FAILED",
+    }
+    assert summary["xray"]["runtime_state"] == "failed"
+    assert summary["xray"]["details"] == {
+        "adapter": "xray",
+        "error_code": "XRAY_HEALTH_PROBE_FAILED",
+    }
+
+
+def test_runtime_summary_contains_bounded_external_probe_failure(
+    mesh_ingress,
+    monkeypatch,
+    tmp_path: Path,
+    isolated_host_observations,
+) -> None:
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    from fwrouter_api.services.external_connections_registry import upsert_external_connection_record
+
+    upsert_external_connection_record({
+        "connection_id": "mesh-a",
+        "system_id": "mesh-a",
+        "label": "Mesh A",
+        "connection_type": "external_network_source",
+        "runtime_type": "mesh",
+        "integration_mode": "command_probe",
+        "refresh_mode": "manual",
+        "collector_config": {"script_id": "mesh_status"},
+    })
+
+    def _adapter_failure(*_args, **_kwargs):
+        raise RuntimeError("private adapter diagnostic")
+
+    monkeypatch.setattr("fwrouter_api.services.runtime.probe_external_ingress_runtime", _adapter_failure)
+
+    summary = get_runtime_summary()
+
+    assert summary["backend"]["database"]["ok"] is True
+    assert summary["external_ingress"]["mesh-a"] == {
+        "ok": False,
+        "connection_id": "mesh-a",
+        "adapter": "external_ingress",
+        "provider": "mesh",
+        "runtime_state": "degraded",
+        "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
+        "message": "External ingress status is unavailable.",
+        "details": {},
+    }
 
 
 def test_runtime_summary_does_not_probe_external_ingress_without_connection(
@@ -102,18 +172,25 @@ def test_system_summary_reports_runtime_status_instead_of_skeleton(
     assert "runtime" in summary["backend"]["message"].lower()
 
 
+@pytest.mark.parametrize("names", [(), ("mesh",), ("tunnel", "mesh")])
 def test_system_summary_uses_external_ingress_taxonomy_names(
-    monkeypatch,
-    tmp_path: Path,
-    isolated_host_observations,
+    monkeypatch, tmp_path: Path, isolated_host_observations, names: tuple[str, ...],
 ) -> None:
+    from fwrouter_api.adapters.external_services import providers
+
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
+    contracts = {
+        name: {"provider": name, "subject_type": "external_network_client", "identity_kind": "provider_ip"}
+        for name in names
+    }
+    monkeypatch.setattr(providers, "EXTERNAL_INGRESS_PROVIDERS", contracts)
 
     taxonomy = build_system_summary()["subject_taxonomy"]
 
-    assert taxonomy["external_ingress_subjects"] == ["external_network_client"]
-    assert taxonomy["external_ingress_providers"][0]["provider"] == "tailscale"
+    assert taxonomy["external_ingress_subjects"] == (["external_network_client"] if names else [])
+    assert ("external_network_client" in taxonomy["client_subjects"]) == bool(names)
+    assert {item["provider"]: item for item in taxonomy["external_ingress_providers"]} == contracts
     assert "managed_external_ingress_subjects" not in taxonomy
     assert "managed_external_ingress_providers" not in taxonomy
 
@@ -569,10 +646,7 @@ def test_runtime_summary_checks_applied_dataplane_artifacts(
             "ok": True,
             "message": "applied manifest ok",
             "table_exists": True,
-            "required_chains": {
-                "fwrouter_classify": True,
-                "fwrouter_direct": True,
-            },
+            "required_chains": dict.fromkeys(REQUIRED_CHAINS, True),
         },
     )
 
@@ -632,15 +706,7 @@ def test_runtime_summary_recomputes_selective_enforcement_from_applied_rules(mon
             "ok": True,
             "message": "applied manifest ok",
             "table_exists": True,
-            "required_chains": {
-                "prerouting": True,
-                "output": True,
-                "forward": True,
-                "postrouting": True,
-                "fwrouter_classify": True,
-                "fwrouter_direct": True,
-                "fwrouter_vpn": True,
-            },
+            "required_chains": dict.fromkeys(REQUIRED_CHAINS, True),
         },
     )
     monkeypatch.setattr(
@@ -729,15 +795,7 @@ def test_runtime_summary_prefers_persisted_routing_over_stale_applied_manifest(
             "ok": True,
             "message": "live selective ok",
             "table_exists": True,
-            "required_chains": {
-                "prerouting": True,
-                "output": True,
-                "forward": True,
-                "postrouting": True,
-                "fwrouter_classify": True,
-                "fwrouter_direct": True,
-                "fwrouter_vpn": True,
-            },
+            "required_chains": dict.fromkeys(REQUIRED_CHAINS, True),
         },
     )
     monkeypatch.setattr(
@@ -812,15 +870,7 @@ def test_runtime_summary_projects_core_and_vpn_modules_from_live_runtime(monkeyp
             "ok": True,
             "message": "live selective ok",
             "table_exists": True,
-            "required_chains": {
-                "prerouting": True,
-                "output": True,
-                "forward": True,
-                "postrouting": True,
-                "fwrouter_classify": True,
-                "fwrouter_direct": True,
-                "fwrouter_vpn": True,
-            },
+            "required_chains": dict.fromkeys(REQUIRED_CHAINS, True),
         },
     )
     monkeypatch.setattr(
@@ -890,3 +940,73 @@ def test_runtime_summary_exposes_split_transparent_tcp_udp_status(monkeypatch, t
 
     assert summary["dataplane"]["profile"]["mihomo"]["contours"]["transparent_tcp_ready"] is False
     assert summary["dataplane"]["profile"]["mihomo"]["contours"]["transparent_udp_ready"] is True
+
+
+def test_core_summary_survives_optional_container_probe_failures(monkeypatch, isolated_host_observations):
+    import httpx
+    from fwrouter_api.services import runtime
+
+    def no_controller():
+        raise httpx.ConnectError("private endpoint")
+
+    def no_docker():
+        raise FileNotFoundError("sensitive path")
+
+    monkeypatch.setattr(runtime, "_cached_mihomo_health", no_controller)
+    monkeypatch.setattr(runtime, "_cached_xray_health", no_docker)
+    summary = runtime._build_runtime_summary()
+    assert summary["backend"]["database"]["ok"] is True
+    assert summary["dataplane"]["supported_modes"]["direct"] is True
+    assert summary["mihomo"]["runtime_state"] == "unknown"
+    assert summary["xray"]["runtime_state"] == "failed"
+    assert summary["xray"]["traffic_available"] is False
+    assert "private endpoint" not in repr(summary) and "sensitive path" not in repr(summary)
+
+
+def test_split_runtime_summary_preserves_unsettled_state_and_external_owners(monkeypatch):
+    from types import SimpleNamespace
+    from fwrouter_api.services import runtime
+
+    pending = {"module_name": "core", "lifecycle_mode": "managed", "runtime_state": "running",
+               "apply_state": "pending", "status_text": "pending proof"}
+    external = {**pending, "module_name": "vpn", "lifecycle_mode": "external", "runtime_state": "not_configured"}
+    failed = {**pending, "module_name": "xray", "apply_state": "failed", "error_code": "UNSETTLED"}
+    health = SimpleNamespace(runtime_state="running")
+    monkeypatch.setattr(runtime, "managed_component_available", lambda key: key != "xray")
+    core, vpn, xray = runtime._project_module_runtime(
+        [pending, external, failed], runtime_enforcement={"enforcement_level": "global_selective_enforced"},
+        bypass={}, mihomo_health=health, xray_health=health,
+    )
+    assert core["apply_state"] == "pending" and core["status_text"] == "pending proof"
+    assert vpn == {**external, "state_source": "database"}
+    assert xray["runtime_state"] == "degraded" and xray["apply_state"] == "failed"
+    assert xray["error_code"] == "UNSETTLED" and failed["runtime_state"] == "running"
+
+
+def test_split_runtime_ingress_failure_is_scoped_and_sanitized(mesh_ingress, monkeypatch, isolated_host_observations):
+    from fwrouter_api.services import runtime
+
+    def observe(provider, *, connection_id, collector_config):
+        if connection_id == "broken":
+            raise ValueError("private diagnostic")
+        return {"ok": True, "provider": provider, "connection_id": connection_id}
+
+    connections = [
+        {"connection_type": "external_network_source", "runtime_type": "mesh", "connection_id": item,
+         "integration_mode": "command_probe"}
+        for item in ("broken", "working")
+    ]
+    connections.extend([
+        {**connections[0], "connection_id": "push", "integration_mode": "api_push"},
+        {**connections[0], "connection_id": "metrics", "runtime_type": "fw_metrics"},
+        {**connections[0], "connection_id": "observer", "collector_config": {"dns_events_source": True}},
+    ])
+    monkeypatch.setattr("fwrouter_api.services.external_connections_registry.list_external_connections",
+                        lambda **kwargs: connections)
+    monkeypatch.setattr(runtime, "probe_external_ingress_runtime", observe)
+    summary = runtime._build_runtime_summary()
+    assert summary["backend"]["database"]["ok"] is True
+    assert set(summary["external_ingress"]) == {"broken", "working"}
+    assert summary["external_ingress"]["broken"]["ok"] is False
+    assert summary["external_ingress"]["working"]["ok"] is True
+    assert "private diagnostic" not in repr(summary)

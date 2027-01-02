@@ -26,8 +26,6 @@ check_dir runtimes/xray
 check_dir host/systemd
 check_dir host/libexec/fwrouter
 check_dir host/sbin
-check_dir integrations/homeassistant/packages
-check_dir integrations/homeassistant/scripts
 check_dir installer
 check_dir knowledge
 
@@ -45,6 +43,7 @@ check_file runtimes/xray/docker-compose.yml
 
 echo "== host files =="
 for unit in \
+  fwrouter-docker-subject-events.service \
   fwrouter-api.service \
   fwrouter-mihomo.service \
   fwrouter-xray.service \
@@ -63,6 +62,7 @@ done
 check_file host/systemd/dnsmasq.service.d/fwrouter-restart.conf
 
 for helper in \
+  dataplane-snapshot-state.py \
   dataplane-common.sh dataplane-check.sh dataplane-apply.sh dataplane-rollback.sh \
   fwrouter-boot-preflight.sh fwrouter-wait-port.sh fwrouter-xray-sub-gateway.py \
   docker-inventory.py docker-subject-events.sh host-services.py \
@@ -80,8 +80,6 @@ echo "== installer =="
 check_file installer/install.sh
 check_file installer/install-host-dependencies.sh
 check_file installer/test-install.sh
-check_file integrations/homeassistant/packages/fwrouter_control.yaml
-check_file integrations/homeassistant/scripts/fwrouter_action.py
 
 echo "== git safety exclusions =="
 if find "$REPO_ROOT" \

@@ -771,3 +771,29 @@ def test_direct_source_coverage_uses_effective_emergency_global_policy(monkeypat
     assert projected["status"] == ("not_applicable" if emergency else "applied")
     summary = subject_policy._subject_effective_state_summary(subject, **kwargs)
     assert summary["effective_state"]["scoped_runtime"]["status"] == projected["status"]
+
+
+@pytest.mark.parametrize("failure", ["invalid_line", "invalid_id", "vanished", "replaced"])
+def test_docker_helper_rejects_partial_inventory_before_publication(monkeypatch, failure):
+    from types import SimpleNamespace
+    import json
+
+    path = Path(__file__).parents[2] / "host/libexec/fwrouter/docker-inventory.py"
+    spec = importlib.util.spec_from_file_location("docker_inventory_partial", path)
+    assert spec and spec.loader
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    monkeypatch.setattr(helper, "_parse_ss", lambda: [])
+
+    def run(argv):
+        if argv[1] == "ps":
+            data = json.dumps({"ID": "a" * 12 if failure != "invalid_id" else "?"})
+            if failure == "invalid_line":
+                data += "\n{"
+            return SimpleNamespace(returncode=0, stdout=data)
+        assert argv[1] == "inspect" and failure in {"vanished", "replaced"}
+        return SimpleNamespace(returncode=int(failure == "vanished"), stdout=json.dumps([{"Id": "b" * 64}]))
+
+    monkeypatch.setattr(helper, "_run", run)
+    with pytest.raises(RuntimeError):
+        helper.get_inventory()

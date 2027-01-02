@@ -129,6 +129,37 @@ def test_wait_for_mihomo_controller_retries_with_deadline_bounded_sleep(monkeypa
     assert result["readiness"] == {"ok": False, "error_type": "OSError"}
 
 
+@pytest.mark.parametrize("mode", ["external", "none"])
+def test_unmanaged_mihomo_restart_preserves_selection(monkeypatch, tmp_path: Path, mode: str) -> None:
+    from _test_support import configure_test_state_dir
+    from fwrouter_api.db.connection import db_session, initialize_database
+    from fwrouter_api.services import modules
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
+
+    def unexpected_restart(**_kwargs):
+        pytest.fail("Unmanaged Mihomo must not enter runtime restart")
+
+    configure_test_state_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(modules, "MANAGED_INSTALL_MARKERS", {})
+    monkeypatch.setattr(mihomo_runtime, "_restart_mihomo_container", unexpected_restart)
+    initialize_database()
+    modules.set_module_lifecycle_mode("vpn", mode)
+    with db_session() as connection:
+        revision = read_selection_revision(connection)
+
+    result = _REAL_RESTART()
+
+    assert result["ok"] is False
+    assert (result["status"], result["stage"]) == ("blocked", "lifecycle")
+    assert result["operation"] == "mihomo_container_restart"
+    assert result["error_code"] == "MIHOMO_MANAGED_RUNTIME_REQUIRED"
+    assert result["module"]["module_name"] == "vpn"
+    assert result["module"]["lifecycle_mode"] == mode
+    assert result["module"]["installed"] is (mode == "external")
+    with db_session() as connection:
+        assert read_selection_revision(connection) == revision
+
+
 def test_mihomo_restart_still_fails_when_selector_restore_fails(monkeypatch) -> None:
     monkeypatch.setattr(
         mihomo_runtime,
@@ -242,3 +273,105 @@ def test_fenced_fixed_generation_restart_uses_materialization_restore_callback(m
     assert result["selector_restore"]["generation_materialization"] is True
     assert result["selector_restore"]["selected_fixed_target"] is False
     assert callback_receipts == [("fixed-generation-operation", expected_revision)]
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout", "exit"])
+def test_failed_container_operation_never_restores_selector(monkeypatch, tmp_path, failure):
+    from fwrouter_api.adapters import mihomo_http
+
+    calls = []
+
+    def unavailable(command, **kwargs):
+        calls.append(command)
+        if failure == "timeout":
+            raise mihomo_http.subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if failure == "missing":
+            raise FileNotFoundError("sensitive path")
+        return mihomo_http.subprocess.CompletedProcess(command, 1, stdout="", stderr="daemon unavailable")
+
+    monkeypatch.setattr(mihomo_runtime, "DOCKER_CLI_STATE_DIR", tmp_path)
+    monkeypatch.setattr(mihomo_http.subprocess, "run", unavailable)
+    monkeypatch.setattr(mihomo_runtime, "wait_for_mihomo_controller", lambda **kw: pytest.fail("unexpected probe"))
+    result = mihomo_runtime._restart_mihomo_container()
+    assert result["ok"] is False
+    assert result["selector_restore"] is None
+    assert result["controller_wait"]["policy_proven"] is False
+    assert len(calls) == 1
+    assert "sensitive path" not in repr(result)
+    if failure != "exit":
+        assert result["restart"]["error_code"] == (
+            "MIHOMO_CONTAINER_TIMEOUT" if failure == "timeout" else "MIHOMO_CONTAINER_UNAVAILABLE"
+        )
+
+
+@pytest.mark.parametrize("identity", ["a" * 64, "b" * 64, "a" * 12, ""])
+def test_incarnation_requires_one_matching_container(monkeypatch, tmp_path, identity):
+    from fwrouter_api.adapters import mihomo_http
+
+    def fake(command, **kw):
+        value = "a" * 12 if command[1] == "compose" else identity + "|true|2026-12-01T10:00:00Z"
+        return mihomo_http.subprocess.CompletedProcess(command, 0, stdout=value, stderr="")
+
+    monkeypatch.setattr(mihomo_http.subprocess, "run", fake)
+    value = mihomo_http.container_incarnation(tmp_path / "compose.yml", tmp_path, "mihomo", 1)
+    assert value == (identity + "|2026-12-01T10:00:00Z" if identity == "a" * 64 else None)
+
+
+def test_absent_mihomo_cannot_launch_either_native_validator(monkeypatch):
+    from fwrouter_api.adapters import managed_components, mihomo_http
+    from fwrouter_api.services import mihomo_config_validation, subscription_pipeline
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Core attempted native validation without the Mihomo adapter")
+
+    monkeypatch.setattr(managed_components, "MIHOMO_AVAILABLE", False)
+    monkeypatch.setattr(mihomo_http.shutil, "which", unexpected)
+    monkeypatch.setattr(mihomo_http.subprocess, "run", unexpected)
+    assert subscription_pipeline.resolve_mihomo_validator_image_id() is None
+    for result in (
+        subscription_pipeline.validate_mihomo_candidate_config("candidate"),
+        subscription_pipeline.validate_mihomo_candidate_config("candidate", image_reference="sha256:" + "a" * 64),
+        mihomo_config_validation._validate_candidate_with_binary("candidate"),
+    ):
+        assert result["ok"] is False and result["returncode"] != 0
+        assert result["error_code"] == "MIHOMO_ADAPTER_UNAVAILABLE"
+
+
+def test_native_mihomo_validators_bound_timeouts_and_redact_errors(monkeypatch):
+    from fwrouter_api.adapters import mihomo_http
+    from fwrouter_api.services import mihomo_config_validation, subscription_pipeline
+
+    calls = []
+
+    def exhausted(command, **kwargs):
+        calls.append((command, kwargs["timeout"]))
+        raise mihomo_http.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(mihomo_http.shutil, "which", lambda name: "/private/mihomo")
+    monkeypatch.setattr(mihomo_http.subprocess, "run", exhausted)
+    assert subscription_pipeline.resolve_mihomo_validator_image_id() is None
+    for result in (
+        subscription_pipeline.validate_mihomo_candidate_config("/private/candidate"),
+        mihomo_config_validation._validate_candidate_with_binary("/private/candidate"),
+    ):
+        assert not result["ok"] and result["error_code"] == "MIHOMO_NATIVE_VALIDATOR_UNAVAILABLE"
+        assert "/private" not in repr(result["stderr_tail"])
+    assert [timeout for _, timeout in calls] == [5, 45, 45]
+    assert "--pull=never" in calls[1][0]
+
+
+@pytest.mark.parametrize("state", [
+    "false|2026-12-01T10:00:00Z", "true|0001-01-01T00:00:00Z", "true|invalid", "2026-12-01T10:00:00Z",
+])
+def test_split_mihomo_requires_running_process_for_incarnation(monkeypatch, tmp_path, state):
+    from fwrouter_api.adapters import mihomo_http
+
+    def fake(command, **kw):
+        output = "a" * 64
+        if command[1] == "inspect":
+            assert "{{.Id}}|{{.State.Running}}|{{.State.StartedAt}}" in command
+            output += "|" + state
+        return mihomo_http.subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(mihomo_http.subprocess, "run", fake)
+    assert mihomo_http.container_incarnation(tmp_path / "compose.yml", tmp_path, "mihomo", 1) is None

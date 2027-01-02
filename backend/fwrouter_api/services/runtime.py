@@ -7,9 +7,10 @@ from fwrouter_api.adapters.dataplane import (
     # Test fixtures replace this established module-level adapter seam.
     DEFAULT_DATAPLANE_ADAPTER as DEFAULT_DATAPLANE_ADAPTER,
 )
-from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER
+from fwrouter_api.adapters.managed_components import managed_component_available
+from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER
-from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER
+from fwrouter_api.adapters.xray import DEFAULT_XRAY_ADAPTER, XrayHealth, XrayRuntimeState
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.services.database_schema_read_model import get_cached_schema_state
 from fwrouter_api.db.schema_state import summarize_schema_state
@@ -28,45 +29,44 @@ from fwrouter_api.services.scoped_egress import (
 from fwrouter_api.services.servers import get_routing_global_state
 from fwrouter_api.services.scoped_egress import summarize_scoped_subjects
 from fwrouter_api.services.subject_policy import list_subjects_effective_summaries
-from fwrouter_api.services.subscription import compact_subscription_metadata, get_subscription_state
+from fwrouter_api.services.subscription import get_subscription_state, public_subscription_state
 from fwrouter_api.services.system_subjects import enrich_system_subject_summary
 from fwrouter_api.services.external_ingress import probe_external_ingress_runtime
-from fwrouter_api.services.external_connections_registry import list_external_connections
+from fwrouter_api.services.external_source_observations import enabled_ingress_connections, ingress_probe_enabled
 from fwrouter_api.services.traffic import get_traffic_accounting_state
-from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
+from fwrouter_api.services.live_probe_cache import get_live_probe_cache
 
 
 def _cached_mihomo_health():
-    return get_readonly_mihomo_health(DEFAULT_MIHOMO_ADAPTER)
+    # The module row records lifecycle intent. Only the registry knows which
+    # adapter currently owns observations, including a replacement under the same ID.
+    from fwrouter_api.services.state_snapshot import StateSnapshot
+
+    return StateSnapshot().mihomo_health_model()
 
 
 def _cached_xray_health():
-    return get_live_probe_cache(
+    from fwrouter_api.services.xray_runtime_state import (
+        _load_xray_bindings_state, _module_state, xray_ownership_released, xray_runtime_not_configured,
+    )
+
+    module = _module_state("xray")
+    if not managed_component_available("xray"):
+        if xray_runtime_not_configured(
+            module=module, subjects=[], bindings=_load_xray_bindings_state(),
+            adapter=DEFAULT_XRAY_ADAPTER,
+        ):
+            return XrayHealth(XrayRuntimeState.NOT_CONFIGURED, message="Xray is not configured.",
+                              details={"adapter": "none", "forced_vpn_ready": False, "traffic_available": False})
+    health = get_live_probe_cache(
         "runtime.xray_health",
         ttl_seconds=2.0,
         loader=DEFAULT_XRAY_ADAPTER.health,
     )
-
-
-def _legacy_tailscale_runtime_summary(
-    external_ingress_probes: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    probe = next(
-        (
-            item
-            for item in external_ingress_probes.values()
-            if str(item.get("provider") or "").strip().lower() == "tailscale"
-        ),
-        {},
-    )
-    return {
-        "adapter": probe.get("adapter", "external_ingress"),
-        "runtime_state": probe.get("runtime_state", "not_configured"),
-        "message": probe.get("message"),
-        "error_code": probe.get("error_code"),
-        "error_message": probe.get("error_message"),
-        "details": probe.get("details", {}),
-    }
+    if xray_ownership_released(module):
+        return XrayHealth(health.runtime_state, message=health.message,
+                          details={**health.details, "forced_vpn_ready": False, "traffic_available": False})
+    return health
 
 
 def _project_module_runtime(
@@ -93,34 +93,39 @@ def _project_module_runtime(
         name = str(item.get("module_name") or "")
         lifecycle_mode = str(item.get("lifecycle_mode") or "none")
         runtime_state = str(item.get("runtime_state") or "")
-        if name == "core" and (live_enforced or bool(bypass.get("enabled"))):
-            item["runtime_state"] = "paused" if bool(bypass.get("enabled")) else "running"
-            item["apply_state"] = "clean"
-            item["status_text"] = (
-                "FWRouter core bypass is active; host is in direct-safe contour."
-                if bool(bypass.get("enabled"))
-                else "FWRouter core runtime is projected from the live dataplane state."
-            )
+        # Observations never settle a pending or failed durable operation.
+        # Managed probes have no authority over externally owned instances.
+        if name == "core" and (live_enforced or bypass.get("enabled") is True):
+            item["runtime_state"] = "paused" if bypass.get("enabled") is True else "running"
+            if item.get("apply_state") == "clean":
+                item["status_text"] = (
+                    "FWRouter core bypass is active; host is in direct-safe contour."
+                    if bypass.get("enabled") is True
+                    else "FWRouter core runtime is projected from the live dataplane state."
+                )
             item["state_source"] = "runtime_projection"
-        elif name == "vpn" and lifecycle_mode != "none" and (
-            runtime_state == "not_configured"
-            or (vpn_active and runtime_state not in {"running", "degraded"})
-        ):
-            item["runtime_state"] = (
-                "running"
-                if str(getattr(mihomo_health.runtime_state, "value", mihomo_health.runtime_state)) == "running"
-                else runtime_state
-            )
-            item["apply_state"] = "clean" if item["runtime_state"] == "running" else item.get("apply_state")
-            if item["runtime_state"] == "running":
-                item["status_text"] = "VPN runtime is projected from live Mihomo/dataplane state."
-                item["state_source"] = "runtime_projection"
-        elif name == "xray" and lifecycle_mode != "none" and runtime_state == "not_configured":
-            xray_runtime_state = str(getattr(xray_health.runtime_state, "value", xray_health.runtime_state))
-            if xray_runtime_state == "running":
+        elif name in {"vpn", "xray"} and lifecycle_mode == "managed":
+            health = mihomo_health if name == "vpn" else xray_health
+            observed = str(getattr(health.runtime_state, "value", health.runtime_state))
+            # A replacement's health cannot promote the bundled module.
+            if name == "vpn" and getattr(health, "details", {}).get("adapter_id"):
+                observed = "unknown"
+            if not managed_component_available(name) or observed in {"unknown", "failed", "degraded", "not_configured"}:
+                if runtime_state == "running":
+                    item["runtime_state"] = "degraded"
+                    item["state_source"] = "runtime_projection"
+                    if item.get("apply_state") == "clean":
+                        item["status_text"] = "Current managed runtime health could not be verified."
+            elif observed == "running" and (
+                runtime_state == "not_configured"
+                or (name == "vpn" and vpn_active and runtime_state not in {"running", "degraded"})
+            ):
                 item["runtime_state"] = "running"
-                item["apply_state"] = "clean"
-                item["status_text"] = "Xray runtime is projected from the live adapter state."
+                if item.get("apply_state") == "clean":
+                    item["status_text"] = (
+                        "VPN runtime is projected from live Mihomo/dataplane state."
+                        if name == "vpn" else "Xray runtime is projected from the live adapter state."
+                    )
                 item["state_source"] = "runtime_projection"
         projected.append(item)
     return projected
@@ -216,10 +221,7 @@ def _build_runtime_summary() -> dict[str, Any]:
     database_summary = summarize_schema_state(schema_state)
     settings = get_settings()
     external_ingress_connections = [
-        connection
-        for connection in list_external_connections(enabled_only=True)
-        if str(connection.get("connection_type") or "").strip().lower() == "external_network_source"
-        and str(connection.get("runtime_type") or "").strip()
+        item for item in enabled_ingress_connections().values() if ingress_probe_enabled(item)
     ]
     with ThreadPoolExecutor(max_workers=6, thread_name_prefix="fwrouter-runtime") as pool:
         future_mihomo_health = pool.submit(_cached_mihomo_health)
@@ -242,13 +244,45 @@ def _build_runtime_summary() -> dict[str, Any]:
         future_modules = pool.submit(fetch_modules)
         future_live_dataplane_payload = pool.submit(read_live_dataplane_payload)
 
-        mihomo_health = future_mihomo_health.result()
-        xray_health = future_xray_health.result()
-        external_ingress_probes = {
-            provider: future.result()
-            for provider, future in future_external_ingress.items()
-        }
-        subscription_state = future_subscription_state.result()
+        # A failed optional observation must not suppress the Core read model.
+        try:
+            mihomo_health = future_mihomo_health.result()
+        except Exception:
+            # Optional runtime adapters must never take down the Core read model.
+            # Keep the error bounded and omit adapter-provided diagnostics.
+            mihomo_health = MihomoHealth(
+                MihomoRuntimeState.UNKNOWN, message="Mihomo health is unavailable.",
+                details={"adapter": "mihomo", "error_code": "MIHOMO_HEALTH_PROBE_FAILED"},
+            )
+        try:
+            xray_health = future_xray_health.result()
+        except Exception:
+            # Optional runtime adapters must never take down the Core read model.
+            # Keep the error bounded and omit adapter-provided diagnostics.
+            xray_health = XrayHealth(
+                XrayRuntimeState.FAILED, message="Xray health is unavailable.",
+                details={"adapter": "xray", "error_code": "XRAY_HEALTH_PROBE_FAILED"},
+            )
+        external_ingress_probes = {}
+        for connection in external_ingress_connections:
+            connection_id = str(connection.get("connection_id") or "")
+            if connection_id not in future_external_ingress:
+                continue
+            try:
+                observation = future_external_ingress[connection_id].result()
+                if not isinstance(observation, dict) or observation.get("connection_id") != connection_id:
+                    raise ValueError("Invalid ingress observation")
+            except Exception:
+                # A third-party ingress adapter is outside Core authority. A
+                # broken probe is a degraded observation, never an API outage.
+                observation = {
+                    "ok": False, "connection_id": connection_id, "adapter": "external_ingress",
+                    "provider": str(connection["runtime_type"]).strip().lower(),
+                    "runtime_state": "degraded", "error_code": "EXTERNAL_INGRESS_PROBE_UNAVAILABLE",
+                    "message": "External ingress status is unavailable.", "details": {},
+                }
+            external_ingress_probes[connection_id] = observation
+        subscription_state = public_subscription_state(future_subscription_state.result()) or {}
         modules = future_modules.result()
         live_dataplane_payload = future_live_dataplane_payload.result()
 
@@ -259,7 +293,7 @@ def _build_runtime_summary() -> dict[str, Any]:
         subscription_error_message
         or (
             "Subscription URL is configured."
-            if subscription_state.get("url")
+            if subscription_state.get("url_saved")
             else "Subscription URL is not configured."
         )
     )
@@ -396,7 +430,7 @@ def _build_runtime_summary() -> dict[str, Any]:
             **runtime_enforcement,
         },
         "mihomo": {
-            "adapter": mihomo_health.details.get("adapter", "unknown"),
+            "adapter": mihomo_health.details.get("adapter_id") or mihomo_health.details.get("adapter", "unknown"),
             "runtime_state": mihomo_health.runtime_state.value,
             "active_server_id": mihomo_health.active_server_id,
             "message": mihomo_health.message,
@@ -411,18 +445,13 @@ def _build_runtime_summary() -> dict[str, Any]:
             "details": xray_health.details,
         },
         "external_ingress": external_ingress_probes,
-        "tailscale": _legacy_tailscale_runtime_summary(external_ingress_probes),
         "subscription": {
-            "adapter": "http" if subscription_state.get("url") else "noop",
-            "refresh_available": bool(subscription_state.get("url")),
+            "adapter": "http" if subscription_state.get("url_saved") else "noop",
+            "refresh_available": bool(subscription_state.get("url_saved")),
             "status": subscription_status,
             "error_code": subscription_error_code,
             "message": subscription_message,
-            "state": {
-                **subscription_state,
-                "url_saved": bool(subscription_state.get("url")),
-                "metadata": compact_subscription_metadata(subscription_state.get("metadata"), redact_urls=True),
-            },
+            "state": subscription_state,
         },
         "automation": {
             **startup_automation,

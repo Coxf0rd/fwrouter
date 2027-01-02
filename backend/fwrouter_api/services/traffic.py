@@ -4,22 +4,36 @@ import json
 import hashlib
 import re
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Any
 from urllib.parse import urlencode
 
+from fwrouter_api.adapters.external_services.counters import (
+    initial_activity_kind, is_client_counter, named_counter_subject,
+)
+from fwrouter_api.adapters.external_services.roles import ROLE_OPERATIONS, connection_role
+from fwrouter_api.adapters.runtimes.vpn import GLOBAL_COUNTER_DEFAULTS
 from fwrouter_api.adapters.metrics import accounting_endpoint, read_metrics_response
+from fwrouter_api.adapters.metrics_contract import (
+    MetricsAdapterError, counter_interval, decode_metrics_object, period_step, require_metrics_version, validate_period,
+)
 
-from fwrouter_api.adapters.scripts import DEFAULT_SCRIPT_RUNNER, ScriptRunnerError
 from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.dataplane_nft_sets import _safe_set_suffix, _traffic_counter_suffix
 from fwrouter_api.services.logs import write_operational_log, write_technical_log
-from fwrouter_api.services.external_connections_registry import get_external_connection
+from fwrouter_api.services.external_connections_registry import (
+    _get_external_connection, collection_identity, get_external_connection,
+)
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, peek_live_probe_cache
 
 TRAFFIC_PATHS = {"direct", "vpn", "blocked"}
 TRAFFIC_HISTORY_RETENTION_MONTHS = 12
+_MONTHLY_REFRESH_AFTER = 15
+_MONTHLY_CACHE_TTL = 120.0
 LOG_DEDUPLICATION_COOLDOWN_SECONDS = 86400
 _TRAFFIC_ACCOUNTING_LOCK = RLock()
 _EXTERNAL_ACCOUNTING_CAPABILITY = object()
@@ -78,10 +92,10 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
     # Keep one bounded entry per owner. Force refresh after 15s without
     # discarding the last successful read when a refresh fails.
     cached = peek_live_probe_cache(cache_key)
-    refresh = cached is not None and time.monotonic() - cached[0] >= 15
+    refresh = cached is not None and time.monotonic() - cached[0] >= _MONTHLY_REFRESH_AFTER
     try:
         _, result = get_live_probe_cache(
-            cache_key, ttl_seconds=120.0, loader=load, force_refresh=refresh,
+            cache_key, ttl_seconds=_MONTHLY_CACHE_TTL, loader=load, force_refresh=refresh,
         )
     except Exception as exc:
         if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
@@ -93,6 +107,44 @@ def get_external_traffic_monthly(*, allow_stale: bool = True) -> dict[str, Any]:
     if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
         raise ExternalTrafficSourceUnavailable("Metrics source selection changed.")
     return result
+
+
+def period_bounds(weeks: int | None, start: int | None, end: int | None) -> tuple[int, int]:
+    now = int(time.time())
+    if weeks is not None:
+        if start is not None or end is not None or not 1 <= weeks <= 12:
+            raise ValueError("Invalid week range")
+        return now - weeks * 7 * 86400, now
+    if start is None or end is None or end > now:
+        raise ValueError("Expected a closed range")
+    period_step(start, end)
+    return start, end
+
+
+def get_external_traffic_period(*, start: int, end: int, subject_id: str | None = None) -> dict[str, Any]:
+    """Only the current accounting owner can attest a measured interval."""
+    owner = get_external_traffic_accounting_owner()
+    if not owner:
+        raise ExternalTrafficSourceUnavailable("No external metrics source is configured.")
+    identity = _traffic_owner_identity(owner)
+    params = {"start": str(start), "end": str(end)}
+    if subject_id is not None:
+        if not subject_id.strip() or len(subject_id) > 256 or not subject_id.isprintable():
+            raise ValueError("Invalid subject identifier.")
+        params["subject_id"] = subject_id
+    try:
+        adapter, parsed, timeout = accounting_endpoint(
+            str(owner.get("runtime_type") or ""), owner.get("collector_config") or {}, requires=("period",),
+        )
+        url = parsed._replace(path=adapter["period_path"], query=urlencode(params)).geturl()
+        raw = read_metrics_response(url, timeout=timeout, limit=64 * 1024)
+        payload = decode_metrics_object(raw)
+        validate_period(payload, adapter["source"], start, end, subject_id)
+    except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+        raise ExternalTrafficSourceUnavailable("Selected traffic period is unavailable.") from exc
+    if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
+        raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
+    return payload
 
 
 def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -123,9 +175,9 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
         total_bytes += len(raw)
         if total_bytes > 5 * 1024 * 1024:
             raise ValueError("Metrics source response exceeds total size bound.")
-        payload = json.loads(raw.decode("utf-8"))
-        if (not isinstance(payload, dict) or payload.get("schema_version") != 1
-                or payload.get("source") != adapter["source"] or payload.get("period_timezone") != "UTC"
+        payload = decode_metrics_object(raw)
+        require_metrics_version(payload)
+        if (payload.get("source") != adapter["source"] or payload.get("period_timezone") != "UTC"
                 or not isinstance(payload.get("traffic_monthly"), list)
                 or len(payload["traffic_monthly"]) > 500):
             raise ValueError("Unsupported metrics monthly response.")
@@ -134,7 +186,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
         current_identity = payload.get("accounting_epoch")
         current_sampled = payload.get("sampled_at")
         current_snapshot = payload.get("snapshot_id")
-        if not current_identity or not current_sampled or not current_snapshot:
+        if not current_sampled or any(
+            not isinstance(value, str) or not value.isprintable() or not value.strip() or len(value) > 256
+            for value in (current_identity, current_snapshot)
+        ):
             raise ValueError("Metrics source snapshot metadata is missing.")
         try:
             when = datetime.fromisoformat(str(current_sampled).replace("Z", "+00:00"))
@@ -149,6 +204,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
             raise ValueError("Metrics pages belong to mixed snapshots.")
         current_coverage = payload.get("coverage_started_at")
         current_period_timezone = payload.get("period_timezone")
+        if current_coverage is not None:
+            coverage_time = datetime.fromisoformat(str(current_coverage).replace("Z", "+00:00"))
+            if coverage_time.tzinfo is None or coverage_time > when:
+                raise ValueError("Invalid metrics coverage boundary.")
         if identity is not None and (coverage_started != current_coverage or period_timezone != current_period_timezone):
             raise ValueError("Metrics pages have inconsistent coverage metadata.")
         identity, sampled, epoch, snapshot_id = current_identity, current_sampled, current_identity, current_snapshot
@@ -168,6 +227,10 @@ def _load_external_traffic_monthly(owner: dict[str, Any] | None = None) -> dict[
                 value = row.get(key)
                 if value is not None and (type(value) is not int or value < 0):
                     raise ValueError("Malformed metrics counter value.")
+            for path in TRAFFIC_PATHS:
+                rx, tx, total = (row.get(f"{path}_rx_bytes"), row.get(f"{path}_tx_bytes"), row.get(f"total_{path}_bytes"))
+                if total is not None and rx is not None and tx is not None and total != rx + tx:
+                    raise ValueError("Inconsistent metrics monthly total.")
         rows.extend(page)
         if len(rows) > 10000:
             raise ValueError("Metrics source returned too many rows.")
@@ -200,17 +263,11 @@ class TrafficCounterSample:
     rx_bytes: int
     tx_bytes: int
     metadata: dict[str, Any]
+    inferred_nft_name: str | None = None
 
 
 def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _counter_subject_suffix(value: str) -> str:
-    return "".join(
-        character.lower() if character.isalnum() else "_"
-        for character in value
-    ).strip("_")
 
 
 def _normalize_sample(payload: dict[str, Any]) -> tuple[TrafficCounterSample | None, dict[str, Any] | None]:
@@ -218,6 +275,7 @@ def _normalize_sample(payload: dict[str, Any]) -> tuple[TrafficCounterSample | N
     subject_id = str(payload.get("subject_id") or "").strip()
     path = str(payload.get("path") or "").strip().lower()
 
+    inferred_nft_name = None
     is_nft_tx = False
 
     # Granular auto-mapping for named counters and specific keys
@@ -245,24 +303,13 @@ def _normalize_sample(payload: dict[str, Any]) -> tuple[TrafficCounterSample | N
                 path = "direct"
 
             if not subject_id:
-                # Map name to subject_id with common prefixes
-                for prefix in ["lan_", "host_", "tailscale_", "docker_", "xray_", "fwrouter_"]:
-                    if name.startswith(prefix):
-                        remainder = name[len(prefix):]
-                        if prefix == "tailscale_":
-                            if remainder.startswith("node_"):
-                                remainder = remainder[len("node_"):]
-                            subject_id = f"tailscale-node:{remainder.replace('_', '-')}"
-                        else:
-                            subject_id = prefix.replace("_", ":") + remainder.replace("_", "-")
-                        break
-                if not subject_id:
-                    subject_id = name.replace("_", ":")
-        elif counter_key == "mihomo:global":
-            if not subject_id:
-                subject_id = "fwrouter:global"
+                inferred_nft_name = name
+                subject_id = named_counter_subject(name)
+        elif counter_key in GLOBAL_COUNTER_DEFAULTS:
+            default_subject, default_path = GLOBAL_COUNTER_DEFAULTS[counter_key]
+            subject_id = subject_id or default_subject
             if path not in TRAFFIC_PATHS:
-                path = "vpn"
+                path = default_path
 
     if not counter_key:
         return None, {"code": "COUNTER_KEY_REQUIRED", "message": "counter_key is required."}
@@ -307,6 +354,7 @@ def _normalize_sample(payload: dict[str, Any]) -> tuple[TrafficCounterSample | N
             rx_bytes=rx_bytes,
             tx_bytes=tx_bytes,
             metadata=metadata,
+            inferred_nft_name=inferred_nft_name,
         ),
         None,
     )
@@ -325,118 +373,117 @@ def _bind_external_connection_metadata(
     sample: TrafficCounterSample,
     *,
     collector: str,
+    accounting_snapshot: bool = False,
 ) -> tuple[TrafficCounterSample | None, dict[str, Any] | None]:
     metadata = dict(sample.metadata)
-    external_connection_id = str(metadata.get("connection_id") or "").strip()
-    explicit_reference = bool(external_connection_id)
+    declared_id = str(metadata.get("connection_id") or "").strip().lower()
+    collector_id = _external_connection_id_from_collector(collector)
+    if declared_id and collector_id and declared_id != collector_id:
+        return None, {
+            "code": "EXTERNAL_CONNECTION_ID_MISMATCH",
+            "message": "Collector and sample must reference the same connection.",
+        }
+    external_connection_id = collector_id or declared_id
+    signal = str(metadata.get("watchdog_signal") or "").strip().lower()
+    response_signal = signal in {"adapter_response", "external_vpn_module_response"}
     if not external_connection_id:
-        inferred = _external_connection_id_from_collector(collector)
-        if inferred:
-            external_connection_id = inferred
-            explicit_reference = True
-    if not external_connection_id:
+        if (response_signal or metadata.get("external_system_id") or metadata.get("connection_type")
+                or str(collector).strip().lower() in {"external_connection:", "external_client:"}):
+            return None, {
+                "code": "EXTERNAL_CONNECTION_ID_REQUIRED",
+                "message": "External samples require a registered connection_id.",
+            }
         return sample, None
 
     system = get_external_connection(external_connection_id)
     if system is None:
-        if not explicit_reference:
-            return sample, None
         return None, {
             "code": "EXTERNAL_SYSTEM_NOT_REGISTERED",
-            "message": f"External connection is not registered: {external_connection_id}.",
+            "message": "External connection is not registered.",
         }
 
-    connection_type = str(system.get("connection_type") or "").strip().lower()
-    if connection_type == "external_management":
+    from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
+
+    role = connection_role(system, runtime_role_for_replacement_target)
+    operations = ROLE_OPERATIONS[role]
+    required = "accounting_snapshot" if accounting_snapshot else "traffic_samples"
+    if required not in operations or system.get("enabled") is False:
         return None, {
             "code": "EXTERNAL_SYSTEM_TRAFFIC_UNSUPPORTED",
-            "message": (
-                "external_management connections may call management API, "
-                "but must not submit traffic accounting samples."
-            ),
+            "message": "This external connection cannot supply these traffic samples.",
+        }
+    can_report_response = response_signal and "adapter_response" in operations and sample.path == "vpn"
+    claims_native = not accounting_snapshot and (
+        str(metadata.get("source") or "").strip().lower() == "nftables"
+        or _is_client_stats_sample(sample)
+        or sample.counter_key.startswith(("nft:", "fwrouter:"))
+        or sample.counter_key in GLOBAL_COUNTER_DEFAULTS
+    )
+    if claims_native or (signal and not can_report_response):
+        return None, {
+            "code": "EXTERNAL_WATCHDOG_SIGNAL_UNSUPPORTED",
+            "message": "The connection cannot claim this watchdog signal or native source.",
         }
 
     metadata["connection_id"] = str(system["connection_id"])
     metadata["external_system_id"] = str(system["connection_id"])
     metadata["external_display_system_id"] = str(system.get("system_id") or system["connection_id"])
     metadata["external_system_label"] = str(system.get("label") or system["connection_id"])
-    metadata["connection_type"] = connection_type
+    metadata["connection_type"] = system["connection_type"]
+    metadata["role"] = role
     metadata["external_runtime_type"] = str(system.get("runtime_type") or "")
     metadata["external_connection_location"] = str(system.get("location") or "")
-    return (
-        TrafficCounterSample(
-            counter_key=sample.counter_key,
-            subject_id=sample.subject_id,
-            path=sample.path,
-            rx_bytes=sample.rx_bytes,
-            tx_bytes=sample.tx_bytes,
-            metadata=metadata,
-        ),
-        None,
-    )
+    return replace(sample, metadata=metadata), None
 
 
 def _resolve_counter_subject_aliases(
     samples: list[TrafficCounterSample],
     *,
-    existing_subject_ids: set[str],
+    invalid_samples: list[dict[str, Any]],
     connection: Any,
 ) -> list[TrafficCounterSample]:
-    missing_samples = [
-        sample
-        for sample in samples
-        if sample.subject_id not in existing_subject_ids
-        and sample.counter_key.startswith("nft:counter:cnt_")
-    ]
-    if not missing_samples:
+    if not any(sample.inferred_nft_name for sample in samples):
         return samples
 
-    rows = connection.execute(
-        """
-        SELECT subject_id
-        FROM subjects
-        WHERE is_deleted = 0
-        """
-    ).fetchall()
-
-    subject_by_suffix: dict[str, str | None] = {}
-    for row in rows:
+    # A decoded name is only a guess, even when it happens to be an existing ID.
+    candidates: dict[str, set[str]] = {}
+    for row in connection.execute("SELECT subject_id FROM subjects WHERE is_deleted = 0"):
         subject_id = str(row["subject_id"])
-        suffix = _counter_subject_suffix(subject_id)
-        if suffix in subject_by_suffix and subject_by_suffix[suffix] != subject_id:
-            subject_by_suffix[suffix] = None
-        else:
-            subject_by_suffix[suffix] = subject_id
+        for suffix in {_traffic_counter_suffix(subject_id), _safe_set_suffix(subject_id)}:
+            candidates.setdefault(suffix, set()).add(subject_id)
 
-    resolved_samples: list[TrafficCounterSample] = []
+    resolved = []
     for sample in samples:
-        if (
-            sample.subject_id in existing_subject_ids
-            or not sample.counter_key.startswith("nft:counter:cnt_")
-        ):
-            resolved_samples.append(sample)
+        name = sample.inferred_nft_name
+        if not name:
+            resolved.append(sample)
             continue
-
-        resolved_subject_id = subject_by_suffix.get(_counter_subject_suffix(sample.subject_id))
-        if resolved_subject_id is None:
-            resolved_samples.append(sample)
+        matches = candidates.get(name, set())
+        if not matches and not name.startswith("docker_"):
+            matches = candidates.get(_safe_set_suffix(sample.subject_id), set())
+        if re.fullmatch(r"docker_id_[0-9a-f]{64}", name):
+            # A stale generated key must never become a similarly named container.
+            matches = {sid for sid in matches if _traffic_counter_suffix(sid) == name}
+            if not matches:
+                invalid_samples.append({
+                    "counter_key": sample.counter_key,
+                    "error": {"code": "SUBJECT_NOT_FOUND", "message": "Docker counter has no current owner."},
+                })
+                continue
+        if len(matches) > 1:
+            invalid_samples.append({
+                "counter_key": sample.counter_key,
+                "error": {"code": "TRAFFIC_COUNTER_SUBJECT_AMBIGUOUS",
+                          "message": "Multiple subjects match this counter. Supply subject_id."},
+            })
             continue
-
-        existing_subject_ids.add(resolved_subject_id)
-        metadata = dict(sample.metadata)
-        metadata.setdefault("resolved_from_subject_id", sample.subject_id)
-        resolved_samples.append(
-            TrafficCounterSample(
-                counter_key=sample.counter_key,
-                subject_id=resolved_subject_id,
-                path=sample.path,
-                rx_bytes=sample.rx_bytes,
-                tx_bytes=sample.tx_bytes,
-                metadata=metadata,
-            )
-        )
-
-    return resolved_samples
+        subject_id = next(iter(matches), sample.subject_id)
+        if subject_id != sample.subject_id:
+            metadata = dict(sample.metadata)
+            metadata["resolved_from_subject_id"] = sample.subject_id
+            sample = replace(sample, subject_id=subject_id, metadata=metadata)
+        resolved.append(sample)
+    return resolved
 
 
 def _is_stale_docker_named_counter(sample: TrafficCounterSample) -> bool:
@@ -467,112 +514,6 @@ def _retention_cutoff_month(*, now: datetime | None = None) -> str:
     return f"{year:04d}-{month:02d}"
 
 
-def _load_previous_snapshot(counter_key: str) -> dict[str, Any] | None:
-    with db_session() as connection:
-        row = connection.execute(
-            """
-            SELECT counter_key, subject_id, path, rx_bytes, tx_bytes, collected_at, metadata_json
-            FROM traffic_counter_snapshots
-            WHERE counter_key = ?
-            """,
-            (counter_key,),
-        ).fetchone()
-
-    if row is None:
-        return None
-
-    return {
-        "counter_key": row["counter_key"],
-        "subject_id": row["subject_id"],
-        "path": row["path"],
-        "rx_bytes": row["rx_bytes"],
-        "tx_bytes": row["tx_bytes"],
-        "collected_at": row["collected_at"],
-        "metadata": json.loads(row["metadata_json"]) if row["metadata_json"] else {},
-    }
-
-
-def _subject_exists(subject_id: str) -> bool:
-    with db_session() as connection:
-        row = connection.execute(
-            "SELECT 1 FROM subjects WHERE subject_id = ? AND is_deleted = 0",
-            (subject_id,),
-        ).fetchone()
-    return row is not None
-
-
-def _ensure_subject_for_traffic(subject_id: str) -> bool:
-    if _subject_exists(subject_id):
-        return True
-
-    if not subject_id.startswith("fwrouter:"):
-        return False
-
-    component_name = subject_id.split(":", 1)[1] or "global"
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO subjects (
-                subject_id,
-                subject_type,
-                subject_role,
-                implementation_kind,
-                stable_key,
-                display_name,
-                desired_mode,
-                runtime_state,
-                is_active,
-                metadata_json
-            )
-            VALUES (
-                ?,
-                'fwrouter',
-                'router_core',
-                'fwrouter',
-                ?,
-                ?,
-                'direct',
-                'running',
-                1,
-                json(?)
-            )
-            ON CONFLICT(subject_id) DO UPDATE SET
-                subject_role = 'router_core',
-                implementation_kind = 'fwrouter',
-                runtime_state = 'running',
-                is_active = 1,
-                is_deleted = 0,
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            (
-                subject_id,
-                subject_id,
-                f"FWRouter {component_name}",
-                json.dumps({"source": "traffic_accounting", "component_name": component_name}, ensure_ascii=False),
-            ),
-        )
-        connection.execute(
-            """
-            INSERT INTO subject_fwrouter (
-                subject_id,
-                component_name,
-                source_json
-            )
-            VALUES (?, ?, json(?))
-            ON CONFLICT(subject_id) DO UPDATE SET
-                component_name = excluded.component_name,
-                source_json = excluded.source_json,
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            (
-                subject_id,
-                component_name,
-                json.dumps({"source": "traffic_accounting"}, ensure_ascii=False),
-            ),
-        )
-    return True
-
-
 def _fingerprint_invalid_samples(invalid_samples: list[dict[str, Any]]) -> str:
     return json.dumps(
         sorted(
@@ -585,90 +526,6 @@ def _fingerprint_invalid_samples(invalid_samples: list[dict[str, Any]]) -> str:
     )
 
 
-def _upsert_snapshot(
-    sample: TrafficCounterSample,
-    *,
-    collected_at: str,
-    metadata: dict[str, Any],
-) -> None:
-    with db_session() as connection:
-        connection.execute(
-            """
-            INSERT INTO traffic_counter_snapshots (
-                counter_key,
-                subject_id,
-                path,
-                rx_bytes,
-                tx_bytes,
-                collected_at,
-                metadata_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, json(?))
-            ON CONFLICT(counter_key) DO UPDATE SET
-                subject_id = excluded.subject_id,
-                path = excluded.path,
-                rx_bytes = excluded.rx_bytes,
-                tx_bytes = excluded.tx_bytes,
-                collected_at = excluded.collected_at,
-                metadata_json = excluded.metadata_json
-            """,
-            (
-                sample.counter_key,
-                sample.subject_id,
-                sample.path,
-                sample.rx_bytes,
-                sample.tx_bytes,
-                collected_at,
-                json.dumps(metadata, ensure_ascii=False, sort_keys=True),
-            ),
-        )
-
-
-def _record_monthly_delta(
-    *,
-    subject_id: str,
-    path: str,
-    rx_delta: int,
-    tx_delta: int,
-    period_month: str,
-) -> None:
-    rx_column = f"{path}_rx_bytes"
-    tx_column = f"{path}_tx_bytes"
-    now_ts = _utc_timestamp()
-
-    with db_session() as connection:
-        connection.execute(
-            f"""
-            INSERT INTO traffic_monthly (
-                subject_id,
-                period_month,
-                {rx_column},
-                {tx_column},
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(subject_id, period_month) DO UPDATE SET
-                {rx_column} = {rx_column} + excluded.{rx_column},
-                {tx_column} = {tx_column} + excluded.{tx_column},
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            (subject_id, period_month, rx_delta, tx_delta),
-        )
-        connection.execute(
-            """
-            UPDATE subjects
-            SET
-                last_traffic_at = ?,
-                last_seen_at = ?,
-                is_active = 1,
-                inactive_since = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE subject_id = ?
-            """,
-            (now_ts, now_ts, subject_id),
-        )
-
-
 def _delta_from_previous(
     sample: TrafficCounterSample,
     previous: dict[str, Any] | None,
@@ -676,60 +533,16 @@ def _delta_from_previous(
     if previous is None:
         return 0, 0, "seeded_baseline"
 
-    current_epoch = sample.metadata.get("counter_epoch")
-    previous_epoch = (previous.get("metadata") or {}).get("counter_epoch")
-    if current_epoch is not None and previous_epoch is not None and str(current_epoch) != str(previous_epoch):
-        return sample.rx_bytes, sample.tx_bytes, "counter_epoch_changed"
-
-    prev_rx = int(previous["rx_bytes"])
-    prev_tx = int(previous["tx_bytes"])
-
-    if sample.rx_bytes >= prev_rx:
-        rx_delta = sample.rx_bytes - prev_rx
-        rx_reset = False
-    else:
-        rx_delta = sample.rx_bytes
-        rx_reset = True
-
-    if sample.tx_bytes >= prev_tx:
-        tx_delta = sample.tx_bytes - prev_tx
-        tx_reset = False
-    else:
-        tx_delta = sample.tx_bytes
-        tx_reset = True
-
-    if rx_reset or tx_reset:
-        return rx_delta, tx_delta, "counter_reset"
-    return rx_delta, tx_delta, "delta"
+    if previous["subject_id"] != sample.subject_id or previous["path"] != sample.path:
+        return 0, 0, "source_baseline_seeded"
+    return counter_interval(sample.rx_bytes, sample.tx_bytes, sample.metadata.get("counter_epoch"), previous)
 
 
-def _is_xray_stats_sample(sample: TrafficCounterSample) -> bool:
-    return (
-        sample.counter_key.startswith("xray:subject:")
-        or str(sample.metadata.get("source") or "").strip().lower() == "xray_api"
-    )
+def _is_client_stats_sample(sample: TrafficCounterSample) -> bool:
+    return is_client_counter(sample.counter_key, str(sample.metadata.get("source") or ""))
 
 
 def get_traffic_accounting_state() -> dict[str, Any]:
-    with db_session() as connection:
-        snapshot_stats = connection.execute(
-            """
-            SELECT
-                COUNT(*) AS snapshots_count,
-                MAX(collected_at) AS last_collected_at
-            FROM traffic_counter_snapshots
-            """
-        ).fetchone()
-        monthly_stats = connection.execute(
-            """
-            SELECT
-                COUNT(*) AS rows_count,
-                COUNT(DISTINCT subject_id) AS subjects_count,
-                MAX(updated_at) AS last_updated_at
-            FROM traffic_monthly
-            """
-        ).fetchone()
-
     interval_hint_seconds = 60
     owner_conflict = False
     try:
@@ -737,29 +550,38 @@ def get_traffic_accounting_state() -> dict[str, Any]:
     except ExternalTrafficOwnerConflict:
         owner = None
         owner_conflict = True
-    last_collected_at = snapshot_stats["last_collected_at"]
+    identity = _traffic_owner_identity(owner)
     last_collected_age_seconds = None
-    fresh = False
-    authoritative = False
+    fresh = authoritative = False
+    monthly_stats = {"rows_count": 0, "subjects_count": 0, "last_updated_at": None}
+    with db_session() as connection:
+        snapshot_stats = connection.execute(
+            """
+            SELECT COUNT(*) AS snapshots_count, MAX(collected_at) AS last_collected_at,
+                   MAX(json_extract(metadata_json, '$.source_sampled_at')) AS source_sampled_at
+            FROM traffic_counter_snapshots
+            WHERE COALESCE(json_extract(metadata_json, '$.accounting_owner_identity'), 'native') = ?
+            """, (identity,),
+        ).fetchone()
+        if not owner and not owner_conflict:
+            monthly_stats = connection.execute(
+                """SELECT COUNT(*) AS rows_count, COUNT(DISTINCT subject_id) AS subjects_count,
+                          MAX(updated_at) AS last_updated_at FROM traffic_monthly"""
+            ).fetchone()
+
+    last_collected_at = snapshot_stats["last_collected_at"]
     freshness_timestamp = last_collected_at
     if owner:
-        with db_session() as connection:
-            accepted = connection.execute(
-                "SELECT MAX(json_extract(metadata_json, '$.source_sampled_at')) FROM traffic_counter_snapshots "
-                "WHERE json_extract(metadata_json, '$.accounting_owner_identity') = ?",
-                (_traffic_owner_identity(owner),),
-            ).fetchone()
-        freshness_timestamp = accepted[0] if accepted else None
+        freshness_timestamp = snapshot_stats["source_sampled_at"]
         interval_hint_seconds = max(30, int((owner.get("collector_config") or {}).get("interval_seconds") or 300))
+        cached = peek_live_probe_cache("traffic.external_monthly." + identity)
+        if cached and 0 <= time.monotonic() - cached[0] < _MONTHLY_CACHE_TTL:
+            payload = cached[1]
+            rows = payload["traffic_monthly"]
+            monthly_stats = {"rows_count": len(rows), "subjects_count": len({row["subject_id"] for row in rows}),
+                             "last_updated_at": payload.get("sampled_at")}
     elif owner_conflict:
         freshness_timestamp = None
-    else:
-        with db_session() as connection:
-            native_sample = connection.execute(
-                "SELECT MAX(collected_at) FROM traffic_counter_snapshots "
-                "WHERE COALESCE(json_extract(metadata_json, '$.accounting_owner_identity'), 'native') = 'native'"
-            ).fetchone()
-        freshness_timestamp = native_sample[0] if native_sample else None
     if freshness_timestamp:
         try:
             last_dt = datetime.fromisoformat(str(freshness_timestamp).replace("Z", "+00:00"))
@@ -775,8 +597,11 @@ def get_traffic_accounting_state() -> dict[str, Any]:
         source_changed = _traffic_owner_identity(get_external_traffic_accounting_owner()) != _traffic_owner_identity(owner)
     except ExternalTrafficOwnerConflict:
         source_changed = not owner_conflict
-    if source_changed:
+    if source_changed or owner_conflict:
         fresh = authoritative = False
+        last_collected_at = last_collected_age_seconds = None
+        snapshot_stats = {"snapshots_count": 0}
+        monthly_stats = {"rows_count": 0, "subjects_count": 0, "last_updated_at": None}
 
     return {
         "enabled": True,
@@ -788,12 +613,14 @@ def get_traffic_accounting_state() -> dict[str, Any]:
         "monthly_rows_count": int(monthly_stats["rows_count"]),
         "monthly_subjects_count": int(monthly_stats["subjects_count"]),
         "monthly_last_updated_at": monthly_stats["last_updated_at"],
-        "source": "accounting_source_changed" if source_changed else ("external_accounting_owner" if owner else ("external_accounting_owner_conflict" if owner_conflict else "traffic_collect_script")),
+        "source": "accounting_source_changed" if source_changed else ("external_accounting_owner" if owner else ("external_accounting_owner_conflict" if owner_conflict else "activity_snapshots")),
         "source_changed": source_changed,
         "external_connection_id": owner.get("connection_id") if owner else None,
         "external_source_state": ("fresh" if fresh else "stale") if owner else None,
-        "collector_script_id": None if owner or source_changed else "traffic_collect",
-        "default_use_script": not bool(owner) and not owner_conflict and not source_changed,
+        "collector_script_id": None,
+        "default_use_script": False,
+        "monthly_source": "external" if owner and not source_changed else (
+            "unavailable" if source_changed or owner_conflict else "local"),
         "signal_fresh": fresh,
         "signal_authoritative": authoritative,
         "signal_authority": "authoritative" if authoritative else ("best_effort" if fresh else "unavailable"),
@@ -813,6 +640,63 @@ def monthly_rows_from_snapshot(payload: dict[str, Any], *, subject_id: str | Non
     return rows[:max(1, min(limit, 500))]
 
 
+@contextmanager
+def readonly_monthly_snapshot() -> Iterator[dict[str, Any]]:
+    """Fence local DTO assembly against an owner change. Never refresh the source."""
+    owner = get_external_traffic_accounting_owner()
+    identity = _traffic_owner_identity(owner)
+    source = "fwrouter"
+    sampled_at = coverage_started_at = epoch_key = None
+    freshness = "unknown"
+    if owner is None:
+        rows = list_monthly_traffic(source="selected", limit=500)
+        complete = len(rows) < 500
+    else:
+        cached = peek_live_probe_cache("traffic.external_monthly." + identity)
+        if cached is None:
+            raise ExternalTrafficSourceUnavailable("Monthly snapshot is unavailable.")
+        cached_at, payload = cached
+        cache_age = time.monotonic() - cached_at
+        # The loader already checked every page, row and counter before publication.
+        source = payload.get("source")
+        epoch = payload.get("accounting_epoch")
+        if (not 0 <= cache_age < _MONTHLY_CACHE_TTL
+                or payload.get("source_complete") is not True or payload.get("page_complete") is not True
+                or payload.get("status") != "ok" or payload.get("period_timezone") != "UTC"
+                or not isinstance(source, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", source)
+                or not isinstance(epoch, str) or not epoch.strip() or not payload.get("snapshot_id")):
+            raise ExternalTrafficSourceUnavailable("Monthly snapshot is invalid.")
+        try:
+            sampled = datetime.fromisoformat(str(payload.get("sampled_at")).replace("Z", "+00:00"))
+            sample_age = (datetime.now(timezone.utc) - sampled).total_seconds()
+        except (TypeError, ValueError) as exc:
+            raise ExternalTrafficSourceUnavailable("Invalid monthly sample time.") from exc
+        if sample_age < -15:
+            raise ExternalTrafficSourceUnavailable("Future monthly sample time.")
+        sampled_at = sampled.isoformat()
+        interval = int((owner.get("collector_config") or {}).get("interval_seconds") or 300)
+        if cache_age >= _MONTHLY_REFRESH_AFTER or sample_age > max(120, interval * 2):
+            freshness = "stale"
+        if payload.get("coverage_started_at"):
+            try:
+                start = datetime.fromisoformat(str(payload["coverage_started_at"]).replace("Z", "+00:00"))
+                if start.tzinfo is not None and start <= sampled:
+                    coverage_started_at = start.isoformat()
+            except ValueError:
+                pass  # An optional, malformed coverage claim is not evidence.
+        epoch_key = f"{identity}:{epoch}"  # Internal only; the facade exposes an opaque ID.
+        rows = monthly_rows_from_snapshot(payload, limit=500)
+        complete = len(rows) == len(payload["traffic_monthly"])
+
+    yield {
+        "rows": rows, "complete": complete, "source": source, "period_timezone": "UTC",
+        "sampled_at": sampled_at, "coverage_started_at": coverage_started_at,
+        "epoch_key": epoch_key, "freshness": freshness,
+    }
+    if _traffic_owner_identity(get_external_traffic_accounting_owner()) != identity:
+        raise ExternalTrafficSourceUnavailable("Traffic source changed during response assembly.")
+
+
 def list_monthly_traffic(
     *,
     subject_id: str | None = None,
@@ -821,14 +705,14 @@ def list_monthly_traffic(
     source: str = "selected",
 ) -> list[dict[str, Any]]:
     owner = get_external_traffic_accounting_owner()
-    if owner and source != "legacy":
+    if owner:
         if source not in {"selected", "external"}:
             raise ValueError("Unsupported traffic source.")
         payload = get_external_traffic_monthly()
         return monthly_rows_from_snapshot(payload, subject_id=subject_id, period_month=period_month, limit=limit)
     if source == "external":
         raise ExternalTrafficSourceUnavailable("No external traffic source is selected.")
-    if source not in {"selected", "legacy"}:
+    if source not in {"selected"}:
         raise ValueError("Unsupported traffic source.")
     safe_limit = max(1, min(limit, 500))
     where: list[str] = []
@@ -878,6 +762,7 @@ def list_monthly_traffic(
             "total_vpn_bytes": row["vpn_rx_bytes"] + row["vpn_tx_bytes"],
             "total_blocked_bytes": row["blocked_rx_bytes"] + row["blocked_tx_bytes"],
             "updated_at": row["updated_at"],
+            "history_only": True,
         }
         for row in rows
     ]
@@ -890,6 +775,7 @@ def record_traffic_samples(
     dry_run: bool = True,
     _accounting_owner_capability: object | None = None,
     _expected_owner_identity: str | None = None,
+    _expected_connection_identity: str | None = None,
 ) -> dict[str, Any]:
     with _TRAFFIC_ACCOUNTING_LOCK:
         owner = get_external_traffic_accounting_owner()
@@ -910,6 +796,7 @@ def record_traffic_samples(
             collector=collector,
             dry_run=dry_run,
             accounting_owner=owner,
+            expected_connection_identity=_expected_connection_identity,
         )
 
 
@@ -919,7 +806,26 @@ def _record_traffic_samples_unlocked(
     collector: str,
     dry_run: bool,
     accounting_owner: dict[str, Any] | None,
+    expected_connection_identity: str | None = None,
 ) -> dict[str, Any]:
+    # Each native delta is measured against the same pre-batch snapshot.
+    # Reject ambiguous keys before validation can discard either occurrence.
+    if accounting_owner is None:
+        first_index: dict[str, int] = {}
+        for index, payload in enumerate(samples):
+            key = str(payload.get("counter_key") or "").strip()
+            if not key:
+                continue
+            if key in first_index:
+                return {
+                    "ok": False, "error_code": "TRAFFIC_DUPLICATE_COUNTER_KEY",
+                    "collector": collector, "dry_run": dry_run, "received_count": len(samples),
+                    "invalid_count": 2, "invalid_samples": [{"index": first_index[key]}, {"index": index}],
+                    "processed": [], "processed_count": 0, "updated_count": 0, "seeded_count": 0,
+                    "total_rx_delta": 0, "total_tx_delta": 0,
+                }
+            first_index[key] = index
+
     normalized_samples: list[TrafficCounterSample] = []
     invalid_samples: list[dict[str, Any]] = []
 
@@ -928,14 +834,16 @@ def _record_traffic_samples_unlocked(
         if error is not None:
             invalid_samples.append({"index": index, "sample": payload, "error": error})
             continue
-        sample, error = _bind_external_connection_metadata(sample, collector=collector)
+        sample, error = _bind_external_connection_metadata(
+            sample, collector=collector, accounting_snapshot=accounting_owner is not None,
+        )
         if error is not None:
-            invalid_samples.append({"index": index, "sample": payload, "error": error})
+            invalid_samples.append({"index": index, "error": error})
             continue
         normalized_samples.append(sample)
 
     processed: list[dict[str, Any]] = []
-    if accounting_owner and invalid_samples:
+    if (accounting_owner or expected_connection_identity) and invalid_samples:
         return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_BATCH_INVALID", "processed_count": 0,
                 "invalid_samples": invalid_samples, "collector": collector}
     skipped_samples: list[dict[str, Any]] = []
@@ -947,13 +855,24 @@ def _record_traffic_samples_unlocked(
     period_month = _month_key()
 
     counter_keys = sorted({sample.counter_key for sample in normalized_samples})
-    subject_ids = sorted({sample.subject_id for sample in normalized_samples})
 
     with db_session() as connection:
         if not dry_run:
             connection.execute("BEGIN IMMEDIATE")
             if _traffic_owner_identity(get_external_traffic_accounting_owner()) != _traffic_owner_identity(accounting_owner):
                 return {"ok": False, "error_code": "TRAFFIC_ACCOUNTING_SOURCE_CHANGED", "collector": collector}
+        if expected_connection_identity is not None:
+            current_id = _external_connection_id_from_collector(collector)
+            current = _get_external_connection(connection, current_id) if current_id else None
+            if collection_identity(current) != expected_connection_identity:
+                return {"ok": False, "error_code": "EXTERNAL_CONNECTION_CHANGED", "collector": collector}
+        normalized_samples = _resolve_counter_subject_aliases(
+            normalized_samples, invalid_samples=invalid_samples, connection=connection,
+        )
+        if (accounting_owner or expected_connection_identity) and invalid_samples:
+            return {"ok": False, "error_code": "EXTERNAL_ACCOUNTING_BATCH_INVALID", "processed_count": 0,
+                    "invalid_samples": invalid_samples, "collector": collector}
+        subject_ids = sorted({sample.subject_id for sample in normalized_samples})
         previous_by_key: dict[str, dict[str, Any]] = {}
         if counter_keys:
             placeholders = ",".join("?" for _ in counter_keys)
@@ -978,6 +897,19 @@ def _record_traffic_samples_unlocked(
                 for row in rows
             }
 
+        if not accounting_owner:
+            # One service cannot advance an unrelated connection's baseline.
+            for sample in normalized_samples:
+                connection_id = sample.metadata.get("connection_id")
+                previous = previous_by_key.get(sample.counter_key)
+                if not connection_id or not previous:
+                    continue
+                metadata = previous["metadata"]
+                if (metadata.get("accounting_owner_identity", "native") == "native"
+                        and (metadata.get("connection_id") != connection_id
+                             or previous["subject_id"] != sample.subject_id or previous["path"] != sample.path)):
+                    return {"ok": False, "error_code": "EXTERNAL_COUNTER_CONFLICT",
+                            "processed_count": 0, "collector": collector}
         if accounting_owner:
             from fwrouter_api.services.core_intent import read_core_intent_revision
             revisions = {sample.metadata.get("inventory_revision") for sample in normalized_samples}
@@ -989,13 +921,6 @@ def _record_traffic_samples_unlocked(
                 previous = previous_by_key.get(sample.counter_key)
                 if not previous or previous.get("metadata", {}).get("accounting_owner_identity", "native") != _traffic_owner_identity(accounting_owner):
                     continue
-                # A lazy Xray pair can be absent before first use, not after
-                # positive traffic within the same container lifetime.
-                if (_is_xray_stats_sample(sample) and sample.rx_bytes == sample.tx_bytes == 0
-                        and (previous["rx_bytes"] or previous["tx_bytes"])
-                        and sample.metadata.get("counter_epoch")
-                        and sample.metadata["counter_epoch"] == previous["metadata"].get("counter_epoch")):
-                    return {"ok": False, "error_code": "XRAY_COUNTERS_DISAPPEARED", "processed_count": 0, "collector": collector}
                 try:
                     incoming = datetime.fromisoformat(str(sample.metadata.get("sampled_at") or "").replace("Z", "+00:00"))
                     prior = datetime.fromisoformat(str(previous.get("metadata", {}).get("source_sampled_at") or previous["collected_at"]).replace("Z", "+00:00"))
@@ -1021,6 +946,27 @@ def _record_traffic_samples_unlocked(
 
         if accounting_owner and set(subject_ids) - existing_subject_ids:
             return {"ok": False, "error_code": "TRAFFIC_SUBJECT_INVENTORY_CHANGED", "processed_count": 0, "collector": collector}
+
+        if any(sample.metadata.get("connection_id") and sample.subject_id not in existing_subject_ids
+               for sample in normalized_samples):
+            return {"ok": False, "error_code": "EXTERNAL_SUBJECT_NOT_FOUND",
+                    "processed_count": 0, "collector": collector}
+
+        # Validate all intervals before writing the first baseline. Activity
+        # can span several sampler ticks when the watchdog polls more slowly.
+        owner_id = _traffic_owner_identity(accounting_owner)
+        intervals = {}
+        for sample in normalized_samples:
+            previous = previous_by_key.get(sample.counter_key)
+            if previous and previous["metadata"].get("accounting_owner_identity", "native") != owner_id:
+                intervals[sample.counter_key] = (0, 0, "source_baseline_seeded")
+                continue
+            try:
+                intervals[sample.counter_key] = _delta_from_previous(sample, previous)
+            except MetricsAdapterError as exc:
+                vanished = _is_client_stats_sample(sample) and sample.rx_bytes == sample.tx_bytes == 0
+                return {"ok": False, "error_code": "XRAY_COUNTERS_DISAPPEARED" if vanished else exc.code,
+                        "processed_count": 0, "collector": collector}
 
         missing_fwrouter_subject_ids = [
             subject_id
@@ -1093,12 +1039,6 @@ def _record_traffic_samples_unlocked(
                 ),
             )
 
-        normalized_samples = _resolve_counter_subject_aliases(
-            normalized_samples,
-            existing_subject_ids=existing_subject_ids,
-            connection=connection,
-        )
-
         for sample in normalized_samples:
             if sample.subject_id not in existing_subject_ids:
                 if _is_stale_docker_named_counter(sample):
@@ -1147,37 +1087,16 @@ def _record_traffic_samples_unlocked(
                 continue
 
             previous = previous_by_key.get(sample.counter_key)
-            if (accounting_owner and previous
-                    and previous.get("metadata", {}).get("accounting_owner_identity", "native") == _traffic_owner_identity(accounting_owner)):
-                try:
-                    incoming_at = datetime.fromisoformat(str(sample.metadata.get("sampled_at") or "").replace("Z", "+00:00"))
-                    previous_at = datetime.fromisoformat(
-                        str(previous.get("metadata", {}).get("source_sampled_at") or previous.get("collected_at") or "").replace("Z", "+00:00")
-                    )
-                    if incoming_at.tzinfo is None:
-                        incoming_at = incoming_at.replace(tzinfo=timezone.utc)
-                    if previous_at.tzinfo is None:
-                        previous_at = previous_at.replace(tzinfo=timezone.utc)
-                except (TypeError, ValueError):
-                    invalid_samples.append({"counter_key": sample.counter_key, "error": {"code": "SOURCE_TIMESTAMP_INVALID"}})
-                    continue
-                if incoming_at <= previous_at:
-                    invalid_samples.append({"counter_key": sample.counter_key, "error": {"code": "SOURCE_SNAPSHOT_OUT_OF_ORDER"}})
-                    continue
-            if (previous and previous.get("metadata", {}).get("accounting_owner_identity", "native")
-                    != _traffic_owner_identity(accounting_owner)):
-                rx_delta, tx_delta, delta_kind = 0, 0, "source_baseline_seeded"
-            else:
-                rx_delta, tx_delta, delta_kind = _delta_from_previous(sample, previous)
+            rx_delta, tx_delta, delta_kind = intervals[sample.counter_key]
             if (
                 previous is None
                 and not accounting_owner
-                and _is_xray_stats_sample(sample)
+                and _is_client_stats_sample(sample)
                 and (sample.rx_bytes > 0 or sample.tx_bytes > 0)
             ):
                 rx_delta = sample.rx_bytes
                 tx_delta = sample.tx_bytes
-                delta_kind = "initial_xray_activity"
+                delta_kind = initial_activity_kind(sample.counter_key, str(sample.metadata.get("source") or ""))
             metadata = {
                 **sample.metadata,
                 "collector": collector,
@@ -1223,26 +1142,8 @@ def _record_traffic_samples_unlocked(
                     ),
                 )
                 if rx_delta > 0 or tx_delta > 0:
-                    if not accounting_owner:
-                        rx_column = f"{sample.path}_rx_bytes"
-                        tx_column = f"{sample.path}_tx_bytes"
-                        connection.execute(
-                            f"""
-                        INSERT INTO traffic_monthly (
-                            subject_id,
-                            period_month,
-                            {rx_column},
-                            {tx_column},
-                            updated_at
-                        )
-                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                        ON CONFLICT(subject_id, period_month) DO UPDATE SET
-                            {rx_column} = {rx_column} + excluded.{rx_column},
-                            {tx_column} = {tx_column} + excluded.{tx_column},
-                            updated_at = CURRENT_TIMESTAMP
-                        """,
-                            (sample.subject_id, period_month, rx_delta, tx_delta),
-                        )
+                    # Only the sampler owns monthly totals. Core retains the
+                    # last activity interval for the watchdog and inventory.
                     connection.execute(
                         """
                         UPDATE subjects
@@ -1330,109 +1231,34 @@ def _record_traffic_samples_unlocked(
     return result
 
 
-def collect_traffic_from_script(
+def refresh_traffic_projection(
     *,
     script_id: str = "traffic_collect",
     dry_run: bool = True,
     collector: str = "script",
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
+    """Accept the installed timer's old request shape without executing a collector.
+
+    The interval adapter already owns snapshot ingestion. Only refresh the
+    selected monthly view here so read-only UI requests never have to poll.
+    """
+    result = {"collector": collector, "dry_run": dry_run, "script_id": script_id}
+    if script_id != "traffic_collect" or extra_args:
+        return {**result, "ok": False, "error_code": "TRAFFIC_SCRIPT_UNSUPPORTED"}
     try:
         owner = get_external_traffic_accounting_owner()
+        if not owner:
+            return {**result, "ok": True, "skipped": True, "reason": "metrics_source_unconfigured"}
+        if dry_run:
+            return {**result, "ok": True, "skipped": True, "reason": "external_accounting_source_owns_traffic"}
+        monthly = get_external_traffic_monthly(allow_stale=False)
+        return {**result, "ok": True, "processed_count": len(monthly["traffic_monthly"]),
+                "collected_at": monthly["sampled_at"]}
     except ExternalTrafficOwnerConflict:
-        return {"ok": False, "error_code": "EXTERNAL_TRAFFIC_ACCOUNTING_OWNER_CONFLICT", "script_id": script_id}
-    if owner:
-        return {"ok": True, "skipped": True, "reason": "external_accounting_source_owns_traffic", "script_id": script_id}
-    try:
-        result = DEFAULT_SCRIPT_RUNNER.run(script_id, extra_args=extra_args)
-    except ScriptRunnerError as exc:
-        failure = {
-            "ok": False,
-            "script_id": script_id,
-            "error_code": "SCRIPT_RUNNER_ERROR",
-            "error_message": str(exc),
-        }
-        write_technical_log(
-            component="traffic-accounting",
-            level="error",
-            event_type="traffic_collection_script_error",
-            message="Traffic collector script could not be started.",
-            details=failure,
-        )
-        return failure
-
-    if not result.ok:
-        failure = {
-            "ok": False,
-            "script_id": script_id,
-            "error_code": "SCRIPT_RUN_FAILED",
-            "error_message": result.stderr.strip() or "Traffic collector script failed.",
-            "script_result": result.to_dict(),
-        }
-        write_technical_log(
-            component="traffic-accounting",
-            level="error",
-            event_type="traffic_collection_script_failed",
-            message="Traffic collector script returned non-zero exit code.",
-            details=failure,
-        )
-        return failure
-
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        failure = {
-            "ok": False,
-            "script_id": script_id,
-            "error_code": "SCRIPT_OUTPUT_INVALID_JSON",
-            "error_message": str(exc),
-            "script_result": result.to_dict(),
-        }
-        write_technical_log(
-            component="traffic-accounting",
-            level="error",
-            event_type="traffic_collection_script_invalid_json",
-            message="Traffic collector script returned invalid JSON.",
-            details=failure,
-        )
-        return failure
-
-    if isinstance(payload, dict):
-        raw_samples = payload.get("counters") or payload.get("samples") or []
-    elif isinstance(payload, list):
-        raw_samples = payload
-    else:
-        raw_samples = []
-
-    if not isinstance(raw_samples, list):
-        failure = {
-            "ok": False,
-            "script_id": script_id,
-            "error_code": "SCRIPT_OUTPUT_INVALID_SHAPE",
-            "error_message": "Traffic collector JSON must be a list or contain counters list.",
-            "script_result": result.to_dict(),
-        }
-        write_technical_log(
-            component="traffic-accounting",
-            level="error",
-            event_type="traffic_collection_script_invalid_shape",
-            message="Traffic collector script returned unsupported JSON shape.",
-            details=failure,
-        )
-        return failure
-
-    collected = record_traffic_samples(
-        [item for item in raw_samples if isinstance(item, dict)],
-        collector=collector,
-        dry_run=dry_run,
-    )
-    if not dry_run:
-        cleanup_traffic_history(dry_run=False)
-
-    collected["script_id"] = script_id
-    collected["script_result"] = result.to_dict()
-    collected["state"] = get_traffic_accounting_state() if not dry_run else None
-    return collected
+        return {**result, "ok": False, "error_code": "EXTERNAL_TRAFFIC_ACCOUNTING_OWNER_CONFLICT"}
+    except ExternalTrafficSourceUnavailable:
+        return {**result, "ok": False, "error_code": "TRAFFIC_SOURCE_UNAVAILABLE"}
 
 
 def cleanup_traffic_history(*, dry_run: bool = True) -> dict[str, Any]:

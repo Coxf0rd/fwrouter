@@ -9,7 +9,9 @@ import re
 import stat
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
+
+from fwrouter_api.services.local_api_cli import _build_local_opener
 
 
 API_URL = "http://127.0.0.1:5000/api/v2/ui/settings/client-list"
@@ -91,11 +93,6 @@ def _read_credential(path_value: str) -> str:
     return token
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        return None
-
-
 def _request(method: str, *, token: str | None = None, etag: str | None = None,
              body: bytes | None = None) -> tuple[int, dict[str, object], str | None]:
     parsed = urlsplit(API_URL)
@@ -111,7 +108,7 @@ def _request(method: str, *, token: str | None = None, etag: str | None = None,
     if body is not None:
         headers["Content-Type"] = "application/json"
     request = Request(API_URL, data=body, headers=headers, method=method)
-    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    opener = _build_local_opener()
     try:
         with opener.open(request, timeout=10.0) as response:
             raw = response.read(64 * 1024 + 1)

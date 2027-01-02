@@ -68,6 +68,40 @@ def test_backend_manifest_matches_rollout_owner_and_exclusions(tmp_path: Path) -
         assert lifecycle._excluded(PurePosixPath(relative))
 
 
+def test_adapter_sdk_and_descriptors_are_covered_by_both_backend_manifests(tmp_path: Path) -> None:
+    import shutil
+
+    backend = REPO_ROOT / "backend"
+    root = tmp_path / "candidate"
+    metrics = Path("fwrouter_api/adapters/metrics")
+    dns = metrics.with_name("dns_events")
+    entries = {
+        Path("fwrouter_api/adapters/registry.py"),
+        Path("fwrouter_api/adapters/metrics_contract.py"),
+        Path("fwrouter_api/services/adapter_catalog.py"),
+        metrics / "__init__.py",
+        dns / "__init__.py",
+        dns.with_name("dns_events_contract.py"),
+        *(p.relative_to(backend) for p in (backend / dns).glob("*.json")),
+        *(p.relative_to(backend) for p in (backend / metrics).glob("*.json")),
+    }
+    assert {metrics / "standard_http_v1.json",
+            metrics / "fw_metrics.json", dns / "fw_metrics.json"} <= entries
+    for relative in entries:
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(backend / relative, target)
+    lifecycle = _installer_manifest_module()
+    manifest = lifecycle._backend_manifest(root)
+    assert {entry["path"] for entry in manifest} == {path.as_posix() for path in entries}
+    assert native_proof.backend_manifest(root) == manifest
+    digest = lifecycle._manifest_digest(manifest)
+    assert native_proof.backend_manifest_sha256(root) == digest
+    (root / metrics / "standard_http_v1.json").write_bytes(b"{}")
+    assert native_proof.backend_manifest_sha256(root) != digest
+    assert native_proof.backend_manifest(root) == lifecycle._backend_manifest(root)
+
+
 def test_backend_manifest_rejects_symlink_directory(tmp_path: Path) -> None:
     root = tmp_path / "backend"
     outside = tmp_path / "outside"
@@ -295,6 +329,20 @@ def test_core_readback_binds_large_manifest_bytes_and_rejects_cross_fence_replac
           "core_revision": 5, "routing": {**routing, "apply_state": "clean"}, "selection": {"revision": 7}}
 
     result = native_proof._core_readback(db)
+    failed = {**db, "routing": {**routing, "apply_state": "failed"}}
+    with pytest.raises(ValueError, match="CORE_NATIVE_STATE_MISMATCH"):
+        native_proof._core_readback(failed)
+    assert native_proof._core_readback(failed, _verify_failed_routing=True) == result
+    for invalid in ("mode", "table"):
+        with monkeypatch.context() as patch:
+            probes = iter([True, False])
+            if invalid == "mode":
+                patch.setattr(dataplane_live, "_probe_live_global_mode_uncached",
+                              lambda: {"ok": next(probes), "mode": "direct"})
+            else:
+                patch.setattr(dataplane_status, "_live_owned_table_ready", lambda _: next(probes))
+            with pytest.raises(RuntimeError, match="CORE_RUNTIME_CONTEXT_CHANGED"):
+                native_proof._core_readback(failed, _verify_failed_routing=True)
     assert result["applied_manifest_stable"] is True
     assert result["applied_manifest_sha256"] == __import__("hashlib").sha256(applied_bytes).hexdigest()
     assert result["applied_manifest_mode_status"] == "MATCH"
@@ -629,7 +677,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
     source_fingerprint = "5" * 64
     digest = "6" * 64
     checkpoint = {
-        "operation_mode": "proof_only_legacy_admission", "operation_id": "4" * 32,
+        "operation_mode": "proof_only_generation_admission", "operation_id": "4" * 32,
         "phase": "proof_complete", "require_native_proof": True,
         "candidate_digest": digest, "candidate_revision": 61,
         "source_fingerprint": source_fingerprint, "selection_revision": 9,
@@ -640,7 +688,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
         lambda _adapter: checkpoint_path,
     )
     monkeypatch.setattr(
-        "fwrouter_api.services.xray_subscription_service._legacy_admission_checkpoint_payload",
+        "fwrouter_api.services.xray_subscription_service._generation_admission_checkpoint_payload",
         lambda _path: checkpoint.copy(),
     )
     db = {
@@ -700,7 +748,7 @@ def test_core_ip_receipt_reattest_facts_bind_source_installed_tree_and_checkpoin
         {**checkpoint, "selection_revision": 8},
     ):
         monkeypatch.setattr(
-            "fwrouter_api.services.xray_subscription_service._legacy_admission_checkpoint_payload",
+            "fwrouter_api.services.xray_subscription_service._generation_admission_checkpoint_payload",
             lambda _path, value=invalid_checkpoint: value,
         )
         with pytest.raises(ValueError):
@@ -1081,7 +1129,7 @@ def test_existing_receipt_writer_output_is_consumable_for_each_supported_owner_p
 
     assert fingerprint.write_mihomo_reconcile_fingerprint_state(
         fingerprint=profiles[profile_name],
-        result={"reconcile_reason": "proof_only_legacy_admission" if profile_name == "proof_only_generation" else "normal"},
+        result={"reconcile_reason": "proof_only_generation_admission" if profile_name == "proof_only_generation" else "normal"},
         native_proof={"native_top_level_rules_match": True, "selector_membership_matches": True,
                       "guarded_rules_match": True},
         expected_active_hash="c" * 64,
@@ -1408,9 +1456,20 @@ def test_legacy_generation_without_native_tuple_is_incomplete(monkeypatch: pytes
     assert result["reason"] == "native_generation_receipt_missing_or_invalid"
 
 
-def test_recorded_native_generation_tuple_mismatch_is_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("field", [
+    "semantic_config_sha256",
+    "backend_manifest_sha256",
+    "input_fingerprint_sha256",
+    "runtime_receipt_fingerprint_sha256",
+])
+def test_recorded_native_generation_tuple_mismatch_is_stale(
+    monkeypatch: pytest.MonkeyPatch, field: str,
+) -> None:
     db = _proof_ready_db()
-    db["generation"]["native_proof"]["mihomo"]["semantic_config_sha256"] = "0" * 64
+    proof = db["generation"]["native_proof"]
+    recorded = proof if field == "backend_manifest_sha256" else proof["mihomo"]
+    assert recorded[field] != "0" * 64
+    recorded[field] = "0" * 64
     expected = _patch_pass_dependencies(monkeypatch)
     monkeypatch.setattr(native_proof, "_db_snapshot", lambda _path: db)
 
@@ -1418,8 +1477,12 @@ def test_recorded_native_generation_tuple_mismatch_is_stale(monkeypatch: pytest.
                                                expected_xray_image_digest=XRAY_IMAGE_PIN,
                                                expected_mihomo_image_digest=MIHOMO_IMAGE_PIN)
 
+    assert result["source_identity"]["sha256"] == expected
+    assert "final_native_runtime_fence_recheck" in result["checks_executed"]
     assert result["status"] == "STALE"
     assert result["reason"] == "native_generation_receipt_mismatch"
+    assert "generation_native_receipt_exact_match" not in result["checks_executed"]
+    assert "native_proof_sha256" not in result
 
 
 def test_runtime_change_between_component_reads_is_stale(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1728,8 +1791,8 @@ def test_core_native_receipt_readback_uses_named_counter_canonicalizer(
         "family": "inet", "table": "fwrouter_v2", "name": "traffic_tx",
         "packets": 12, "bytes": 345, "handle": 99,
     }})
-    monkeypatch.setattr(native_proof.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps(payload),
+    monkeypatch.setattr(native_proof.subprocess, "Popen", lambda *_args, **_kwargs: _SyntheticBoundedProcess(
+        json.dumps(payload).encode(),
     ))
     assert native_proof.read_live_nft_semantic_sha256() == native_proof.canonical_nft_table_sha256(payload)
 
@@ -2281,7 +2344,7 @@ def test_xray_read_guard_is_nonblocking_for_writer_and_rejects_same_thread(monke
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     lock_path = run_dir / "xray-writer.lock"
-    lock_path.touch()
+    lock_path.touch(mode=0o600)
     monkeypatch.setattr(xray_common, "get_settings", lambda: SimpleNamespace(paths=SimpleNamespace(run_dir=run_dir)))
 
     writer_fd = os.open(lock_path, os.O_RDWR)
@@ -2391,3 +2454,119 @@ def test_mihomo_runtime_identity_checks_container_image_pin_and_version(monkeypa
     monkeypatch.setattr(native_proof, "_docker_readonly", wrong_image)
     with pytest.raises(ValueError, match="MIHOMO_RUNTIME_IMAGE_REFERENCE_MISMATCH"):
         native_proof._mihomo_runtime_identity(Adapter("v1.19.31"))
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "foreign", "present", "stderr", "exit", "malformed", "unknown", "no_meta",
+    "wrong_schema", "duplicate", "wrong_probe", "no_nft",
+])
+def test_core_only_startup_requires_complete_nft_table_listing(monkeypatch, case):
+    meta = {"metainfo": {"json_schema_version": 1}}
+    rows = [meta]
+    if case == "foreign":
+        rows.append({"table": {"family": "inet", "name": "other"}})
+    if case == "present":
+        rows.append({"table": {"family": "inet", "name": "fwrouter_v2"}})
+    if case == "no_meta":
+        rows = []
+    if case == "wrong_schema":
+        meta["metainfo"]["json_schema_version"] = True
+    if case == "unknown":
+        rows.append({"chain": {}})
+    data = json.dumps({"nftables": rows}).encode()
+    if case == "malformed":
+        data = data[:-1]
+    if case == "duplicate":
+        data = b'{"nftables": [],' + data[1:]
+    calls = []
+
+    def launch(argv, **kwargs):
+        calls.append(argv)
+        if case == "no_nft":
+            raise FileNotFoundError()
+        return _SyntheticBoundedProcess(data, b"warning" if case == "stderr" else b"", int(case == "exit"))
+
+    monkeypatch.setattr(native_proof.subprocess, "Popen", launch)
+    probe = {"ok": False, "mode": "unknown", "table_exists": False,
+             "error_code": "NFT_NOT_AVAILABLE" if case == "wrong_probe" else "NFT_CHAIN_READ_FAILED"}
+    assert native_proof.owned_nft_table_absent(probe) is (case in {"missing", "foreign"})
+    assert calls == ([] if case == "wrong_probe" else [["nft", "-j", "list", "tables"]])
+
+@pytest.mark.parametrize("stream", ["duplicate", "warning", "oversize", "invalid-utf8"])
+def test_split_native_readback_rejects_ambiguous_evidence(monkeypatch, stream):
+    raw = json.dumps(_nft_payload()).encode()
+    if stream == "duplicate":
+        raw = b'{"nftables":[],' + raw[1:]
+    if stream == "oversize":
+        monkeypatch.setattr(native_proof, "_MAX_NFT_READBACK_BYTES", len(raw) - 1)
+    if stream == "invalid-utf8":
+        raw = bytes([255])
+    process = _SyntheticBoundedProcess(raw, b"warning" if stream == "warning" else b"")
+    monkeypatch.setattr(native_proof.subprocess, "Popen", lambda *args, **kwargs: process)
+    with pytest.raises(ValueError, match="CORE_NFT_READBACK"):
+        native_proof.read_live_nft_semantic_sha256()
+    assert process.poll() is not None
+
+
+def test_split_native_artifacts_refuse_fifo_and_replacement(tmp_path):
+    from fwrouter_api.services.artifacts import open_regular_artifact
+
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    for reader in (native_proof._read_regular_file, native_proof._hash_regular_file):
+        with pytest.raises(ValueError, match="NATIVE_ARTIFACT_INVALID"):
+            reader(pipe)
+    artifact = tmp_path / "artifact"
+    artifact.write_bytes(b"one")
+    with pytest.raises(ValueError, match="NATIVE_ARTIFACT_CHANGED"):
+        with open_regular_artifact(artifact, maximum_bytes=10) as stream:
+            assert stream.read() == b"one"
+            artifact.rename(tmp_path / "prior")
+            artifact.write_bytes(b"one")
+
+
+def test_split_native_receipt_rejects_ambiguous_schema(monkeypatch, tmp_path):
+    path = tmp_path / "receipt"
+    monkeypatch.setattr(native_proof, "core_native_proof_path", lambda: path)
+    receipt = {"schema": 1, "apply_id": "job", "core_intent_revision": 1,
+               "normalization": "nft-table-v1-counter-values-and-dns-timeout-elements-only",
+               "candidate_nft_sha256": "a" * 64, "applied_manifest_sha256": "b" * 64,
+               "native_semantics_sha256": "c" * 64, "native_ip_semantics_sha256": "d" * 64}
+    path.write_text(json.dumps(receipt))
+    assert native_proof._read_core_native_receipt() == receipt
+    for raw in (json.dumps({**receipt, "schema": True}), '{"schema":2,' + json.dumps(receipt)[1:],
+                json.dumps({**receipt, "apply_id": " "})):
+        path.write_text(raw)
+        assert native_proof._read_core_native_receipt() is None
+
+
+def test_direct_proof_checks_absence_on_both_families(tmp_path, monkeypatch):
+    manifest = {
+        "summary": {"requires_vpn_policy_routing": False},
+        "routing_global_state": {"desired_mode": "direct", "applied_mode": "direct"},
+    }
+    monkeypatch.setattr(native_proof, "core_native_proof_path", lambda: tmp_path / "receipt.json")
+    nft = tmp_path / "applied.nft"
+    nft.write_text("table inet fwrouter_v2 {}")
+    monkeypatch.setattr(native_proof, "_ipv6_host_facts", lambda: {"mode": "active"})
+    routes = [{"table": 254}]
+    rules = [{"priority": 0, "table": 255}]
+    def read(command):
+        if "-6" in command:
+            return rules if "rule" in command else routes
+        return [{"table": 254}]
+    monkeypatch.setattr(native_proof, "_run_bounded_ip_json", read)
+    proof = native_proof._manifest_ip_facts(manifest)
+    assert proof["checks"] == {"-4_vpn_policy_absent": True, "-6_vpn_policy_absent": True}
+    for rows, value in ((rules, {"table": 100}), (rules, {"fwmark": "0x102", "table": 99}),
+                        (routes, {"table": "100"}), (routes, {})):
+        rows.append(value)
+        with pytest.raises(ValueError):
+            native_proof._manifest_ip_facts(manifest)
+        rows.pop()
+    nft.write_text("fwrouter vpn policy contract required v1")
+    with pytest.raises(ValueError, match="CORE_IP_POLICY_MISMATCH"):
+        native_proof._manifest_ip_facts(manifest)
+    monkeypatch.setattr(native_proof, "_core_ip_facts", lambda: {"required": True})
+    for summary in ({}, {"requires_vpn_policy_routing": True}, {"requires_vpn_policy_routing": 0}):
+        assert native_proof._manifest_ip_facts({**manifest, "summary": summary}) == {"required": True}

@@ -50,7 +50,7 @@ def generation_source_fingerprint(connection: sqlite3.Connection) -> str:
     return source_projection_sha256(generation_source_projection(connection))
 
 
-def legacy_admission_source_projection(
+def generation_admission_source_projection(
     connection: sqlite3.Connection,
     *,
     generation_fingerprint: Callable[[sqlite3.Connection], str],
@@ -89,17 +89,17 @@ def legacy_admission_source_projection(
     return values
 
 
-def legacy_admission_source_fingerprint(
+def generation_admission_source_fingerprint(
     connection: sqlite3.Connection,
     *,
     generation_fingerprint: Callable[[sqlite3.Connection], str],
 ) -> str:
-    return source_projection_sha256(legacy_admission_source_projection(
+    return source_projection_sha256(generation_admission_source_projection(
         connection, generation_fingerprint=generation_fingerprint,
     ))
 
 
-def legacy_admission_core_runtime_snapshot(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+def generation_admission_core_runtime_snapshot(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     """Capture Core/module apply observations using the caller's connection."""
     query = (
         "SELECT module_name, desired_state, lifecycle_mode, runtime_state, apply_state "
@@ -116,7 +116,7 @@ def legacy_admission_core_runtime_snapshot(connection: sqlite3.Connection) -> li
     return [*rows, {"core_intent_revision": revision}]
 
 
-def legacy_admission_core_runtime_fingerprint(snapshot: list[dict[str, Any]]) -> str:
+def generation_admission_core_runtime_fingerprint(snapshot: list[dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
 
 

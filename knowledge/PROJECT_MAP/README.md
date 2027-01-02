@@ -22,10 +22,9 @@ are the current bounded backend review. Consult [Architecture](ARCHITECTURE.md)
 for actual ownership versus future target boundaries and [Security](SECURITY_AND_PERMISSIONS.md)
 for caller trust. Source/CI acceptance does not imply deployment or live proof.
 
-Stage 6A's current canonical scope is **Unified CI & Test Architecture**, still
-PLANNED. Historical Compose/service-ownership audit backlog remains separately
-tracked; Docker migration and physical extraction are not implemented here.
-Stage 8/8A contracts still precede Stage 7 extraction.
+The Stage 6.1 checkpoint used the historical 6A label for CI work.
+Use the [roadmap](../ROADMAP.md) numbering above for subsequent work.
+Stage 8 and 8A contracts precede Stage 7 extraction.
 
 ## Operational Packages2/3 implementation — current source checkpoint 2026-10-16
 

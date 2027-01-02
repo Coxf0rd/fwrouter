@@ -7,6 +7,9 @@ import subprocess
 from threading import Event
 from types import SimpleNamespace
 
+import pytest
+
+from fwrouter_api.services.dataplane_nft_constants import REQUIRED_CHAINS
 from fwrouter_api.adapters.mihomo import MihomoHealth, MihomoRuntimeState
 from fwrouter_api.adapters.scripts import ScriptResult
 from fwrouter_api.core.config import get_settings
@@ -15,8 +18,10 @@ from fwrouter_api.services import dataplane_status
 from fwrouter_api.services.dataplane_global import (
     MISSING_ACTIVE_DATAPLANE_MODE_MISMATCH,
     MISSING_DNSMASQ_DOMAIN_SELECTIVE,
+    MISSING_EFFECTIVE_RULES,
     MISSING_MIHOMO_TPROXY,
     MISSING_MIHOMO_TRANSPARENT_CONTOUR,
+    MISSING_OWNED_TABLE,
     MISSING_VPN_TPROXY_HANDOFF,
     build_applied_runtime_enforcement,
     build_global_preflight,
@@ -127,6 +132,100 @@ def test_runtime_status_passes_empty_candidate_and_preserves_live_readback(
     assert drift_payload["ok"] is False
     assert drift_payload["error_code"] == "LIVE_DATAPLANE_ARTIFACT_DRIFT"
     assert drift_payload["artifact_consistency"]["missing_markers_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "absent", "required", "unknown", "missing-intent", "explicit-health", "explicit-payload",
+        "failed-direct", "live-unknown", "live-vpn", "live-selective",
+    ],
+)
+def test_generic_core_status_skips_mihomo_only_when_absence_is_confirmed(
+    monkeypatch, tmp_path: Path, isolated_host_observations, case: str,
+) -> None:
+    from fwrouter_api.services import dataplane_global, dnsmasq
+
+    _configure_env(monkeypatch, tmp_path)
+    initialize_database()
+    routing = {"desired_mode": "direct", "applied_mode": "direct", "apply_state": "clean"}
+    rules = {"selective_default": "direct", "rules": []}
+    live_payload = {"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)}
+    provided = MihomoHealth(MihomoRuntimeState.RUNNING, details={"checked_at": "existing-observation"})
+    probed = MihomoHealth(MihomoRuntimeState.FAILED, details={"checked_at": "managed-adapter-observation"})
+    unconfirmed = {
+        "failed-direct": {"ok": False, "mode": "direct"},
+        "live-unknown": {"ok": True, "mode": "unknown"},
+        "live-vpn": {"ok": True, "mode": "vpn"},
+        "live-selective": {"ok": True, "mode": "selective"},
+    }
+    readback = unconfirmed.get(case, {"ok": True, "mode": "direct"})
+    mode_calls = []
+    classifications = []
+    health_calls = []
+    seen_preflights = []
+
+    def probe_mode():
+        mode_calls.append(True)
+        return readback
+
+    def classify(snapshot):
+        classifications.append(snapshot)
+        return {"required": False, "unknown": None}.get(case, True)
+
+    def adapter_health():
+        health_calls.append(True)
+        return probed
+
+    def capture_preflight(**kwargs):
+        preflight = build_global_preflight(**kwargs)
+        seen_preflights.append((kwargs["mihomo_health"], preflight["mihomo"]))
+        return preflight
+
+    def read_intent(*, expire_ttl):
+        assert expire_ttl is False
+        return None if case == "missing-intent" else routing
+
+    monkeypatch.setattr(dataplane_status, "get_routing_global_state", read_intent)
+    monkeypatch.setattr(dataplane_status, "get_core_bypass_state", lambda: {"enabled": False})
+    monkeypatch.setattr(dataplane_status, "read_live_dataplane_payload", lambda: live_payload)
+    monkeypatch.setattr(dataplane_status, "read_applied_manifest", lambda: {
+        "routing_global_state": routing, "extra": {"rules_effective": rules},
+    })
+    monkeypatch.setattr(dataplane_status, "probe_live_global_mode", probe_mode)
+    monkeypatch.setattr(dataplane_status, "vpn_runtime_not_configured", classify)
+    monkeypatch.setattr(dataplane_status, "build_global_preflight", capture_preflight)
+    monkeypatch.setattr(dataplane_global, "DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(health=adapter_health))
+    monkeypatch.setattr(dnsmasq, "inspect_dnsmasq_selective_status", lambda: {"ok": False})
+
+    options = {
+        "explicit-payload": {"live_payload": live_payload},
+        "explicit-health": {"mihomo_health": provided},
+    }.get(case, {})
+    state = dataplane_status.build_runtime_enforcement_state(force_refresh=True, **options)
+    assert mode_calls == [True]
+    assert state["live_global_mode"] == readback["mode"]
+    if case in unconfirmed:
+        assert state["active_mode_matches_intent"] is False
+        assert state["traffic_enforcement_guaranteed"] is False
+        assert state["missing_runtime_requirements"] == [MISSING_ACTIVE_DATAPLANE_MODE_MISMATCH]
+    else:
+        assert state["enforcement_level"] == "global_direct_enforced"
+        assert state["active_mode_matches_intent"] is True
+        assert state["traffic_enforcement_guaranteed"] is True
+    assert state["supported_modes"]["vpn"] is False
+    ((used_health, observed),) = seen_preflights
+    if case == "absent":
+        assert classifications == [routing] and health_calls == []
+        assert used_health.runtime_state == MihomoRuntimeState.NOT_CONFIGURED
+        assert observed == {"runtime_state": "not_configured", "message": "VPN runtime is not configured.", "details": {}}
+    elif case == "explicit-health":
+        assert classifications == health_calls == []
+        assert used_health is provided and observed["details"] is provided.details
+    else:
+        assert classifications == ([routing] if case in {"required", "unknown"} else [])
+        assert health_calls == [True] and used_health is None
+        assert observed["runtime_state"] == "failed" and observed["details"] is probed.details
 
 
 def test_runtime_status_script_failure_remains_unavailable(
@@ -312,6 +411,7 @@ def test_external_vpn_module_can_supply_vpn_contour(
             "system_id": "connection-a",
             "label": "Connection A",
             "connection_type": "external_vpn_module",
+            "replacement_target": "mihomo",
             "location": "host",
             "runtime_type": "provider-a",
             "endpoints": {
@@ -492,6 +592,7 @@ def test_external_vpn_module_without_ready_runtime_is_ignored(
             "system_id": "connection-a",
             "label": "Connection A",
             "connection_type": "external_vpn_module",
+            "replacement_target": "mihomo",
             "runtime_type": "provider-a",
             "endpoints": {
                 "tcp_redir_port": "16080",
@@ -610,20 +711,45 @@ def test_build_global_preflight_marks_domain_aware_selective_missing_dnsmasq_con
         lambda: {"ok": False, "missing": ["dhcp_dns_force_mismatch"]},
     )
 
+    routing = {"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"}
+    chains = {"prerouting": True, "output": True, "forward": True, "postrouting": True}
+    artifact = {
+        "selective_default": "direct",
+        "rules": [{"action": "VPN", "kind": "domain", "value": "example.com"}],
+    }
     preflight = build_global_preflight(
-        routing={"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"},
-        check_details={"required_chains": {"prerouting": True, "output": True, "forward": True, "postrouting": True}},
-        effective_rules_artifact={
-            "selective_default": "direct",
-            "rules": [{"action": "VPN", "kind": "domain", "value": "example.com"}],
-        },
+        routing=routing, check_details={"required_chains": chains}, effective_rules_artifact=artifact,
         require_runtime_verify=False,
     )
 
     assert preflight["selective_rules"]["path_kind"] == "domain_aware"
-    assert MISSING_DNSMASQ_DOMAIN_SELECTIVE in preflight["missing_by_mode"]["selective"]
+    assert preflight["missing_by_mode"]["selective"] == [MISSING_DNSMASQ_DOMAIN_SELECTIVE]
     assert preflight["can_enforce_global_selective"] is False
     assert preflight["dnsmasq_selective_status"]["ok"] is False
+    denial = validate_global_mode_request("selective", preflight=preflight)
+    assert denial["ok"] is False
+    assert denial["message"] == (
+        "Selective routing is blocked because dnsmasq readiness for domain rules is unconfirmed."
+    )
+
+    monkeypatch.setattr("fwrouter_api.services.dataplane_global.read_effective_rules_artifact", lambda: None)
+    no_rules = build_global_preflight(routing=routing, check_details={"required_chains": chains})
+    mixed = build_global_preflight(
+        routing=routing,
+        check_details={"required_chains": {**chains, "forward": False}},
+        effective_rules_artifact=artifact,
+    )
+    for blocked, missing in (
+        (no_rules, [MISSING_EFFECTIVE_RULES]),
+        (mixed, [MISSING_DNSMASQ_DOMAIN_SELECTIVE, MISSING_OWNED_TABLE]),
+    ):
+        result = validate_global_mode_request("selective", preflight=blocked)
+        assert result["ok"] is False
+        assert (result["stage"], result["code"]) == ("preflight", "SELECTIVE_ENFORCEMENT_NOT_READY")
+        assert result["missing"] == missing
+        assert result["message"] == (
+            "Selective enforcement is not ready because the effective rules artifact or owned-table foundation is missing."
+        )
 
 
 def test_build_global_preflight_marks_transparent_contour_missing_for_vpn_selective(
@@ -1056,3 +1182,54 @@ def test_transparent_counters_malformed_matching_counter_falls_back_for_its_chai
         assert result["vpn_mark_tcp_selective"]["packets"] == 1
         assert result["vpn_mark_udp_selective"]["packets"] == 0
         assert result["vpn_mark_tcp_full"]["packets"] > 0
+
+@pytest.mark.parametrize("invalid", ['{"rules":[],"rules":[]}', '[]', '{"rules":[NaN]}', '{'])
+def test_split_invalid_current_policy_does_not_authorize_last_good(monkeypatch, tmp_path, invalid):
+    _configure_env(monkeypatch, tmp_path)
+    paths = get_settings().paths
+    current = paths.generated_dir / "rules" / "effective-rules.json"
+    backup = paths.state_dir / "last-good" / "rules" / "effective-rules.json"
+    for path in (current, backup):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text('{"rules":[]}')
+    current.write_text(invalid)
+    assert read_effective_rules_artifact(fresh=True) is None
+
+
+def test_split_required_chains_are_shared_by_status_startup_and_hot_swap(monkeypatch):
+    from fwrouter_api.services import apply_hot_swap, bootstrap
+
+    monkeypatch.setattr(apply_hot_swap, "_extract_classify_rules", lambda _: ["return"])
+    good = {"table_exists": True, "required_chains": dict.fromkeys(REQUIRED_CHAINS, True)}
+    for payload in [
+        good, {**good, "table_exists": 1}, {**good, "required_chains": {}}, {**good, "ok": False},
+        {**good, "required_chains": {"fwrouter_classify": True}},
+        {**good, "required_chains": {**good["required_chains"], "input": "false"}},
+        {**good, "artifact_consistency": {}}, {**good, "owned_table": "foreign"},
+    ]:
+        valid = payload is good
+        assert dataplane_status._live_owned_table_ready(payload) is valid
+        assert bootstrap._live_dataplane_missing(payload) is not valid
+        arguments = dict(manifest={"routing_global_state": {"desired_mode": "direct"}},
+                         check_details=payload, preflight={"can_enforce_global_direct": True}, candidate_path="unused")
+        assert (apply_hot_swap._global_mode_hot_swap_context(
+            input_data={"intent": "set_global_mode"}, **arguments,
+        ) is not None) is valid
+        assert (apply_hot_swap._subject_mode_hot_swap_context(
+            fast_subject_apply={"target_mode": "direct"}, **arguments,
+        ) is not None) is valid
+
+
+def test_split_enforcement_cannot_infer_selective_from_missing_default_or_failed_read():
+    from fwrouter_api.services.dataplane_global import build_applied_runtime_enforcement
+
+    for probe in (None, {}, {"ok": True, "mode": "selective"},
+                  {"ok": "true", "mode": "selective", "selective_default": "direct"},
+                  {"ok": True, "mode": "selective", "selective_default": "direct", "table_exists": False}):
+        state = build_applied_runtime_enforcement(
+            routing={"desired_mode": "selective", "applied_mode": "selective", "selective_default": "direct"},
+            preflight={"can_enforce_global_direct": True, "can_enforce_global_selective": True,
+                       "can_enforce_global_vpn": False, "profile": "fixture"}, live_mode_probe=probe,
+        )
+        assert state["traffic_enforcement_guaranteed"] is False
+        assert state["active_mode_matches_intent"] is False

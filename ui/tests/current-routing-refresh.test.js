@@ -92,28 +92,35 @@ function buildRefreshHarness() {
     FwrouterUI: { renderCurrentAutoProvenance: (node, router) => provenanceCalls.push({ node, router }) },
   };
   const makePatcher = new Function(
-    "document", "powerApplyInFlight", "userServerOverride", "currentUserMode", "currentUserModeSource", "isAutoOverride", "setServerCurrentLabel", "el", "window", "t",
+    "document", "powerApplyInFlight", "currentSubjectServerId", "currentUserMode", "currentUserModeSource",
+    "currentSubjectId", "currentServerName", "identityIsUnconfirmed", "setServerCurrentLabel", "el", "window",
     `return (${applySource});`,
   );
   const patcher = (settings) => makePatcher(
     userDoc,
     Boolean(settings.pending),
-    settings.override || "VPN-AUTO",
-    settings.mode || "VPN",
-    settings.source || "USER_OVERRIDE",
-    (value) => String(value || "").startsWith("VPN-AUTO"),
+    Object.hasOwn(settings, "serverId") ? settings.serverId : "",
+    settings.mode ?? "VPN",
+    settings.source ?? "USER_OVERRIDE",
+    settings.subjectId ?? "lan:A",
+    "vpn-A",
+    () => Boolean(settings.unconfirmed),
     (value) => labelCalls.push(value),
     () => provenance,
     win,
-    (key) => key,
   );
-  patcher({ override: "server-subject-fixed" })({ current_server_name: "global-A", current_server_source: "auto" });
-  assert.strictEqual(labelCalls.length, 0, "subject-fixed selections do not inherit global auto labels");
-  assert.strictEqual(provenance.hidden, true, "fixed routing clears stale auto provenance");
-  patcher({ mode: "DIRECT", source: "GLOBAL" })({ global_mode: "DIRECT", current_server_name: "global-A", current_server_source: "manual" });
-  assert.strictEqual(labelCalls.at(-1), "DIRECT", "inherited global DIRECT updates the current label");
-  patcher({ mode: "VPN", source: "ADMIN_OVERRIDE" })({ global_mode: "DIRECT", current_server_name: "vpn-A", current_server_source: "auto" });
-  assert.strictEqual(labelCalls.at(-1), "vpn-A", "forced VPN mode is not overwritten by global DIRECT");
+  const router = { global_mode: "DIRECT", routing_apply_state: "clean", current_server_name: "vpn-A", current_server_source: "auto" };
+  for (const settings of [{ serverId: "server-subject-fixed" }, { serverId: null }, { subjectId: "" }, { unconfirmed: true },
+    { mode: "", source: "" }, { mode: "DIRECT", source: "GLOBAL" }, { mode: "DIRECT", source: "EMERGENCY_DIRECT" }]) {
+    provenance.hidden = false;
+    patcher(settings)(router);
+    assert.strictEqual(labelCalls.length, 0, "A router summary must not establish or replace the subject's route");
+    assert.strictEqual(provenance.hidden, true, "An inapplicable router summary clears stale auto provenance");
+  }
+  patcher({ mode: "VPN", source: "GLOBAL" })(router);
+  assert.strictEqual(labelCalls.pop(), "", "A conflicting router summary cannot present an active server");
+  patcher({ mode: "VPN", source: "ADMIN_LOCKED" })(router);
+  assert.strictEqual(labelCalls.at(-1), "vpn-A", "A confirmed subject VPN mode can show its server even when Global is DIRECT");
   assert.strictEqual(draft.value, "unsaved setting", "summary updates leave settings drafts untouched");
   patcher({ pending: true })({ current_server_name: "new" });
   assert.strictEqual(labelCalls.at(-1), "vpn-A", "poll does not overwrite the target during an in-flight apply");
