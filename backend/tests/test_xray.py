@@ -290,7 +290,8 @@ def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_
     from fwrouter_api.services.logical_topology import get_logical_runtime_name
     runtime_target = get_logical_runtime_name("server-1")
     monkeypatch.setattr(selector_module, "get_vpn_auto_state", lambda **_kwargs: {
-        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": runtime_target},
+        # Controller readback reports the immediate member of each selector.
+        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": "vpn-auto"},
         "active_auto_server_id": "server-1", "active_auto_target_valid": True,
         "config_consistent": True,
     })

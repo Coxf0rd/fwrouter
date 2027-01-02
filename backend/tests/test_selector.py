@@ -1744,6 +1744,12 @@ def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restor
             """
         )
 
+    _check_fixed_restart(monkeypatch, tmp_path, "Fixed Runtime")
+
+
+def _check_fixed_restart(monkeypatch, tmp_path, target, *, startup=False):
+    from fwrouter_api.services.bootstrap import recover_startup_mihomo_selector
+
     calls: list[tuple[str, str]] = []
     state = {"vpn-global": "REJECT"}
     import yaml
@@ -1754,6 +1760,10 @@ def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restor
     config = __import__("fwrouter_api.services.mihomo_config", fromlist=["build_mihomo_config"]).build_mihomo_config(
         routing, xray_handoff_assignments=[],
     )
+    if startup:
+        groups = {group["name"]: group["proxies"] for group in config["proxy-groups"]}
+        assert groups["vpn-auto"] == ["REJECT"]
+        assert groups["vpn-global"] == ["REJECT", target]
     config_path = tmp_path / "mihomo-fixed.yaml"
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     monkeypatch.setattr(mihomo_config_paths, "_resolved_base_config_path", lambda: str(config_path))
@@ -1787,7 +1797,7 @@ def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restor
         "fwrouter_api.services.runtime_adapters.DEFAULT_MIHOMO_ADAPTER",
         SimpleNamespace(
             health=health,
-            list_servers=lambda: [SimpleNamespace(server_id="srv-fixed")],
+            list_servers=lambda: pytest.fail("Fixed recovery must not depend on Auto inventory"),
             apply_server_to_selector=lambda selector_name, server_id: (
                     calls.append((selector_name, server_id))
                     or state.update({selector_name: server_id})
@@ -1805,10 +1815,18 @@ def test_restore_mihomo_selector_state_uses_fixed_server_without_vpn_auto_restor
     )
     monkeypatch.setattr(mihomo_config_status.DEFAULT_MIHOMO_ADAPTER, "health", health)
 
-    result = restore_mihomo_selector_state(requested_by="pytest-fixed")
+    if startup:
+        result = recover_startup_mihomo_selector()
+        assert result["changed"] is True, result
+        assert state["vpn-global"] == target
+        repeated = recover_startup_mihomo_selector()
+        assert repeated["restored"] is True and repeated["changed"] is False
+        assert get_routing_global_state(expire_ttl=False) == routing
+    else:
+        result = restore_mihomo_selector_state(requested_by="pytest-fixed")
 
     assert result["ok"] is True
-    assert calls == [("vpn-global", "Fixed Runtime")]
+    assert calls == [("vpn-global", target)]
     assert result["vpn_auto_restore"]["skipped"] is True
 
 
@@ -2551,7 +2569,7 @@ def test_global_fixed_server_expires_after_backend_ttl(monkeypatch, tmp_path: Pa
     assert routing["apply_state"] == "pending"
 
 
-def _prepare_fixed_completion(monkeypatch, tmp_path: Path):
+def _prepare_fixed_completion(monkeypatch, tmp_path: Path, *, after_removal=False):
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     with db_session() as connection:
@@ -2565,7 +2583,7 @@ def _prepare_fixed_completion(monkeypatch, tmp_path: Path):
             "apply_id": "synthetic-core-apply",
             "manifest_hash": "a" * 64,
             "enforcement_level": "policy_enforced",
-            "live_global_mode": "direct",
+            "live_global_mode": "vpn" if after_removal else "direct",
         },
     )
     monkeypatch.setattr(
@@ -2576,9 +2594,11 @@ def _prepare_fixed_completion(monkeypatch, tmp_path: Path):
     _seed_server(
         "sub:fixed",
         server_name="Fixed Display",
+        vpn_auto=not after_removal, global_list=not after_removal,
         raw_json={
             "name": "Fixed Display [ab12cd34]",
             "_fwrouter_runtime_name": "Fixed Display [ab12cd34]",
+            "type": "socks5", "server": "192.0.2.52", "port": 12345,
         },
     )
     client = _client()
@@ -4223,3 +4243,76 @@ def test_core_restore_rejects_changed_runtime_owner(monkeypatch, tmp_path: Path,
     else:
         assert result["error_code"] == "VPN_AUTO_SELECTION_READBACK_UNCONFIRMED"
         assert calls == ["srv-2"]
+
+
+def test_remove_last_auto_member_then_apply_fixed_and_restart(monkeypatch, tmp_path):
+    from fwrouter_api.services import mihomo_config_status, xray_subscription_service
+    from fwrouter_api.services.vpn_auto_selection_state import read_selection_fence
+
+    proof = mihomo_config_status.mihomo_runtime_fixed_target_materialized
+    client, applied = _prepare_fixed_completion(monkeypatch, tmp_path, after_removal=True)
+    _seed_server("old-auto", global_list=False)
+    _seed_global_auto_state("old-auto")
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE modules SET desired_state='enabled', lifecycle_mode='managed', "
+            "runtime_state='running', apply_state='clean' WHERE module_name='vpn'"
+        )
+    stale = get_routing_global_state()
+    with monkeypatch.context() as removal:
+        removal.setattr(selector_service, "_runtime_health_or_error", lambda *a, **kw: (None, {}))
+        removal.setattr("fwrouter_api.services.traffic.get_traffic_accounting_state", lambda: {})
+        result = update_server_preferences("old-auto", vpn_auto=False, reconcile_mihomo=False)
+    assert result["ok"] and result["changed"]
+    assert result["auto_select"]["error_code"] == "VPN_AUTO_NO_ELIGIBLE_ALTERNATIVE"
+    assert not _load_selector_candidates()
+
+    response = client.post("/api/v2/routing/global/fixed-server", json={
+        "server_id": "sub:fixed", "requested_by": "ui", "confirm_switch": True,
+    })
+    job_id = response.json()["data"]["job"]["job_id"]
+    get_default_job_manager().wait_for_idle(timeout_seconds=3.0)
+    job = get_job(job_id)
+    assert job["status"] == "success", job
+    target = "Fixed Display [ab12cd34]"
+    assert applied == [("vpn-global", target)]
+    route = get_routing_global_state(expire_ttl=False)
+    assert route["server_mode"] == "fixed" and route["apply_state"] == "clean"
+    assert route["desired_fixed_server_id"] == route["applied_fixed_server_id"] == "sub:fixed"
+    with db_session() as connection:
+        fence = read_selection_fence(connection)
+    with monkeypatch.context() as delayed:
+        writes = []
+        delayed.setattr("fwrouter_api.services.runtime_adapters.DEFAULT_MIHOMO_ADAPTER", SimpleNamespace(
+            health=lambda: SimpleNamespace(runtime_state="running", details={}),
+            list_servers=lambda: [],
+            apply_server_to_selector=lambda *args: writes.append(args),
+        ))
+        assert restore_mihomo_selector_state(routing=stale)["ok"] is False
+        assert selector_service.restore_core_vpn_auto_runtime_target("old-auto")["error_code"] == (
+            "VPN_AUTO_SELECTION_STALE_RESTORE"
+        )
+        assert writes == []
+
+    # Discard the synthetic generation proof. Startup now uses the generated
+    # groups, the production verifier and a fresh controller starting at REJECT.
+    monkeypatch.setattr(mihomo_config_status, "mihomo_runtime_fixed_target_materialized", proof)
+    _check_fixed_restart(monkeypatch, tmp_path, target, startup=True)
+    with db_session() as connection:
+        assert read_selection_fence(connection) == fence
+
+    node = {"client_uuid": "demo", "client_email": "demo@example.invalid", "server_id": "virtual:xray:vpn-auto"}
+    snapshot = {"identities": [("demo", "demo@example.invalid")],
+                "published_snapshots": [{"nodes_json": json.dumps([node])}]}
+    monkeypatch.setattr(xray_subscription_service, "collect_xray_runtime_bindings", lambda: [
+        {**node, "selected_server_id": "vpn-global", "selected_server_source": "vpn_auto"},
+    ])
+    with db_session() as connection:
+        connection.execute("UPDATE routing_global_state SET active_auto_server_id=NULL WHERE id=1")
+    assert xray_subscription_service._verify_current_public_projection(snapshot)
+    with db_session() as connection:
+        connection.execute(
+            "UPDATE routing_global_state SET active_auto_server_id='old-auto', "
+            "fixed_server_until=datetime('now', '-1 minute') WHERE id=1"
+        )
+    assert not xray_subscription_service._verify_current_public_projection(snapshot)

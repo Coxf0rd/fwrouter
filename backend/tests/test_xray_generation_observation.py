@@ -235,6 +235,9 @@ def test_ordinary_fixed_context_revalidation_rechecks_source_after_native_proof(
     [
         ({"routing": {"server_mode": "auto", "active_auto_server_id": "srv-1"}}, "runtime-1",
          {"active_auto_server_id": "srv-1"}, True, None),
+        ({"routing": {"server_mode": "auto", "active_auto_server_id": "srv-1"}}, "runtime-1",
+         {"server_mode": "fixed", "desired_fixed_server_id": "srv-2", "active_auto_server_id": "srv-1"},
+         False, "SELECTION_RESTORE_READBACK_UNCONFIRMED"),
         ({"routing": {"server_mode": "auto", "active_auto_server_id": "srv-1"}}, "other-runtime",
          {"active_auto_server_id": "srv-1"}, False, "SELECTION_RESTORE_READBACK_UNCONFIRMED"),
         ({"routing": {"server_mode": "auto", "active_auto_server_id": "srv-1"}}, "runtime-1",
@@ -248,7 +251,8 @@ def test_selection_readback_preserves_target_and_error_contract(monkeypatch, sel
 
     monkeypatch.setattr(logical_topology, "get_logical_runtime_name", lambda logical_id: "runtime-1" if logical_id == "srv-1" else None)
     monkeypatch.setattr(selector_service, "get_vpn_auto_state", lambda *, read_only: {
-        "selector_runtime": {"vpn_auto_now": selector}, "active_auto_server_id": routing.get("active_auto_server_id"),
+        "selector_runtime": {"vpn_auto_now": selector, "vpn_global_now": "vpn-auto"},
+        "active_auto_server_id": routing.get("active_auto_server_id"),
     })
     monkeypatch.setattr(servers, "get_routing_global_state", lambda *, expire_ttl: routing)
 
@@ -259,6 +263,22 @@ def test_selection_readback_preserves_target_and_error_contract(monkeypatch, sel
     if result["ok"]:
         assert result["logical_server_id"] == "srv-1"
         assert result["effective_target"] == "runtime-1"
+
+
+@pytest.mark.parametrize("top_level", [None, "REJECT", "runtime-1", "other-runtime"])
+def test_auto_readback_requires_global_selector_to_follow_auto(monkeypatch, top_level):
+    from fwrouter_api.services import logical_topology, selector, servers
+
+    routing = {"server_mode": "auto", "active_auto_server_id": "srv-1"}
+    observed = {"vpn_auto_now": "runtime-1"}
+    if top_level is not None:
+        observed["vpn_global_now"] = top_level
+    monkeypatch.setattr(servers, "get_routing_global_state", lambda **kwargs: routing)
+    monkeypatch.setattr(logical_topology, "get_logical_runtime_name", lambda _key: "runtime-1")
+    monkeypatch.setattr(selector, "get_vpn_auto_state", lambda **kwargs: {**routing, "selector_runtime": observed})
+    result = service._verify_generation_selection_readback({"routing": routing})
+    assert result["ok"] is False
+    assert result["error_code"] == "SELECTION_RESTORE_READBACK_UNCONFIRMED"
 
 
 def _configure_staging(monkeypatch, tmp_path: Path, *, image_id: str | None, drift_at: int | None = None, mutate_candidate: bool = False, native_ok: bool = True):

@@ -305,7 +305,15 @@ def verify_public_projection(
 
     auto_selection = _capture_generation_auto_selection()
     routing = auto_selection.get("routing") or {}
-    active_auto = str(routing.get("active_auto_server_id") or "").strip()
+    # The virtual profile follows vpn-global. In fixed mode an old Auto ID
+    # is neither required nor sufficient to establish that binding.
+    from fwrouter_api.services.server_state import fixed_intent_is_clean_and_unexpired
+
+    mode = str(routing.get("server_mode") or "auto")
+    global_target_valid = (
+        fixed_intent_is_clean_and_unexpired(routing) if mode == "fixed"
+        else mode == "auto" and bool(str(routing.get("active_auto_server_id") or "").strip())
+    )
     binding_by_identity = {
         (str(item.get("client_uuid") or "").strip(),
          str(item.get("client_email") or "").strip()): item
@@ -332,7 +340,7 @@ def verify_public_projection(
             if public_server_id == VIRTUAL_XRAY_VPN_AUTO_SERVER_ID:
                 if (str(binding.get("selected_server_id") or "").strip() != "vpn-global"
                         or str(binding.get("selected_server_source") or "").strip() != "vpn_auto"
-                        or not active_auto):
+                        or not global_target_valid):
                     return False
             else:
                 if bound_server_id != public_server_id and not _supersession_alias_owns(

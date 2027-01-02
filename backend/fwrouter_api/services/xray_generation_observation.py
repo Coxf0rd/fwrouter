@@ -497,7 +497,18 @@ def verify_generation_selection(selection: dict[str, Any] | None) -> dict[str, A
         if mode == "fixed"
         else str(state.get("active_auto_server_id") or "").strip()
     )
-    ok = bool(expected and observed and current_logical == logical_id and observed == expected)
+    # A previous Auto target may still be selected in the inactive group.
+    # Its readback cannot confirm a generation after vpn-global changed owners.
+    ok = bool(
+        mode in {"auto", "fixed"}
+        and str(current_routing.get("server_mode") or "auto").lower() == mode
+        and str(state.get("server_mode") or mode).lower() == mode
+        and (mode != "auto" or (
+            current_routing.get("active_auto_server_id") == logical_id
+            and selectors.get("vpn_global_now") == "vpn-auto"
+        ))
+        and expected and observed and current_logical == logical_id and observed == expected
+    )
     return {
         "ok": ok,
         "mode": mode,

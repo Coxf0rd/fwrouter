@@ -13,6 +13,43 @@ MANUAL_SERVER_TTL_HOURS = 24
 GLOBAL_FIXED_SERVER_TTL_HOURS = 24
 
 
+def fixed_intent_is_clean_and_unexpired(routing: dict[str, Any]) -> bool:
+    """Verify a fixed assignment against the current persisted target and SQLite clock."""
+    if not isinstance(routing, dict) or routing.get("server_mode") != "fixed":
+        return False
+    fixed_id = str(routing.get("desired_fixed_server_id") or "").strip()
+    if (
+        not fixed_id
+        or str(routing.get("applied_fixed_server_id") or "").strip() != fixed_id
+        or str(routing.get("apply_state") or "").strip().lower() != "clean"
+        or routing.get("error_code")
+        or routing.get("error_message")
+    ):
+        return False
+    with db_session() as connection:
+        row = connection.execute(
+            """SELECT server_mode, desired_fixed_server_id, applied_fixed_server_id,
+                      fixed_server_until, apply_state, error_code, error_message,
+                      datetime(fixed_server_until) IS NOT NULL
+                        AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
+               FROM routing_global_state WHERE id=1"""
+        ).fetchone()
+    if row is None:
+        return False
+    persisted = {
+        "server_mode": str(row["server_mode"] or "auto"),
+        "desired_fixed_server_id": str(row["desired_fixed_server_id"] or ""),
+        "applied_fixed_server_id": str(row["applied_fixed_server_id"] or ""),
+        "fixed_server_until": row["fixed_server_until"],
+        "apply_state": str(row["apply_state"] or ""),
+        "error_code": row["error_code"],
+        "error_message": row["error_message"],
+    }
+    if any(routing.get(key) != value for key, value in persisted.items()):
+        return False
+    return bool(row["ttl_live"])
+
+
 def get_routing_global_state(*, expire_ttl: bool = True) -> dict[str, Any] | None:
     """Return global routing/server selection state."""
 

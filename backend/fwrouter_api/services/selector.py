@@ -952,7 +952,7 @@ def restore_mihomo_selector_state(
         result["mihomo_runtime_state"] = runtime_state
         return result
 
-    fixed_materialization = None
+    vpn_global_target = "vpn-auto"
     fixed_revision = None
     fixed_core_revision = None
     fixed_core_context = None
@@ -1004,6 +1004,7 @@ def restore_mihomo_selector_state(
                     and str(persisted["desired_fixed_server_id"] or "")
                     == str(persisted["applied_fixed_server_id"] or "")
                     and str(persisted["desired_fixed_server_id"] or "") == fixed_server_id
+                    and persisted["fixed_server_until"] == resolved_routing.get("fixed_server_until")
                     and bool(persisted["ttl_live"])
                 )
             return settled
@@ -1061,8 +1062,10 @@ def restore_mihomo_selector_state(
                                             "details": fixed_materialization},
                 })
                 return result
-            fixed_server_id = str(fixed_materialization.get("fixed_runtime_target") or "")
-            if not fixed_server_id:
+            # Keep the durable ID for fixed_intent_settled. The selector
+            # accepts the adapter's runtime name, which can differ from it.
+            vpn_global_target = str(fixed_materialization.get("fixed_runtime_target") or "")
+            if not vpn_global_target:
                 result.update({
                     "ok": False, "blocked": True,
                     "skip_reason": "fixed_runtime_mapping_unresolved",
@@ -1070,9 +1073,11 @@ def restore_mihomo_selector_state(
                                             "error_code": "FIXED_RUNTIME_MAPPING_UNRESOLVED"},
                 })
                 return result
-            result["requested_vpn_global_target"] = fixed_server_id
+            result["requested_vpn_global_target"] = vpn_global_target
 
-    eligible_candidates = _load_selector_candidates()
+    # Fixed membership was proven by its owner. A removed Auto member
+    # (or an unavailable Auto inventory) cannot supply a fixed target.
+    eligible_candidates = _load_selector_candidates() if server_mode == "auto" else []
     eligible_ids = {str(item.get("server_id") or "") for item in eligible_candidates}
     eligible_runtime_targets = {
         str(item.get("runtime_target") or item.get("server_id") or "")
@@ -1084,7 +1089,7 @@ def restore_mihomo_selector_state(
         result["skip_reason"] = "vpn_runtime_selector_unsupported"
         result["mihomo_runtime_state"] = runtime_state
         return result
-    inventory_ids = {server.server_id for server in list_servers()}
+    inventory_ids = {server.server_id for server in list_servers()} if server_mode == "auto" else set()
     vpn_auto_restore_required = bool(
         server_mode == "auto"
         and active_auto_server_id
@@ -1181,44 +1186,29 @@ def restore_mihomo_selector_state(
             result["ok"] = bool(restored.get("ok") and result["vpn_auto_restore"]["ok"])
             return result
 
-    vpn_global_target = fixed_server_id if server_mode == "fixed" else "vpn-auto"
     if server_mode == "fixed":
         from fwrouter_api.services.core_intent import read_core_intent_revision, read_core_runtime_context
         from fwrouter_api.services.vpn_auto_selection_state import read_selection_revision
 
         with xray_writer_guard(timeout_seconds=30.0):
-            with db_session() as connection:
-                current_revision = read_selection_revision(connection)
-                current_core_revision = read_core_intent_revision(connection)
-                current = connection.execute(
-                    """SELECT server_mode, desired_fixed_server_id, applied_fixed_server_id,
-                              fixed_server_until, apply_state, error_code, error_message,
-                              datetime(fixed_server_until) IS NOT NULL
-                                AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
-                       FROM routing_global_state WHERE id=1"""
-                ).fetchone()
-            same_intent = bool(
-                current_revision == fixed_revision
-                and current_core_revision == fixed_core_revision
-                and read_core_runtime_context() == fixed_core_context
-                and evidence.fixed_incarnation() == fixed_runtime_incarnation
-                and current is not None
-                and str(current["server_mode"] or "auto") == "fixed"
-                and str(current["desired_fixed_server_id"] or "") == str(current["applied_fixed_server_id"] or "") == str(resolved_routing.get("desired_fixed_server_id") or "")
-                and current["fixed_server_until"] == resolved_routing.get("fixed_server_until")
-                and str(current["apply_state"] or "") == "clean"
-                and current["error_code"] is None and current["error_message"] is None
-                and bool(current["ttl_live"])
-            )
+            def fixed_restore_current() -> bool:
+                with db_session() as connection:
+                    return bool(
+                        read_selection_revision(connection) == fixed_revision
+                        and read_core_intent_revision(connection) == fixed_core_revision
+                        and fixed_intent_settled(connection)
+                        and read_core_runtime_context() == fixed_core_context
+                        and evidence.fixed_incarnation() == fixed_runtime_incarnation
+                    )
+
             fresh_proof = evidence.fixed_target(resolved_routing)
-            if not same_intent or not fresh_proof.get("ok") or fresh_proof.get("fixed_runtime_target") != vpn_global_target:
-                apply_global = None
+            if (not fresh_proof.get("ok") or fresh_proof.get("fixed_runtime_target") != vpn_global_target
+                    or not fixed_restore_current()):
                 result["vpn_global_restore"] = {
                     "ok": False, "blocked": True,
                     "error_code": "FIXED_ROUTING_FENCE_CHANGED",
                 }
             elif fresh_proof.get("vpn_global_now") == vpn_global_target:
-                apply_global = None
                 result["vpn_global_restore"] = {
                     "ok": True, "changed": False, "active_server_id": vpn_global_target,
                 }
@@ -1231,15 +1221,11 @@ def restore_mihomo_selector_state(
                 readback = evidence.fixed_target(
                     resolved_routing, require_selected=True,
                 ) if apply_global.ok else {"ok": False}
-                with db_session() as connection:
-                    post_revision = read_selection_revision(connection)
-                    post_core_revision = read_core_intent_revision(connection)
                 if (
                     not readback.get("ok")
-                    or post_revision != fixed_revision
-                    or post_core_revision != fixed_core_revision
-                    or read_core_runtime_context() != fixed_core_context
-                    or evidence.fixed_incarnation() != fixed_runtime_incarnation
+                    or readback.get("fixed_runtime_target") != vpn_global_target
+                    or readback.get("vpn_global_now") != vpn_global_target
+                    or not fixed_restore_current()
                 ):
                     result["vpn_global_restore"] = {
                         **apply_global.to_dict(), "ok": False,
@@ -1248,15 +1234,34 @@ def restore_mihomo_selector_state(
                 else:
                     result["vpn_global_restore"] = apply_global.to_dict()
     else:
-        if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
-            return global_selection_changed()
-        apply_global = runtime_operations.apply_server_to_selector("vpn-global", str(vpn_global_target))
-        result["vpn_global_restore"] = apply_global.to_dict()
+        # The remembered Auto ID survives a fixed assignment. An old restart
+        # must not reconnect vpn-global to Auto after the new intent commits.
+        with xray_writer_guard(timeout_seconds=30.0):
+            if (server_mode != "auto" or not result["vpn_auto_restore"].get("ok")
+                    or not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True)):
+                return global_selection_changed()
+            with db_session() as connection:
+                if not _auto_restore_current(connection, active_auto_server_id):
+                    return global_selection_changed()
+                before = read_selection_fence(connection)
+            apply_global = runtime_operations.apply_server_to_selector("vpn-global", vpn_global_target)
+            with db_session() as connection:
+                if (not _auto_restore_current(connection, active_auto_server_id)
+                        or read_selection_fence(connection) != before):
+                    return global_selection_changed()
+            result["vpn_global_restore"] = apply_global.to_dict()
     if not _selector_runtime_is_current(runtime_adapter, runtime_operations, allow_unbound_descriptor=True):
         return global_selection_changed()
     global_ok = bool(result["vpn_global_restore"].get("ok"))
     result["ok"] = bool(result["vpn_auto_restore"]["ok"]) and global_ok
     return result
+
+
+def _auto_restore_current(connection: sqlite3.Connection, expected: str) -> bool:
+    row = connection.execute(
+        "SELECT server_mode, active_auto_server_id FROM routing_global_state WHERE id=1"
+    ).fetchone()
+    return bool(row and row["server_mode"] == "auto" and str(row["active_auto_server_id"] or "") == expected)
 
 
 def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = "runtime_restore") -> dict[str, Any]:
@@ -1271,7 +1276,8 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
         with xray_writer_guard(timeout_seconds=5.0):
             with db_session() as connection:
                 fence = read_selection_fence(connection)
-            if fence.get("active_server_id") != wanted:
+                current = _auto_restore_current(connection, wanted)
+            if not current or fence.get("active_server_id") != wanted:
                 return {"ok": False, "deferred": True, "error_code": "VPN_AUTO_SELECTION_STALE_RESTORE"}
             candidates = _load_selector_candidates()
             candidate = next((item for item in candidates if str(item.get("server_id") or "") == wanted), None)
@@ -1295,9 +1301,11 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             active = str((selectors or {}).get("vpn_auto_now") or "").strip()
             if not _selector_runtime_is_current(adapter, operations):
                 return {"ok": False, "deferred": True, "error_code": "VPN_RUNTIME_SELECTION_CHANGED"}
-            if active == target:
-                return {"ok": True, "changed": False, "server_id": wanted, "runtime_target": target}
             with db_session() as connection:
+                if not _auto_restore_current(connection, wanted) or read_selection_fence(connection) != fence:
+                    return {"ok": False, "deferred": True, "error_code": "VPN_AUTO_SELECTION_STALE_RESTORE"}
+                if active == target:
+                    return {"ok": True, "changed": False, "server_id": wanted, "runtime_target": target}
                 next_revision = advance_selection_revision(
                     connection, expected_revision=int(fence["revision"]),
                 )
@@ -1322,7 +1330,8 @@ def restore_core_vpn_auto_runtime_target(server_id: str, *, requested_by: str = 
             )
             with db_session() as connection:
                 after_fence = read_selection_fence(connection)
-            if (not _selector_runtime_is_current(adapter, operations)
+                current = _auto_restore_current(connection, wanted)
+            if (not current or not _selector_runtime_is_current(adapter, operations)
                     or after_fence != fence or after_target != target or after_generation != generation):
                 return {"ok": False, "error_code": "VPN_AUTO_SELECTION_READBACK_UNCONFIRMED",
                         "runtime_target": after_target or None, "selection_revision": next_revision}

@@ -5,7 +5,7 @@ import os
 from typing import Any
 
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, NON_SERVER_PROXY_TARGETS
-from fwrouter_api.db.connection import db_session
+from fwrouter_api.services.server_state import fixed_intent_is_clean_and_unexpired as _fixed_intent_is_clean_and_unexpired
 from fwrouter_api.services.mihomo_config_paths import (
     FULL_VPN_RULE_NAME,
     TRANSPARENT_TPROXY_RULE_NAME,
@@ -101,40 +101,6 @@ def _resolve_active_fixed_runtime_target(logical_server_id: str, *, expected_tar
         ).strip() == target
     )
     return target if aliases == 1 else None
-
-
-def _fixed_intent_is_clean_and_unexpired(routing: dict[str, Any]) -> bool:
-    fixed_id = _fixed_routing_server_id(routing)
-    if (
-        not fixed_id
-        or str(routing.get("applied_fixed_server_id") or "").strip() != fixed_id
-        or str(routing.get("apply_state") or "").strip().lower() != "clean"
-        or routing.get("error_code")
-        or routing.get("error_message")
-    ):
-        return False
-    with db_session() as connection:
-        row = connection.execute(
-            """SELECT server_mode, desired_fixed_server_id, applied_fixed_server_id,
-                      fixed_server_until, apply_state, error_code, error_message,
-                      datetime(fixed_server_until) IS NOT NULL
-                        AND datetime(fixed_server_until) > CURRENT_TIMESTAMP AS ttl_live
-               FROM routing_global_state WHERE id=1"""
-        ).fetchone()
-    if row is None:
-        return False
-    persisted = {
-        "server_mode": str(row["server_mode"] or "auto"),
-        "desired_fixed_server_id": str(row["desired_fixed_server_id"] or ""),
-        "applied_fixed_server_id": str(row["applied_fixed_server_id"] or ""),
-        "fixed_server_until": row["fixed_server_until"],
-        "apply_state": str(row["apply_state"] or ""),
-        "error_code": row["error_code"],
-        "error_message": row["error_message"],
-    }
-    if any(routing.get(key) != value for key, value in persisted.items()):
-        return False
-    return bool(row["ttl_live"])
 
 
 def mihomo_runtime_fixed_target_materialized(
