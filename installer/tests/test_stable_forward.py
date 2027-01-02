@@ -230,13 +230,21 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
     monkeypatch.setattr(subprocess, "Popen", local_only)
     events = []
 
-    def verify(argv, **kwargs):
+    def verify(module, argv, **kwargs):
         if argv[:3] == git and argv[3:] in reads:
             return deploy._run(argv, **kwargs)
         # Stand in for the installed interpreter, not for the updater's file, pin or stamp checks.
         assert argv[:4] == ["fixture-python", "-I", "-B", "-c"]
-        assert "_validate_database_file" in argv[4] and "_hash_regular_file" in argv[4]
-        assert argv[5:] == [str(backup), backup_sha, deploy.DEPLOYMENT_LEGACY_SCHEMA27]
+        if module is old:
+            assert "_validate_database_file" in argv[4] and "_hash_regular_file" in argv[4]
+            assert argv[5:] == [str(backup), backup_sha, deploy.DEPLOYMENT_LEGACY_SCHEMA27]
+        else:
+            assert argv[4] == deploy._READ_BACKUP_SNAPSHOT
+            assert argv[5:] == [str(backup), deploy.DEPLOYMENT_LEGACY_SCHEMA27, backup_sha]
+            # Exercise the new interpreter payload against the disposable SQLite backup.
+            with monkeypatch.context() as invocation:
+                invocation.setattr(sys, "argv", ["-c", *argv[5:]])
+                exec(compile(argv[4], "<backup-check>", "exec"), {})
         assert kwargs == {"timeout": 180, "host_environment": True}
         with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -258,7 +266,7 @@ def test_stable_handoff_from_f919e27_rechecks_protected_backend_before_apply(
         monkeypatch.setattr(module, "_temporary_main", selected)
         monkeypatch.setattr(module, "_current_main", (lambda: sha) if module is old else forbidden)
         monkeypatch.setattr(module, "_source_modules", lambda *_: (lifecycle, None, ui))
-        monkeypatch.setattr(module, "_run", verify)
+        monkeypatch.setattr(module, "_run", lambda argv, **kw: verify(module, argv, **kw))
         for name in ("_run_bytes", "_gh_api", "_gh_artifact_zip", "_managed_rollback_backup",
                      "_prepare_managed_backup", "_pin_retired_ui_release", "_read_health", "_native_acceptance", "apply"):
             monkeypatch.setattr(module, name, forbidden)
@@ -504,9 +512,10 @@ def test_unaccepted_stable_forward_checks_external_backup_before_admission(
 
     def verify(argv, **kwargs):
         # Stand in for the installed SQLite owner, not the updater's pin/stamp checks.
-        assert argv[0] == "fixture-python" and argv[-3] == str(backup)
+        assert argv == ["fixture-python", "-I", "-B", "-c", deploy._READ_BACKUP_SNAPSHOT,
+                        str(backup), deploy.DEPLOYMENT_LEGACY_SCHEMA27, policy["recovery"]["backup_sha256"]]
         events.append("verify")
-        failed = hashlib.sha256(backup.read_bytes()).hexdigest() != argv[-2]
+        failed = hashlib.sha256(backup.read_bytes()).hexdigest() != argv[-1]
         if case == "sidecar-during-final-check" and writes:
             backup.with_name(backup.name + "-wal").touch()
         return subprocess.CompletedProcess(argv, int(failed), "", "")

@@ -317,6 +317,7 @@ assert_contains "$metrics_app/docker-compose.yaml" 'FW_METRICS_DATA:-metrics-dat
 assert_contains "$metrics_app/docker-compose.yaml" 'FW_METRICS_INPUTS:-metrics-inputs}:/inputs:ro'
 first_image="$(grep 'image: fw-metrics:source-' "$metrics_app/docker-compose.yaml")"
 assert_exists "$metrics_app/Dockerfile.dockerignore"
+assert_exists "$metrics_app/sampler.py"
 assert_exists "$metrics_app/dns_inputs/dnsmasq_journal.py"
 assert_exists "$metrics_app/host/publish.py"
 assert_exists "$metrics_app/host/domains.py"

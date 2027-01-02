@@ -819,9 +819,9 @@ def test_fixed_refresh_fences_inner_and_outer_publication(monkeypatch, case):
     monkeypatch.setattr(pipeline, "get_routing_global_state", lambda **kw: pytest.fail("TTL expiry"))
     monkeypatch.setattr(logical_topology, "get_logical_runtime_name", lambda server: "fixed-target")
     monkeypatch.setattr(selector, "get_vpn_auto_state", lambda *, read_only: {
-        "selector_runtime": {"vpn_global_now": "fixed-target"}} if read_only else pytest.fail("selector write"))
+        "server_mode": "fixed", "selector_runtime": {"vpn_global_now": "fixed-target"}} if read_only else pytest.fail("selector write"))
     monkeypatch.setattr(servers, "get_routing_global_state", lambda *, expire_ttl=True: {
-        "desired_fixed_server_id": target} if not expire_ttl else pytest.fail("TTL expiry"))
+        "server_mode": "fixed", "desired_fixed_server_id": target} if not expire_ttl else pytest.fail("TTL expiry"))
     monkeypatch.setattr(pipeline, "_subscription_inventory_checkpoint_write_gate", lambda: {
         "ok": case != "unclosed", "status": "clear" if case != "unclosed" else "pending"})
     receipt = {"fingerprint_hash": "1" * 64, "active_config_hash": "2" * 64, "runtime_incarnation": "test"}

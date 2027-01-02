@@ -20,7 +20,7 @@ APP = Path("integrations/fw-metrics")
 SDK = Path("backend/fwrouter_api/adapters")
 REQUIRED = {
     SDK: {"dns_events_contract.py", "metrics_contract.py"},
-    APP: {"app.py", "client_metrics.py", "observations.py", "periods.py",
+    APP: {"app.py", "sampler.py", "client_metrics.py", "observations.py", "periods.py",
           "docker-compose.yaml", "Dockerfile", "Dockerfile.dockerignore"},
     APP / "dns_inputs": {"__init__.py", "dnsmasq_journal.py"},
     APP / "host": {"publish.py", "counters.py", "domains.py", "migrate.py",

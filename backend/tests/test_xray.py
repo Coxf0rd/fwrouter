@@ -257,9 +257,22 @@ def test_xray_generation_snapshot_commit_gap_stays_pending_on_restart(monkeypatc
     assert snapshot["nodes_json"] == "[]"
 
 
+def _set_generation_selector_readback(monkeypatch, *, fixed: bool):
+    from fwrouter_api.services import selector
+    from fwrouter_api.services.logical_topology import get_logical_runtime_name
+
+    runtime_target = get_logical_runtime_name("server-1")
+    # Keep controller observations independent of subsequent DB drift.
+    monkeypatch.setattr(selector, "get_vpn_auto_state", lambda **_kwargs: {
+        "server_mode": "fixed" if fixed else "auto",
+        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": runtime_target if fixed else "vpn-auto"},
+        "active_auto_server_id": "server-1", "active_auto_target_valid": True,
+        "config_consistent": True,
+    })
+
+
 def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_account_client: bool = False):
     import fwrouter_api.adapters.mihomo as mihomo_adapter_module
-    import fwrouter_api.services.selector as selector_module
     _configure_env(monkeypatch, tmp_path)
     initialize_database()
     _patch_runtime(monkeypatch)
@@ -287,14 +300,7 @@ def _seed_current_generation_for_recovery(monkeypatch, tmp_path: Path, *, extra_
             )
     _seed_server("server-1")
     _seed_routing_state(desired_mode="vpn", active_auto_server_id="server-1")
-    from fwrouter_api.services.logical_topology import get_logical_runtime_name
-    runtime_target = get_logical_runtime_name("server-1")
-    monkeypatch.setattr(selector_module, "get_vpn_auto_state", lambda **_kwargs: {
-        # Controller readback reports the immediate member of each selector.
-        "selector_runtime": {"vpn_auto_now": runtime_target, "vpn_global_now": "vpn-auto"},
-        "active_auto_server_id": "server-1", "active_auto_target_valid": True,
-        "config_consistent": True,
-    })
+    _set_generation_selector_readback(monkeypatch, fixed=False)
     config_path, _ = _xray_paths()
     _write_xray_config(config_path, [])
     adapter = _build_adapter(tmp_path, runner=_FakeRunner())
@@ -600,6 +606,8 @@ def _seed_staged_proof_only_owner(monkeypatch, tmp_path, *, fixed=False, prepare
                 "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
             })
     monkeypatch.setattr(subscription, "get_subscription_state", lambda: {"status": "success", "last_success_at": "test"})
+    if fixed:
+        _set_generation_selector_readback(monkeypatch, fixed=True)
     warm = bootstrap.recover_startup_xray_subscription_profiles()
     assert bootstrap._has_completed_staged_xray_publication(warm), warm
 
@@ -881,6 +889,7 @@ def test_fixed_refresh_promotes_changed_peer_once_then_republishes_equal_invento
         core_revision = read_core_intent_revision(connection)
         connection.execute("INSERT INTO apply_versions (apply_id, manifest_path, status, created_at, core_intent_revision) "
                            "VALUES ('fixed-owner', 'fixture', 'applied', '2099', ?)", (core_revision,))
+    _set_generation_selector_readback(monkeypatch, fixed=True)
     monkeypatch.setattr(xray_subscription_service, "_collect_generation_admission_core_native_proof", lambda: {
         "ok": True, "apply_id": "fixed-owner", "manifest_hash": "1" * 64,
         "enforcement_level": "global_vpn_enforced", "live_global_mode": "vpn",
