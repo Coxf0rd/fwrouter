@@ -50,6 +50,30 @@ class HostCounterTests(TestCase):
         self.assertEqual(resource, "native-xray")
         return {**base, "collected_at": now, "enabled": True, "traffic_samples": self.runtime}
 
+    def test_readiness_does_not_expose_samples_or_accept_incomplete_rules(self):
+        self.assertEqual(counters.check_counters(), {
+            "ok": True, "stage": "complete", "nft_expected": 4, "nft_matched": 4,
+            "clients_expected": 1, "samples": 5, "inventory_revision": 9,
+        })
+        del self.items[1]
+        self.assertEqual(counters.check_counters(), {
+            "ok": False, "stage": "nft_rules", "nft_expected": 4, "nft_matched": 3, "clients_expected": 1,
+        })
+        del self.bindings[0]["address_digest"]
+        self.assertEqual(counters.check_counters(), {"ok": False, "stage": "core_bindings"})
+        self.core.side_effect = lambda _: dict(self.export("native-bindings"), bindings=[], client_counters=None)
+        self.assertEqual(counters.check_counters(), {"ok": False, "stage": "core_bindings"})
+
+    def test_readiness_binds_owners_even_when_counts_are_unchanged(self):
+        pin = counters.bindings_digest(self.export("native-bindings"))
+        self.bindings.reverse()
+        self.assertTrue(counters.check_counters(pin)["ok"])
+        self.clients["xray:subject:x"]["subject_id"] = "other"
+        self.runtime[0]["subject_id"] = "other"
+        report = counters.check_counters(pin)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["stage"], "bindings_changed")
+
     def test_exact_direction_identity_and_epoch(self):
         result = counters.collect()
         self.assertTrue(result["source_complete"])

@@ -193,6 +193,9 @@ def main() -> int:
     parser.add_argument("--mihomo-totals-port", type=int)
     parser.add_argument("--mihomo-config", type=Path)
     parser.add_argument("--print-counters", action="store_true")
+    parser.add_argument("--check-counters", action="store_true",
+                        help="Check client counters and optional aggregate sources without writing files")
+    parser.add_argument("--expected-bindings-sha256", help="Require a reviewed inventory for --check-counters")
     parser.add_argument("--bindings", default="/etc/fw-metrics/bindings.jsonl")
     args = parser.parse_args()
     if args.mihomo_port is not None and not 1 <= args.mihomo_port <= 65535:
@@ -203,6 +206,28 @@ def main() -> int:
         parser.error("--mihomo-port and --mihomo-totals-port are mutually exclusive")
     if args.mihomo_config and args.mihomo_port is None and args.mihomo_totals_port is None:
         parser.error("Specify the controller port")
+    if args.expected_bindings_sha256 is not None and not args.check_counters:
+        parser.error("--expected-bindings-sha256 requires --check-counters")
+    if args.check_counters:
+        if args.print_counters or args.create_wan_counter or args.dnsmasq or args.mihomo_port or args.counters:
+            parser.error("--check-counters cannot be combined with publication or provisioning")
+        report = counters.check_counters(args.expected_bindings_sha256)
+        if args.wan_counter:
+            try:
+                counters.wan_forwarded(*args.wan_counter)
+                report["wan_ready"] = True
+            except Exception:
+                report["wan_ready"] = False
+        if args.mihomo_totals_port:
+            try:
+                _, totals = domains.mihomo_connections(
+                    args.mihomo_totals_port, config=args.mihomo_config, totals_only=True)
+                report["vpn_ready"] = bool(totals)
+            except Exception:
+                report["vpn_ready"] = False
+        report["ok"] = report["ok"] and report.get("wan_ready", True) and report.get("vpn_ready", True)
+        print(json.dumps(report, sort_keys=True))
+        return int(not report["ok"])
     if args.print_counters:
         try:
             print(json.dumps(counters.collect(), separators=(",", ":"), allow_nan=False))

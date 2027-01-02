@@ -3785,9 +3785,18 @@ def test_runtime_image_consistency_does_not_require_external_approval(
     policy = {"xray_image": xray, "mihomo_image": mihomo}
     configured = {"xray": xray, "mihomo": mihomo}
     observed = configured.copy()
-    monkeypatch.setattr(deploy, "_observed_runtime_image_ids", lambda _: observed)
-    monkeypatch.setattr(deploy, "_configured_runtime_image_ids", lambda _: configured)
+    refs = {name: name + ':pinned' for name in configured}
+    running_refs = refs.copy()
+    monkeypatch.setattr(deploy, "_observed_runtime_images", lambda _: (observed, running_refs))
+    monkeypatch.setattr(deploy, "_configured_runtime_images", lambda _: (configured, refs))
     assert deploy._require_acceptance_policy(paths, {}) == policy
+    running_refs["xray"] = "xray:latest"
+    with pytest.raises(deploy.DeploymentError, match="reference differs from installed Compose for xray"):
+        deploy._require_acceptance_policy(paths, policy)
+    del running_refs["xray"]
+    with pytest.raises(deploy.DeploymentIncomplete):
+        deploy._require_acceptance_policy(paths, policy)
+    running_refs.update(refs)
     observed["mihomo"] = "UNKNOWN"
     with pytest.raises(deploy.DeploymentIncomplete, match="Cannot establish configured and running"):
         deploy._require_acceptance_policy(paths, {})
@@ -3823,8 +3832,8 @@ def test_configured_runtime_image_resolution_is_local_and_never_pulls(
         return subprocess.CompletedProcess(argv, 0, image + "\n", "")
 
     monkeypatch.setattr(deploy, "_run", run)
-    assert deploy._configured_runtime_image_ids(paths) == {
-        "xray": "sha256:" + "2" * 64, "mihomo": "sha256:" + "3" * 64}
+    assert deploy._configured_runtime_images(paths) == ({
+        "xray": "sha256:" + "2" * 64, "mihomo": "sha256:" + "3" * 64}, refs)
     assert all(call[call.index("image") + 1] == "inspect" for call in calls)
 
 
@@ -3833,8 +3842,9 @@ def test_native_acceptance_runs_without_external_policy_but_keeps_ui_incomplete(
     deploy, paths, *_ = deployment_fixture
     paths = deploy.replace(paths, test_driver=False)
     xray, mihomo = "sha256:" + "a" * 64, "sha256:" + "b" * 64
-    monkeypatch.setattr(deploy, "_configured_runtime_image_ids", lambda _: {"xray": xray, "mihomo": mihomo})
-    monkeypatch.setattr(deploy, "_observed_runtime_image_ids", lambda _: {"xray": xray, "mihomo": mihomo})
+    images = ({"xray": xray, "mihomo": mihomo}, {"xray": "xray:test", "mihomo": "mihomo:test"})
+    monkeypatch.setattr(deploy, "_configured_runtime_images", lambda _: images)
+    monkeypatch.setattr(deploy, "_observed_runtime_images", lambda _: images)
     monkeypatch.setattr(deploy, "_stable_service_state", lambda *_: None)
     lifecycle = SimpleNamespace(_verified_backend_interpreter=lambda: Path(sys.executable))
     proof = {"status": "PASS", "scope": "ui", "proof_schema_version": 1,
@@ -3933,26 +3943,27 @@ def test_runtime_policy_requires_running_images_and_reports_known_mismatch_first
     def inspect_runtime(argv, **_kwargs):
         component = str(argv[-1]).removeprefix("fwrouter-")
         payload = {
-            "xray": "false sha256:" + "a" * 64,
-            "mihomo": "true sha256:" + "b" * 64,
+            "xray": "false sha256:" + "a" * 64 + " xray:test",
+            "mihomo": "true sha256:" + "b" * 64 + " mihomo:test",
         }.get(component)
         assert payload is not None, argv
         return subprocess.CompletedProcess(argv, 0, payload, "")
 
     monkeypatch.setattr(deploy, "_run", inspect_runtime)
-    images = deploy._observed_runtime_image_ids(paths)
+    images, refs = deploy._observed_runtime_images(paths)
+    assert refs == {"mihomo": "mihomo:test"}
     assert images == {"xray": "UNKNOWN", "mihomo": "sha256:" + "b" * 64}
-    monkeypatch.setattr(deploy, "_observed_runtime_image_ids", lambda _paths: images)
-    monkeypatch.setattr(deploy, "_configured_runtime_image_ids", lambda _paths: {
-        "xray": "sha256:" + "c" * 64, "mihomo": "sha256:" + "b" * 64})
+    monkeypatch.setattr(deploy, "_observed_runtime_images", lambda _paths: (images, refs))
+    monkeypatch.setattr(deploy, "_configured_runtime_images", lambda _paths: ({
+        "xray": "sha256:" + "c" * 64, "mihomo": "sha256:" + "b" * 64}, refs))
     policy = {"xray_image": "sha256:" + "c" * 64, "mihomo_image": "sha256:" + "b" * 64}
     status, detail = deploy._native_policy_evidence(paths, policy)
     assert status == "INCOMPLETE"  # stopped identity is unavailable; it is not inferred from an image tag
 
-    monkeypatch.setattr(deploy, "_observed_runtime_image_ids", lambda _paths: {
-        "xray": "sha256:" + "d" * 64, "mihomo": "UNKNOWN"})
-    monkeypatch.setattr(deploy, "_configured_runtime_image_ids", lambda _paths: {
-        "xray": "sha256:" + "c" * 64, "mihomo": "sha256:" + "b" * 64})
+    monkeypatch.setattr(deploy, "_observed_runtime_images", lambda _paths: ({
+        "xray": "sha256:" + "d" * 64, "mihomo": "UNKNOWN"}, refs))
+    monkeypatch.setattr(deploy, "_configured_runtime_images", lambda _paths: ({
+        "xray": "sha256:" + "c" * 64, "mihomo": "sha256:" + "b" * 64}, refs))
     status, detail = deploy._native_policy_evidence(paths, policy)
     assert status == "FAIL" and "xray" in detail
 

@@ -34,6 +34,17 @@ class ControllerGenerationTests(TestCase):
 
 
 class PublisherTests(TestCase):
+    def test_readiness_checks_both_aggregates_without_publication(self):
+        argv = ["publish", "--check-counters", "--wan-counter", "inet", "example", "wan",
+                "--mihomo-totals-port", "9090"]
+        with patch("sys.argv", argv), patch("builtins.print") as output, patch.object(publish, "run") as run, \
+                patch.object(publish.counters, "check_counters", return_value={"ok": True}), \
+                patch.object(publish.counters, "wan_forwarded", side_effect=ValueError("private")), \
+                patch.object(domains, "mihomo_connections", return_value=(None, {"vpn_epoch": "private"})):
+            self.assertEqual(publish.main(), 1)
+            self.assertEqual(json.loads(output.call_args.args[0]), {"ok": False, "wan_ready": False, "vpn_ready": True})
+            run.assert_not_called()
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "inputs").mkdir(mode=0o700)

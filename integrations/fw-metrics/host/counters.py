@@ -223,7 +223,7 @@ def _check_reference(binding: dict, chain: str, conditions: list) -> tuple[str, 
     return transport, mark
 
 
-def _nft_samples(bindings: list) -> dict:
+def _nft_samples(bindings: list, report: dict) -> dict:
     expected = {item["counter_key"]: item for item in bindings}
     if len(expected) != len(bindings):
         raise ValueError("Duplicate counter binding")
@@ -272,6 +272,7 @@ def _nft_samples(bindings: list) -> dict:
                 if key in counters:
                     raise ValueError("Duplicate named counter")
                 counters[key] = counter
+    report["nft_matched"] = len(counters)
     if len(tables) != 1 or counters.keys() != expected.keys() or len(marks) != 1:
         raise ValueError("Incomplete counter table")
     samples = {}
@@ -291,16 +292,33 @@ def _nft_samples(bindings: list) -> dict:
     return samples
 
 
-def _collect() -> dict:
+def bindings_digest(inventory: dict) -> str:
+    """Bind the intended counter owners and addresses, excluding volatile sample metadata."""
+    bindings = sorted(inventory["bindings"], key=lambda item: item["counter_key"])
+    payload = json.dumps([bindings, inventory["client_counters"]], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _collect(report: dict, expected_bindings: str | None = None) -> dict:
+    report["stage"] = "core_bindings"
     start = datetime.now(UTC)
     inventory = _core("native-bindings")
     revision = _identity(inventory, start, "sampled_at")
     bindings, clients = inventory["bindings"], inventory["client_counters"]
     if not isinstance(bindings, list) or not isinstance(clients, dict) or len(bindings) + len(clients) > 4096:
         raise ValueError("Invalid counter inventory")
+    if any(not isinstance(item.get("address_digest"), str)
+           or not re.fullmatch(r"[a-f0-9]{64}", item["address_digest"]) for item in bindings):
+        raise ValueError("Missing address identity")
+    report.update(nft_expected=len(bindings), clients_expected=len(clients))
+    if expected_bindings is not None and bindings_digest(inventory) != expected_bindings:
+        report["stage"] = "bindings_changed"
+        raise ValueError("Counter inventory differs from the reviewed snapshot")
+    report["stage"] = "nft_rules"
     sampled = datetime.now(UTC)
-    samples = _nft_samples(bindings)
+    samples = _nft_samples(bindings, report)
     if clients:
+        report["stage"] = "client_counters"
         runtime_start = datetime.now(UTC)
         native = _core("native-xray")
         if (_identity(native, runtime_start, "collected_at") != revision or native["enabled"] is not True
@@ -320,6 +338,7 @@ def _collect() -> dict:
                 or any(not isinstance(value, str) or not value.isprintable() or not value.strip() or len(value) > size
                        for value, size in ((key, 512), (row["subject_id"], 256), (row["metadata"]["counter_epoch"], 256)))):
             raise ValueError("Invalid counter identity")
+    report["stage"] = "inventory_readback"
     closing_start = datetime.now(UTC)
     closing_inventory = _core("native-bindings")
     if (_identity(closing_inventory, closing_start, "sampled_at") != revision
@@ -334,10 +353,25 @@ def _collect() -> dict:
     return result
 
 
+_READ_ERRORS = (OSError, HTTPException, subprocess.SubprocessError, KeyError, TypeError, ValueError,
+                AttributeError, OverflowError, RecursionError)
+
+
+def check_counters(expected_bindings: str | None = None) -> dict:
+    """Exercise the real collector without publishing identities or observations."""
+    report = {"ok": False}
+    try:
+        observation = _collect(report, expected_bindings)
+    except _READ_ERRORS:
+        return report
+    report.update(ok=True, stage="complete", samples=len(observation["traffic_samples"]),
+                  inventory_revision=observation["inventory_revision"])
+    return report
+
+
 def collect() -> dict:
     """Return one complete observation or raise without including private response data."""
     try:
-        return _collect()
-    except (OSError, HTTPException, subprocess.SubprocessError, KeyError, TypeError, ValueError,
-            AttributeError, OverflowError, RecursionError):
+        return _collect({})
+    except _READ_ERRORS:
         raise ValueError("Host counter snapshot unavailable") from None

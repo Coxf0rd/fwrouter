@@ -117,17 +117,22 @@ def ingress_owner_kind(item: dict[str, Any] | None) -> str | None:
 
 def external_connection_preflight() -> dict[str, Any]:
     """Report identity assignments that need operator review before runtime use."""
+    with db_session() as connection:
+        connection.execute("BEGIN")
+        return inspect_external_connections(connection)
+
+
+def inspect_external_connections(connection: Any) -> dict[str, Any]:
+    """Inspect an existing snapshot without opening or modifying another database."""
     from fwrouter_api.services.runtime_adapters import runtime_role_for_replacement_target
     from fwrouter_api.services.subject_taxonomy import EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE
 
-    with db_session() as connection:
-        connection.execute("BEGIN")
-        connections = _list_external_connections(connection, enabled_only=False)
-        rows = connection.execute(
-            """SELECT subject_id, implementation_kind, metadata_json FROM subjects
-               WHERE subject_type = ? AND is_deleted = 0 ORDER BY subject_id""",
-            (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,),
-        ).fetchall()
+    connections = _list_external_connections(connection, enabled_only=False)
+    rows = connection.execute(
+        """SELECT subject_id, implementation_kind, metadata_json FROM subjects
+           WHERE subject_type = ? AND is_deleted = 0 ORDER BY subject_id""",
+        (EXTERNAL_NETWORK_CLIENT_SUBJECT_TYPE,),
+    ).fetchall()
     owners = {item["connection_id"]: ingress_owner_kind(item) for item in connections}
     issues: list[dict[str, str]] = []
     for item in connections:

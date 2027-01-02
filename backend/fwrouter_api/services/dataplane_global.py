@@ -11,7 +11,7 @@ import httpx
 
 from fwrouter_api.adapters.mihomo import DEFAULT_MIHOMO_ADAPTER, MihomoHealth, MihomoRuntimeState
 from fwrouter_api.core.config import get_settings
-from fwrouter_api.db.connection import db_session
+from fwrouter_api.db.connection import db_session, readonly_db_session_scope
 from fwrouter_api.services.live_probe_cache import get_live_probe_cache, get_readonly_mihomo_health
 from fwrouter_api.services.modules import get_module_state
 from fwrouter_api.services.network_contract import (
@@ -332,7 +332,8 @@ def _collapse_network_values(values: list[str], *, version: int) -> list[str]:
 
 def _load_custom_proxy_protected_networks() -> tuple[list[str], list[str]]:
     try:
-        with db_session() as connection:
+        # A render on a prepared database must not switch its journal to WAL.
+        with readonly_db_session_scope(), db_session() as connection:
             rows = connection.execute(
                 """
                 SELECT host

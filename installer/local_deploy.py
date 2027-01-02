@@ -1708,21 +1708,26 @@ def _image_runtimes(paths: Paths) -> tuple[str, ...]:
 
 
 def _observed_runtime_image_ids(paths: Paths) -> dict:
-    if paths.test_driver or not Path("/usr/bin/docker").is_file():
-        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
+    return _observed_runtime_images(paths)[0]
+
+
+def _observed_runtime_images(paths: Paths) -> tuple[dict, dict]:
     observed = {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
+    refs = {}
+    if paths.test_driver or not Path("/usr/bin/docker").is_file():
+        return observed, refs
     for component in _image_runtimes(paths):
         try:
             result = _run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                           "inspect", "--format", "{{.State.Running}} {{.Image}}", f"fwrouter-{component}"],
-                          timeout=10, host_environment=True)
+                           "inspect", "--format", "{{.State.Running}} {{.Image}} {{.Config.Image}}",
+                           f"fwrouter-{component}"], timeout=10, host_environment=True)
             fields = result.stdout.strip().split()
-            value = fields[1] if result.returncode == 0 and len(fields) == 2 and fields[0] == "true" else ""
+            if (result.returncode == 0 and len(fields) == 3 and fields[0] == "true"
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", fields[1])):
+                observed[component], refs[component] = fields[1:]
         except (DeploymentError, UnicodeError):
-            value = ""
-        observed[component] = (value if value.startswith("sha256:") and len(value) == 71
-                               and all(ch in "0123456789abcdef" for ch in value[7:]) else "UNKNOWN")
-    return observed
+            continue
+    return observed, refs
 
 
 def _assert_requested_source(paths: Paths, source: Path, commit: str) -> None:
@@ -2257,7 +2262,7 @@ def _development_deploy_inner(paths: Paths, result: dict, *, source_path: Path,
         if deploying:
             progress("Checking DEV preflight and lifecycle recovery")
             _storage_preflight(selected, source, changed, result)
-            _strict_database_preflight(paths, lifecycle, source)
+            _strict_database_preflight(selected, lifecycle, source)
             if "Backend" in changed:
                 _verify_dependency_compatibility(paths, source)
                 _verify_layout_ownership(selected, source, lifecycle)
@@ -4490,6 +4495,61 @@ print(json.dumps({"ok": True, "compatibility_profile": sys.argv[2]}))
 """
 
 
+def _verified_database_return(paths: Paths, lifecycle, source: Path) -> bool:
+    """A DEV return may use historical inspection only for its exact restored database."""
+    if (paths.development_source is None
+            or paths.state_dir != paths.target("var/lib/fwrouter-v2/state/controlled-rollout")):
+        return False
+    marker = paths.state_dir / "pending.json"
+    if not marker.exists():
+        return False
+    checkpoint = lifecycle._read_checkpoint(marker)
+    if (checkpoint["status"] != "pending" or checkpoint.get("maintenance_operation") is not None
+            or checkpoint.get("runtime_quiescence") is not None or not checkpoint.get("source_transitions")):
+        return False
+    operation = uuid.UUID(checkpoint["operation_id"]).hex
+    if not (paths.state_dir / f"database-{operation}.json").exists():
+        return False
+
+    def receipt(key):
+        if not _hex(key, 32):
+            raise DeploymentError("invalid database switch receipt id")
+        data = _read_stable_source_file(paths.state_dir / f"database-{key}.json", paths.owner_uid,
+                                        limit=2 * 1024 * 1024)
+        record = json.loads(data)
+        if not isinstance(record, dict):
+            raise DeploymentError("invalid database switch receipt")
+        op = record.get("maintenance_operation")
+        if (record.get("operation_id") != str(uuid.UUID(key)) or record.get("status") != "pending"
+                or not isinstance(op, dict) or op.get("kind") != "database_switch"
+                or op.get("status") != "pending" or not _hex(op.get("candidate"), 64)):
+            raise DeploymentError("invalid database switch receipt")
+        pin = op.get("backup")
+        if (not isinstance(pin, dict) or not _hex(pin.get("sha256"), 64)
+                or not isinstance(pin.get("filename"), str)
+                or not re.fullmatch("switch-" + key + r"-[0-9a-f]{32}\.bak", pin["filename"])):
+            raise DeploymentError("invalid database switch recovery pin")
+        backup = paths.state_dir / pin["filename"]
+        if _backup_file_digest(backup, _protected_backup_file(paths, backup)) != pin["sha256"]:
+            raise DeploymentError("database switch recovery copy changed")
+        return record, op
+
+    reverse, op = receipt(operation)
+    if op.get("restore_from") is None:
+        return False
+    old, prior = receipt(op["restore_from"])
+    database = paths.target("var/lib/fwrouter-v2/fwrouter.db")
+    transition = checkpoint["source_transitions"][-1]
+    if (reverse["backend_manifest_sha256"] != transition["from_manifest_sha256"]
+            or old["backend_manifest"] != checkpoint["backend_manifest"]
+            or old["backend_manifest"] != _selected_backend_manifest(source, paths, lifecycle)
+            or prior["backup"]["sha256"] != op["candidate"]
+            or _backup_file_digest(database, _protected_backup_file(paths, database)) != op["candidate"]):
+        raise DeploymentError("database return source or restored state mismatch")
+    lifecycle._require_units_stopped()
+    return True
+
+
 def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_rollback: bool = False) -> str:
     if paths.test_driver:
         return "fixture"
@@ -4512,8 +4572,9 @@ def _strict_database_preflight(paths: Paths, lifecycle, source: Path, *, legacy_
         payload = _json_object(result.stdout)
         if not result.returncode and payload == expected and legacy_profile is None:
             continue
-        if (legacy_rollback and label == "installed"
-                and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}):
+        if (label == "installed"
+                and payload == {"ok": False, "error_code": "DATABASE_SCHEMA_PREFLIGHT_FAILED"}
+                and (legacy_rollback or _verified_database_return(paths, lifecycle, source))):
             # Keep an independent read-only installed-side check for supported
             # historical schema-27 DDL, including rollback from old backend code.
             for profile in DEPLOYMENT_LEGACY_SCHEMA27_PROFILES:
@@ -4757,16 +4818,24 @@ def _runtime_image_evidence(paths: Paths, policy: dict) -> tuple[str, str, dict]
     selected = _image_runtimes(paths)
     if not selected:
         return "PASS", "Core-only export has no managed container images.", policy
-    images = _observed_runtime_image_ids(paths)
-    configured = _configured_runtime_image_ids(paths)
+    images, running_refs = _observed_runtime_images(paths)
+    configured, compose_refs = _configured_runtime_images(paths)
     mismatch = [name for name in selected
                 if images.get(name) not in (None, "UNKNOWN")
                 and any(expected not in (None, "UNKNOWN") and images[name] != expected
                         for expected in (configured.get(name), policy.get(f"{name}_image")))]
     if mismatch:
         return "FAIL", "Running runtime images differ from their configured identities: " + ", ".join(mismatch), policy
+    # Restarting an existing container preserves Config.Image, even when the
+    # old tag currently resolves to the same image ID as the pinned release.
+    drift = [name for name in selected if running_refs.get(name) and compose_refs.get(name)
+             and running_refs[name] != compose_refs[name]]
+    if drift:
+        return ("FAIL", "Running image reference differs from installed Compose for " + ", ".join(drift)
+                + ". Verify the image and recreate the affected container before retrying.", policy)
     unavailable = [name for name in selected
-                   if images.get(name) in (None, "UNKNOWN") or configured.get(name) in (None, "UNKNOWN")]
+                   if images.get(name) in (None, "UNKNOWN") or configured.get(name) in (None, "UNKNOWN")
+                   or not running_refs.get(name) or not compose_refs.get(name)]
     if unavailable:
         return "INCOMPLETE", ("Cannot establish configured and running image identity for "
                               + ", ".join(unavailable) + ". Verify the installed Compose image and container."), policy
@@ -4824,11 +4893,11 @@ def _read_installed_runtime_config(paths: Paths, relative: str, *, limit: int,
     return payload
 
 
-def _configured_runtime_image_ids(paths: Paths) -> dict:
+def _configured_runtime_images(paths: Paths) -> tuple[dict, dict]:
     """Resolve configured image references only from installed Compose and local Docker metadata."""
     if paths.test_driver or not Path("/usr/bin/docker").is_file():
-        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}
-    result = {}
+        return {"xray": "UNKNOWN", "mihomo": "UNKNOWN"}, {}
+    result, references = {}, {}
     for component in _image_runtimes(paths):
         try:
             payload = _read_installed_runtime_config(
@@ -4839,9 +4908,10 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
                 result[component] = "UNKNOWN"
                 continue
             ref = refs[0]
-            if not ref or ref in {"latest", ""} or any(ch.isspace() for ch in ref):
+            if ref == "latest" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]*", ref):
                 result[component] = "UNKNOWN"
                 continue
+            references[component] = ref
             inspected = _run(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "image", "inspect",
                               "--format", "{{.Id}}", ref], timeout=10, host_environment=True)
             image_id = inspected.stdout.strip()
@@ -4849,7 +4919,7 @@ def _configured_runtime_image_ids(paths: Paths) -> dict:
                                  and _hex(image_id[7:], 64) else "UNKNOWN")
         except (DeploymentError, OSError, UnicodeError):
             result[component] = "UNKNOWN"
-    return result
+    return result, references
 
 
 _RECOVERY_FILE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
