@@ -140,6 +140,22 @@ class SnapshotTests(unittest.TestCase):
         self.bindings.write_text(new + "\n" + lease(before, after, "other"))
         self.rejected()
 
+    def test_shared_resolver_and_mapped_address_cannot_acquire_a_second_owner(self):
+        from dns_inputs import dnsmasq_journal as journal
+
+        def lease(address, **attrs):
+            return json.dumps(dict(address=address, start_at=(self.now - timedelta(hours=1)).isoformat(),
+                                   end_at=(self.now + timedelta(hours=1)).isoformat(), **attrs))
+
+        shared = lease("192.0.2.3", shared=True)
+        self.bindings.write_text(shared)
+        mapping = journal.bindings(str(self.bindings))
+        with self.assertRaises(KeyError):
+            journal.lookup(mapping, "::ffff:192.0.2.3", self.now)
+        self.bindings.write_text(shared + "\n" + lease("::ffff:192.0.2.3", subject_id="device-a"))
+        with self.assertRaises(ValueError):
+            journal.bindings(str(self.bindings))
+
     def test_only_explicitly_measured_zero_is_relayed(self):
         self.feed.write_text(json.dumps(dict(self.event, traffic_bytes=0)))
         self.rejected()

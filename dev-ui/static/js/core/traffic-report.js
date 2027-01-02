@@ -37,6 +37,8 @@ export const validDomain = (r) =>
   /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u.test(r.domain) &&
   r.domain.length <= 254;
 
+export const domainLabel = (row) => row.domain ?? l("Домен не установлен", "Domain unknown");
+
 export function dnsReport(result, id, weeks) {
   const { period, dns, clientId, complete } = validatePeriod(result, weeks);
   const items = dns?.items;
@@ -54,13 +56,16 @@ export function dnsReport(result, id, weeks) {
       if (typeof item.clientId !== "string" || !/^client:[0-9a-f]{24}$/.test(item.clientId) ||
           typeof item.clientName !== "string" || !item.clientName.trim()) throw invalid();
     } else if (item.clientId !== undefined && item.clientId !== id) throw invalid();
-    const key = (global ? item.clientId : id) + "/" + item.domain;
+    const key = (global ? item.clientId : id) + "/" + (item.domain ?? "");
     if (keys.has(key)) throw invalid();
     keys.add(key);
     const seen = observationTime(item?.lastSeenAt);
     const measured = (item.trafficAttribution ?? dns.trafficAttribution) === "measured";
-    const flow = item.trafficScope === "observed_flows" && measured && count(item.trafficBytes) !== null;
-    if ((measured && count(item.trafficBytes) === null) || !validDomain(item) || count(item.queries) === null || (!item.queries && !flow) ||
+    const unknown = item.trafficScope === "unattributed_flows";
+    const flow = (unknown || item.trafficScope === "observed_flows") && measured && count(item.trafficBytes) !== null;
+    if ((measured && count(item.trafficBytes) === null) ||
+        (unknown ? item.domain !== null || item.queries !== 0 || !flow : !validDomain(item)) ||
+        count(item.queries) === null || (!item.queries && !flow) ||
         !(start <= seen && seen < end)) throw invalid();
     return { ...(global ? { clientId: item.clientId, clientName: item.clientName } : {}),
       domain: item.domain, queries: item.queries, lastSeenAt: item.lastSeenAt,
@@ -69,7 +74,8 @@ export function dnsReport(result, id, weeks) {
   return { period, dns: {
     items: rows, truncated: !complete, coverageLimited: dns.coverageLimited === true,
     hasMeasuredTraffic: dns.hasMeasuredTraffic === true,
-    hasObservedFlows: dns.hasObservedFlows === true,
+    hasObservedFlows: dns.hasObservedFlows === true || rows.some((row) => row.domain === null),
+    hasUnattributedFlows: dns.hasUnattributedFlows === true || rows.some((row) => row.domain === null),
   } };
 }
 

@@ -62,7 +62,7 @@ class PublisherTests(TestCase):
 
     def observe(self, seconds):
         publish.publish_domains(self.root, str(self.bindings), 9090, True, self.now + timedelta(seconds=seconds),
-                                [self.connection])
+                                [self.connection], controller_epoch="a" * 64)
         batch = json.loads(dns_payload())
         self.assertTrue(batch["source_complete"])
         self.assertNotIn("private", str(batch))
@@ -85,7 +85,8 @@ class PublisherTests(TestCase):
         replay, flow = self.observe(20)
         self.assertEqual(replay, query)
         self.assertEqual((flow["queries"], flow["traffic_bytes"], flow["kind"]), (0, 15, "flow"))
-        self.assertEqual((flow["domain"], flow["subject_id"]), ("example.test", "lan:one"))
+        self.assertEqual((flow["domain"], flow["subject_id"]), (None, "lan:one"))
+        self.assertEqual(flow["domain_attribution"], "unverified")
         self.assertEqual(self.observe(30), [query, flow])
         self.assertEqual(self.feed.stat().st_mode & 0o777, 0o640)
         self.assertEqual((self.root / "flows.json").stat().st_mode & 0o777, 0o600)
@@ -97,11 +98,45 @@ class PublisherTests(TestCase):
         self.connection.update(download=8, upload=9)
         meta = self.connection["metadata"]
         meta["host"] = meta.pop("sniffHost")
-        self.assertEqual(self.observe(10), [query])
+        _, flow = self.observe(10)
+        self.assertIsNone(flow["domain"])
+        self.assertEqual(flow["traffic_bytes"], 10)
         meta["sniffHost"] = "Example.test"
         self.connection["start"] = (self.now - timedelta(hours=2)).isoformat()
-        self.assertEqual(self.observe(15), [query])
+        self.assertEqual(self.observe(15), [query, flow])
         self.assertEqual(json.loads((self.root / "flows.json").read_text())["counters"], {})
+
+    def test_ech_multiplexing_and_short_lived_connections(self):
+        self.connection["metadata"]["sniffHost"] = "cloudflare-ech.com"
+        self.observe(0)
+        self.connection.update(download=105, upload=41)
+        self.connection["metadata"]["sniffHost"] = "another.example"
+        _, flow = self.observe(5)
+        self.assertIsNone(flow["domain"])
+        self.assertEqual(flow["traffic_bytes"], 12)
+        self.connection.update(id="short", start=(self.now + timedelta(seconds=6)).isoformat(), download=3, upload=7)
+        _, _, short = self.observe(10)
+        self.assertEqual((short["queries"], short["traffic_bytes"]), (0, 10))
+        for path in (self.feed, self.root / "flows.json"):
+            self.assertNotIn("cloudflare-ech.com", path.read_text())
+            self.assertNotIn("another.example", path.read_text())
+        self.connection.update(download=900)
+        self.assertEqual(self.observe(191), [])  # gap, no invented delta or old query
+
+    def test_quiet_journal_and_access_failure_are_distinct(self):
+        args = Namespace(counters=False, dnsmasq=True, mihomo_port=None, mihomo_totals_port=None, mihomo_config=None,
+                         bindings=str(self.bindings), create_wan_counter=None, wan_counter=None)
+        with patch.object(domains.subprocess, "run", return_value=None):
+            self.assertEqual(publish.run(args, self.root), 0)
+        self.assertTrue(json.loads(dns_payload())["source_complete"])
+
+        def denied(*args, stderr, **kwargs):
+            stderr.write(b"access denied")
+
+        with patch.object(domains.subprocess, "run", side_effect=denied):
+            self.assertEqual(publish.run(args, self.root), 1)
+        self.assertFalse(json.loads(dns_payload())["source_complete"])
+        self.assertNotIn("access denied", self.feed.read_text())
 
     def test_publisher_keeps_client_and_aggregate_feeds_independent(self):
         from host import counters

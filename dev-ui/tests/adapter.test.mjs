@@ -1874,11 +1874,17 @@ test("read-only views interpret the actual facade projections", async (t) => {
         trafficScope: "observed_flows", trafficBytes: 0 };
       const page = (item) => json({ ok: true, data: { period, complete: true, dns: { items: [item] } } });
       const table = el("domainsTable");
-      replies.push(page(row), page(row), page({ ...row, clientId: "raw" }), json(null, 403));
+      const unknown = { ...row, domain: null, trafficScope: "unattributed_flows", trafficBytes: 15 };
+      replies.push(page(row), page(unknown), page({ ...unknown, domain: "cover.test" }),
+        page({ ...row, clientId: "raw" }), json(null, 403));
       await el("domainsToggle").onclick();
       assert.match(table.innerHTML, /&lt;device&gt;.*a\.test.*>0 B</);
       await table.onclick({ target: { closest: () => ({ dataset: { domainSort: "client" } }) } });
       assert.match(reads.at(-1), /traffic\/domains\?weeks=1&limit=500&sort=client&direction=asc$/);
+      assert.match(table.innerHTML, /Домен не установлен|Domain unknown/);
+      assert.match(table.innerHTML, />15 B</);
+      await el("domainsRefresh").onclick();
+      assert.equal(table.innerHTML, "");
       await el("domainsRefresh").onclick();
       assert.equal(table.innerHTML, "");
       await el("domainsRefresh").onclick();

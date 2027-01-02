@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fwrouter_api.adapters.dns_events_contract import (
-    DnsEventsAdapterError, MAX_COUNTER, decode_dns_event_batch, normalize_timestamp,
+    DnsEventsAdapterError, MAX_COUNTER, OBSERVATION_WINDOW_SECONDS, decode_dns_event_batch, normalize_dns_event, normalize_timestamp,
 )
 from fwrouter_api.core.config import get_settings
 from fwrouter_api.db.connection import db_session, readonly_db_session_scope
@@ -19,7 +19,7 @@ from fwrouter_api.services.jsonl_io import jsonl_lease
 MAX_STORE_BYTES = 16 * 1024 * 1024
 MAX_WEEKS = 12
 MAX_QUERY_LIMIT = 500
-MAX_SAMPLE_AGE = 600
+MAX_SAMPLE_AGE = OBSERVATION_WINDOW_SECONDS
 
 
 class DnsSourceUnavailable(RuntimeError):
@@ -58,13 +58,17 @@ def _snapshot(path: Path, identity: str | None = None) -> tuple[dict, list[dict]
     rows = []
     for line in lines[1:]:
         row = decode_artifact_json(line)
-        if (not isinstance(row, dict) or type(row.get("queries")) is not int
-                or not all(isinstance(row.get(k), str) for k in (
-                    "subject_id", "domain", "observed_at", "event_id", "source_epoch"))
-                or row.get("traffic_attribution") not in ("measured", "unavailable")
-                or (row["traffic_attribution"] == "measured" and type(row.get("traffic_bytes")) is not int)):
+        if not isinstance(row, dict):
             raise ValueError("Invalid DNS event store")
-        rows.append(row)
+        source, epoch = row.pop("source", None), row.pop("source_epoch", None)
+        if not isinstance(source, str) or not isinstance(epoch, str):
+            raise ValueError("Invalid stored event identity")
+        # Revalidate stored records too. Previously recorded SNI-only flows
+        # retain measured bytes without republishing a guessed site name.
+        try:
+            rows.append(normalize_dns_event(row, source=source, source_epoch=epoch))
+        except DnsEventsAdapterError as exc:
+            raise ValueError("Invalid stored observation") from exc
     return header, rows
 
 
@@ -182,7 +186,7 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
         if not start <= datetime.fromisoformat(event["observed_at"]) < end:
             continue
         domain = event["domain"]
-        item = grouped.setdefault((public_id, domain), {
+        item = grouped.setdefault((public_id, domain or ""), {
             "domain": domain, "queries": 0, "lastSeenAt": "", "trafficBytes": 0,
             **({"clientId": public_id} if client_id is None else {}),
         })
@@ -207,7 +211,9 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
             item.pop("trafficBytes", None)
             if total <= MAX_COUNTER:
                 item["trafficBytes"] = total
-                item["trafficScope"] = "observed_flows"
+                item["trafficScope"] = "observed_flows" if item["domain"] else "unattributed_flows"
+            elif not item["queries"]:
+                raise DnsSourceUnavailable()
         if "trafficBytes" in item:
             item["trafficAttribution"] = "measured"
     field = fields[sort]
@@ -217,11 +223,12 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
             return item["clientName"].casefold(), item["clientId"]
         return item[field]
 
-    ranked = sorted((item for item in items if field in item),
+    ranked = sorted((item for item in items if item.get(field) is not None),
                     key=sort_key, reverse=direction == "desc")
-    ranked.extend(item for item in items if field not in item)
+    ranked.extend(item for item in items if item.get(field) is None)
     coverage_start = max(header["first_sample"], header.get("clipped_at") or "")
     measured = sum("trafficBytes" in item for item in items)
+    unattributed = any(item.get("trafficScope") == "unattributed_flows" for item in items)
     return {
         **({"clientId": client_id} if client_id is not None else {}),
         "period": {"weeks": weeks, "startAt": start.isoformat(), "endAt": end.isoformat()},
@@ -231,5 +238,6 @@ def domain_report(*, system: dict, clients: dict[str, str], client_id: str | Non
                 "coverageLimited": datetime.fromisoformat(coverage_start) > start,
                 "hasMeasuredTraffic": measured > 0,
                 "hasObservedFlows": any("trafficScope" in item for item in items),
-                "trafficAttribution": "measured" if measured and measured == len(items) else "unavailable"},
+                "hasUnattributedFlows": unattributed,
+                "trafficAttribution": "measured" if measured and not unattributed and measured == len(items) else "unavailable"},
     }

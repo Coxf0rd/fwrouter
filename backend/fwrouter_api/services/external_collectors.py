@@ -452,7 +452,8 @@ def run_due_external_collectors_once(*, now: float | None = None) -> list[dict[s
         if not connection_id:
             continue
         config = _collector_config(system)
-        interval = max(30, int(config.get("interval_seconds") or 300))
+        default_interval = 60 if config.get("dns_events_source") is True else 300
+        interval = max(30, int(config.get("interval_seconds") or default_interval))
         last_run = _LAST_RUN_AT.get(connection_id)
         if last_run is not None and current - last_run < interval:
             continue

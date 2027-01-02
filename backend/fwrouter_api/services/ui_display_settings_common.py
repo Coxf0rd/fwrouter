@@ -255,7 +255,8 @@ def _normalize_external_collector_config(
 ) -> dict[str, Any]:
     source = value if isinstance(value, dict) else {}
     result = _default_external_collector_config(integration_mode, refresh_mode)
-    default_interval = 60 if source.get("accounting_source") is True else DEFAULT_EXTERNAL_COLLECTOR_INTERVAL_SECONDS
+    observer = source.get("accounting_source") is True or source.get("dns_events_source") is True
+    default_interval = 60 if observer else DEFAULT_EXTERNAL_COLLECTOR_INTERVAL_SECONDS
     result["interval_seconds"] = _normalize_interval_seconds(source.get("interval_seconds", default_interval))
     try:
         timeout = int(source.get("timeout_seconds", result["timeout_seconds"]))

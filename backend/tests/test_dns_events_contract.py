@@ -175,6 +175,12 @@ def test_dns_poll_to_readonly_client_ranking(monkeypatch, tmp_path):
     profile = f"{root}/client/{opaque}"
     assert client.get(profile).json()["data"]["dnsAvailable"]
     url = profile + "/traffic"
+    for endpoint in (url, root + "/traffic/domains"):
+        for site in ("same-site", "cross-site"):
+            denied = client.get(endpoint, headers={"Sec-Fetch-Site": site})
+            assert denied.status_code == 403 and denied.headers["cache-control"] == "no-store"
+            assert "zero.test" not in denied.text and "lan-a" not in denied.text
+        assert client.get(endpoint, headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
     assert client.get(f"{root}/client/lan-a/traffic").status_code == 404
     assert client.get(url + "?weeks=1&weeks=2").status_code == 422
     assert client.get(url + "?limit=0").status_code == 422
@@ -195,6 +201,14 @@ def test_dns_poll_to_readonly_client_ranking(monkeypatch, tmp_path):
         result = client.get(root + "/traffic/domains?limit=1&sort=client&direction=" + direction)
         assert result.json()["data"]["dns"]["items"][0]["clientName"] == name
         assert "lan-a" not in result.text and "lan-b" not in result.text
+    # A quiet feed after a gap must not claim continuous history.
+    from fwrouter_api.services.external_connections_registry import get_external_connection
+    current = get_external_connection("dns-one")
+    resumed = now + timedelta(seconds=181)
+    dns_events.ingest_dns_events({**payload, "sampled_at": resumed.isoformat(), "dns_events": []},
+                                 system=current, expected_source="fw_metrics", dry_run=False, now=resumed)
+    assert dns_events._snapshot(path)[0]["clipped_at"] == resumed.isoformat()
+    original = path.read_bytes()
     draft["collector_config"]["url"] = "http://127.0.0.1:9394"
     upsert_external_connection_record(draft)
     assert client.get(url).status_code == 503
@@ -215,7 +229,7 @@ def test_measured_flow_does_not_invent_queries_or_duplicate_attribution(monkeypa
     stamp = (now - timedelta(seconds=3)).isoformat()
     def flow(key, size, domain="Example.test"):
         return _event(event_id=key, kind="flow", observed_at=stamp, domain=domain, queries=0,
-                      traffic_attribution="measured", traffic_bytes=size)
+                      traffic_attribution="measured", traffic_bytes=size, domain_attribution="verified")
     batch = {"dns_events_schema_version": 1, "dns_events_source": "fw_metrics", "dns_events_epoch": "v1"}
     for bad in (flow("bad", None), {**flow("bad", 10), "queries": 1}, _event(queries=0)):
         with pytest.raises(DnsEventsAdapterError):
@@ -232,3 +246,41 @@ def test_measured_flow_does_not_invent_queries_or_duplicate_attribution(monkeypa
     assert result["dns"]["hasObservedFlows"]
     assert [(r["domain"], r["queries"], r["trafficBytes"]) for r in result["dns"]["items"]] == [
         ("example.test", 4, 21), ("no-query.test", 0, 9)]
+
+
+def test_unverified_flow_is_scoped_to_client_and_never_uses_sni(monkeypatch, tmp_path):
+    import json
+    from datetime import timedelta
+    from fwrouter_api.services import dns_events
+
+    now = datetime.now(UTC)
+    stamp = (now - timedelta(seconds=1)).isoformat()
+    header = {"version": 1, "identity": "observer", "first_sample": stamp, "sampled_at": stamp}
+    common = dict(source="fw_metrics", source_epoch="boot", observed_at=stamp, kind="flow", queries=0,
+                  traffic_attribution="measured", domain="cloudflare-ech.com")
+    rows = [_event(**common, event_id="a", traffic_bytes=12), _event(**common, event_id="b", traffic_bytes=4),
+            _event(**common, event_id="c", traffic_bytes=60, subject_id="other"),
+            _event(event_id="dns", subject_id="client:abc123", source="fw_metrics", source_epoch="boot",
+                   observed_at=stamp, domain="example.test", traffic_attribution="unavailable")]
+    path = tmp_path / "events"
+    path.write_text("".join(json.dumps(item) + "\n" for item in [header, *rows]))
+    monkeypatch.setattr(dns_events, "dns_event_path", lambda: path)
+    monkeypatch.setattr(dns_events, "collection_identity", lambda _: "observer")
+    for direction in ("asc", "desc"):
+        result = dns_events.domain_report(system={}, clients={"client:abc123": "opaque", "other": "hidden"},
+                                          client_id="opaque", sort="domain", direction=direction, now=now)
+        dns = result["dns"]
+        assert dns["hasUnattributedFlows"] and dns["trafficAttribution"] == "unavailable"
+        query, flow = dns["items"]
+        assert "trafficBytes" not in query and query["domain"] == "example.test"
+        assert flow["domain"] is None and flow["trafficBytes"] == 16 and flow["queries"] == 0
+        assert "cloudflare-ech.com" not in json.dumps(result) and "hidden" not in json.dumps(result)
+
+
+def test_dns_observer_default_fits_window_and_preserves_explicit_interval():
+    from fwrouter_api.services.ui_display_settings_common import _normalize_external_collector_config
+
+    config = _observer()["collector_config"]
+    for settings, expected in ((config, 60), ({**config, "interval_seconds": 90}, 90)):
+        assert _normalize_external_collector_config(
+            settings, integration_mode="http_poll", refresh_mode="interval")["interval_seconds"] == expected

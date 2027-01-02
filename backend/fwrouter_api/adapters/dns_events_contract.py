@@ -13,6 +13,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 MAX_BATCH_EVENTS = 4096
+OBSERVATION_WINDOW_SECONDS = 180
 MAX_BATCH_BYTES = 2 * 1024 * 1024
 MAX_COUNTER = 2**53 - 1
 MAX_EVENT_BYTES = 16 * 1024
@@ -95,7 +96,7 @@ def normalize_dns_event(item: Any, *, source: str, source_epoch: str) -> dict[st
     if not isinstance(item, dict):
         raise DnsEventsAdapterError("DNS event must be an object.")
     if item.keys() - {"event_id", "subject_id", "domain", "observed_at", "queries",
-                      "traffic_bytes", "traffic_attribution", "route", "kind"}:
+                      "traffic_bytes", "traffic_attribution", "route", "kind", "domain_attribution"}:
         raise DnsEventsAdapterError("Unexpected DNS event field.")
     event_id = item.get("event_id")
     subject_id = item.get("subject_id")
@@ -119,6 +120,18 @@ def normalize_dns_event(item: Any, *, source: str, source_epoch: str) -> dict[st
         raise DnsEventsAdapterError("DNS traffic bytes require measured attribution.", code="DNS_EVENTS_ATTRIBUTION")
     if traffic_bytes is None and attribution not in (None, "unavailable"):
         raise DnsEventsAdapterError("DNS traffic attribution is invalid.", code="DNS_EVENTS_ATTRIBUTION")
+    # Traffic measurement and evidence of the destination are independent.
+    # An unqualified flow (including historical sniffed SNI) cannot identify
+    # a site. Only a source measuring bytes for a verified name can opt in.
+    evidence = item.get("domain_attribution")
+    if kind == "flow":
+        if evidence not in (None, "verified", "unverified"):
+            raise DnsEventsAdapterError("Invalid flow domain evidence.")
+        domain = normalize_domain(item.get("domain")) if evidence == "verified" else None
+    else:
+        if evidence is not None:
+            raise DnsEventsAdapterError("Flow evidence is invalid for DNS queries.")
+        domain = normalize_domain(item.get("domain"))
     route = item.get("route")
     if route is not None and route not in ("direct", "vpn", "blocked"):
         raise DnsEventsAdapterError("DNS event route is invalid.", code="DNS_EVENTS_ROUTE")
@@ -127,10 +140,10 @@ def normalize_dns_event(item: Any, *, source: str, source_epoch: str) -> dict[st
         "source": source,
         "source_epoch": source_epoch,
         "subject_id": subject_id,
-        "domain": normalize_domain(item.get("domain")),
+        "domain": domain,
         "observed_at": normalize_timestamp(item.get("observed_at")),
         "queries": queries,
-        **({"kind": "flow"} if kind == "flow" else {}),
+        **({"kind": "flow", "domain_attribution": "verified" if domain else "unverified"} if kind == "flow" else {}),
         "traffic_bytes": traffic_bytes,
         "traffic_attribution": "measured" if traffic_bytes is not None else "unavailable",
         **({"route": route} if route else {}),

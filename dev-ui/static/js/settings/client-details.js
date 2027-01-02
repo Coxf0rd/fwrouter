@@ -13,6 +13,7 @@ import {
   validateReport,
   validDomain,
   dnsReport,
+  domainLabel,
   rangeLabel,
   metrics,
   chart,
@@ -159,7 +160,7 @@ function domainView() {
       ? document.activeElement.dataset.dnsSort
       : null,
     scroll = host.scrollLeft;
-  host.innerHTML = `<table class="device-table dns-table" aria-label="${esc(l("DNS-запросы", "DNS queries"))}"><thead><tr>${keys.map((key) => `<th scope="col"${key === k ? ` aria-sort="${dir === 1 ? "ascending" : "descending"}"` : ""}><button type="button" class="sort-header" data-dns-sort="${key}">${caption[key]()} <span aria-hidden="true">${key === k ? (dir === 1 ? "↑" : "↓") : "↕"}</span></button></th>`).join("")}</tr></thead><tbody>${shown.map((r) => `<tr><td>${esc(r.domain)}</td><td>${esc(showCount(r.queries))}</td><td>${esc(stamp(r.lastSeenAt))}</td>${hasTraffic ? `<td>${esc(byteText(r.trafficBytes))}</td>` : ""}</tr>`).join("")}</tbody></table>`;
+  host.innerHTML = `<table class="device-table dns-table" aria-label="${esc(l("DNS-запросы", "DNS queries"))}"><thead><tr>${keys.map((key) => `<th scope="col"${key === k ? ` aria-sort="${dir === 1 ? "ascending" : "descending"}"` : ""}><button type="button" class="sort-header" data-dns-sort="${key}">${caption[key]()} <span aria-hidden="true">${key === k ? (dir === 1 ? "↑" : "↓") : "↕"}</span></button></th>`).join("")}</tr></thead><tbody>${shown.map((r) => `<tr><td>${esc(domainLabel(r))}</td><td>${r.domain === null ? "—" : esc(showCount(r.queries))}</td><td>${esc(stamp(r.lastSeenAt))}</td>${hasTraffic ? `<td>${esc(byteText(r.trafficBytes))}</td>` : ""}</tr>`).join("")}</tbody></table>`;
   host.scrollLeft = scroll;
   if (active)
     host
@@ -207,8 +208,13 @@ export function renderClientDetails() {
   );
   if (readOnly && report?.dns?.hasObservedFlows)
     $("clientDnsNote").textContent += l(
-      " Учитываются только байты наблюдаемых соединений с подтверждённым доменом. Короткие соединения могут пропускаться.",
-      " Only observed connections with a confirmed domain contribute bytes. Short connections may be missed.",
+      " Короткие соединения могут пропускаться.",
+      " Short connections may be missed.",
+    );
+  if (readOnly && report?.dns?.hasUnattributedFlows)
+    $("clientDnsNote").textContent += l(
+      " Байты без достоверной привязки к сайту показаны отдельно.",
+      " Bytes without a verified site are shown separately.",
     );
   if (readOnly && report?.dns?.coverageLimited)
     $("clientDnsNote").textContent += l(

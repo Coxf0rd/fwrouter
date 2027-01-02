@@ -15,24 +15,26 @@ import tempfile
 
 from dns_inputs import dnsmasq_journal as journal
 from fwrouter_api.adapters.dns_events_contract import (
-    DnsEventsAdapterError, MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_COUNTER,
-    decode_dns_events_json, normalize_domain, normalize_timestamp,
+    MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_COUNTER,
+    OBSERVATION_WINDOW_SECONDS, decode_dns_events_json, normalize_timestamp,
 )
 from observations import snapshot
 
-WINDOW = timedelta(seconds=180)
+WINDOW = timedelta(seconds=OBSERVATION_WINDOW_SECONDS)
 
 
 def journal_queries(start: datetime, end: datetime, mapping: dict) -> list[dict]:
     # Read a bounded window including replies. Filtering here distinguishes
     # a quiet resolver from a journal command failure.
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         subprocess.run([
-            "/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json",
+            "/usr/bin/journalctl", "--no-pager", "--output=json",
             "--output-fields=MESSAGE,_COMM", "_COMM=dnsmasq",
-            "--since=@" + str(int(start.timestamp())), "--until=@" + str(int(end.timestamp())),
+            f"--since=@{start.timestamp():.6f}", f"--until=@{end.timestamp():.6f}",
             "--lines=" + str(MAX_BATCH_EVENTS + 1),
-        ], check=True, stdout=output, stderr=subprocess.DEVNULL, timeout=6)
+        ], check=True, stdout=output, stderr=diagnostics, timeout=6)
+        if diagnostics.tell():
+            raise ValueError("Journal access or coverage could not be established")
         output.seek(0)
         data = output.read(MAX_BATCH_BYTES + 1)
     if len(data) > MAX_BATCH_BYTES:
@@ -41,8 +43,9 @@ def journal_queries(start: datetime, end: datetime, mapping: dict) -> list[dict]
     if len(lines) > MAX_BATCH_EVENTS:
         raise ValueError("Journal exceeds record limit")
     records = [decode_dns_events_json(line) for line in lines]
-    return journal.events([r for r in records if "query[" in r["MESSAGE"]],
+    rows = journal.events([r for r in records if "query[" in r["MESSAGE"]],
                           mapping=mapping, skip_unbound=True)
+    return [row for row in rows if start <= datetime.fromisoformat(row["observed_at"]) <= end]
 
 
 _CONFIG_OWNER = 0
@@ -151,20 +154,21 @@ def _digest(*parts) -> str:
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
-def flow_deltas(rows: list[dict], mapping: dict, now: datetime, previous: dict) -> tuple[dict, list[dict]]:
+def flow_deltas(rows: list[dict], mapping: dict, now: datetime, previous: dict,
+                previous_at: datetime | None = None) -> tuple[dict, list[dict]]:
     current, events = {}, []
+    identifiers = set()
     for row in rows:
         meta = row["metadata"]
-        # A destination IP, DNS cache result, rule, or ordinary host field
-        # can describe an inferred name. Require actual protocol inspection.
-        if not meta.get("sniffHost") or not meta.get("sourceIP"):
+        # SNI may be an ECH cover name. One multiplexed connection may also
+        # carry multiple origins. Keep its measured bytes under the client.
+        if not meta.get("sourceIP"):
             continue
         try:
-            domain = normalize_domain(meta["sniffHost"])
             started = datetime.fromisoformat(normalize_timestamp(row["start"]))
-            address = meta["sourceIP"]
+            address = str(journal.client_address(meta["sourceIP"]))
             first, _, subject = journal.lookup(mapping, address, now)
-        except (KeyError, DnsEventsAdapterError):
+        except (KeyError, ValueError):
             continue
         if not first <= started <= now:
             continue  # The connection predates this client's lease.
@@ -173,20 +177,25 @@ def flow_deltas(rows: list[dict], mapping: dict, now: datetime, previous: dict) 
         if (not isinstance(identifier, str) or not identifier or len(identifier) > 256
                 or any(type(n) is not int or not 0 <= n < 2**63 for n in (rx, tx))):
             raise ValueError("Invalid flow counter")
-        key = _digest(identifier, started.isoformat(), address, subject, domain)
-        if key in current:
+        if identifier in identifiers:
             raise ValueError("Duplicate connection")
+        identifiers.add(identifier)
+        key = _digest(identifier, started.isoformat(), address, subject)
         current[key] = [rx, tx]
         old = previous.get(key)
+        if old is None and previous_at is not None and previous_at < started <= now:
+            # A new connection began wholly after the previous observation.
+            old = (0, 0)
         if not old or rx < old[0] or tx < old[1]:
-            continue  # First observation or a reset only establishes a baseline.
+            continue
         delta = rx - old[0] + tx - old[1]
         if delta > MAX_COUNTER:
             raise ValueError("Oversized connection delta")
         if delta == 0:
             continue  # Avoid filling the event window with idle connections.
         events.append({
-            "kind": "flow", "queries": 0, "subject_id": subject, "domain": domain,
+            "kind": "flow", "queries": 0, "subject_id": subject, "domain": None,
+            "domain_attribution": "unverified",
             "event_id": "flow:" + _digest(key, old, rx, tx, now.isoformat()),
             "observed_at": now.isoformat(), "traffic_attribution": "measured",
             "traffic_bytes": delta,

@@ -9,6 +9,7 @@ from fwrouter_api.adapters.dns_events_contract import (
     MAX_BATCH_BYTES,
     MAX_BATCH_EVENTS,
     MAX_EVENT_BYTES,
+    OBSERVATION_WINDOW_SECONDS,
     SCHEMA_VERSION,
     decode_dns_event_batch,
     decode_dns_events_json,
@@ -39,7 +40,7 @@ def dns_payload() -> bytes:
     try:
         raw, sampled = snapshot(path)
         payload["sampled_at"] = sampled.isoformat()
-        if not -15 <= (datetime.now(UTC) - sampled).total_seconds() <= 600:
+        if not -15 <= (datetime.now(UTC) - sampled).total_seconds() <= OBSERVATION_WINDOW_SECONDS:
             payload["status"] = "stale"
             return _encode(payload)
         reader = READERS[os.getenv("DNS_EVENTS_FORMAT", "jsonl")]
@@ -49,7 +50,10 @@ def dns_payload() -> bytes:
                 continue
             if len(line) > MAX_EVENT_BYTES or len(rows) >= MAX_BATCH_EVENTS:
                 raise ValueError("Invalid input size")
-            rows.append(decode_dns_events_json(line))
+            row = decode_dns_events_json(line)
+            if row == {"status": "unavailable"}:
+                return _encode(payload)
+            rows.append(row)
         _, _, events = decode_dns_event_batch({**payload, "dns_events": reader(rows)})
         for event in events:
             del event["source"], event["source_epoch"]

@@ -9,6 +9,7 @@ import { openClientDetails } from "../settings/client-details.js";
 import {
   drawPeriod,
   dnsReport,
+  domainLabel,
   byteText,
   weekOptions,
   weekLabel,
@@ -432,7 +433,10 @@ function renderDomains() {
     truncated && l("Показаны первые 500 строк после сортировки.", "Showing the first 500 rows after sorting."),
     coverageLimited && l("История охватывает часть периода.", "History covers part of this period."),
     l("Запрос DNS не подтверждает посещение сайта.", "A DNS query does not confirm a visit."),
-    hasObservedFlows && l("Учтены только наблюдаемые потоки.", "Only observed flows are counted."),
+    hasObservedFlows && l("Короткие соединения могут пропускаться.", "Short connections may be missed."),
+    report.dns.hasUnattributedFlows && l(
+      "Если имя сайта скрыто или соединение общее, байты показаны отдельно по клиенту.",
+      "Bytes for hidden names or shared connections are shown separately per client."),
     l("Прочерк означает отсутствие измерения.", "A dash indicates no measurement."),
   ].filter(Boolean).join(" ");
   if (!items.length) return;
@@ -457,7 +461,7 @@ function renderDomains() {
   const rows = items.map((item) => {
     const name = owners.get(item.clientName) ? item.clientName
       : item.clientName + " · " + item.clientId.slice(-8);
-    const cells = [name, item.domain, showCount(item.queries),
+    const cells = [name, domainLabel(item), item.domain === null ? "—" : showCount(item.queries),
       stamp(item.lastSeenAt), item.trafficBytes === null ? "—" : byteText(item.trafficBytes)];
     return `<tr>${cells.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`;
   }).join("");

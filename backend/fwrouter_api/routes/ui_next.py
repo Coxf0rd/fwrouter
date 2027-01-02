@@ -716,6 +716,12 @@ def ui_next_client_traffic(subject_id: str, request: Request, response: Response
 
 
 def _domain_response(request: Request, client_id: str | None) -> dict[str, Any]:
+    # The management edge remains the admission boundary. Reject browser
+    # subrequests initiated by another origin, including sibling sites.
+    sites = request.headers.getlist("sec-fetch-site")
+    if sites and sites not in (["same-origin"], ["none"]):
+        raise HTTPException(status_code=403, detail="Domain observations are private",
+                            headers={"Cache-Control": "no-store"})
     params = request.query_params
     try:
         if (set(params) - {"weeks", "limit", "sort", "direction"}

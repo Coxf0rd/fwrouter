@@ -53,11 +53,12 @@ def atomic(path: Path, payload: bytes, *, shared: bool) -> None:
 
 
 def publish_domains(root: Path, lease_file: str, port: int | None, journal: bool, now: datetime,
-                    connections: list[dict] | None, config: Path | None = None) -> None:
-    if port and connections is None:
+                    connections: list[dict] | None, config: Path | None = None,
+                    *, controller_epoch: str | None = None) -> None:
+    if port and (connections is None or not controller_epoch):
         raise ValueError("Incomplete controller snapshot")
     mapping = dnsmasq_journal.bindings(lease_file)
-    if not any(a <= now < b for windows in mapping.values() for a, b, _ in windows):
+    if not any(a <= now < b and subject for windows in mapping.values() for a, b, subject in windows):
         raise ValueError("No active client bindings")
     start = now - domains.WINDOW
     events = domains.journal_queries(start, now, mapping) if journal else []
@@ -76,7 +77,11 @@ def publish_domains(root: Path, lease_file: str, port: int | None, journal: bool
                 saved = {}
         else:
             saved = {}
-        current, added = domains.flow_deltas(connections, mapping, now, saved.get("counters", {}))
+        continuous = bool(saved) and saved.get("controller_epoch") == controller_epoch
+        current, added = domains.flow_deltas(
+            connections, mapping, now, saved.get("counters", {}) if continuous else {},
+            sampled if continuous else None,
+        )
         flows = [row for row in saved.get("events", []) if datetime.fromisoformat(row["observed_at"]) >= start]
         flows.extend(added)
         events.extend(flows)
@@ -93,7 +98,8 @@ def publish_domains(root: Path, lease_file: str, port: int | None, journal: bool
     if port:
         # Commit counters and pending deltas together. A failed feed rename can
         # replay the identical event IDs without measuring the same bytes twice.
-        atomic(state_file, encode({"port": port, "controller_id": controller_id, "sampled_at": now.isoformat(),
+        atomic(state_file, encode({"port": port, "controller_id": controller_id, "controller_epoch": controller_epoch,
+                                   "sampled_at": now.isoformat(),
                                    "counters": current, "events": flows}), shared=False)
     atomic(root / "inputs/dns-events.jsonl", payload, shared=True)
 
@@ -132,8 +138,16 @@ def run(args: argparse.Namespace, root: Path) -> int:
         if args.dnsmasq or args.mihomo_port is not None:
             try:
                 publish_domains(root, args.bindings, args.mihomo_port, args.dnsmasq,
-                                datetime.now(UTC), connections, args.mihomo_config)
+                                datetime.now(UTC), connections, args.mihomo_config, controller_epoch=totals.get("vpn_epoch"))
             except Exception:
+                # A failed read is not a quiet resolver. Invalidate the positive
+                # feed while retaining pending observations for a safe retry.
+                feed = target / "dns-events.jsonl"
+                if feed.exists():
+                    try:
+                        atomic(feed, encode({"status": "unavailable"}), shared=True)
+                    except OSError:
+                        print("Could not invalidate domain feed", file=sys.stderr)
                 print("Domain publication failed", file=sys.stderr)
                 failed = True
         if args.wan_counter or args.create_wan_counter:

@@ -24,6 +24,13 @@ def _instant(text: str) -> datetime:
     return datetime.fromisoformat(normalize_timestamp(text))
 
 
+def client_address(value: str):
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("Invalid client address")
+    address = ipaddress.ip_address(value)
+    return getattr(address, "ipv4_mapped", None) or address
+
+
 def bindings(path: str) -> dict:
     raw, _ = snapshot(path)
     result = {}
@@ -34,19 +41,33 @@ def bindings(path: str) -> dict:
         start, end = _instant(row["start_at"]), _instant(row["end_at"])
         if start >= end or not isinstance(row["address"], str):
             raise ValueError("Invalid binding")
-        address = ipaddress.ip_address(row["address"])
-        result.setdefault(address, []).append((start, end, row["subject_id"]))
-    for windows in result.values():
-        windows.sort(key=lambda item: item[0])
-        if any(a[1] > b[0] for a, b in zip(windows, windows[1:])):
-            raise ValueError("Overlapping client bindings")
+        address = client_address(row["address"])
+        if address.is_loopback or address.is_multicast or address.is_unspecified:
+            raise ValueError("Non-client address")
+        shared = row.get("shared", False)
+        if type(shared) is not bool:
+            raise ValueError("Invalid binding scope")
+        # A shared resolver or NAT address identifies no individual client.
+        subject = None if shared else row["subject_id"]
+        if not shared and (not isinstance(subject, str) or not subject.strip()):
+            raise ValueError("Invalid client binding")
+        result.setdefault(address, []).append((start, end, subject))
+    for address, windows in result.items():
+        merged = []
+        for start, end, subject in sorted(windows, key=lambda item: item[0]):
+            if merged and merged[-1][1] > start:
+                raise ValueError("Overlapping client bindings")
+            if merged and merged[-1][1] == start and merged[-1][2] == subject:
+                start = merged.pop()[0]  # contiguous renewal for the same client
+            merged.append((start, end, subject))
+        result[address] = merged
     return result
 
 
 def lookup(mapping: dict, client: str, when: datetime) -> tuple:
-    windows = mapping[ipaddress.ip_address(client)]
+    windows = mapping[client_address(client)]
     index = bisect_right(windows, when, key=lambda item: item[0]) - 1
-    if index < 0 or when >= windows[index][1]:
+    if index < 0 or when >= windows[index][1] or windows[index][2] is None:
         raise KeyError("Missing client binding at observation time")
     return windows[index]
 
